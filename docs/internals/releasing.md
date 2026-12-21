@@ -7,6 +7,10 @@ container image to ghcr.io — is done by
 which is triggered by the `release: published` event (a bare tag push does
 nothing).
 
+This page covers the mechanics. **What** gets released, which versions are
+supported, how backports work and the full **release checklist** are in the
+[Release & Support Policy](/internals/release-policy).
+
 ## The one rule
 
 **Bump the version before you release.** The release workflow's first job refuses
@@ -17,9 +21,11 @@ not.
 ## Checklist
 
 ```sh
-# 1. Bump the version (workspace + the internal dependency's `version = "…"`).
-$EDITOR Cargo.toml
+# 1. Bump the version (workspace + the internal dependency's `version = "…"`,
+#    web/package.json, the README and the install/deployment guide pins).
+$EDITOR Cargo.toml web/package.json
 cargo check --workspace          # refreshes Cargo.lock
+(cd web && npm install --package-lock-only)
 
 # 2. Record what changed.
 $EDITOR CHANGELOG.md
@@ -69,4 +75,6 @@ cargo publish -p ferrixd          # only after the first is on the index
 
 [Semantic versioning](https://semver.org/). What 1.x guarantees — the config
 schema, the client protocol, the CLI, the plugin ABI, and S2S wire
-compatibility — is spelled out in the [roadmap](/internals/roadmap#stability-promise-1-x).
+compatibility — is spelled out in the [roadmap](/internals/roadmap#stability-promise-1-x);
+release channels, support windows and the handling of incompatible changes
+in the [Release & Support Policy](/internals/release-policy).

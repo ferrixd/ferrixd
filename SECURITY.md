@@ -2,10 +2,17 @@
 
 ## Supported versions
 
-| Version | Supported                  |
-| ------- | -------------------------- |
-| 1.x     | ✅ security fixes           |
-| < 1.0   | ❌ pre-release, unsupported |
+| Version | Supported                                                   |
+| ------- | ----------------------------------------------------------- |
+| 1.10.x  | ✅ bug and security fixes (current minor line)               |
+| 1.9.x   | ✅ security and data-loss fixes until 2027-03-21             |
+| ≤ 1.8   | ❌ upgrade to 1.10 (drop-in within 1.x)                      |
+| < 1.0   | ❌ pre-release, unsupported                                  |
+
+The current minor line gets bug and security fixes; the previous minor
+line gets security and data-loss fixes for 90 days after its successor is
+released. See the
+[release & support policy](https://ferrixd.github.io/ferrixd/internals/release-policy).
 
 ## Reporting a vulnerability
 

@@ -15,6 +15,7 @@ shaped the way it is — and what it would cost to change it.
 | [0003](/adr/0003-partitioned-state) | Partitioned (sharded) shared state with per-connection mailboxes | Accepted |
 | [0004](/adr/0004-wasmi-plugin-runtime) | `wasmi` as the WebAssembly plugin runtime | Accepted |
 | [0005](/adr/0005-federation-model) | Federation: a spanning tree of pinned mutual-TLS links, with logical clocks and channel timestamps | Accepted |
+| [0006](/adr/0006-no-lts-line-yet) | No long-term-support line for 1.x yet | Accepted |
 
 ADRs 0002–0005 record decisions taken before the ADR process existed
 (1.0–1.9). They were written retroactively in December 2026 from the code,
