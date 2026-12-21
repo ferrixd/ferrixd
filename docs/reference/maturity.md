@@ -13,7 +13,7 @@ minor release as part of the
 
 | Status | Meaning | What you can rely on |
 | --- | --- | --- |
-| <Badge type="tip" text="Stable" /> **Stable** | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly; eligible fixes are backported to supported lines under the [backport policy](/internals/release-policy#backports) |
+| <Badge type="tip" text="Stable" /> **Stable** | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly (except `draft/` names, which follow their specification); eligible fixes are backported to supported lines under the [backport policy](/internals/release-policy#backports) |
 | <Badge type="info" text="Beta" /> **Beta** | implemented, tested and documented; more real-world experience needed | configuration and wire format follow the stability promise (except `draft/` names); behaviour may still be refined in minor releases, always with a changelog entry; expect rough edges |
 | <Badge type="warning" text="Experimental" /> **Experimental** | may change or be limited at any time | off by default; **excluded** from the stability promise — its wire format, configuration or behaviour may change incompatibly in a minor release; not recommended for production |
 | <Badge type="danger" text="Deprecated" /> **Deprecated** | scheduled for removal | still works; the changelog names the replacement and the release that removes it (at least one minor release later) |
@@ -21,7 +21,7 @@ minor release as part of the
 
 ## Criteria
 
-A feature is classified by the **lowest** category whose criteria it meets
+A feature is classified by the **highest** category whose criteria it meets
 in full.
 
 | Criterion | Stable | Beta | Experimental |
@@ -32,6 +32,12 @@ in full.
 | No open known limitation that risks data loss or a security property | required | known limitations documented | — |
 | Interoperability with independent clients or servers checked (where relevant) | required | — | — |
 | Enabled by default, or safe to enable without special care | — | — | no — must be opted into |
+
+A loss window that is part of the documented design — such as the
+write-behind window of [persistence](/guide/persistence), bounded and
+observable through `ferrixd ctl drain --wait` and the persistence metrics —
+does not count as an open limitation for the Stable criterion. A defect that
+loses data outside the documented behaviour does.
 
 A feature moves up only in a minor release, with a changelog entry. A move
 down (for example after a serious limitation is found) can happen in any

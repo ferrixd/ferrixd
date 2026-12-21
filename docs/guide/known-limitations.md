@@ -18,14 +18,17 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   the database is locked. A clean stop waits only 2 s (compiled in);
   `ferrixd ctl drain --wait` exits 0 only once everything accepted before
   its barrier is committed — exit code 3 means a timeout, 4 that writes
-  were given up on (traffic from linked servers that arrives later is
+  were given up on during the drain; a batch that failed earlier shows
+  only in `ferrixd_persist_failed_total` (traffic from linked servers that arrives later is
   not covered).
   [Persistence & Durability](/guide/persistence)
 - **The write queue is unbounded.** If the disk cannot keep up for long,
   memory grows; a batch that still fails after its retries (about a minute while the database is locked, about 16 s for an immediate error such as a full disk) is
   dropped and counted (`ferrixd_persist_failed_total`).
-- **Not an archive.** The history table is pruned to the newest 100,000
-  rows at every start; only `load_limit` (5,000) rows are loaded back, and
+- **Not an archive.** At every start the history table drops every row
+  whose ID is 100,000 or more below the highest ID — an ID window, not a
+  row count, so after redactions or erasures fewer than 100,000 rows can
+  remain; only `load_limit` (5,000) rows are loaded back, and
   `CHATHISTORY` serves the in-memory rings (`history_len`, 500 per target).
   Older rows stay on disk only until the next start.
   [Message History](/guide/history#retention-on-disk)

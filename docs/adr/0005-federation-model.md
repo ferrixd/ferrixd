@@ -32,7 +32,9 @@ channel or nick wins. Both rely on rough clock agreement between servers.
   during a planned rotation), plus a shared link password compared in
   constant time. No CA trust, no plaintext link mode. Routed frames
   (users, channels, server introductions) have their origin checked
-  against the link that routes that SID; network-wide frames such as
+  against the link that routes that SID — except that `STOPIC` and
+  `SMODE` with the server-less source `*` are accepted from any
+  authenticated link without a route check; network-wide frames such as
   `SBAN`, `SWALLOPS`, `ACCOUNTSYNC` and `KEYSYNC` are trusted from any
   authenticated link.
 - **Topology: a tree, enforced.** Each server introduction carries its
@@ -88,7 +90,9 @@ channel or nick wins. Both rely on rough clock agreement between servers.
   between two others is a single point of failure for them. When a hub
   goes down, the tree splits until a standby link reconnects — its next
   attempt starts about 30 s after the previous one ended, and a hanging
-  attempt delays it further; there is no recovery deadline.
+  attempt delays it further; there is no recovery deadline. This needs a
+  running dial loop: a standby added with `REHASH` and refused on its one
+  `CONNECT` attempt is not retried after a split until a restart.
 - **Negative — wall clocks still matter for channels.** Channel conflict
   resolution and `server-time` tags use the servers' wall clocks. Clock
   skew does not break convergence (both sides compare the same numbers and

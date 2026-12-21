@@ -14,12 +14,14 @@ the commit does not wait for delivery. Either can happen first — a
 recipient may see a message that a crash then loses, or a message may be
 committed before every recipient has received it. A clean shutdown waits
 up to 2 s for that; when `ferrixd ctl drain --wait` exits 0, everything
-accepted before its barrier is committed (exit code 3 means it timed out,
-4 that writes were given up on); a crash or `kill -9` loses what
+accepted before its barrier is committed, apart from batches already
+given up on before the drain started (exit code 3 means it timed out,
+4 that writes were given up on during the drain; check
+`ferrixd_persist_failed_total` for earlier losses); a crash or `kill -9` loses what
 was not yet committed. Accounts and the other synchronous stores are
-durable when the command that changed them answers; channel
-registrations are too, except when the SQLite write itself fails (see
-below).
+durable when the command that changed them answers, except where a failed
+SQLite write is only logged — channel and account registration and
+publishing an E2EE device key (see below).
 :::
 
 ## Two storage paths
@@ -31,7 +33,7 @@ written through two different paths:
 | Path | What uses it | When it is durable |
 | --- | --- | --- |
 | **Write-behind queue** (`persist.rs`) | message history: `PRIVMSG`/`NOTICE`, kept `TAGMSG`s, channel events, redactions, channel renames, DM-history erasures | when the writer thread's transaction containing the operation commits — independent of delivery, which never waits for it |
-| **Synchronous store** (`chanreg.rs`) | registered channels, accounts (credentials, e-mail, certificate fingerprints, passkeys, profiles, login tokens), the E2EE key directory, Web Push keys and subscriptions, server secrets | before the command that changed it gets its reply: the write happens inside the command. Exception: a failed **channel registration** write is only logged and `REGISTER` still succeeds (see [Shutdown and crash behaviour](#shutdown-and-crash-behaviour)) |
+| **Synchronous store** (`chanreg.rs`) | registered channels, accounts (credentials, e-mail, certificate fingerprints, passkeys, profiles, login tokens), the E2EE key directory, Web Push keys and subscriptions, server secrets | before the command that changed it gets its reply: the write happens inside the command. Exceptions: a failed write for a **channel registration**, an **account registration** or a **published E2EE device key** is only logged and the command still succeeds (see [Shutdown and crash behaviour](#shutdown-and-crash-behaviour)) |
 
 Some state is **not** persisted at all and starts over after a restart:
 read markers (`MARKREAD`), upload tokens (`ACCOUNT TOKEN`), live
@@ -59,9 +61,12 @@ client ─► dispatch ─► history.record() ─► delivery to recipients (fa
    and pushes a copy onto an unbounded in-process queue. This is the
    moment the operation is *accepted* (`ferrixd_persist_enqueued_total`).
    For ordinary messages the copy is queued *before* fan-out to the
-   recipients begins. Two exceptions are delivered first and recorded
-   afterwards: kept channel `TAGMSG`s, and multiline batches, whose lines
-   are sent one by one before the completed batch is recorded. From then
+   recipients begins. Three exceptions are delivered first and recorded
+   afterwards: kept channel `TAGMSG`s; multiline batches, whose lines
+   are sent one by one before the completed batch is recorded; and
+   `PRIVMSG`s and `NOTICE`s sent by a plugin. A `STATUSMSG` (a message to
+   `@#channel` or `+#channel`) is delivered with a `msgid` but never
+   recorded, so it is not in shared history at all. From then
    on, delivery and the writer thread run independently, and
    delivery never waits for the disk.
 2. **Batch.** A dedicated OS thread (`ferrixd-persist`) blocks on the
@@ -91,15 +96,16 @@ that a crash would lose at this moment.
 
 | Event | What the sender and recipients know |
 | --- | --- |
-| a client receives the message, or its `echo-message` with a `msgid` | for ordinary messages: the message was **accepted** and is in this server's memory and in `CHATHISTORY`; a kept `TAGMSG` or a multiline line can arrive just before it is recorded |
+| a client receives the message, or its `echo-message` with a `msgid` | for ordinary messages: the message was **accepted** and is in this server's memory and in `CHATHISTORY`; a kept `TAGMSG`, a multiline line or a plugin-sent message can arrive just before it is recorded, and a `STATUSMSG` (`@#channel`) is never recorded |
 | the writer commits the batch | the message is **durable** — no client is told about this |
 | the writer gives up on the batch | the message stays in memory until restart, but is missing from disk, from `SEARCH` and from every later backup |
 
 There is no acknowledgement to the client that a message reached the disk.
 For an ordinary message, a client that saw its `msgid` knows the server
-accepted it, not that it will survive a crash. A kept `TAGMSG` or a line of
-a multiline batch can arrive just before it is recorded, so for those
-seeing the `msgid` does not prove the message was already accepted.
+accepted it, not that it will survive a crash. A kept `TAGMSG`, a line of
+a multiline batch or a plugin-sent message can arrive just before it is
+recorded, so for those seeing the `msgid` does not prove the message was
+already accepted; a `STATUSMSG` is never recorded.
 
 Search (`soju.im/search`) reads the database, so a message becomes
 searchable when it is committed, not when it is delivered.
@@ -120,10 +126,12 @@ two servers is persisted (or lost) independently on each.
 
 Synchronous writes (registrations, accounts, the key directory, Web Push)
 are not affected by any of this: they are committed before the command
-answers. One exception: if SQLite rejects a **channel registration**
-write, the error is only logged (`channel registration write failed`) and
-`REGISTER` still reports success — that registration is lost at the next
-restart.
+answers. Exceptions: if SQLite rejects a **channel registration** write, the error
+is only logged (`channel registration write failed`) and `REGISTER` still
+reports success; the same holds for an **account registration**
+(`REGISTER` ignores the failed account write) and for **publishing an E2EE
+device key** (`KEYS PUBLISH` still answers `PUBLISHED`). Such a record is
+lost at the next restart.
 
 ## How big is the window?
 
@@ -180,7 +188,8 @@ makes the backup refuse. Verify a copy with `ferrixd verify-backup`. See
   systems and some container overlay setups do not give SQLite the
   guarantees above.
 - Stop the server with `ferrixd ctl drain --wait` and check that it exits
-  0 (or give the service manager a stop timeout longer than 2 s and drain
+  0, and that `ferrixd_persist_failed_total` stayed 0 — exit 0 covers only
+  failures *after* the drain started (or give the service manager a stop timeout longer than 2 s and drain
   first) when no message may be lost. On a linked network, traffic that
   peers deliver after the drain's barrier is covered only by the final 2 s
   wait.

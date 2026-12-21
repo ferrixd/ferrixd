@@ -33,8 +33,10 @@ mode. It is written through two paths:
 1. **History is write-behind.** Recording a message assigns its `msgid`,
    stores it in the in-memory ring that serves `CHATHISTORY` and pushes it
    onto an unbounded queue; for ordinary messages fan-out to the recipients
-   follows and never waits for the queue (kept `TAGMSG`s and the lines of
-   a multiline batch are delivered first and recorded afterwards). One dedicated OS thread owns the
+   follows and never waits for the queue (kept `TAGMSG`s, the lines of
+   a multiline batch and plugin-sent messages are delivered first and
+   recorded afterwards; a `STATUSMSG` is delivered but never recorded).
+   One dedicated OS thread owns the
    history connection and commits the queue in transactions of up to 256
    operations, retrying transient errors (about a minute when the database
    is locked, about 16 s for an immediate error such as a full disk). The

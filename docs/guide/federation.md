@@ -73,15 +73,23 @@ from different servers have no common order.
   through it (see [Netsplits](#netsplits)). On reconnect both sides
   **burst** their full state again; nothing is replayed from before the
   split except what each server's own history recorded.
-- `SQUIT` stops the auto-dial loop **on the server where it is run**,
-  until an operator `CONNECT`s the peer again. It does not stop the other
-  side: if the peer dials, it re-dials after its reconnect delay and is
-  accepted. To keep a link down, run `SQUIT` on both sides or remove the
-  link from the dialling side's configuration.
+- `SQUIT` stops the auto-dial loop **on the server where it is run**:
+  the loop exits when it sees the mark. A later `CONNECT` clears the mark
+  but makes a single attempt and does not restart the loop, so if that
+  link drops again it is not re-dialled automatically (a restart starts
+  the loop again). `SQUIT` does not stop the other side: if the peer
+  dials, it re-dials after its reconnect delay and is accepted. The mark
+  is set only while the link is up — once the link has closed, `SQUIT`
+  finds no direct link and sets nothing. To keep a link down, run `SQUIT`
+  **on the dialling side while the link is up**, or remove the link from
+  the dialling side's configuration and `REHASH`.
 - A standby link is refused while another path exists. After a split it is
   accepted on its next attempt, which starts about 30 s after the previous
   one ended. There is no deadline: an attempt that hangs in TCP connect or
-  the TLS handshake delays the takeover beyond that.
+  the TLS handshake delays the takeover beyond that. Automatic takeover
+  needs a running dial loop: a standby added later with `REHASH` and tried
+  once with `CONNECT` is not retried after a split until a restart starts
+  its loop.
 
 ### Redundancy and availability limits
 
@@ -194,11 +202,15 @@ You don't have to restart to touch a link once the server is running:
 - **`SQUIT <server> [:reason]`** disconnects a directly-linked peer, by
   server name or SID. The peer and everything reachable through it split
   off through the normal netsplit path. A `SQUIT` also stops this server's
-  boot-time auto-dial loop for that peer until an operator `CONNECT`s it
-  again (which clears the mark). The mark is local: if the peer dials this
-  server, it re-dials after its reconnect delay and is accepted. To keep
-  the link down, run `SQUIT` on both sides or remove the link from the
-  dialling side's configuration.
+  boot-time auto-dial loop for that peer. `CONNECT` clears the mark but
+  makes one attempt and does not restart the loop: if that link drops, it
+  is not re-dialled until the next restart. The mark is local and is set
+  only while the link is up: if the peer dials this server, it re-dials
+  after its reconnect delay and is accepted, and a `SQUIT` issued after
+  the link already closed (for example because the other side ran
+  `SQUIT` first) sets no mark. To keep the link down, run `SQUIT` on the
+  dialling side while the link is up, or remove the link from the
+  dialling side's configuration and `REHASH`.
 
 Both are operator commands (`481 ERR_NOPRIVILEGES` without the flag;
 `402 ERR_NOSUCHSERVER` for an unknown name). `REHASH` refreshes the stored

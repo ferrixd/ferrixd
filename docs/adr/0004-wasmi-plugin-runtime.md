@@ -36,7 +36,9 @@ Plugins are WebAssembly modules executed by the **`wasmi`** interpreter
 - a malformed module or a missing required export is **refused at load
   time**: it is logged as an error (`plugin.refused`) and does not run;
   a missing optional hook is not a trap — the event is allowed without a
-  log entry or a count;
+  log entry or a count, except that a plugin without the v2
+  channel-message hook has its v1 hook (raw text) called instead, which
+  can still block the message;
 - the only authority a plugin has is the set of host imports in the
   `ferrix` namespace; actions (notices, kicks, modes, K-/G-lines, HTTP,
   bots, …) are each behind an explicit per-plugin grant, deny by default;

@@ -259,7 +259,8 @@ socket bytes ─► codec (length budgets) ─► ferrix-protocol parse (zero-co
 
 Registration changes (`REGISTER`, `ACCOUNT …`, channel registration) take a
 different path at step 8: `chanreg` writes them synchronously before the
-command answers (a failed channel-registration write is only logged; see
+command answers (a failed channel- or account-registration write, or a
+failed E2EE device-key write, is only logged; see
 [Persistence & Durability](/guide/persistence#shutdown-and-crash-behaviour)).
 
 ## State management

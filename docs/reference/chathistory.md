@@ -201,7 +201,8 @@ Readers should treat unknown values as messages, as ferrixd does.
 
 On startup the most recent `load_limit` rows (default 5000) are loaded into
 RAM and the msgid counter reseeds past the highest loaded ID. The table is
-pruned at startup to the most recent 100,000 rows. The file is a normal
+pruned at startup to the IDs within 100,000 of the newest one (fewer rows
+after redactions or erasures). The file is a normal
 SQLite database — safe to query read-only for archival or analytics (the
 same file also holds channel registrations, self-registered accounts, the
 channels always-on users rejoin, and the E2EE key directory).

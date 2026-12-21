@@ -97,7 +97,8 @@ durability, never message delivery — at the price of a short window in
 which a delivered message is not yet on disk. A clean shutdown waits up to
 2 s for the queue, `ferrixd ctl drain --wait` exits 0 only once everything
 accepted before its barrier is committed (3 on timeout, 4 if writes were
-given up on), and a crash
+given up on during the drain; batches that failed before the drain began
+show only in `ferrixd_persist_failed_total`), and a crash
 loses what was not yet committed (normally a few milliseconds of traffic).
 
 When exactly a message is durable, what each way of stopping the server
@@ -106,7 +107,8 @@ documented on one page: **[Persistence & Durability](/guide/persistence)**.
 
 ### Retention on disk
 
-The on-disk table is pruned at startup to the most recent **100,000 rows**;
+At startup the on-disk table drops rows whose ID is at or below the newest
+ID minus **100,000** (an ID window: after redactions fewer rows remain);
 within a run it grows with traffic. The in-memory rings are what serve
 requests — disk exists to survive restarts, not as an unbounded archive.
 If you need long-term archival, scrape it from SQLite directly (schema in
