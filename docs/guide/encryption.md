@@ -28,6 +28,17 @@ upload store, not from the chat server.
 
 ## Scope of protection
 
+::: warning "Protected by TLS" assumes a TLS connection
+The *network observer* column describes clients on the TLS listener,
+`wss://` and HTTPS. A client on the plaintext listener (`plain_bind`) or
+on plain `ws://` (`ws_bind`) sends everything in the clear — messages,
+passwords at `PLAIN` login, call signalling. Both are loopback-only by
+default, so only processes on the same host (or a TLS-terminating proxy
+in front of them) can use them. With `allow_plain_nonlocal = true` they
+are reachable over the network and give no protection against an
+observer. See [TLS](/guide/tls).
+:::
+
 | Data | Network observer | Upload store / relays / push service | Server operator (and linked servers) | Status |
 | --- | --- | --- | --- | --- |
 | Chat messages (channels and DMs), live | protected by TLS | — | **readable** | Stable |

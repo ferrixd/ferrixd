@@ -108,8 +108,8 @@ multi-hop, loop-free link trees.
 </td>
 <td valign="top">
 <b>🧱 History that survives restarts</b><br>
-Server-side chathistory with msgid continuity, written behind delivery to
-SQLite — with a documented loss window on crashes. Registered channels keep
+Server-side chathistory with msgid continuity, persisted to SQLite by a
+background writer — with a documented loss window on crashes. Registered channels keep
 topic, modes and founder.
 (<a href="https://ferrixd.github.io/ferrixd/guide/persistence">durability</a>)
 </td>

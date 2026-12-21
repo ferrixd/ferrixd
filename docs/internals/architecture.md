@@ -245,8 +245,10 @@ socket bytes ─► codec (length budgets) ─► ferrix-protocol parse (zero-co
    channel has members; the receiving servers deliver and record it
    themselves.
 8. **Persist** (`persist`): the writer thread commits the queued message in
-   its next batch. This is the point at which it is durable — after it was
-   delivered. See [Persistence & Durability](/guide/persistence).
+   its next batch. This is the point at which it is durable. It runs on
+   its own thread from step 5 on, independently of steps 6–7: the commit
+   may come before or after the recipients have the message, and delivery
+   never waits for it. See [Persistence & Durability](/guide/persistence).
 9. **Notify** (`webpush`): mentioned users without a live session get an
    encrypted Web Push notification, if subscribed.
 

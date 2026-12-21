@@ -9,9 +9,10 @@
 | ≤ 1.8   | ❌ upgrade to 1.10 (drop-in within 1.x)                      |
 | < 1.0   | ❌ pre-release, unsupported                                  |
 
-The current minor line gets bug and security fixes; the previous minor
-line gets security and data-loss fixes for 90 days after its successor is
-released. See the
+The current minor line gets bug and security fixes. Every superseded
+minor line gets security and data-loss fixes for 90 days after its
+successor is released, even if further minor releases follow within that
+window. See the
 [release & support policy](https://ferrixd.github.io/ferrixd/internals/release-policy).
 
 ## Reporting a vulnerability

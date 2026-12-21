@@ -7,9 +7,12 @@ implementation (`crates/ferrixd/src/persist.rs`, `chanreg.rs`,
 [ADR 0002](/adr/0002-sqlite-persistence).
 
 ::: tip Short version
-A message is **delivered** before it is **durable**. It becomes durable
+Delivery and durability are **independent**. A message becomes durable
 when the history writer's SQLite transaction that contains it commits,
-normally within milliseconds. A clean shutdown waits up to 2 s for that;
+normally within milliseconds; delivery never waits for that commit, and
+the commit does not wait for delivery. Either can happen first — a
+recipient may see a message that a crash then loses, or a message may be
+committed before every recipient has received it. A clean shutdown waits up to 2 s for that;
 `ferrixd ctl drain` waits for all of it; a crash or `kill -9` loses what
 was not yet committed. Registrations and accounts are written
 synchronously and are durable when the command that changed them
@@ -24,7 +27,7 @@ written through two different paths:
 
 | Path | What uses it | When it is durable |
 | --- | --- | --- |
-| **Write-behind queue** (`persist.rs`) | message history: `PRIVMSG`/`NOTICE`, kept `TAGMSG`s, channel events, redactions, channel renames, DM-history erasures | when the writer thread's transaction containing the operation commits — *after* the message was delivered |
+| **Write-behind queue** (`persist.rs`) | message history: `PRIVMSG`/`NOTICE`, kept `TAGMSG`s, channel events, redactions, channel renames, DM-history erasures | when the writer thread's transaction containing the operation commits — independent of delivery, which never waits for it |
 | **Synchronous store** (`chanreg.rs`) | registered channels, accounts (credentials, e-mail, certificate fingerprints, passkeys, profiles, login tokens), the E2EE key directory, Web Push keys and subscriptions, server secrets | before the command that changed it gets its reply: the write happens inside the command |
 
 Some state is **not** persisted at all and starts over after a restart:
@@ -39,8 +42,8 @@ restart.
 ## The write-behind model
 
 ```
-client ─► dispatch ─► history.record()  ──► delivery to recipients (now)
-                           │
+client ─► dispatch ─► history.record() ─► delivery to recipients (fan-out)
+                           │                 ┆ independent — either may finish first
                            └─► unbounded queue ─► writer thread ─► SQLite (WAL)
                                 accepted              batches ≤ 256     committed
 ```
@@ -49,8 +52,9 @@ client ─► dispatch ─► history.record()  ──► delivery to recipients
    `msgid`, appends it to the in-memory ring that serves `CHATHISTORY`,
    and pushes a copy onto an unbounded in-process queue. This is the
    moment the operation is *accepted* (`ferrixd_persist_enqueued_total`).
-   Delivery to recipients happens in the same step and never waits for
-   the disk.
+   The copy is queued *before* fan-out to the recipients begins; from
+   then on, delivery and the writer thread run independently, and
+   delivery never waits for the disk.
 2. **Batch.** A dedicated OS thread (`ferrixd-persist`) blocks on the
    queue. As soon as one operation arrives it takes it plus whatever else
    is already queued, up to **256 operations**, and writes them in **one

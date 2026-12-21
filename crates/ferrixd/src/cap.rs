@@ -584,19 +584,24 @@ mod tests {
             .expect("capabilities.md has a capability matrix section");
         let section = &doc[start..];
         let end = section[2..].find("\n## ").map_or(section.len(), |i| i + 2);
-        section[..end]
-            .lines()
-            .filter(|line| line.starts_with("| `"))
-            .filter_map(|line| {
+        let mut lines = section[..end].lines();
+        lines
+            .find(|line| line.starts_with("| Capability | Spec status"))
+            .expect("the capability matrix has its header row");
+        lines
+            .skip(1) // the |---| separator row
+            .take_while(|line| line.starts_with('|'))
+            .map(|line| {
                 let cells: Vec<&str> = line.trim_matches('|').split(" | ").collect();
-                // The status legend has two columns; the matrix has five.
-                (cells.len() >= 5).then(|| {
-                    (
-                        cells[0].trim().trim_matches('`').to_owned(),
-                        cells[1].trim().to_owned(),
-                        cells[2].trim().to_owned(),
-                    )
-                })
+                assert!(
+                    cells.len() == 5 && cells[0].trim().starts_with('`'),
+                    "malformed capability matrix row (expected 5 cells, a `name` first): {line}"
+                );
+                (
+                    cells[0].trim().trim_matches('`').to_owned(),
+                    cells[1].trim().to_owned(),
+                    cells[2].trim().to_owned(),
+                )
             })
             .collect()
     }
@@ -624,10 +629,20 @@ mod tests {
             unknown.is_empty(),
             "the matrix documents capabilities the server does not implement: {unknown:?}"
         );
+        let mut rows_per_name: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for (name, _, _) in &matrix {
+            *rows_per_name.entry(name.as_str()).or_default() += 1;
+        }
+        let duplicates: Vec<_> = rows_per_name.iter().filter(|(_, n)| **n > 1).collect();
+        assert!(
+            duplicates.is_empty(),
+            "the matrix lists a capability more than once: {duplicates:?}"
+        );
         assert_eq!(
-            matrix.len(),
-            documented.len() + 1,
-            "the matrix lists a capability twice, or lacks the `sts` row"
+            rows_per_name.get("sts"),
+            Some(&1),
+            "the matrix needs exactly one `sts` row"
         );
 
         for (name, status, spec) in &matrix {

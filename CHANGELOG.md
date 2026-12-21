@@ -22,7 +22,10 @@ binding from this version on.
   [release & support policy](https://ferrixd.github.io/ferrixd/internals/release-policy),
   1.10.x gets bug and security fixes, 1.9.x security and data-loss fixes
   until 2027-03-21, and 1.8.x and older none — upgrade, which is drop-in
-  within 1.x.
+  within 1.x. Every superseded line keeps security fixes for 90 days after
+  its successor, even if more minor releases follow. Maintenance releases
+  of older lines are cut from `release/1.Y` and no longer move the `1` and
+  `latest` container tags (`release.yml`).
 - **Experimental features** (currently the `ferrix.chat/e2ee` key
   directory) are now explicitly excluded from the 1.x stability promise and
   may change in a minor release.
@@ -30,7 +33,7 @@ binding from this version on.
 ### Documentation
 
 - **Persistence & Durability** — when a message is durable (the history
-  writer's SQLite commit, after delivery), what is written synchronously,
+  writer's SQLite commit, independent of delivery), what is written synchronously,
   what is never persisted, what each way of stopping the server does, how
   large the loss window is, and which metrics show it. (#115)
 - **Architecture Decision Records** in `docs/adr/`: the process and

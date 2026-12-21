@@ -23,7 +23,8 @@ ferrixd follows [Semantic Versioning](https://semver.org/):
 | **`dev` branch** | integration branch; every change lands here first via pull request | contributors; not for production |
 | **Pre-release** `vX.Y.Z-rc.N` | an optional release candidate, published as a GitHub *pre-release*; binaries and images are built, but the container `latest` tag is not moved | testers, before a minor release with protocol or storage changes |
 | **Stable release** `vX.Y.Z` | a GitHub Release built from `main`; binaries for all targets, `SHA256SUMS`, container images `X.Y.Z`, `X.Y`, `X` and `latest` | everyone |
-| **`main` branch** | the code of the latest stable release; changes only through release pull requests from `dev` (or a maintenance branch) | the installer and the documentation site |
+| **Maintenance release** `v1.Y.Z` | a patch release of an older line, built from `release/1.Y`; binaries, `SHA256SUMS` and images `X.Y.Z` and `X.Y` only — `X`, `latest` and the installer's *latest* release stay on the newest line | operators on an older line inside its support window |
+| **`main` branch** | the code of the latest stable release; changes only through release pull requests from `dev` | the installer and the documentation site |
 
 Pin a version (`install.sh --version vX.Y.Z`, image tag `X.Y.Z`) in
 production, or follow `X.Y` to receive patch releases of one minor line.
@@ -33,8 +34,15 @@ production, or follow `X.Y` to receive patch releases of one minor line.
 | Line | Support | Until |
 | --- | --- | --- |
 | **current minor** (1.10.x) | bug fixes and security fixes | the next minor release |
-| **previous minor** (1.9.x) | security fixes and fixes for data loss only | **90 days** after the next minor release — for 1.9: 2027-03-21 |
+| **superseded minor lines** (1.9.x) | security fixes and fixes for data loss only | **90 days** after the release of their successor — for 1.9: 2027-03-21 |
 | older 1.x (≤ 1.8) | none — upgrade, which is drop-in within 1.x | — |
+
+Every minor line keeps its full 90-day window after its *successor* is
+released, even if further minor releases follow inside that window: if
+1.11 and 1.12 both ship within 90 days of 1.10, then 1.9 (until its date
+above), 1.10 (90 days after 1.11) and 1.11 (90 days after 1.12) all
+receive security fixes until their windows end. At the current cadence
+that can be more than two lines at once; the windows do not shorten.
 | < 1.0 | none | — |
 
 Fixes are released as patch releases of the supported lines. "Security
@@ -47,14 +55,16 @@ is updated with every minor release.
 
 - **Fix forward first.** Every fix lands on `dev` (with a regression
   test) and ships in the next release of the current line.
-- **What is backported** to the previous minor line: fixes for security
+- **What is backported** to each superseded line inside its window: fixes for security
   issues, data loss or corruption, and crashes or hangs reachable from the
   network. Not backported: features, refactors, performance work,
   behaviour changes, documentation-only changes.
 - **How.** A maintenance branch `release/1.Y` is created from the `v1.Y.Z`
   tag when the first backport is needed. The fix is cherry-picked
   (`git cherry-pick -x`), the regression test must pass on that branch, and
-  the patch release `v1.Y.(Z+1)` is cut from it through a pull request.
+  the patch release `v1.Y.(Z+1)` is cut from it through a pull request
+  into `release/1.Y` — see [Maintenance releases](#maintenance-releases).
+  `main` is not touched and stays on the newest line.
 - A backport that would need a behaviour change or a new configuration key
   is not done; the advisory recommends upgrading instead.
 
@@ -131,12 +141,41 @@ For every stable release (patch releases skip the items marked *minor*):
       runs.
 - [ ] The milestone is closed.
 
+## Maintenance releases
+
+A patch release of a superseded line `1.Y` while `main` is on a newer
+line:
+
+1. Create `release/1.Y` from the last tag of the line if it does not exist
+   yet: `git switch -c release/1.Y v1.Y.Z && git push -u origin release/1.Y`.
+2. Open a pull request into `release/1.Y` with the cherry-picked fixes
+   (`git cherry-pick -x`), the version bumped to `1.Y.(Z+1)` and a
+   `CHANGELOG.md` section for it. Run the gates above on that branch.
+3. After the merge, publish from the branch, **not** as the latest release:
+
+   ```sh
+   gh release create v1.Y.(Z+1) --target release/1.Y --latest=false \
+     --title "ferrixd v1.Y.(Z+1)" --notes-file …
+   ```
+
+   `--latest=false` keeps GitHub's *latest* release — which
+   `install.sh` and the `releases/latest/download/…` URLs use — on the
+   newest line. `release.yml` publishes the images `1.Y.(Z+1)` and `1.Y`
+   only; it moves `1` and `latest` only for releases whose target is
+   `main`.
+4. Bring the changelog entry forward: add the `1.Y.(Z+1)` section to
+   `CHANGELOG.md` on `dev` through a normal pull request, so the history on
+   `main` lists every release.
+
+`main` changes only through release pull requests from `dev`; it never
+receives a maintenance branch.
+
 ## LTS evaluation
 
 Whether to designate a long-term-support line was evaluated for 1.10 and
 **rejected for now**; the reasoning is recorded in
 [ADR 0006](/adr/0006-no-lts-line-yet). In short: within 1.x every upgrade
 is drop-in, the project has one maintainer, and a maintained LTS branch
-would split the time available for fixes. The 90-day security window for
-the previous minor line covers the gap between minor releases. The
+would split the time available for fixes. The 90-day security window
+after each line's successor covers the gap between minor releases. The
 decision is revisited when one of the conditions in the ADR is met.

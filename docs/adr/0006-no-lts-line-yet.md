@@ -24,8 +24,9 @@ Facts at 1.10.0:
 ## Decision
 
 No LTS line is designated for now. Support is: the current minor line
-(bug and security fixes) and the previous minor line (security and
-data-loss fixes for 90 days after its successor), as described in the
+(bug and security fixes) and every superseded minor line (security and
+data-loss fixes for 90 days after its successor, even if more minor
+releases follow in that window), as described in the
 [policy](/internals/release-policy#supported-versions).
 
 The decision is revisited — and a 1.x minor line may be designated LTS
@@ -44,13 +45,16 @@ with 12 months of security fixes — when any of these holds:
 | Designate 1.10 as LTS now | predictable for cautious operators | backports to a line that diverges by many releases a month; one maintainer's time split; the base has had no external audit |
 | Support every minor line for 6–12 months | simple to state | at the current cadence, many parallel lines |
 | Only the latest release is supported | least work | operators would have to upgrade within days to keep security fixes |
-| Current + previous minor for 90 days (chosen) | a fixed window to upgrade; bounded backport work | no long freeze for operators who want one |
+| Current minor + each superseded line for 90 days after its successor (chosen) | a fixed window to upgrade; bounded backport work | no long freeze for operators who want one |
 
 ## Consequences
 
 - Operators who want stability pin a minor line (`X.Y` image tag) and
   upgrade within 90 days of each minor release.
-- Backports go to at most two lines at a time, through `release/1.Y`
-  branches created on demand.
+- Backports go to every line still inside its window — usually one or
+  two, more if minor releases come faster than every 90 days — through
+  `release/1.Y` branches created on demand. Maintenance releases are
+  published from those branches without moving `main`, the `latest` image
+  tag or the latest GitHub release.
 - The supported-versions table must be updated with every minor release;
   it is part of the release checklist.

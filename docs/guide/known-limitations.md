@@ -10,7 +10,9 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 
 ## Persistence and SQLite
 
-- **Delivered is not durable.** History is written behind delivery. A crash
+- **Delivered is not durable.** History is written behind the client's
+  request, independently of delivery: a recipient may already have a
+  message that is not yet committed. A crash
   or `kill -9` loses messages that were accepted but not yet committed —
   normally a few milliseconds of traffic, more while the disk is slow or
   the database is locked. A clean stop waits only 2 s (compiled in);

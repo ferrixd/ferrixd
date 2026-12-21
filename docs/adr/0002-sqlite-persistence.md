@@ -31,8 +31,9 @@ embedded through `rusqlite` with SQLite compiled in (`bundled`), in WAL
 mode. It is written through two paths:
 
 1. **History is write-behind.** Recording a message assigns its `msgid`,
-   stores it in the in-memory ring that serves `CHATHISTORY`, delivers it,
-   and pushes it onto an unbounded queue. One dedicated OS thread owns the
+   stores it in the in-memory ring that serves `CHATHISTORY` and pushes it
+   onto an unbounded queue; fan-out to the recipients follows and never
+   waits for the queue. One dedicated OS thread owns the
    history connection and commits the queue in transactions of up to 256
    operations, retrying transient errors for about a minute. The
    in-memory rings, not the database, serve history requests; the database
@@ -62,8 +63,8 @@ Uploads keep their own SQLite index next to the upload store.
   (`sqlite3` works on it in WAL mode); transactions for the registration
   store; FTS5 search with no extra dependency; the static build stays
   free of C++ and `cmake`.
-- **Negative — a durability window.** A delivered message is not yet
-  durable. A crash loses what was accepted but not committed; a clean
+- **Negative — a durability window.** Delivery and the commit are
+  independent, so a delivered message may not yet be durable. A crash loses what was accepted but not committed; a clean
   shutdown waits only 2 s. This is documented on
   [Persistence & Durability](/guide/persistence) and observable via
   `ferrixd_persist_pending`.
