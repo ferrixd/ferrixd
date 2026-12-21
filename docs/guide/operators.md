@@ -162,7 +162,7 @@ cloak_key = "a-long-random-secret"
 - Authenticated users are cloaked as `account.<network>` (e.g.
   `alice.ferrixnet`) — identity-based, stable across networks and IPs.
 
-Because the cloak is an HMAC, it is **unforgeable**: nobody can present
+Because the cloak is an HMAC, nobody without `cloak_key` can compute
 someone else's cloak. Keep `cloak_key` secret and consistent across all
 linked servers. Opers can still see and act on real hosts (K-lines match
 real hosts; `WHOIS` shows `338 RPL_WHOISACTUALLY` to privileged queries),

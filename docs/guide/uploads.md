@@ -89,8 +89,10 @@ type not allowed), `429` (upload rate), `503`
 
 ## End-to-end encryption
 
-Uploads are **end-to-end encrypted by default**, and the server works on
-the zero-knowledge principle: it never sees what it stores.
+Uploads are **end-to-end encrypted by default**: the upload store holds only
+ciphertext and never sees a key. The keys travel inside chat messages, so
+this hides files from the store, not from the chat server
+([trust model](/guide/encryption#encrypted-file-storage)).
 
 ```toml
 [filehost]

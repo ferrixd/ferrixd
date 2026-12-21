@@ -2,17 +2,21 @@
 
 ferrixd assumes it will be attacked — by hostile bytes, hostile clients,
 hostile networks, and occasionally hostile plugins. This page maps the
-defenses layer by layer.
+defenses layer by layer. They are design measures, not guarantees: what has
+been reviewed, and how, is in [Security Reviews](/internals/security-reviews).
+
 
 ## Memory safety
 
-- `unsafe_code = "forbid"` — workspace-wide, checked by the compiler. Not
-  "minimal unsafe": zero.
+- `unsafe_code = "forbid"` — for every crate of the workspace, checked by
+  the compiler: ferrixd's own code has no `unsafe` blocks. Dependencies
+  (rustls, ring, tokio, SQLite, …) do; they are checked against known
+  advisories with `cargo-deny`.
 - **No `panic!`/`unwrap`/`expect` in the data path** — clippy lints
   promoted to errors in CI. A malformed input is an `Err`, not an abort.
-- The parser is **fuzzed** (`cargo-fuzz`) and lives in an isolated crate
-  with separate tag/body length budgets, so a pathological frame is
-  rejected by arithmetic, not by luck.
+- The parser is **fuzzed** (`cargo-fuzz`, a 60-second smoke run on every CI
+  build) and lives in an isolated crate with separate tag/body length
+  budgets, so a pathological frame is rejected by explicit bounds checks.
 
 ## Transport security
 
@@ -147,13 +151,13 @@ unreachable list cannot stall admission.
 
 ## Configuration as a defense
 
-Config parsing is **fail-closed**: unknown keys are startup errors. The
-class of bug where a mistyped security setting silently doesn't apply does
-not exist. `ferrixd check` validates config and TLS material offline.
+Config parsing is **fail-closed**: unknown keys are startup errors, so a
+mistyped setting name is reported instead of silently ignored (a valid key
+with a wrong value is still the operator's responsibility). `ferrixd check` validates config and TLS material offline.
 
 ## Identity & spoofing resistance
 
-- **Host cloaks are HMAC-based** — unforgeable without `cloak_key`, stable
+- **Host cloaks are HMAC-based** — not forgeable without `cloak_key`, stable
   per host (or per account), and K-lines match the *real* host regardless.
 - **Account extbans** (`~a:`) bind moderation to authenticated identity
   rather than spoofable masks.
@@ -169,10 +173,13 @@ Plugins are **untrusted code by contract**
 ([ABI](/reference/plugin-abi)):
 
 - pure-Rust interpreter (no JIT — `MemoryDenyWriteExecute` stays on);
-- no ambient authority — the only host import is a logger;
+- no ambient authority — a plugin can only call the `ferrix` host imports,
+  and every action (messages, kicks, modes, K-/G-lines, links, HTTP, bots)
+  is refused unless the operator granted it to that plugin;
 - deterministic **fuel budget** per call — infinite loops trap;
-- **fail-open** — a plugin crash degrades to "no filtering", never to an
-  outage or a wedged event loop.
+- **fail-open** — a plugin trap degrades to "no filtering" rather than an
+  outage; hooks still run synchronously, so a plugin's fuel budget bounds the
+  delay it can add to an event ([ADR 0004](/adr/0004-wasmi-plugin-runtime)).
 
 ## Reviews
 

@@ -91,13 +91,13 @@ daemon's external interfaces (below) are covered by the stability promise.
 
 The wire parser is the security-critical hot path: it faces every byte an
 attacker can send. It therefore lives in its **own dependency-light
-crate**, where it can be fuzzed and audited in isolation:
+crate**, where it can be fuzzed and reviewed in isolation:
 
-- **Zero-copy** — parsing borrows from the input buffer; hostile input
-  costs no allocations.
-- **Total** — malformed frames return `Result::Err`, never panic. The
-  fuzz harness (`cargo +nightly fuzz run parse_message`) enforces this
-  continuously.
+- **Zero-copy** — parsing borrows from the input buffer instead of copying
+  it.
+- **Total by design** — malformed frames return `Result::Err` rather than
+  panicking. The fuzz harness (`cargo +nightly fuzz run parse_message`)
+  checks this; CI runs it for 60 seconds on every build.
 - **Budgeted** — tags and body (512 B) have separate length budgets, per
   IRCv3: the parser's own ceiling for tags is the 8,191-byte IRCv3 total,
   and the daemon holds client input to the 4,094-byte client limit

@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress';
 export default defineConfig({
   title: 'ferrixd',
   description:
-    'Ferrous IRC Daemon — a memory-safe, IRCv3-complete IRC server in Rust: TLS-first, federated, load-tested to 100k connections.',
+    'Ferrous IRC Daemon — an IRC server in memory-safe Rust: TLS-first, extensive IRCv3 support, federation over mutual TLS.',
   lang: 'en-US',
   base: '/ferrixd/',
   lastUpdated: true,
@@ -29,7 +29,7 @@ export default defineConfig({
       {
         property: 'og:description',
         content:
-          'A memory-safe, IRCv3-complete IRC server in Rust. TLS-first, federated, 100k connections per node.',
+          'An IRC server in memory-safe Rust: TLS-first, extensive IRCv3 support, federation over mutual TLS.',
       },
     ],
   ],

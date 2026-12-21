@@ -108,7 +108,7 @@ its `REHASH` reloads). Each IRC line is one WebSocket message; the server
 negotiates the `text.ircv3.net`/`binary.ircv3.net` subprotocols. See
 [TLS → WebSocket transport](/guide/tls#websocket-transport-ws-wss).
 
-**Host cloaking** hides user hostnames behind an unforgeable HMAC:
+**Host cloaking** hides user hostnames behind an HMAC that cannot be forged without the cloak key:
 
 ```toml
 cloak_key = "a-long-random-secret-keep-this-private"
