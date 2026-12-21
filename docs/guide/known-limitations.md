@@ -16,8 +16,9 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   or `kill -9` loses messages that were accepted but not yet committed —
   normally a few milliseconds of traffic, more while the disk is slow or
   the database is locked. A clean stop waits only 2 s (compiled in);
-  `ferrixd ctl drain --wait` waits until everything accepted before its
-  barrier is committed (traffic from linked servers that arrives later is
+  `ferrixd ctl drain --wait` exits 0 only once everything accepted before
+  its barrier is committed — exit code 3 means a timeout, 4 that writes
+  were given up on (traffic from linked servers that arrives later is
   not covered).
   [Persistence & Durability](/guide/persistence)
 - **The write queue is unbounded.** If the disk cannot keep up for long,

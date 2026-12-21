@@ -13,8 +13,9 @@ normally within milliseconds; delivery never waits for that commit, and
 the commit does not wait for delivery. Either can happen first — a
 recipient may see a message that a crash then loses, or a message may be
 committed before every recipient has received it. A clean shutdown waits
-up to 2 s for that; `ferrixd ctl drain --wait` waits until everything
-accepted before its barrier is committed; a crash or `kill -9` loses what
+up to 2 s for that; when `ferrixd ctl drain --wait` exits 0, everything
+accepted before its barrier is committed (exit code 3 means it timed out,
+4 that writes were given up on); a crash or `kill -9` loses what
 was not yet committed. Accounts and the other synchronous stores are
 durable when the command that changed them answers; channel
 registrations are too, except when the SQLite write itself fails (see

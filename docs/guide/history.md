@@ -95,8 +95,9 @@ SQLite, where a dedicated writer thread commits it in batches (WAL mode).
 This keeps disk latency out of delivery — a slow disk slows history
 durability, never message delivery — at the price of a short window in
 which a delivered message is not yet on disk. A clean shutdown waits up to
-2 s for the queue, `ferrixd ctl drain --wait` waits until everything
-accepted before its barrier is committed, and a crash
+2 s for the queue, `ferrixd ctl drain --wait` exits 0 only once everything
+accepted before its barrier is committed (3 on timeout, 4 if writes were
+given up on), and a crash
 loses what was not yet committed (normally a few milliseconds of traffic).
 
 When exactly a message is durable, what each way of stopping the server

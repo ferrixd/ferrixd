@@ -180,10 +180,12 @@ Plugins are **untrusted code by contract**
   (`ferrix.set_text`), and query imports (`channel_members`, `user_info`,
   …) read server state — any loaded plugin can do these, so load only
   plugins you trust with message content;
-- deterministic **fuel budget** per call — infinite loops trap;
+- deterministic **fuel budget** for the plugin's own instructions in each
+  call — infinite loops trap; host work after the call (the periodic
+  key-value flush to `state_dir`) is outside the budget;
 - **fail-open** — a plugin trap degrades to "no filtering" rather than an
   outage; hooks still run synchronously, so a plugin's fuel budget bounds the
-  delay it can add to an event ([ADR 0004](/adr/0004-wasmi-plugin-runtime)).
+  delay its own code can add to an event ([ADR 0004](/adr/0004-wasmi-plugin-runtime)).
 
 ## Reviews
 

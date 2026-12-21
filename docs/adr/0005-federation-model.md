@@ -30,8 +30,11 @@ channel or nick wins. Both rely on rough clock agreement between servers.
 - **Trust: explicit, per peer.** A link is mutual TLS with the peer's
   certificate **SHA-256 fingerprint pinned** in the configuration (two pins
   during a planned rotation), plus a shared link password compared in
-  constant time. No CA trust, no plaintext link mode. Every frame's origin
-  is checked against the link that routes that SID.
+  constant time. No CA trust, no plaintext link mode. Routed frames
+  (users, channels, server introductions) have their origin checked
+  against the link that routes that SID; network-wide frames such as
+  `SBAN`, `SWALLOPS`, `ACCOUNTSYNC` and `KEYSYNC` are trusted from any
+  authenticated link.
 - **Topology: a tree, enforced.** Each server introduction carries its
   uplink, so every server knows the whole tree. A handshake or
   introduction that names an already known SID or server name would close
