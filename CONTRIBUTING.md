@@ -55,6 +55,68 @@ keeps working.
 - Update the docs in `docs/` in the same PR. A feature nobody can find is not
   finished.
 
+## AI-assisted contributions
+
+ferrixd is developed with heavy use of AI coding assistants (Claude Code
+sessions write much of the code, and automated AI review — CodeRabbit,
+Codacy — comments on pull requests). That is allowed, and it is disclosed.
+These rules make sure a human stays accountable for every change.
+
+### Accountability
+
+- **A human owns every change.** The person who opens a pull request — or
+  asks an assistant to open it — is its author and answers for it: they
+  must understand every line, be able to explain why it is correct, and fix
+  what breaks. "The AI wrote it" is not an explanation.
+- **The maintainer who merges** is accountable for the review. AI tools are
+  never reviewers of record, and an AI approval or a green AI review never
+  replaces a human review.
+- **Nothing is merged unread.** The reviewer reads the full diff of the
+  final state, not just a summary of it (an AI-written PR description is a
+  summary).
+
+### Review requirements by change category
+
+| Category | Examples | Required before merge |
+| --- | --- | --- |
+| **Documentation, typos** | `docs/`, README, comments | a human reads the diff; technical claims are checked against the code or linked to evidence |
+| **Behaviour change, bug fix** | handlers, delivery, web client features | human review of the full diff; a test that fails without the change; CI green |
+| **Security-sensitive** | authentication (SASL, SCRAM, passkeys, tokens, `OPER`), cryptography, the parser (`ferrix-protocol`), S2S origin and route checks, the plugin sandbox and grants, uploads and the HTTP server, the control socket and admin API, rate limits | line-by-line human review; a regression test per finding or fix; the threat it addresses stated in the PR; never merged on AI review alone |
+| **Compatibility surfaces** | configuration keys, commands and numerics, capabilities, S2S frames, plugin ABI, CLI, the SQLite schema | checked against the [stability promise](https://ferrixd.github.io/ferrixd/internals/roadmap#stability-promise-1-x) and the [release policy](https://ferrixd.github.io/ferrixd/internals/release-policy); an [ADR](https://ferrixd.github.io/ferrixd/adr/) for a decision that is hard to reverse |
+| **Dependencies, CI, release tooling** | `Cargo.toml`, workflows, `deny.toml` | a human checks why the dependency or permission is needed; `cargo deny check` passes |
+| **Release pull requests** | `dev` → `main` | the [release checklist](https://ferrixd.github.io/ferrixd/internals/release-policy#release-checklist) |
+
+While the project has a single maintainer, that maintainer reviews the
+final diff **separately from the session that produced it** (as a reviewer,
+not as the author), and security-sensitive changes additionally get an
+independent review — by a second person when one is available, otherwise by
+an automated review whose every finding is answered on the pull request.
+
+### Tests and documentation
+
+- A test written by an assistant must be **shown to fail** without the fix
+  it accompanies. Tests are never weakened, skipped, deleted or re-baselined
+  to make a change pass; if a test is wrong, the PR says why it changes.
+- Lints are not silenced to get green (`#[allow]` needs a reason in a
+  comment, and never for `unsafe_code`).
+- Documentation describes what the code does, not what was intended. Claims
+  about performance, security or compatibility link to evidence — a test, a
+  benchmark with its conditions, or the code. Spec links, issue numbers and
+  references must be checked to exist; assistants invent them.
+- Findings of automated AI review are triaged by a human: each is fixed or
+  answered with the reason it is not valid.
+
+### Transparency
+
+- Say in the pull request whether and how AI tools were used (the template
+  has a section for it). Commits produced in an assistant session keep the
+  tool's `Co-Authored-By:` trailer and, where available, a link to the
+  session.
+- Security reviews done with AI assistance are recorded as such in
+  [Security Reviews](https://ferrixd.github.io/ferrixd/internals/security-reviews).
+- Do not paste secrets, private vulnerability details or other people's
+  personal data into AI tools.
+
 ## Security issues
 
 Do not open a public issue — see [SECURITY.md](SECURITY.md).

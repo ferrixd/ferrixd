@@ -43,6 +43,25 @@ Keep a PR to one topic — a refactor and a fix in one branch is two reviews fig
 - [ ] S2S frame changes are backwards-compatible: extended with optional trailing params, old form still parses.
 - [ ] Draft IRCv3 behaviour matches the current upstream spec (link it in the description).
 
+## AI assistance
+
+<!-- Say how AI tools were used. See CONTRIBUTING.md § AI-assisted contributions. -->
+
+- [ ] No AI tools were used.
+- [ ] AI tools were used for: <!-- e.g. "code and tests (Claude Code)", "review comments only" -->
+
+## Human review
+
+<!-- Filled in by the author before requesting review; the reviewer re-checks. -->
+
+- [ ] A human (the author) has read the full final diff and can explain every change.
+- [ ] Category of change (see CONTRIBUTING.md): documentation · behaviour change · security-sensitive · compatibility surface · dependencies/CI · release
+- [ ] New or changed tests fail without this change (checked, not assumed).
+- [ ] No test was weakened, skipped or deleted, and no lint silenced, to make this pass — or the reason is given above.
+- [ ] Technical claims in docs and comments are checked against the code or linked to evidence; links and issue numbers exist.
+- [ ] Security-sensitive: the threat is described, and every automated review finding is fixed or answered.
+- [ ] Compatibility surface: checked against the 1.x stability promise; an ADR is added or updated if a recorded decision changes.
+
 ## Checklist
 
 - [ ] No `unsafe` — `unsafe_code = "forbid"` still holds workspace-wide.
