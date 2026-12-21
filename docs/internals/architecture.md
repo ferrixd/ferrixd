@@ -24,6 +24,38 @@ shape everything:
    end-to-end integration suite drives real connections; clippy lints
    promoting `panic!`/`unwrap` to errors gate CI.
 
+## Component overview
+
+```
+  IRC clients            Browsers (web client, dashboard)        Linked servers
+  TLS :6697 / ws(s)      HTTPS :8443 ─ /, /irc, /upload          mTLS link_bind
+       │                         │            │                       │
+┌──────┼─────────────────────────┼────────────┼───────────────────────┼──────┐
+│      ▼                         ▼            ▼                       ▼      │
+│  listener ─ tls/pqtls ─ codec   httpd ─ web ─ websocket      link ─ s2s/ts6│
+│      │                                 │      filehost ─────────► upload    │
+│      ▼                                 ▼         │               store (dir │
+│  connection (reader task) ─► command dispatch ◄──┘               or S3)     │
+│      ▲                            │   │   │                              │
+│  writer task ◄─ mailbox ◄─ deliver │   │   └─► plugin (wasmi) ─► bot, HTTP │
+│                                   ▼   ▼                                  │
+│                 state::Server (registries)   history ─► persist ─► SQLite │
+│                 accounts · channels · bans   search (FTS5)      chanreg ─┘ │
+│                 calls · e2ee · webpush ─────────────────► TURN/SFU, push   │
+│                                                                          │
+│  ops: metrics (/metrics) · control (ferrixd ctl socket) · admin (API)    │
+│       backup · overrides · logctl · acme · dnsbl                         │
+└──────────────────────────────────────────────────────────────────────────┘
+                              ferrixd process
+```
+
+Everything runs in **one process** on one tokio runtime, plus a dedicated
+OS thread for the history writer (`ferrixd-persist`). Password hashing
+(Argon2id) runs through a bounded gate (`authlimit`) outside the async
+scheduling, so a login flood cannot starve message handling. External systems are optional:
+SQLite is embedded; the upload store, SMTP, ACME, DNSBL, TURN, the SFU and
+Web Push services are used only when configured.
+
 ## Workspace layout
 
 ```
@@ -40,6 +72,20 @@ ferrixd/
 ├── scripts/               # install/update/uninstall (sh + PowerShell)
 └── .github/workflows/     # CI, docs, spec-watch + release build matrix
 ```
+
+### Crates and their responsibilities
+
+| Crate / package | Kind | Responsibility | Depends on |
+| --- | --- | --- | --- |
+| `ferrix-protocol` | library crate (workspace) | the IRC/IRCv3 message model: zero-copy parser, tag escaping, encoder, length budgets — no I/O, no async | `smallvec`, `memchr`, `thiserror` only |
+| `ferrixd` | binary + library crate (workspace) | the daemon: everything else on this page | `ferrix-protocol`, tokio, rustls/ring, rusqlite, wasmi, dashmap, parking_lot, … |
+| `web/` | npm package (TypeScript, bQuery, Vite) | the web client and the admin dashboard, built to static files that `ferrixd` serves | the server's HTTP and IRC interfaces only — no shared code |
+| `fuzz/` | excluded crate (nightly) | `cargo-fuzz` targets for the parser | `ferrix-protocol` |
+| `loadtest/` | excluded crate | density and traffic load generator | talks IRC to a running server; no code dependency |
+| `examples/plugins/` | WASM crates | example plugins (`llm-assistant`) | the [Plugin ABI](/reference/plugin-abi) only |
+
+The Rust library APIs of both workspace crates are internal; only the
+daemon's external interfaces (below) are covered by the stability promise.
 
 ### `ferrix-protocol`: the parser in a padded cell
 
@@ -73,6 +119,38 @@ Module map (all under `crates/ferrixd/src/`):
 | Federation    | `s2s` (protocol), `link` (transport), `ts6` (TS6 bridge), `service` (RFC 2812 services)                          |
 | Extensibility | `plugin` (WASM host), `pluginpkg` (manifests), `bot` (bot pseudo-clients), `netclient` (shared outbound TLS for SMTP, ACME, S3 and plugin HTTP) |
 | Ops           | `metrics`, `control` (`ferrixd ctl` socket), `backup` (online backup, `verify-backup`), `overrides` (runtime switches), `logctl`, `dnsbl` |
+
+### Component dependencies
+
+Inside `ferrixd`, dependencies point downwards; nothing below depends on
+anything above it:
+
+```
+ cli / main ──────────────► config, listener, link, httpd, control, metrics
+     │
+ listener, websocket, httpd/web ──► connection ──► command (+ command/*)
+                                                     │
+          ┌──────────────┬──────────────┬────────────┼──────────────┐
+          ▼              ▼              ▼            ▼              ▼
+   account/sasl/   history/persist/  calls/e2ee/   plugin/bot    s2s/link/ts6
+   scram/passkey   search/chanreg    webpush       pluginpkg     (federation)
+          │              │              │            │              │
+          └──────────────┴──────┬───────┴────────────┴──────────────┘
+                                ▼
+                 state (Server, ClientEntry, ChannelEntry)
+                                │
+                                ▼
+           deliver, cap, wire, numeric, casemap, mask, cloak
+                                │
+                                ▼
+                       ferrix-protocol (parser)
+```
+
+`state` is the hub: handlers mutate it, and `link` turns local changes into
+S2S frames and remote frames back into calls on `state`. `persist` and
+`chanreg` are reached only through `history` and `state`, so no handler
+talks to SQLite directly (`chanreg` is called through `state` helpers such as
+`persist_registered`).
 
 ## Concurrency model
 
@@ -122,8 +200,9 @@ Mutexes are `parking_lot` (non-reentrant), and the rules are strict:
 - Reply helpers lock the calling session's own client entry, so handlers
   must not call them while already holding that lock.
 
-These rules are what make "100k connections, no global lock" safe rather
-than lucky.
+These rules are what let many connections proceed in parallel without a
+global lock. They are enforced by review and tests, not by the type
+system.
 
 ## Per-recipient delivery
 
@@ -133,26 +212,106 @@ capability set** at delivery time (`deliver`), so each client gets exactly
 the tags it negotiated — and the tag bytes for capabilities nobody asked
 for are never even serialized.
 
-## Data flow of one message
+## Message flow: from client to persistence
+
+What happens to one `PRIVMSG #chan :hi` from a TLS client, with the
+module responsible for each step:
 
 ```
 socket bytes ─► codec (length budgets) ─► ferrix-protocol parse (zero-copy)
   ─► dispatch (auth chokepoint) ─► plugin veto? ─► history record (msgid)
   ─► channel fan-out (snapshot members) ─► per-recipient tagging
   ─► bounded mailboxes ─► writer tasks ─► sockets
-  └─► S2S: SCMSG to each link routing members (dedup, loop-free)
+  ├─► S2S: SCMSG to each link routing members (dedup, loop-free)
+  └─► persistence queue ─► writer thread ─► SQLite commit (later)
 ```
 
-## Density: why 100k fits
+1. **Read** (`connection`, `codec`): the reader task reads TLS records,
+   splits lines and enforces `max_line_bytes`/`max_tag_bytes`; the token
+   bucket charges the command.
+2. **Parse** (`ferrix-protocol`): a borrowed `Message` with tags, source,
+   verb and parameters, or an error — never a panic.
+3. **Dispatch** (`command`): registration state, privileges, channel
+   membership, `+m`/`+n`/bans and rate limits are checked in one place.
+4. **Filter** (`plugin`): each loaded plugin's message hook can veto or
+   rewrite the text, under its fuel budget; a trap fails open.
+5. **Record** (`history`): the message gets its `msgid` and `time`, goes
+   into the in-memory ring of its target, and is queued for persistence.
+6. **Deliver** (`state`, `deliver`): members are snapshotted under the
+   channel lock; after the lock is released each recipient gets a line
+   rendered for its capability set, pushed to its bounded mailbox. The
+   writer task of each connection sends it.
+7. **Federate** (`link`, `s2s`): one `SCMSG` per link behind which the
+   channel has members; the receiving servers deliver and record it
+   themselves.
+8. **Persist** (`persist`): the writer thread commits the queued message in
+   its next batch. This is the point at which it is durable — after it was
+   delivered. See [Persistence & Durability](/guide/persistence).
+9. **Notify** (`webpush`): mentioned users without a live session get an
+   encrypted Web Push notification, if subscribed.
+
+Registration changes (`REGISTER`, `ACCOUNT …`, channel registration) take a
+different path at step 8: `chanreg` writes them synchronously before the
+command answers.
+
+## State management
+
+- **Ephemeral state lives in `state::Server`**: clients, channels, bans,
+  monitors, links, calls — `DashMap` registries keyed by case-folded names
+  and client ids, with a `parking_lot` mutex per entry (see
+  [ADR 0003](/adr/0003-partitioned-state)).
+- **Durable state lives in SQLite** and is loaded at startup: history rows
+  into the rings, registrations and accounts into their registries. The
+  registration record is the source of truth; a registered channel is
+  re-seeded from it whenever it is created.
+- **Configuration** is an immutable snapshot replaced on `REHASH`; runtime
+  switches (`overrides`) are layered on top and can be persisted to a JSON
+  file.
+- **Remote state** (users and channel members on other servers) lives in the
+  same registries as local state, keyed by network UID, and is rebuilt from
+  bursts after every link-up.
+
+## Interfaces
+
+The external interfaces of the daemon — the surfaces covered by the
+[stability promise](/internals/roadmap#stability-promise-1-x):
+
+| Interface | Used by | Defined in | Reference |
+| --- | --- | --- | --- |
+| IRC client protocol over TCP/TLS and WebSocket | IRC clients, the web client | `command`, `cap`, `websocket` | [Commands](/reference/commands), [Capabilities](/reference/capabilities) |
+| HTTP: `/`, `/config.json`, `/irc`, `/upload`, `/files/…` | the web client, upload clients | `httpd`, `web`, `filehost` | [Web Client](/guide/web-client), [Uploads](/guide/uploads) |
+| Admin API (`/api/…` on the `[admin]` listener) | the admin dashboard | `admin` | [Web Client & Admin](/guide/web-client) |
+| Control socket (`ferrixd ctl`) | operators, scripts | `control` | [CLI](/reference/cli) |
+| S2S link protocol (native and TS6) | other servers | `s2s`, `link`, `ts6` | [S2S Protocol](/reference/s2s-protocol) |
+| Plugin ABI (WASM imports/exports) | plugins | `plugin`, `pluginpkg` | [Plugin ABI](/reference/plugin-abi) |
+| Configuration file, CLI, `/metrics`, logs | operators | `config`, `cli`, `metrics` | [Config](/reference/config), [Metrics](/reference/metrics) |
+
+**Server ↔ web client.** The web client is a static bundle with no
+server-side rendering. It reads `/config.json`, speaks plain IRC (with the
+capabilities above) over `/irc`, uploads over HTTPS and decrypts files in
+the browser. Everything it can do, a third-party IRC client can do over
+the same interfaces; the client gets no private API. The admin dashboard
+uses the separate admin API, authenticated with operator credentials.
+
+**Server ↔ plugins.** A plugin is a WASM module loaded from
+`[plugins] dir`. The host calls its exported hooks with event data written
+into the plugin's memory; the plugin calls host imports in the `ferrix`
+namespace, each of which checks the plugin's grants. Plugins share no
+memory with the server and see only what the hooks pass them.
+
+## Density
 
 - One **task**, not one thread, per connection; the runtime multiplexes
   over a fixed worker pool.
 - Sharded maps — contention is per-entry, not global.
 - Zero-copy parsing and per-recipient rendering only for negotiated tags.
 - Bounded queues everywhere — memory per connection is a budget, not a
-  hope. Measured: **~13.8 KB per connection** at 100k concurrent
-  connections (~1.38 GB RSS) on an 8-core host, scaling linearly. The
-  generator and methodology are in
+  hope. Measured: **~13.8 KB per connection** at ~100k mostly idle
+  **plaintext** connections (~1.38 GB RSS) on an 8-core host with the load
+  generator on the same machine, scaling linearly from 10k. TLS adds on the
+  order of tens of KB per connection and has not been benchmarked at that
+  scale yet ([Known Limitations](/guide/known-limitations#performance-and-benchmarks)).
+  The generator and methodology are in
   [`loadtest/`](https://github.com/ferrixd/ferrixd/tree/main/loadtest).
 
 ## Where federation slots in
