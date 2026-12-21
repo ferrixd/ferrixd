@@ -46,9 +46,9 @@ features:
   - icon: 🕸️
     title: Federated, without the folklore
     details: >-
-      A modern S2S mesh — mutual-TLS certificate pinning, Lamport clocks
-      instead of synchronized wall time, deterministic nick-collision
-      resolution, and clean netsplit handling across multi-hop link trees.
+      Server links form a loop-free tree — mutual-TLS certificate pinning,
+      origin checks on every frame, deterministic nick-collision
+      resolution, and clean netsplit handling across multi-hop links.
   - icon: 💬
     title: Web client included
     details: >-

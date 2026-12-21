@@ -34,7 +34,7 @@ spec-complete, hostile-input-proof, and honest about persistence. **ferrixd**
 is that server: element 26, oxidised into software.
 
 **Version 1.9.1** builds on the stable 1.0 line: a security-hardened, IRCv3
-server with persistent message history, a federated server-to-server mesh, a
+server with persistent message history, server-to-server federation, a
 sandboxed WASM plugin host, and a demonstrated density of ~100k concurrent
 connections per node. 1.4 was the platform release — a first-party
 **web client** and **admin dashboard**, **file uploads**, **message search**,
@@ -42,7 +42,7 @@ an experimental **E2EE key directory**, **multiclient / always-on** sessions,
 account **self-service**, built-in **ACME**, a **control socket**
 (`ferrixd ctl`), **JSON logs**, **DNSBL**, the rest of **RFC 2811/2812** and
 **Plugin ABI v4**. 1.5 completed **voice and video calls** — 1:1 across
-devices and in channels, via mesh or a LiveKit-compatible SFU, across linked
+devices and in channels, peer-to-peer (mesh calls) or via a LiveKit-compatible SFU, across linked
 servers, with screen sharing and **end-to-end encrypted media** — and made
 operations verifiable (backups with a stated recovery point,
 `ferrixd verify-backup`, drain progress, S2S certificate rotation). New in
@@ -95,10 +95,11 @@ constant time.
 </tr>
 <tr>
 <td valign="top">
-<b>🕸️ Federated, without the folklore</b><br>
-Mutual-TLS certificate pinning, Lamport clocks instead of synchronized wall
-time, deterministic nick-collision resolution, and clean netsplits across
-multi-hop link trees.
+<b>🕸️ Federated over a link tree</b><br>
+Mutual-TLS certificate pinning, origin checks on every frame,
+deterministic nick-collision resolution, and clean netsplits across
+multi-hop, loop-free link trees.
+(<a href="https://ferrixd.github.io/ferrixd/guide/federation#topology-model-and-terms">topology</a>)
 </td>
 <td valign="top">
 <b>🧱 History that survives restarts</b><br>
@@ -213,10 +214,12 @@ bundles.
 
 ### Federation (S2S)
 
-An authenticated server-to-server mesh: mutual-TLS
-**certificate-fingerprint pinning** (rotated through an overlap of two pins,
-`next_fingerprint` + `rotation_ends`) + `PASS`/`SERVER` handshake + Lamport
-logical clocks. On link-up, servers **burst** their full state to each other —
+Authenticated server-to-server links that form a **loop-free tree**
+(one path between any two servers — see
+[topology](https://ferrixd.github.io/ferrixd/guide/federation#topology-model-and-terms)):
+mutual-TLS **certificate-fingerprint pinning** (rotated through an overlap
+of two pins, `next_fingerprint` + `rotation_ends`) + `PASS`/`SERVER`
+handshake. On link-up, servers **burst** their full state to each other —
 users (with away status), channel members with `@`/`+` prefixes, topics,
 modes, and ban lists. After that, everything propagates live:
 

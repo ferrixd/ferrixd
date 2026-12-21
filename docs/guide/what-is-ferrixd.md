@@ -46,9 +46,9 @@ A single static binary that is:
   [Web Client & Admin](/guide/web-client), [File Uploads](/guide/uploads)
   and [Calls & E2EE](/guide/calls-e2ee).
 - **A federation node.** Servers link over mutual TLS with pinned certificate
-  fingerprints and form a multi-hop mesh: cross-server channels, messages,
-  WHOIS, netsplit cleanup, and deterministic nick-collision resolution — no
-  synchronized clocks required. A TS6 bridge links to charybdis/solanum.
+  fingerprints and form a multi-hop link tree (loop-free, enforced):
+  cross-server channels, messages, WHOIS, netsplit cleanup, and
+  deterministic nick-collision resolution by network UID. A TS6 bridge links to charybdis/solanum.
   See [Federation](/guide/federation).
 - **Extensible, safely.** Moderation hooks, bots and automations can be
   written as sandboxed WASM plugins executed under a fuel and memory budget
