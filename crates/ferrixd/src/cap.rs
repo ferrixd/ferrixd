@@ -575,6 +575,105 @@ mod tests {
         }
     }
 
+    /// The rows of the capability matrix in `docs/reference/capabilities.md`:
+    /// `(capability, spec status, specification cell)`.
+    #[allow(clippy::expect_used)]
+    fn documented_matrix(doc: &str) -> Vec<(String, String, String)> {
+        let start = doc
+            .find("## Capability matrix")
+            .expect("capabilities.md has a capability matrix section");
+        let section = &doc[start..];
+        let end = section[2..].find("\n## ").map_or(section.len(), |i| i + 2);
+        section[..end]
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .filter_map(|line| {
+                let cells: Vec<&str> = line.trim_matches('|').split(" | ").collect();
+                // The status legend has two columns; the matrix has five.
+                (cells.len() >= 5).then(|| {
+                    (
+                        cells[0].trim().trim_matches('`').to_owned(),
+                        cells[1].trim().to_owned(),
+                        cells[2].trim().to_owned(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn capability_matrix_matches_the_implementation() {
+        let doc = include_str!("../../../docs/reference/capabilities.md");
+        let readme = include_str!("../../../README.md");
+        let matrix = documented_matrix(doc);
+
+        let implemented: std::collections::BTreeSet<&str> =
+            Cap::ALL.iter().map(|cap| cap.name()).collect();
+        let documented: std::collections::BTreeSet<&str> = matrix
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .filter(|name| *name != "sts")
+            .collect();
+        let missing: Vec<_> = implemented.difference(&documented).collect();
+        let unknown: Vec<_> = documented.difference(&implemented).collect();
+        assert!(
+            missing.is_empty(),
+            "capabilities missing from the matrix in docs/reference/capabilities.md: {missing:?}"
+        );
+        assert!(
+            unknown.is_empty(),
+            "the matrix documents capabilities the server does not implement: {unknown:?}"
+        );
+        assert_eq!(
+            matrix.len(),
+            documented.len() + 1,
+            "the matrix lists a capability twice, or lacks the `sts` row"
+        );
+
+        for (name, status, spec) in &matrix {
+            let expected: &[&str] = if name.starts_with("draft/") {
+                &["draft", "proposed"]
+            } else if name.contains('/') {
+                &["vendor"]
+            } else {
+                &["stable"]
+            };
+            assert!(
+                expected.contains(&status.as_str()),
+                "{name} is documented as `{status}`, expected one of {expected:?}"
+            );
+            assert!(
+                spec.contains("](") && spec.ends_with(')'),
+                "{name} has no specification link: {spec}"
+            );
+        }
+
+        let count = Cap::ALL.len();
+        for (file, text, phrase) in [
+            (
+                "docs/reference/capabilities.md",
+                doc,
+                format!("**{count} negotiable capabilities**"),
+            ),
+            (
+                "docs/reference/capabilities.md",
+                doc,
+                format!("Counted as **{count}**"),
+            ),
+            ("README.md", readme, format!("IRCv3-{count}_capabilities")),
+            (
+                "README.md",
+                readme,
+                format!("{count} negotiable capabilities"),
+            ),
+        ] {
+            assert!(
+                text.contains(&phrase),
+                "{file} should say `{phrase}` (the server implements {count} capabilities)"
+            );
+        }
+    }
+
     #[test]
     fn parse_req_known_and_unknown() {
         assert_eq!(
