@@ -31,7 +31,7 @@ written through two different paths:
 | Path | What uses it | When it is durable |
 | --- | --- | --- |
 | **Write-behind queue** (`persist.rs`) | message history: `PRIVMSG`/`NOTICE`, kept `TAGMSG`s, channel events, redactions, channel renames, DM-history erasures | when the writer thread's transaction containing the operation commits — independent of delivery, which never waits for it |
-| **Synchronous store** (`chanreg.rs`) | registered channels, accounts (credentials, e-mail, certificate fingerprints, passkeys, profiles, login tokens), the E2EE key directory, Web Push keys and subscriptions, server secrets | before the command that changed it gets its reply: the write happens inside the command |
+| **Synchronous store** (`chanreg.rs`) | registered channels, accounts (credentials, e-mail, certificate fingerprints, passkeys, profiles, login tokens), the E2EE key directory, Web Push keys and subscriptions, server secrets | before the command that changed it gets its reply: the write happens inside the command. Exception: a failed **channel registration** write is only logged and `REGISTER` still succeeds (see [Shutdown and crash behaviour](#shutdown-and-crash-behaviour)) |
 
 Some state is **not** persisted at all and starts over after a restart:
 read markers (`MARKREAD`), upload tokens (`ACCOUNT TOKEN`), live
