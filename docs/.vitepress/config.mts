@@ -88,6 +88,7 @@ export default defineConfig({
             { text: 'WASM Plugins', link: '/guide/plugins' },
             { text: 'Observability', link: '/guide/observability' },
             { text: 'Production Deployment', link: '/guide/deployment' },
+            { text: 'Known Limitations', link: '/guide/known-limitations' },
           ],
         },
       ],

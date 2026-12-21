@@ -1,0 +1,176 @@
+# Known Limitations
+
+The technical limits and known gaps of ferrixd, collected in one place.
+Each entry links to the page with the details and, where work is planned,
+to the GitHub issue that tracks it. This page describes **1.10.0**; it is
+reviewed with every minor release.
+
+For the maturity of each feature see [Feature Maturity](/reference/maturity);
+for every configurable bound see [Limits & Defaults](/reference/limits).
+
+## Persistence and SQLite
+
+- **Delivered is not durable.** History is written behind delivery. A crash
+  or `kill -9` loses messages that were accepted but not yet committed —
+  normally a few milliseconds of traffic, more while the disk is slow or
+  the database is locked. A clean stop waits only 2 s (compiled in);
+  `ferrixd ctl drain` waits for everything.
+  [Persistence & Durability](/guide/persistence)
+- **The write queue is unbounded.** If the disk cannot keep up for long,
+  memory grows; a batch that still fails after about a minute of retries is
+  dropped and counted (`ferrixd_persist_failed_total`).
+- **Not an archive.** The history table is pruned to the newest 100,000
+  rows at every start; only `load_limit` (5,000) rows are loaded back, and
+  `CHATHISTORY` serves the in-memory rings (`history_len`, 500 per target).
+  Older rows stay on disk only until the next start.
+  [Message History](/guide/history#retention-on-disk)
+- **One server, one file.** There is no replication, no shared database
+  between linked servers and no failover. Each server has its own history.
+- **No encryption at rest.** The SQLite database holds messages, accounts
+  and metadata in plaintext (passwords as hashes).
+  [Encryption & Trust Model](/guide/encryption)
+- **Large archives and migrations are untested at scale.** SQLite behaviour
+  with large message archives is not benchmarked
+  ([#113](https://github.com/ferrixd/ferrixd/issues/113)); schema migrations
+  and version upgrades are not tested automatically
+  ([#118](https://github.com/ferrixd/ferrixd/issues/118)); backup and restore
+  are not validated automatically ([#136](https://github.com/ferrixd/ferrixd/issues/136)).
+- **Not everything is persisted.** Read markers, upload tokens, `MONITOR`
+  lists, live sessions and calls, and the modes of unregistered channels
+  start over after a restart.
+- **Some history is per server.** Reactions and other kept `TAGMSG`s from
+  users on other servers are delivered live but are not in this server's
+  playback; `CHATHISTORY` can only backfill what this server recorded.
+
+## Federation and TS6
+
+- **Tree topology only.** Active links never form a cycle, so every hub is a
+  single point of failure for the servers behind it. Standby links take over
+  only after a split, up to 30 s later.
+  [Federation → Redundancy and availability limits](/guide/federation#redundancy-and-availability-limits)
+- **Wall clocks matter for channels.** Channel conflicts after a split are
+  resolved by creation timestamps from each server's clock; run NTP. The
+  protocol's Lamport field is not used yet. [ADR 0005](/adr/0005-federation-model)
+- **Same settings network-wide.** `casemapping` and `cloak_key` must match on
+  every server; with an SFU, every server must use the same deployment.
+- **Server-local state.** Upload tokens and `ACCOUNT TOKEN REVOKE` apply to
+  one server only; `&` channels never cross links.
+- **TS6 bridge scope.** `TAGMSG` (client tags, reactions), `REDACT`,
+  `RENAME`, `SETNAME` and `GLINE` are dropped at the bridge, multi-line
+  messages cross it as single lines (`SMULTI` is dropped); messages lose their origin `msgid` and `server-time`. The
+  local `sid` must be TS6-shaped. Interoperability with solanum and other
+  TS6 servers is not systematically tested
+  ([#121](https://github.com/ferrixd/ferrixd/issues/121)).
+  [Federation → Bridging to TS6](/guide/federation#bridging-to-ts6-ircds)
+- **Mixed versions and consistency** are designed for (frames extend only
+  backwards-compatibly) but not covered by automated tests across versions
+  ([#120](https://github.com/ferrixd/ferrixd/issues/120)) or by dedicated
+  consistency tests ([#119](https://github.com/ferrixd/ferrixd/issues/119)).
+
+## Clients and compatibility
+
+- **Drafts change.** Twelve negotiated capabilities follow IRCv3 drafts or
+  an unmerged proposal; their behaviour follows upstream and may change.
+  [Capability matrix](/reference/capabilities#capability-matrix)
+- **Vendor features need ferrixd-aware clients.** Calls (`ferrix.chat/calls`),
+  the key directory (`ferrix.chat/e2ee`) and encrypted uploads are usable
+  in the first-party web client; other clients cannot join calls and see
+  encrypted uploads as links (opened by the viewer page only
+  while the web client is served).
+- **Third-party upload clients** cannot upload while
+  `[filehost] encryption = "required"` (the default) unless they implement
+  the encrypted container; they get `415`.
+  [File Uploads](/guide/uploads#end-to-end-encryption)
+- **`CAP REQ` is all-or-nothing**, as the spec requires: one unknown token
+  rejects the whole request.
+- **No client compatibility matrix yet** — which IRC clients have been
+  tried against ferrixd, with which features, is not documented
+  ([#125](https://github.com/ferrixd/ferrixd/issues/125)). The irctest
+  conformance suite runs in CI with no expected failures, but with the
+  services-link tests deselected (ferrixd's services are built in), and its
+  results are not yet published ([#124](https://github.com/ferrixd/ferrixd/issues/124)).
+
+## Web client, media and browsers
+
+- **Modern browsers only.** The web client needs a current browser; a
+  browser and PWA compatibility matrix does not exist yet
+  ([#133](https://github.com/ferrixd/ferrixd/issues/133)).
+- **End-to-end encrypted calls** need WebRTC encoded transforms (current
+  Chrome, Edge, Safari, Firefox); encrypted mesh and 1:1 video use VP8 only.
+- **Screen-share audio** depends on the browser: Chromium shares tab audio
+  (system audio on Windows and ChromeOS); Firefox and Safari share none.
+- **Calls** need TURN for many NAT setups, keep mesh calls small
+  (`mesh_max_participants`, default 4), and have no recording. Media quality
+  has not been validated under realistic network conditions
+  ([#135](https://github.com/ferrixd/ferrixd/issues/135)); call controls on
+  mobile need work ([#149](https://github.com/ferrixd/ferrixd/issues/149)).
+- **Passkeys** need WebAuthn in a secure context (HTTPS) and an origin
+  listed in `[passkeys] origins`.
+- **Web Push** needs the browser's push service (it is not available in
+  every browser or private mode) and the opt-in in each browser.
+- **Testing.** The web client has unit and accessibility tests but no
+  automated end-to-end tests ([#132](https://github.com/ferrixd/ferrixd/issues/132));
+  accessibility has open work ([#134](https://github.com/ferrixd/ferrixd/issues/134)).
+
+## Encryption and privacy
+
+- **No end-to-end encrypted messages** in ferrixd's own clients: the server
+  and its operator can read all messages, including direct messages and
+  their history.
+- **Encrypted uploads** hide files from the upload store, not from the chat
+  server: the link with its key is in a chat message.
+- **E2EE call keys** can be substituted by a malicious server unless
+  participants compare the safety code.
+- **The key directory** (`ferrix.chat/e2ee`) is experimental and not used by
+  any first-party client.
+- **No independent security audit** has been done yet
+  ([#128](https://github.com/ferrixd/ferrixd/issues/128)).
+  [Security Reviews](/internals/security-reviews)
+
+Details: [Encryption & Trust Model](/guide/encryption).
+
+## Performance and benchmarks
+
+The published numbers are narrow measurements, not capacity guarantees:
+
+- **~100k connections** were measured with **mostly idle, plaintext**
+  connections from 4 loopback source addresses on one 8-core / 31 GB Linux
+  host, with the generator on the same machine and `max_clients_per_ip`
+  raised; 99.7 % registered. Real deployments use TLS, which adds on the
+  order of tens of KB per connection and is not yet benchmarked
+  ([#109](https://github.com/ferrixd/ferrixd/issues/109)).
+  [`loadtest/`](https://github.com/ferrixd/ferrixd/tree/main/loadtest)
+- **Latency figures** from the `traffic` mode come from a 4-CPU container
+  running a debug build on the same host as the generator; they show
+  relative behaviour, not production latency. Benchmarks of active load and
+  fan-out at scale are tracked in
+  [#110](https://github.com/ferrixd/ferrixd/issues/110).
+- **No performance gates in CI.** The CI load test gates only on lost
+  deliveries; latency and memory thresholds are not enforced
+  ([#112](https://github.com/ferrixd/ferrixd/issues/112)), and there are no
+  soak tests for long-term stability
+  ([#111](https://github.com/ferrixd/ferrixd/issues/111)).
+- **Plugins** run in an interpreter, synchronously, on the path of the event
+  they filter; their resource use is not benchmarked
+  ([#114](https://github.com/ferrixd/ferrixd/issues/114)).
+- **Hardware sizing** guidance does not exist yet
+  ([#138](https://github.com/ferrixd/ferrixd/issues/138)).
+
+## Plugins
+
+- **Fail-open.** A plugin that traps or runs out of fuel lets the event
+  through; a broken moderation plugin does not block spam.
+- **No SDK** and no versioning policy beyond the 1.x promise yet
+  ([#129](https://github.com/ferrixd/ferrixd/issues/129),
+  [#130](https://github.com/ferrixd/ferrixd/issues/130)).
+
+## Operations and documentation
+
+- **Documentation tracks the latest release** only; there are no
+  version-specific docs ([#145](https://github.com/ferrixd/ferrixd/issues/145)).
+- **Monitoring** has metrics but no reference dashboard
+  ([#139](https://github.com/ferrixd/ferrixd/issues/139)).
+- **Release artifacts** are built for 13 targets but are not tested
+  functionally on each platform ([#140](https://github.com/ferrixd/ferrixd/issues/140)).
+- **Support window.** Only the latest minor release receives fixes; see the
+  [release and support policy](/internals/release-policy).
