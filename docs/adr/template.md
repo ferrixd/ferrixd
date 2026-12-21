@@ -1,6 +1,6 @@
 # ADR NNNN: Title in the imperative or as a noun phrase
 
-- **Status:** Proposed | Accepted | Rejected | Deprecated | Superseded by [NNNN](/adr/NNNN-title)
+- **Status:** Proposed | Accepted | Rejected | Deprecated | Superseded by NNNN (link to the superseding ADR)
 - **Date:** YYYY-MM-DD
 - **Deciders:** who made the decision (maintainers, reviewers)
 - **Related:** issues, pull requests, other ADRs
