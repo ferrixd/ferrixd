@@ -12,11 +12,13 @@ when the history writer's SQLite transaction that contains it commits,
 normally within milliseconds; delivery never waits for that commit, and
 the commit does not wait for delivery. Either can happen first — a
 recipient may see a message that a crash then loses, or a message may be
-committed before every recipient has received it. A clean shutdown waits up to 2 s for that;
-`ferrixd ctl drain` waits for all of it; a crash or `kill -9` loses what
-was not yet committed. Registrations and accounts are written
-synchronously and are durable when the command that changed them
-answers.
+committed before every recipient has received it. A clean shutdown waits
+up to 2 s for that; `ferrixd ctl drain --wait` waits until everything
+accepted before its barrier is committed; a crash or `kill -9` loses what
+was not yet committed. Accounts and the other synchronous stores are
+durable when the command that changed them answers; channel
+registrations are too, except when the SQLite write itself fails (see
+below).
 :::
 
 ## Two storage paths
@@ -52,8 +54,11 @@ client ─► dispatch ─► history.record() ─► delivery to recipients (fa
    `msgid`, appends it to the in-memory ring that serves `CHATHISTORY`,
    and pushes a copy onto an unbounded in-process queue. This is the
    moment the operation is *accepted* (`ferrixd_persist_enqueued_total`).
-   The copy is queued *before* fan-out to the recipients begins; from
-   then on, delivery and the writer thread run independently, and
+   For ordinary messages the copy is queued *before* fan-out to the
+   recipients begins. Two exceptions are delivered first and recorded
+   afterwards: kept channel `TAGMSG`s, and multiline batches, whose lines
+   are sent one by one before the completed batch is recorded. From then
+   on, delivery and the writer thread run independently, and
    delivery never waits for the disk.
 2. **Batch.** A dedicated OS thread (`ferrixd-persist`) blocks on the
    queue. As soon as one operation arrives it takes it plus whatever else
@@ -81,7 +86,7 @@ that a crash would lose at this moment.
 
 | Event | What the sender and recipients know |
 | --- | --- |
-| a client receives the message, or its `echo-message` with a `msgid` | the message was **accepted** and delivered; it is in this server's memory and in `CHATHISTORY` |
+| a client receives the message, or its `echo-message` with a `msgid` | for ordinary messages: the message was **accepted** and is in this server's memory and in `CHATHISTORY`; a kept `TAGMSG` or a multiline line can arrive just before it is recorded |
 | the writer commits the batch | the message is **durable** — no client is told about this |
 | the writer gives up on the batch | the message stays in memory until restart, but is missing from disk, from `SEARCH` and from every later backup |
 
@@ -100,15 +105,18 @@ two servers is persisted (or lost) independently on each.
 
 | How the process ends | What happens to the queue | Possible loss |
 | --- | --- | --- |
-| `ferrixd ctl drain` | stops accepting, then waits until **every** accepted operation is committed or failed; `--wait` reports progress | none (except operations that *failed*, which are counted) |
+| `ferrixd ctl drain --wait` | refuses new connections, disconnects clients, queues one flush barrier, waits until everything accepted **before the barrier** is committed or failed, then shuts down; `--wait` returns only when that is done (exit code 0, or 3/4 on timeout or failed writes). Bare `ctl drain` only *starts* the drain and returns at once | operations that *failed* (counted); traffic from linked servers that arrived after the barrier is covered only by the final 2 s shutdown wait |
 | `SIGTERM`, `SIGINT` (Ctrl-C), `docker stop`, `systemctl stop`, `RESTART` | a flush barrier is queued and the server waits **up to 2 s** for it; a warning is logged if the queue does not drain in time | what was still uncommitted after 2 s |
 | crash, `kill -9`, OOM kill | nothing — the writer thread dies with the process | everything accepted but not committed |
 | power loss, kernel panic | as a crash; committed transactions survive because the WAL was synced | everything accepted but not committed |
-| disk full / database locked for a long time | operations wait in memory while the writer retries; after about a minute a batch is given up | the failed batches (counted), and memory grows meanwhile |
+| disk full / database locked for a long time | operations wait in memory while the writer retries; a batch is given up after about a minute while the database is locked, after about 16 s for an immediate error such as a full disk | the failed batches (counted), and memory grows meanwhile |
 
 Synchronous writes (registrations, accounts, the key directory, Web Push)
-are not affected by any of this: they are either committed before the
-command answered, or the command reported an error.
+are not affected by any of this: they are committed before the command
+answers. One exception: if SQLite rejects a **channel registration**
+write, the error is only logged (`channel registration write failed`) and
+`REGISTER` still reports success — that registration is lost at the next
+restart.
 
 ## How big is the window?
 
@@ -126,8 +134,9 @@ current backlog". In practice:
 - **Slow or locked storage.** If the disk cannot keep up, or something holds
   the database lock (an external `sqlite3` shell, a long backup on slow
   storage), the backlog grows for as long as that lasts — the queue is
-  unbounded so delivery never blocks. After roughly a minute of failed
-  attempts a batch is given up.
+  unbounded so delivery never blocks. A batch is given up after its
+  retries run out: about a minute while the database is locked, about 16 s
+  for an immediate error such as a full disk.
 
 These are properties of the design, not measured guarantees: no benchmark
 of the commit latency on reference hardware is published yet (see
@@ -141,9 +150,9 @@ know your own window, alert on `ferrixd_persist_pending` and
 | --- | --- | --- |
 | `[persistence] path` | unset | no `[persistence]` block: nothing is written, history lives only in memory, registrations and self-registered accounts are not available |
 | `[persistence] load_limit` | `5000` | how many of the most recent rows are loaded back into the in-memory rings at startup — older rows stay on disk but are not served by `CHATHISTORY` |
-| `[persistence] search` | `true` | maintains the FTS5 index (triggers on the history table) — extra work in the same transaction |
+| `[persistence] search` | `true` | offers `SEARCH` to clients. The FTS5 index and its triggers are created and maintained either way, so `false` does not remove the write cost |
 | `[limits] history_len` / `history_max_targets` | `500` / `50000` | the in-memory rings that serve requests; independent of what is on disk |
-| retention on disk | 100,000 rows (compiled in) | the history table is pruned to the newest 100,000 rows **at startup**; within a run it grows |
+| retention on disk | 100,000 ids (compiled in) | **at startup**, rows with an id at or below the newest id minus 100,000 are deleted — after redactions and erasures fewer than 100,000 rows can remain; within a run the table grows |
 
 The batch size (256), the lock timeout (5 s), the retry schedule and the
 2 s shutdown grace are compiled in and not configurable.
@@ -163,8 +172,11 @@ makes the backup refuse. Verify a copy with `ferrixd verify-backup`. See
 - Put the database on local, `fsync`-honouring storage. Network file
   systems and some container overlay setups do not give SQLite the
   guarantees above.
-- Stop the server with `ferrixd ctl drain` (or give the service manager a
-  stop timeout longer than 2 s and drain first) when no message may be lost.
+- Stop the server with `ferrixd ctl drain --wait` and check that it exits
+  0 (or give the service manager a stop timeout longer than 2 s and drain
+  first) when no message may be lost. On a linked network, traffic that
+  peers deliver after the drain's barrier is covered only by the final 2 s
+  wait.
 - Alert on `ferrixd_persist_pending` growing and on any increase of
   `ferrixd_persist_failed_total`.
 - Do not hold long transactions on the live database from outside; read it,

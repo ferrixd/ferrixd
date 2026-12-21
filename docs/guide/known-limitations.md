@@ -16,10 +16,12 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   or `kill -9` loses messages that were accepted but not yet committed —
   normally a few milliseconds of traffic, more while the disk is slow or
   the database is locked. A clean stop waits only 2 s (compiled in);
-  `ferrixd ctl drain` waits for everything.
+  `ferrixd ctl drain --wait` waits until everything accepted before its
+  barrier is committed (traffic from linked servers that arrives later is
+  not covered).
   [Persistence & Durability](/guide/persistence)
 - **The write queue is unbounded.** If the disk cannot keep up for long,
-  memory grows; a batch that still fails after about a minute of retries is
+  memory grows; a batch that still fails after its retries (about a minute while the database is locked, about 16 s for an immediate error such as a full disk) is
   dropped and counted (`ferrixd_persist_failed_total`).
 - **Not an archive.** The history table is pruned to the newest 100,000
   rows at every start; only `load_limit` (5,000) rows are loaded back, and
@@ -48,7 +50,8 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 
 - **Tree topology only.** Active links never form a cycle, so every hub is a
   single point of failure for the servers behind it. Standby links take over
-  only after a split, up to 30 s later.
+  only after a split, on their next attempt (about 30 s after the previous
+  one ended; longer if an attempt hangs).
   [Federation → Redundancy and availability limits](/guide/federation#redundancy-and-availability-limits)
 - **Wall clocks matter for channels.** Channel conflicts after a split are
   resolved by creation timestamps from each server's clock; run NTP. The
@@ -74,11 +77,12 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **Drafts change.** Twelve negotiated capabilities follow IRCv3 drafts or
   an unmerged proposal; their behaviour follows upstream and may change.
   [Capability matrix](/reference/capabilities#capability-matrix)
-- **Vendor features need ferrixd-aware clients.** Calls (`ferrix.chat/calls`),
-  the key directory (`ferrix.chat/e2ee`) and encrypted uploads are usable
-  in the first-party web client; other clients cannot join calls and see
-  encrypted uploads as links (opened by the viewer page only
-  while the web client is served).
+- **Vendor features need ferrixd-aware clients.** Calls (`ferrix.chat/calls`)
+  and encrypted uploads are usable in the first-party web client; other
+  clients cannot join calls and see encrypted uploads as links (opened by
+  the viewer page only while the web client is served). The key directory
+  (`ferrix.chat/e2ee`) needs a client implementation — the first-party web
+  client does not use it.
 - **Third-party upload clients** cannot upload while
   `[filehost] encryption = "required"` (the default) unless they implement
   the encrypted container; they get `415`.
@@ -174,5 +178,7 @@ The published numbers are narrow measurements, not capacity guarantees:
   ([#139](https://github.com/ferrixd/ferrixd/issues/139)).
 - **Release artifacts** are built for 13 targets but are not tested
   functionally on each platform ([#140](https://github.com/ferrixd/ferrixd/issues/140)).
-- **Support window.** Only the latest minor release receives fixes; see the
-  [release and support policy](/internals/release-policy).
+- **Support window.** Only the latest minor release receives general bug
+  fixes; superseded minor lines get security and data-loss fixes for 90
+  days after their successor (1.9.x until 2027-03-21). See the
+  [release and support policy](/internals/release-policy#supported-versions).

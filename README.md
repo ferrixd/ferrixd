@@ -60,8 +60,9 @@ and are marked **Beta**. Before you rely on a feature, check:
 - [Known Limitations](https://ferrixd.github.io/ferrixd/guide/known-limitations) —
   every known gap in one place;
 - [Encryption & Trust Model](https://ferrixd.github.io/ferrixd/guide/encryption) —
-  what is end-to-end encrypted (call media, upload contents) and what the
-  server operator can read (chat messages);
+  what is end-to-end encrypted (call media), what is encrypted before
+  storage but readable by the chat server, which sees the keys in the
+  links (uploads), and what the server operator can read (chat messages);
 - [Security Reviews](https://ferrixd.github.io/ferrixd/internals/security-reviews) —
   internal and AI-assisted reviews so far; no independent audit yet.
 

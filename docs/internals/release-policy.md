@@ -148,6 +148,12 @@ line:
 
 1. Create `release/1.Y` from the last tag of the line if it does not exist
    yet: `git switch -c release/1.Y v1.Y.Z && git push -u origin release/1.Y`.
+   **Before the first maintenance release from it**, bring the image-tag
+   rules of `.github/workflows/release.yml` from `main` onto the branch
+   (`flavor: latest=false` and the `target_commitish == 'main'` conditions)
+   and check them in the pull request. A release runs the workflow of its
+   tagged commit, not the one on `main`: a branch made from a tag older
+   than 1.10.0 still has the old rules and would move `1` and `latest`.
 2. Open a pull request into `release/1.Y` with the cherry-picked fixes
    (`git cherry-pick -x`), the version bumped to `1.Y.(Z+1)` and a
    `CHANGELOG.md` section for it. Run the gates above on that branch.

@@ -174,8 +174,12 @@ Plugins are **untrusted code by contract**
 
 - pure-Rust interpreter (no JIT — `MemoryDenyWriteExecute` stays on);
 - no ambient authority — a plugin can only call the `ferrix` host imports,
-  and every action (messages, kicks, modes, K-/G-lines, links, HTTP, bots)
-  is refused unless the operator granted it to that plugin;
+  and every active action (messages, kicks, modes, K-/G-lines, links, HTTP,
+  bots) is refused unless the operator granted it to that plugin. Not
+  gated: a message hook can **block** a message or **rewrite** it
+  (`ferrix.set_text`), and query imports (`channel_members`, `user_info`,
+  …) read server state — any loaded plugin can do these, so load only
+  plugins you trust with message content;
 - deterministic **fuel budget** per call — infinite loops trap;
 - **fail-open** — a plugin trap degrades to "no filtering" rather than an
   outage; hooks still run synchronously, so a plugin's fuel budget bounds the

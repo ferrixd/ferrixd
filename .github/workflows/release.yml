@@ -219,11 +219,15 @@ jobs:
         with:
           # metadata-action lowercases the image name (ghcr.io requires it).
           images: ghcr.io/${{ github.repository }}
+          # `X` and `latest` follow main only: a maintenance release cut from
+          # a release/1.Y branch must not move them backwards. `latest=false`
+          # stops metadata-action from adding `latest` to semver tags on its
+          # own; the explicit rule below is the only source of it.
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            # `X` and `latest` follow main only: a maintenance release cut
-            # from a release/1.Y branch must not move them backwards.
             type=semver,pattern={{major}},enable=${{ github.event.release.target_commitish == 'main' }}
             type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease && github.event.release.target_commitish == 'main' }}
 

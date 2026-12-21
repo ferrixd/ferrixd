@@ -32,10 +32,12 @@ mode. It is written through two paths:
 
 1. **History is write-behind.** Recording a message assigns its `msgid`,
    stores it in the in-memory ring that serves `CHATHISTORY` and pushes it
-   onto an unbounded queue; fan-out to the recipients follows and never
-   waits for the queue. One dedicated OS thread owns the
+   onto an unbounded queue; for ordinary messages fan-out to the recipients
+   follows and never waits for the queue (kept `TAGMSG`s and the lines of
+   a multiline batch are delivered first and recorded afterwards). One dedicated OS thread owns the
    history connection and commits the queue in transactions of up to 256
-   operations, retrying transient errors for about a minute. The
+   operations, retrying transient errors (about a minute when the database
+   is locked, about 16 s for an immediate error such as a full disk). The
    in-memory rings, not the database, serve history requests; the database
    exists to survive restarts and to back search.
 2. **Registrations are synchronous.** Channel registrations, accounts, the
@@ -70,11 +72,14 @@ Uploads keep their own SQLite index next to the upload store.
   `ferrixd_persist_pending`.
 - **Negative — an unbounded queue.** If the disk is slower than the
   traffic for a long time, memory holds the difference; failed batches are
-  dropped after about a minute of retries (`ferrixd_persist_failed_total`).
+  dropped after the retries run out — about a minute while the database is
+  locked, about 16 s for an immediate error such as a full disk
+  (`ferrixd_persist_failed_total`).
 - **Negative — single node, single writer.** Each server of a federated
   network has its own database; there is no shared or replicated store and
-  no high-availability failover. History on disk is pruned to 100,000 rows
-  at startup, and only `load_limit` rows are loaded back: ferrixd is not a
+  no high-availability failover. At startup, history rows with an id at or
+  below the newest id minus 100,000 are deleted — fewer than 100,000 rows
+  can remain when redactions and erasures left gaps — and only `load_limit` rows are loaded back: ferrixd is not a
   long-term archive. Behaviour with very large archives is not yet
   benchmarked ([#113](https://github.com/ferrixd/ferrixd/issues/113)).
 - **Code that depends on this decision:** `persist.rs` (writer, retries,

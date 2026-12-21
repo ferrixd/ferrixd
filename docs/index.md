@@ -47,7 +47,8 @@ features:
     title: Federated over a link tree
     details: >-
       Server links form a loop-free tree — mutual-TLS certificate pinning,
-      origin checks on every frame, deterministic nick-collision
+      origin checks on routed frames (network-wide frames such as bans
+      and account sync are trusted from authenticated links), deterministic nick-collision
       resolution, and clean netsplit handling across multi-hop links.
   - icon: 💬
     title: Web client included

@@ -63,18 +63,25 @@ from different servers have no common order.
 
 ### Reconnect behaviour
 
-- The side with a `connect` address **dials**; it retries every 30 s
-  until the link is up and re-dials after any drop. The other side only
-  accepts.
+- The side with a `connect` address **dials**; it retries about 30 s
+  after each attempt ends until the link is up, and re-dials after any
+  drop. The other side only accepts. Exception: a link added with `REHASH`
+  and brought up with `CONNECT` gets one attempt and no dial loop — if it
+  drops later, it is not re-dialled until the next restart (or another
+  `CONNECT`).
 - A link that drops splits off every server that was reachable only
   through it (see [Netsplits](#netsplits)). On reconnect both sides
   **burst** their full state again; nothing is replayed from before the
   split except what each server's own history recorded.
-- `SQUIT` stops the auto-dial loop for that peer until an operator
-  `CONNECT`s it again.
+- `SQUIT` stops the auto-dial loop **on the server where it is run**,
+  until an operator `CONNECT`s the peer again. It does not stop the other
+  side: if the peer dials, it re-dials after its reconnect delay and is
+  accepted. To keep a link down, run `SQUIT` on both sides or remove the
+  link from the dialling side's configuration.
 - A standby link is refused while another path exists. After a split it is
-  accepted on its next attempt — up to 30 s later, plus the handshake and
-  burst.
+  accepted on its next attempt, which starts about 30 s after the previous
+  one ended. There is no deadline: an attempt that hangs in TCP connect or
+  the TLS handshake delays the takeover beyond that.
 
 ### Redundancy and availability limits
 

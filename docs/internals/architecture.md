@@ -246,15 +246,21 @@ socket bytes ─► codec (length budgets) ─► ferrix-protocol parse (zero-co
    themselves.
 8. **Persist** (`persist`): the writer thread commits the queued message in
    its next batch. This is the point at which it is durable. It runs on
-   its own thread from step 5 on, independently of steps 6–7: the commit
+   its own thread from step 5 on, independently of steps 6–7 (this order
+   is the ordinary-message path; kept `TAGMSG`s and multiline batches are
+   delivered first and recorded after): the commit
    may come before or after the recipients have the message, and delivery
    never waits for it. See [Persistence & Durability](/guide/persistence).
-9. **Notify** (`webpush`): mentioned users without a live session get an
-   encrypted Web Push notification, if subscribed.
+9. **Notify** (`webpush`): DM recipients, and mentioned users who are
+   current members of the channel with a live session (for example a
+   backgrounded web client), get an encrypted Web Push notification if
+   their account is subscribed. Users with no live session are not found
+   by the mention scan.
 
 Registration changes (`REGISTER`, `ACCOUNT …`, channel registration) take a
 different path at step 8: `chanreg` writes them synchronously before the
-command answers.
+command answers (a failed channel-registration write is only logged; see
+[Persistence & Durability](/guide/persistence#shutdown-and-crash-behaviour)).
 
 ## State management
 
@@ -298,8 +304,11 @@ uses the separate admin API, authenticated with operator credentials.
 **Server ↔ plugins.** A plugin is a WASM module loaded from
 `[plugins] dir`. The host calls its exported hooks with event data written
 into the plugin's memory; the plugin calls host imports in the `ferrix`
-namespace, each of which checks the plugin's grants. Plugins share no
-memory with the server and see only what the hooks pass them.
+namespace. Actions (messages, kicks, modes, HTTP, …) check the plugin's
+grants; **query imports** such as `channel_members` and `user_info` need
+no grant and return server state beyond the hook payload, and any message
+hook can veto or rewrite (`set_text`) the message without a grant.
+Plugins share no memory with the server.
 
 ## Density
 

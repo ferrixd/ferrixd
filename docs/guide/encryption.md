@@ -42,13 +42,14 @@ observer. See [TLS](/guide/tls).
 | Data | Network observer | Upload store / relays / push service | Server operator (and linked servers) | Status |
 | --- | --- | --- | --- | --- |
 | Chat messages (channels and DMs), live | protected by TLS | — | **readable** | Stable |
-| Message history and the search index | — | — | **readable** (plaintext in SQLite) | Stable |
-| Encrypted file uploads (default) | protected by TLS | **ciphertext only** (name, type and exact size hidden) | **readable**: the link with its key is in the chat message | Stable |
-| Plain uploads (`encryption = "optional"`) | protected by TLS | **readable** | **readable** | Stable |
+| Message history | — | — | **readable** (plaintext in SQLite) | Stable |
+| Message search index | — | — | **readable** (plaintext in SQLite) | Beta |
+| Encrypted file uploads (default) | protected by TLS | **ciphertext only** for the content (name, type and exact size hidden); the index records the uploader's account and the upload time | **readable**: the link with its key is in the chat message | Beta |
+| Plain uploads (`encryption = "optional"`) | protected by TLS | **readable** | **readable** | Beta |
 | Avatars | protected by TLS | ciphertext | **readable**: the link is in the account profile, and avatars are public | Stable |
 | Call media, `e2ee` used for the call | protected (DTLS-SRTP) | **not readable** (SFU and TURN forward encrypted frames) | **not readable**, unless the server substitutes keys and participants do not compare the safety code | Beta |
-| Call media without E2EE | protected (DTLS-SRTP) | **readable by the SFU** (TURN sees only SRTP) | readable if the operator runs the SFU | Stable |
-| Call signalling (who calls whom, SDP, ICE candidates) | protected by TLS | — | **readable** | Stable |
+| Call media without E2EE | protected (DTLS-SRTP) | **readable by the SFU** (TURN sees only SRTP) | readable if the operator runs the SFU | Beta |
+| Call signalling (who calls whom, SDP, ICE candidates) | protected by TLS | — | **readable** | Beta |
 | Web Push notifications | protected by TLS | ciphertext only (RFC 8291); length and timing visible | **readable** (the server builds the payload) | Beta |
 | Messages encrypted by clients with the key directory (`ferrix-e2ee:` prefix) | protected by TLS | — | ciphertext only — **if** a client implements it; the first-party web client does not | Experimental |
 | Server-to-server traffic | protected by mutual TLS with pinned certificates | — | every linked server decrypts and re-encrypts each frame | Stable |
@@ -66,8 +67,12 @@ The status column refers to [Feature Maturity](/reference/maturity).
   unless `allow_plain_nonlocal = true`.
 - **Post-quantum key exchange.** Every TLS endpoint prefers hybrid
   ML-KEM + ECDHE groups and can require them (`[tls] post_quantum =
-  "require"`) — see [TLS](/guide/tls#post-quantum-key-exchange). This
-  protects recorded traffic against a future quantum computer; it does not
+  "require"`) — see [TLS](/guide/tls#post-quantum-key-exchange). A session
+  that negotiated a hybrid group is protected against recording now and
+  decrypting with a future quantum computer. The default policy falls back
+  to classical ECDHE when a peer offers no hybrid group, and
+  `post_quantum = "off"` disables them; those sessions do not get this
+  protection — use `"require"` to rule them out. It it does not
   change who can read messages at the endpoints.
 - **Server ↔ server.** Mutual TLS with pinned certificate fingerprints and a
   shared password; no plaintext link mode. TLS ends at each server: a
@@ -84,10 +89,14 @@ a fresh random key per file, file name and type inside the ciphertext,
 Padmé padding) and uploads only ciphertext. The key is put in the link's
 `#fragment`, which browsers never send to the file host.
 
-- **What this protects:** the upload directory or bucket, its index and its
-  backups hold no key, no file name, no type and no content. A leaked or
-  subpoenaed upload store reveals only ciphertext sizes (padded) and
-  upload times.
+- **What this protects:** the upload directory or bucket and its backups
+  hold no key, no file name, no type and no content. The upload index
+  (`index.db` inside the upload directory for local storage; a separately
+  configured file with S3) stores, in plaintext, the **uploader's
+  account**, the upload time, the padded ciphertext size, and the name and
+  type the request supplied — for encrypted uploads from the web client
+  no file name and the fixed type of the encrypted format. A leaked upload
+  store therefore shows who uploaded how much and when, but not what.
 - **What it does not protect:** the link, key included, is sent as a chat
   message. Anyone who can read that message — the chat server, its
   history database and backups, linked servers, every channel member —
@@ -174,7 +183,7 @@ messages to their users, and the network-wide user and account state
 | `ferrix.chat/e2ee` key directory | Experimental | no first-party client; wire format may change with IRCv3 |
 | End-to-end encrypted call media | Beta | browser support varies; key authenticity relies on a manually compared safety code |
 | Web Push | Beta | `draft/webpush` follows an unmerged upstream proposal |
-| Encrypted uploads | Stable | the format (`FXE1`) is documented and versioned |
+| Encrypted uploads | Beta | the format (`FXE1`) is documented and versioned |
 
 See also: [Security Model](/internals/security) for the defences of the
 server itself, and [Known Limitations](/guide/known-limitations#encryption-and-privacy).

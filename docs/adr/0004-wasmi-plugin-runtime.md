@@ -31,8 +31,12 @@ Plugins are WebAssembly modules executed by the **`wasmi`** interpreter
 - every hook call runs under a deterministic **fuel** budget
   (`[plugins] fuel`, default 5,000,000) and each instance's linear memory
   is capped (`max_memory`, default 16 MiB); running out of either traps;
-- a trap, a malformed module or a missing export **fails open**: the event
-  is allowed, the trap is logged and counted per plugin in `/metrics`;
+- a runtime trap or fuel exhaustion **fails open**: the event is allowed,
+  the trap is logged and counted per plugin (`traps`) in `/metrics`;
+- a malformed module or a missing required export is **refused at load
+  time**: it is logged as an error (`plugin.refused`) and does not run;
+  a missing optional hook is not a trap — the event is allowed without a
+  log entry or a count;
 - the only authority a plugin has is the set of host imports in the
   `ferrix` namespace; actions (notices, kicks, modes, K-/G-lines, HTTP,
   bots, …) are each behind an explicit per-plugin grant, deny by default;
@@ -52,8 +56,10 @@ Plugins are WebAssembly modules executed by the **`wasmi`** interpreter
 ## Consequences
 
 - **Positive.** No JIT: the process keeps `MemoryDenyWriteExecute`; the
-  dependency is pure Rust and builds for all release targets. Fuel makes the
-  per-call cost deterministic and an infinite loop a trap. Plugins can be
+  dependency is pure Rust and builds for all release targets. Fuel bounds the
+  guest instructions of each hook call deterministically and turns an
+  infinite loop into a trap; host work after the call — the periodic flush
+  of plugin key-value state to `state_dir` — is outside the fuel budget. Plugins can be
   written in any language that targets `wasm32-unknown-unknown`.
 - **Negative — speed.** An interpreter is slower than JIT-compiled code;
   heavy plugins (large regex sets, parsing) cost noticeably more CPU per

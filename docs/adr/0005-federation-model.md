@@ -83,8 +83,9 @@ channel or nick wins. Both rely on rough clock agreement between servers.
   networks keep working.
 - **Negative — no redundancy while linked.** Every server on the path
   between two others is a single point of failure for them. When a hub
-  goes down, the tree splits until a standby link reconnects (up to 30 s
-  plus the TLS handshake and burst).
+  goes down, the tree splits until a standby link reconnects — its next
+  attempt starts about 30 s after the previous one ended, and a hanging
+  attempt delays it further; there is no recovery deadline.
 - **Negative — wall clocks still matter for channels.** Channel conflict
   resolution and `server-time` tags use the servers' wall clocks. Clock
   skew does not break convergence (both sides compare the same numbers and

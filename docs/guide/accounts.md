@@ -2,8 +2,9 @@
 
 ferrixd has accounts built in — no external services daemon. An account
 gives a user a stable identity: it shows up in `account-tag` and
-`extended-join`, drives account extbans (`~a:`), grants an account cloak
-(an HMAC that cannot be forged without the cloak key), and is what channel registration hangs off.
+`extended-join`, drives account extbans (`~a:`), gives the
+user an account-derived host `<account>.<network>` when cloaking is on
+(`cloak_key` set; without it no cloak is applied at all), and is what channel registration hangs off.
 
 There are three ways accounts come to exist:
 

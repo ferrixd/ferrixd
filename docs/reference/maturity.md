@@ -13,7 +13,7 @@ minor release as part of the
 
 | Status | Meaning | What you can rely on |
 | --- | --- | --- |
-| <Badge type="tip" text="Stable" /> **Stable** | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly; fixes are backported to supported releases |
+| <Badge type="tip" text="Stable" /> **Stable** | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly; eligible fixes are backported to supported lines under the [backport policy](/internals/release-policy#backports) |
 | <Badge type="info" text="Beta" /> **Beta** | implemented, tested and documented; more real-world experience needed | configuration and wire format follow the stability promise (except `draft/` names); behaviour may still be refined in minor releases, always with a changelog entry; expect rough edges |
 | <Badge type="warning" text="Experimental" /> **Experimental** | may change or be limited at any time | off by default; **excluded** from the stability promise — its wire format, configuration or behaviour may change incompatibly in a minor release; not recommended for production |
 | <Badge type="danger" text="Deprecated" /> **Deprecated** | scheduled for removal | still works; the changelog names the replacement and the release that removes it (at least one minor release later) |
