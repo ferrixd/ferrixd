@@ -193,9 +193,12 @@ You don't have to restart to touch a link once the server is running:
   then `CONNECT <name>`.
 - **`SQUIT <server> [:reason]`** disconnects a directly-linked peer, by
   server name or SID. The peer and everything reachable through it split
-  off through the normal netsplit path. A `SQUIT` also stops the boot-time
-  auto-dial loop for that peer — the link stays down until an operator
-  `CONNECT`s it again (which clears the mark).
+  off through the normal netsplit path. A `SQUIT` also stops this server's
+  boot-time auto-dial loop for that peer until an operator `CONNECT`s it
+  again (which clears the mark). The mark is local: if the peer dials this
+  server, it re-dials after its reconnect delay and is accepted. To keep
+  the link down, run `SQUIT` on both sides or remove the link from the
+  dialling side's configuration.
 
 Both are operator commands (`481 ERR_NOPRIVILEGES` without the flag;
 `402 ERR_NOSUCHSERVER` for an unknown name). `REHASH` refreshes the stored

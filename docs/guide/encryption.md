@@ -91,11 +91,12 @@ Padmé padding) and uploads only ciphertext. The key is put in the link's
 
 - **What this protects:** the upload directory or bucket and its backups
   hold no key, no file name, no type and no content. The upload index
-  (`index.db` inside the upload directory for local storage; a separately
-  configured file with S3) stores, in plaintext, the **uploader's
-  account**, the upload time, the padded ciphertext size, and the name and
-  type the request supplied — for encrypted uploads from the web client
-  no file name and the fixed type of the encrypted format. A leaked upload
+  (by default `index.db` inside the upload directory for local storage;
+  `[filehost] index` sets another path, and S3 needs one) stores, in
+  plaintext, the **uploader's account**, the upload time and the padded
+  ciphertext size. For an encrypted upload the stored name is always
+  `encrypted` — the server replaces whatever name the request carried —
+  and the type is the fixed type of the encrypted format. A leaked upload
   store therefore shows who uploaded how much and when, but not what.
 - **What it does not protect:** the link, key included, is sent as a chat
   message. Anyone who can read that message — the chat server, its

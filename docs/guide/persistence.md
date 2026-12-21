@@ -44,6 +44,9 @@ restart.
 
 ## The write-behind model
 
+The ordinary-message path (`PRIVMSG`/`NOTICE`; kept `TAGMSG`s and
+multiline batches differ, see step 1):
+
 ```
 client ─► dispatch ─► history.record() ─► delivery to recipients (fan-out)
                            │                 ┆ independent — either may finish first
@@ -93,8 +96,10 @@ that a crash would lose at this moment.
 | the writer gives up on the batch | the message stays in memory until restart, but is missing from disk, from `SEARCH` and from every later backup |
 
 There is no acknowledgement to the client that a message reached the disk.
-A client that saw a `msgid` knows the server accepted the message, not that
-it will survive a crash.
+For an ordinary message, a client that saw its `msgid` knows the server
+accepted it, not that it will survive a crash. A kept `TAGMSG` or a line of
+a multiline batch can arrive just before it is recorded, so for those
+seeing the `msgid` does not prove the message was already accepted.
 
 Search (`soju.im/search`) reads the database, so a message becomes
 searchable when it is committed, not when it is delivered.
