@@ -236,7 +236,7 @@ ferrixd ctl backup /backup/ferrixd-$(date +%F).db
 It first waits until every message the server had accepted when the
 command arrived is committed — except writes that had already failed, which
 are lost and counted in `failed_before_backup` (see the
-[durability promise](/guide/history#durability-promise)), then copies the
+[durability promise](/guide/persistence#delivery-is-not-persistence)), then copies the
 database with SQLite's online backup API while the server keeps running.
 The copy is self-contained (no `-wal` file) and carries a manifest — also
 printed by the command — stating its **recovery point**:
