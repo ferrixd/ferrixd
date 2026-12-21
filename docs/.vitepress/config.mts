@@ -118,6 +118,22 @@ export default defineConfig({
             { text: 'Building & Testing', link: '/internals/development' },
             { text: 'Releasing', link: '/internals/releasing' },
             { text: 'Roadmap', link: '/internals/roadmap' },
+            { text: 'Decision Records (ADRs)', link: '/adr/' },
+          ],
+        },
+      ],
+
+      '/adr/': [
+        {
+          text: 'Architecture Decisions',
+          items: [
+            { text: 'About ADRs', link: '/adr/' },
+            { text: '0001 Record decisions', link: '/adr/0001-record-architecture-decisions' },
+            { text: '0002 SQLite persistence', link: '/adr/0002-sqlite-persistence' },
+            { text: '0003 Partitioned state', link: '/adr/0003-partitioned-state' },
+            { text: '0004 wasmi plugin runtime', link: '/adr/0004-wasmi-plugin-runtime' },
+            { text: '0005 Federation model', link: '/adr/0005-federation-model' },
+            { text: 'Template', link: '/adr/template' },
           ],
         },
       ],
