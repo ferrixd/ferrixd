@@ -75,8 +75,9 @@ client ─► dispatch ─► history.record() ─► delivery to recipients (fa
    (`ferrixd_persist_committed_total`).
 4. **Retry or fail.** A transient error (database busy or locked, I/O
    error, disk full, cannot open) is retried: each attempt waits up to 5 s
-   for a lock, and the back-off between attempts is 50 ms … 8 s (9 attempts,
-   roughly a minute in total). A non-transient error (a corrupt file, a
+   for a lock, and the back-off between attempts is 50 ms … 8 s (9 attempts).
+   That is roughly a minute while the database is locked, but only about
+   16 s for an error that fails immediately, such as a full disk. A non-transient error (a corrupt file, a
    schema problem) fails at once. A failed batch is **lost** and counted in
    `ferrixd_persist_failed_total`; the server logs it and goes on.
 
