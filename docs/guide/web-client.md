@@ -1,4 +1,9 @@
-# Web Client & Admin Dashboard
+# Web Client & Admin Dashboard <Badge type="info" text="Beta" />
+
+::: info Maturity
+The web client and the admin dashboard are **Beta** — see
+[Feature Maturity](/reference/maturity#web-uploads-and-calls).
+:::
 
 ferrixd ships a first-party, self-hostable **web client** and an **admin
 dashboard**. Both are static bundles (TypeScript on

@@ -1,4 +1,4 @@
-# Web Push
+# Web Push <Badge type="info" text="Beta" />
 
 With `[webpush]` enabled, ferrixd sends **Web Push notifications** for
 direct messages and mentions, so they reach a browser whose ferrix tab is

@@ -1,4 +1,4 @@
-# Calls & End-to-End Encryption
+# Calls & End-to-End Encryption <Badge type="info" text="Beta" />
 
 ::: tip Scope of encryption
 Which data is end-to-end encrypted and which is readable by the server is
@@ -462,7 +462,7 @@ Calls work across [linked servers](/guide/federation):
   of a shortened digest), not which participant holds which key.
 - No recording.
 
-## End-to-end encryption key directory
+## End-to-end encryption key directory <Badge type="warning" text="Experimental" />
 
 ```toml
 [e2ee]

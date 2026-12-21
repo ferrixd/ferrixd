@@ -1,4 +1,4 @@
-# File Uploads
+# File Uploads <Badge type="info" text="Beta" />
 
 ::: tip What "zero-knowledge" covers
 Encrypted uploads hide file contents from the **upload store**. The

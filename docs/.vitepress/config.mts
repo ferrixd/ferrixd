@@ -100,6 +100,7 @@ export default defineConfig({
             { text: 'Configuration File', link: '/reference/config' },
             { text: 'IRC Commands', link: '/reference/commands' },
             { text: 'IRCv3 Capabilities', link: '/reference/capabilities' },
+            { text: 'Feature Maturity', link: '/reference/maturity' },
             { text: 'Modes & ISUPPORT', link: '/reference/modes' },
             { text: 'CHATHISTORY', link: '/reference/chathistory' },
             { text: 'Plugin ABI', link: '/reference/plugin-abi' },

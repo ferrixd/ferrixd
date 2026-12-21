@@ -1,0 +1,127 @@
+# Feature Maturity
+
+ferrixd implements a lot, quickly: 1.0 shipped in July 2026 and most of
+the platform features arrived in December 2026. *Implemented* is not the
+same as *proven in production*. This page gives every major feature a
+maturity status, separately from whether it exists.
+
+**Last reviewed:** 1.10.0 (2026-12-21). The status is reviewed for every
+minor release as part of the
+[release checklist](/internals/release-policy#release-checklist).
+
+## Categories
+
+| Status | Meaning | What you can rely on |
+| --- | --- | --- |
+| <Badge type="tip" text="Stable" /> **Stable** | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly; fixes are backported to supported releases |
+| <Badge type="info" text="Beta" /> **Beta** | implemented, tested and documented; more real-world experience needed | configuration and wire format follow the stability promise (except `draft/` names); behaviour may still be refined in minor releases, always with a changelog entry; expect rough edges |
+| <Badge type="warning" text="Experimental" /> **Experimental** | may change or be limited at any time | off by default; **excluded** from the stability promise — its wire format, configuration or behaviour may change incompatibly in a minor release; not recommended for production |
+| <Badge type="danger" text="Deprecated" /> **Deprecated** | scheduled for removal | still works; the changelog names the replacement and the release that removes it (at least one minor release later) |
+| **Planned** | not yet implemented | nothing — see the [roadmap](/internals/roadmap#horizon) and the linked issue |
+
+## Criteria
+
+A feature is classified by the **lowest** category whose criteria it meets
+in full.
+
+| Criterion | Stable | Beta | Experimental |
+| --- | --- | --- | --- |
+| Integration tests drive the feature through the real server | required | required | recommended |
+| Documented in the guide and reference | required | required | required, with a warning |
+| Shipped in releases for at least **3 months** without an incompatible change | required | — | — |
+| No open known limitation that risks data loss or a security property | required | known limitations documented | — |
+| Interoperability with independent clients or servers checked (where relevant) | required | — | — |
+| Enabled by default, or safe to enable without special care | — | — | no — must be opted into |
+
+A feature moves up only in a minor release, with a changelog entry. A move
+down (for example after a serious limitation is found) can happen in any
+release and is announced in the changelog.
+
+The **specification status** of a protocol extension (stable, draft,
+vendor) is a different axis: it is listed in the
+[capability matrix](/reference/capabilities#capability-matrix). A feature can
+be stable in ferrixd while it follows a `draft/` specification — the
+behaviour is solid, but the name and details follow upstream.
+
+## Classification
+
+### Core server
+
+| Feature | Status | Since | Notes |
+| --- | --- | --- | --- |
+| Client protocol (RFC 1459/2812 core, `WHO`/`WHOX`, `MONITOR`, channel modes) | Stable | 1.0 | |
+| Remaining RFC 2811/2812 surface (`&`/`+` channels, `+p/+q/+a`, services, `TRACE`, `RESTART`) | Beta | 1.4 | |
+| TLS-first transport, `REHASH` certificate reload | Stable | 1.0 / 1.1 | |
+| Post-quantum hybrid TLS key exchange | Beta | 1.6 | the ML-KEM-1024 group is implemented in ferrixd (`pqtls.rs`); client support varies |
+| IRC over WebSockets (`ws://`, `wss://`) | Stable | 1.1 | |
+| SASL `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`; operator accounts | Stable | 1.0 | |
+| Self-registration (`REGISTER`), account self-service | Stable | 1.0 / 1.4 | |
+| E-mail verification (`VERIFY`, SMTP) | Beta | 1.4 | |
+| Passkeys (SASL `WEBAUTHN`) and login tokens | Beta | 1.6 / 1.8 | |
+| Account profiles (`draft/metadata-2` keys) | Beta | 1.6 | |
+| Multiclient / always-on sessions, nick protection | Beta | 1.4 | |
+| Channel registration | Stable | 1.0 | |
+| Bans, K/D/G-lines, cloaking, flood and connection limits | Stable | 1.0 | |
+| DNSBL checks | Beta | 1.4 | |
+| WEBIRC, bot mode | Stable | 1.1 | |
+
+### History and persistence
+
+| Feature | Status | Since | Notes |
+| --- | --- | --- | --- |
+| In-memory history and `CHATHISTORY` | Stable | 1.0 | follows the `draft/chathistory` spec |
+| SQLite persistence (write-behind) | Stable | 1.0 | [durability window](/guide/persistence) by design |
+| Multi-line messages stored as one message | Beta | 1.9.1 | changed in December 2026 |
+| Message search (`soju.im/search`) | Beta | 1.4 | not benchmarked on large archives ([#113](https://github.com/ferrixd/ferrixd/issues/113)) |
+| Redaction, channel rename, read markers, event playback | Beta | 1.0 | draft specifications, reworked up to 1.8 |
+| Online backup (`ctl backup`) and `verify-backup` | Beta | 1.5 | automated restore tests planned ([#136](https://github.com/ferrixd/ferrixd/issues/136)) |
+
+### Federation
+
+| Feature | Status | Since | Notes |
+| --- | --- | --- | --- |
+| Native S2S links (tree, pinned mutual TLS, bursts, netsplits) | Stable | 1.0 | [topology limits](/guide/federation#redundancy-and-availability-limits) |
+| Live link management (`CONNECT`, `SQUIT`), certificate rotation with two pins | Stable / Beta | 1.1 / 1.5 | rotation: Beta |
+| Mixed-version 1.x networks | Beta | 1.0 | not yet covered by automated tests ([#120](https://github.com/ferrixd/ferrixd/issues/120)) |
+| TS6 bridge (charybdis/solanum) | Beta | 1.1 | several frames are dropped at the bridge; interop not systematically validated ([#121](https://github.com/ferrixd/ferrixd/issues/121)) |
+
+### Web, uploads and calls
+
+| Feature | Status | Since | Notes |
+| --- | --- | --- | --- |
+| Web client | Beta | 1.4 | no automated end-to-end tests yet ([#132](https://github.com/ferrixd/ferrixd/issues/132)) |
+| Admin dashboard | Beta | 1.4, rebuilt 1.8 | |
+| File uploads (`soju.im/FILEHOST`), local or S3 | Beta | 1.4 | |
+| End-to-end encrypted uploads | Beta | 1.7 | [scope](/guide/encryption#encrypted-file-storage) |
+| Web Push (`draft/webpush`) | Beta | 1.7 | follows an unmerged upstream proposal |
+| Voice and video calls — 1:1, channel (mesh or SFU), across links, screen sharing | Beta | 1.4–1.6 | not validated under realistic network conditions ([#135](https://github.com/ferrixd/ferrixd/issues/135)) |
+| End-to-end encrypted call media | Beta | 1.5, post-quantum 1.6 | [limits](/guide/encryption#media-of-calls) |
+| E2EE key directory (`ferrix.chat/e2ee`) | <Badge type="warning" text="Experimental" /> | 1.4 | no first-party client uses it; wire format may change |
+
+### Extensibility and operations
+
+| Feature | Status | Since | Notes |
+| --- | --- | --- | --- |
+| WASM plugins: veto hooks, rewriting, key-value state, grants for notices/messages/kick/mode/topic/kline (ABI v1–v3) | Stable | 1.0–1.3 | |
+| Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | no SDK yet ([#129](https://github.com/ferrixd/ferrixd/issues/129)) |
+| Prometheus metrics, tracing, JSON logs | Stable / Beta | 1.0 / 1.4 | JSON logs: Beta |
+| Control socket (`ferrixd ctl`), runtime switches, drain | Beta | 1.4–1.5 | |
+| Built-in ACME client | Beta | 1.4 | |
+| Prebuilt binaries and container images | Stable | 1.0 | platform tests of artifacts planned ([#140](https://github.com/ferrixd/ferrixd/issues/140)) |
+
+### Deprecated
+
+None at 1.10.0.
+
+### Planned
+
+| Feature | Tracking |
+| --- | --- |
+| End-to-end encrypted messages in the web client | [roadmap](/internals/roadmap#horizon) |
+| Ratified IRCv3 names as drafts graduate | [capabilities](/reference/capabilities#draft-specifications-and-ratification) |
+| Latency thresholds and performance regression tests in CI | [#112](https://github.com/ferrixd/ferrixd/issues/112) |
+| WASM plugin SDK | [#129](https://github.com/ferrixd/ferrixd/issues/129) |
+| Version-specific documentation | [#145](https://github.com/ferrixd/ferrixd/issues/145) |
+
+Known limitations of each area are collected in
+[Known Limitations](/guide/known-limitations).
