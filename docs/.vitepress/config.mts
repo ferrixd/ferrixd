@@ -116,6 +116,7 @@ export default defineConfig({
           items: [
             { text: 'Architecture', link: '/internals/architecture' },
             { text: 'Security Model', link: '/internals/security' },
+            { text: 'Security Reviews', link: '/internals/security-reviews' },
             { text: 'Building & Testing', link: '/internals/development' },
             { text: 'Releasing', link: '/internals/releasing' },
             { text: 'Roadmap', link: '/internals/roadmap' },

@@ -49,6 +49,13 @@ The daemon as configured by a reasonable operator, in particular:
 - Resource exhaustion that the documented limits are meant to bound, when those
   limits have been raised past their defaults.
 
+## Reviews and audits
+
+ferrixd has had internal, AI-assisted security reviews and automated
+checks, but **no independent external audit** yet. What was reviewed, when,
+how, and with which limits is recorded in
+[Security Reviews](https://ferrixd.github.io/ferrixd/internals/security-reviews).
+
 ## Hardening
 
 The [Security Model](https://ferrixd.github.io/ferrixd/internals/security)

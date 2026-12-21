@@ -174,6 +174,13 @@ Plugins are **untrusted code by contract**
 - **fail-open** — a plugin crash degrades to "no filtering", never to an
   outage or a wedged event loop.
 
+## Reviews
+
+Which reviews the code has had — automated, internal AI-assisted, or
+external — and their limits are recorded in
+[Security Reviews](/internals/security-reviews). No independent external
+audit has taken place yet.
+
 ## Reporting
 
 If you believe you've found a security issue, please use
