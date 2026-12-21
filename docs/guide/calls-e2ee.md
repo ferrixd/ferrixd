@@ -1,5 +1,11 @@
 # Calls & End-to-End Encryption
 
+::: tip Scope of encryption
+Which data is end-to-end encrypted and which is readable by the server is
+summarised in [Encryption & Trust Model](/guide/encryption). In short:
+call media can be, chat messages are not.
+:::
+
 ferrixd ships two opt-in vendor extensions for modern clients:
 
 - **`ferrix.chat/calls`** — voice and video calls with screen sharing: 1:1

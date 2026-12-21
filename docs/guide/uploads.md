@@ -1,5 +1,12 @@
 # File Uploads
 
+::: tip What "zero-knowledge" covers
+Encrypted uploads hide file contents from the **upload store**. The
+link, key included, is sent as a chat message, so the chat server and
+anyone who can read the message can open the file — see
+[Encryption & Trust Model](/guide/encryption#encrypted-file-storage).
+:::
+
 ferrixd can host files your users share — images, documents and voice
 messages — so web and mobile clients don't depend on third-party pastebins.
 It implements [`soju.im/FILEHOST`](https://soju.im/filehost), which clients

@@ -77,6 +77,7 @@ export default defineConfig({
             { text: 'File Uploads', link: '/guide/uploads' },
             { text: 'Web Push', link: '/guide/web-push' },
             { text: 'Calls & E2EE', link: '/guide/calls-e2ee' },
+            { text: 'Encryption & Trust Model', link: '/guide/encryption' },
           ],
         },
         {

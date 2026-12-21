@@ -16,6 +16,9 @@ defenses layer by layer.
 
 ## Transport security
 
+What each encryption layer protects, and what the server operator can
+still see, is summarised in [Encryption & Trust Model](/guide/encryption).
+
 - **TLS-first**: the primary listener is TLS; the plaintext listener is
   loopback-only unless explicitly overridden
   ([details](/guide/tls#plaintext-and-why-it-is-caged)).
