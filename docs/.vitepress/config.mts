@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress';
 export default defineConfig({
   title: 'ferrixd',
   description:
-    'Ferrous IRC Daemon — a memory-safe, IRCv3-complete IRC server in Rust: TLS-first, federated, load-tested to 100k connections.',
+    'Ferrous IRC Daemon — an IRC server in memory-safe Rust: TLS-first, extensive IRCv3 support, federation over mutual TLS.',
   lang: 'en-US',
   base: '/ferrixd/',
   lastUpdated: true,
@@ -29,7 +29,7 @@ export default defineConfig({
       {
         property: 'og:description',
         content:
-          'A memory-safe, IRCv3-complete IRC server in Rust. TLS-first, federated, 100k connections per node.',
+          'An IRC server in memory-safe Rust: TLS-first, extensive IRCv3 support, federation over mutual TLS.',
       },
     ],
   ],
@@ -72,10 +72,12 @@ export default defineConfig({
             { text: 'Operators & Moderation', link: '/guide/operators' },
             { text: 'Channels', link: '/guide/channels' },
             { text: 'Message History', link: '/guide/history' },
+            { text: 'Persistence & Durability', link: '/guide/persistence' },
             { text: 'Web Client & Admin', link: '/guide/web-client' },
             { text: 'File Uploads', link: '/guide/uploads' },
             { text: 'Web Push', link: '/guide/web-push' },
             { text: 'Calls & E2EE', link: '/guide/calls-e2ee' },
+            { text: 'Encryption & Trust Model', link: '/guide/encryption' },
           ],
         },
         {
@@ -86,6 +88,7 @@ export default defineConfig({
             { text: 'WASM Plugins', link: '/guide/plugins' },
             { text: 'Observability', link: '/guide/observability' },
             { text: 'Production Deployment', link: '/guide/deployment' },
+            { text: 'Known Limitations', link: '/guide/known-limitations' },
           ],
         },
       ],
@@ -98,6 +101,7 @@ export default defineConfig({
             { text: 'Configuration File', link: '/reference/config' },
             { text: 'IRC Commands', link: '/reference/commands' },
             { text: 'IRCv3 Capabilities', link: '/reference/capabilities' },
+            { text: 'Feature Maturity', link: '/reference/maturity' },
             { text: 'Modes & ISUPPORT', link: '/reference/modes' },
             { text: 'CHATHISTORY', link: '/reference/chathistory' },
             { text: 'Plugin ABI', link: '/reference/plugin-abi' },
@@ -114,9 +118,28 @@ export default defineConfig({
           items: [
             { text: 'Architecture', link: '/internals/architecture' },
             { text: 'Security Model', link: '/internals/security' },
+            { text: 'Security Reviews', link: '/internals/security-reviews' },
             { text: 'Building & Testing', link: '/internals/development' },
             { text: 'Releasing', link: '/internals/releasing' },
+            { text: 'Release & Support Policy', link: '/internals/release-policy' },
             { text: 'Roadmap', link: '/internals/roadmap' },
+            { text: 'Decision Records (ADRs)', link: '/adr/' },
+          ],
+        },
+      ],
+
+      '/adr/': [
+        {
+          text: 'Architecture Decisions',
+          items: [
+            { text: 'About ADRs', link: '/adr/' },
+            { text: '0001 Record decisions', link: '/adr/0001-record-architecture-decisions' },
+            { text: '0002 SQLite persistence', link: '/adr/0002-sqlite-persistence' },
+            { text: '0003 Partitioned state', link: '/adr/0003-partitioned-state' },
+            { text: '0004 wasmi plugin runtime', link: '/adr/0004-wasmi-plugin-runtime' },
+            { text: '0005 Federation model', link: '/adr/0005-federation-model' },
+            { text: '0006 No LTS line yet', link: '/adr/0006-no-lts-line-yet' },
+            { text: 'Template', link: '/adr/template' },
           ],
         },
       ],

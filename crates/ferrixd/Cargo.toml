@@ -1,6 +1,6 @@
 [package]
 name = "ferrixd"
-description = "Ferrous IRC Daemon — a memory-safe, IRCv3-complete IRC server"
+description = "Ferrous IRC Daemon — an IRC server in memory-safe Rust with extensive IRCv3 support"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

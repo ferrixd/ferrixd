@@ -5,9 +5,8 @@ hero:
   name: ferrixd
   text: The Ferrous IRC Daemon
   tagline: >-
-    A from-scratch, memory-safe, IRCv3-complete IRC server in Rust —
-    TLS-first, federated over mutual TLS, and load-tested to 100,000
-    concurrent connections on a single node.
+    An IRC server written from scratch in memory-safe Rust — TLS-first,
+    with extensive IRCv3 support and federation over mutual TLS.
   image:
     src: /logo.svg
     alt: ferrixd — Fe, element 26
@@ -24,65 +23,70 @@ hero:
 
 features:
   - icon: 🦀
-    title: Memory-safe to the wire
+    title: Memory-safe Rust
     details: >-
-      Zero unsafe code — forbidden at the workspace level. The zero-copy
-      parser lives in its own audited, fuzzed crate and never panics on
-      hostile input. No panic!/unwrap in the data path, enforced by CI.
+      unsafe code is forbidden in ferrixd's own crates. The zero-copy
+      parser lives in its own fuzzed crate, designed to reject malformed
+      input without panicking; no panic!/unwrap in the data path, enforced
+      by CI lints.
   - icon: 🔐
-    title: TLS-first, hardened by default
+    title: TLS-first
     details: >-
       TLS is the primary transport, with IRC-over-WebSockets (ws/wss) and
       WEBIRC gateways alongside it; plaintext must be explicitly enabled and
       is loopback-only unless you insist. SASL PLAIN, EXTERNAL, and
-      SCRAM-SHA-256 over Argon2id-hashed accounts, verified in constant time.
+      SCRAM-SHA-256 and passkeys over Argon2id-hashed accounts.
   - icon: 📡
-    title: IRCv3-complete
+    title: Extensive IRCv3 support
     details: >-
-      34 negotiable capabilities including server-time, message-tags,
-      batch, labeled-response, draft/chathistory, draft/multiline,
-      draft/read-marker and soju.im/search — implemented against the spec
-      text and checked by the irctest conformance suite in CI.
+      34 negotiable capabilities — 19 ratified specifications, 12 drafts or
+      proposals and vendor extensions — including server-time, batch,
+      labeled-response, draft/chathistory and draft/multiline, checked by
+      the irctest conformance suite in CI. See the capability matrix.
   - icon: 🕸️
-    title: Federated, without the folklore
+    title: Federated over a link tree
     details: >-
-      A modern S2S mesh — mutual-TLS certificate pinning, Lamport clocks
-      instead of synchronized wall time, deterministic nick-collision
-      resolution, and clean netsplit handling across multi-hop link trees.
+      Server links form a loop-free tree — mutual-TLS certificate pinning,
+      origin checks on routed frames (network-wide frames such as bans
+      and account sync are trusted from authenticated links), deterministic nick-collision
+      resolution, and clean netsplit handling across multi-hop links.
   - icon: 💬
     title: Web client included
     details: >-
       One HTTPS port serves an installable, mobile-first web client, IRC
-      over WebSocket and zero-knowledge file uploads (encrypted in the
-      browser, stored locally or in S3) — plus a loopback admin
+      over WebSocket and file uploads encrypted in the browser (stored
+      locally or in S3) — plus a loopback admin
       dashboard — with passkey login, profiles and voice messages.
-      Voice/video calls with post-quantum E2EE media and an E2EE key
-      directory are opt-in.
+      Voice/video calls with optional post-quantum E2EE media are opt-in;
+      chat messages are not end-to-end encrypted.
   - icon: 🧱
     title: History that survives restarts
     details: >-
       Server-side chathistory with msgid continuity and full-text search,
-      backed by SQLite write-behind persistence. Channels can be
+      written behind delivery to SQLite, with a documented loss window on
+      crashes. Channels can be
       registered; their topic, modes, and founder come back after a restart.
   - icon: 🧩
     title: Sandboxed WASM plugins
     details: >-
       Moderation, bots and automation as .wasm plugins run by a pure-Rust
-      interpreter under fuel and memory budgets — a runaway plugin traps, it
-      never wedges the server. No ambient authority: every action is a grant.
+      interpreter under fuel and memory budgets — a runaway plugin traps and
+      fails open instead of blocking the server. No ambient authority: every
+      action is a grant.
   - icon: 🛡️
-    title: Built to be attacked
+    title: Designed for hostile networks
     details: >-
       Bounded SendQ, token-bucket rate limits, per-IP throttling, ping
       timeouts, K/D/G-lines, HMAC host cloaking, post-quantum TLS on every
-      endpoint, and fail-closed configuration — a typo is an error, not a
-      silent misconfiguration.
+      endpoint, and a config parser that rejects unknown keys — a typo is an
+      error, not a silent misconfiguration.
   - icon: ⚡
-    title: 100k connections per node
+    title: Dense by design
     details: >-
-      ~13.8 KB of memory per connection at 100,000 concurrent clients on an
-      8-core host — one async task per connection, a fixed worker-thread
-      count, and sharded state instead of a global lock.
+      Benchmarked at ~100k mostly idle plaintext connections on one 8-core
+      host (~13.8 KB each; TLS costs more) — one async task per connection,
+      a fixed worker-thread count, and sharded state instead of a global
+      lock.
   - icon: 📦
     title: One static binary
     details: >-
@@ -100,12 +104,13 @@ features:
 
 ## Thirty-five years old, and still the right shape
 
-IRC is the simplest federated chat protocol that actually works: plain text
-over a socket, readable with `openssl s_client`, implementable in an
-afternoon. What it never had was a server built like it matters — memory-safe,
-spec-complete, hostile-input-proof, and honest about persistence.
+IRC is a simple federated chat protocol: plain text over a socket, readable
+with `openssl s_client`. **ferrixd** is a new server for it, written in
+memory-safe Rust, tracking the IRCv3 specifications, and documenting what it
+does and does not guarantee — see [Feature Maturity](/reference/maturity)
+and [Known Limitations](/guide/known-limitations).
 
-**ferrixd** is that server. Element 26, oxidised into software.
+Element 26, oxidised into software.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh

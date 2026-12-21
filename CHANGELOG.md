@@ -6,6 +6,93 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-12-21
+
+The stabilisation and transparency release. No changes to server
+behaviour, configuration, CLI, protocol or plugin ABI — a drop-in upgrade
+from 1.9.1. The
+documentation now says precisely what ferrixd guarantees, how mature each
+feature is, and where its limits are; the release and support rules are
+binding from this version on.
+
+### Upgrading from 1.9
+
+- **Nothing to change.** The binary behaves as 1.9.1 does.
+- **Support window.** Under the new
+  [release & support policy](https://ferrixd.github.io/ferrixd/internals/release-policy),
+  1.10.x gets bug and security fixes, 1.9.x security and data-loss fixes
+  until 2027-03-21, and 1.8.x and older none — upgrade, which is drop-in
+  within 1.x. Every superseded line keeps security fixes for 90 days after
+  its successor, even if more minor releases follow. Maintenance releases
+  of older lines are cut from `release/1.Y` and no longer move the `1` and
+  `latest` container tags (`release.yml`).
+- **Experimental features** (currently the `ferrix.chat/e2ee` key
+  directory) are now explicitly excluded from the 1.x stability promise and
+  may change in a minor release.
+
+### Documentation
+
+- **Persistence & Durability** — when a message is durable (the history
+  writer's SQLite commit, independent of delivery), what is written synchronously,
+  what is never persisted, what each way of stopping the server does, how
+  large the loss window is, and which metrics show it. (#115)
+- **Architecture Decision Records** in `docs/adr/`: the process and
+  template, and records for SQLite write-behind persistence, partitioned
+  state, the `wasmi` plugin runtime, the federation model, and the LTS
+  evaluation. (#116)
+- **Architecture overview** — components, crate responsibilities, module
+  dependencies, the message flow from socket to SQLite, state management,
+  and the interfaces between server, web client, dashboard and plugins.
+  (#117)
+- **Federation topology** — the network is a loop-free tree; "mesh" now
+  means only peer-to-peer calls. Supported and refused topologies, routing,
+  reconnect behaviour and the availability limits of a tree. The docs no
+  longer claim that Lamport clocks order events: the `UID` frame's Lamport
+  field is sent as `0`, and channel conflicts use creation timestamps, so
+  servers should run NTP. (#122)
+- **IRCv3 capability matrix** with the specification status (stable,
+  draft, proposed, vendor), a link to each specification, when it is
+  offered and its limitations. (#123)
+- **Encryption & Trust Model** — what transport encryption, encrypted
+  uploads and end-to-end encrypted call media protect, that chat messages
+  are not end-to-end encrypted, and what the server operator and linked
+  servers can see. (#126)
+- **Security Reviews** — internal AI-assisted reviews, automated AI code
+  review and CI checks, each with version, scope and limits; no independent
+  external audit has taken place yet (#128 plans one). (#127)
+- **README** — superlatives and absolute claims replaced by precise,
+  evidence-linked wording ("extensive IRCv3 support", "benchmarked at ~100k
+  mostly idle plaintext connections", "designed to minimise runtime
+  panics"); the same terms on the documentation site. (#141)
+- **Feature Maturity** — Stable, Beta, Experimental, Deprecated and Planned,
+  with criteria, for every major feature; Beta and experimental features
+  are marked on their pages. (#142)
+- **Known Limitations** — every known gap in one place, linked to the
+  tracking issues. (#143)
+- **Release & Support Policy** — release channels, supported versions,
+  backports, incompatible changes and deprecation, the release checklist,
+  and the LTS evaluation (no LTS line for now). `SECURITY.md` names the
+  supported versions. (#146)
+- **AI-assisted contributions** — human accountability, review requirements
+  per change category, test and documentation rules, and disclosure, in
+  `CONTRIBUTING.md`; the pull request template gets an AI-assistance section
+  and a human review checklist. (#147)
+- The history guide describes how multi-line messages are stored since
+  1.9.1, and two dead links are fixed.
+
+### Dependencies
+
+- Patch updates of `tokio` (1.54.2), `ml-kem` (0.3.8), `tracing` (0.1.45)
+  and `tracing-subscriber` (0.3.24). (#151)
+
+### Tests
+
+- A unit test checks the capability matrix in
+  `docs/reference/capabilities.md` against the implementation: a capability
+  without a row, a row without an implementation, a spec status that
+  contradicts the name, a missing specification link or a wrong capability
+  count in the docs or the README fails CI. (#123)
+
 ## [1.9.1] — 2026-12-15
 
 A fix release for multi-line messages. No configuration, CLI or plugin-ABI
@@ -1651,7 +1738,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.9.1...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.10.0
 [1.9.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.1
 [1.9.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.0
 [1.8.2]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.2

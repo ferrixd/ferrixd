@@ -575,6 +575,120 @@ mod tests {
         }
     }
 
+    /// The rows of the capability matrix in `docs/reference/capabilities.md`:
+    /// `(capability, spec status, specification cell)`.
+    #[allow(clippy::expect_used)]
+    fn documented_matrix(doc: &str) -> Vec<(String, String, String)> {
+        let start = doc
+            .find("## Capability matrix")
+            .expect("capabilities.md has a capability matrix section");
+        let section = &doc[start..];
+        let end = section[2..].find("\n## ").map_or(section.len(), |i| i + 2);
+        let mut lines = section[..end].lines();
+        lines
+            .find(|line| line.starts_with("| Capability | Spec status"))
+            .expect("the capability matrix has its header row");
+        lines
+            .skip(1) // the |---| separator row
+            .take_while(|line| line.starts_with('|'))
+            .map(|line| {
+                let cells: Vec<&str> = line.trim_matches('|').split(" | ").collect();
+                assert!(
+                    cells.len() == 5 && cells[0].trim().starts_with('`'),
+                    "malformed capability matrix row (expected 5 cells, a `name` first): {line}"
+                );
+                (
+                    cells[0].trim().trim_matches('`').to_owned(),
+                    cells[1].trim().to_owned(),
+                    cells[2].trim().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn capability_matrix_matches_the_implementation() {
+        let doc = include_str!("../../../docs/reference/capabilities.md");
+        let readme = include_str!("../../../README.md");
+        let matrix = documented_matrix(doc);
+
+        let implemented: std::collections::BTreeSet<&str> =
+            Cap::ALL.iter().map(|cap| cap.name()).collect();
+        let documented: std::collections::BTreeSet<&str> = matrix
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .filter(|name| *name != "sts")
+            .collect();
+        let missing: Vec<_> = implemented.difference(&documented).collect();
+        let unknown: Vec<_> = documented.difference(&implemented).collect();
+        assert!(
+            missing.is_empty(),
+            "capabilities missing from the matrix in docs/reference/capabilities.md: {missing:?}"
+        );
+        assert!(
+            unknown.is_empty(),
+            "the matrix documents capabilities the server does not implement: {unknown:?}"
+        );
+        let mut rows_per_name: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for (name, _, _) in &matrix {
+            *rows_per_name.entry(name.as_str()).or_default() += 1;
+        }
+        let duplicates: Vec<_> = rows_per_name.iter().filter(|(_, n)| **n > 1).collect();
+        assert!(
+            duplicates.is_empty(),
+            "the matrix lists a capability more than once: {duplicates:?}"
+        );
+        assert_eq!(
+            rows_per_name.get("sts"),
+            Some(&1),
+            "the matrix needs exactly one `sts` row"
+        );
+
+        for (name, status, spec) in &matrix {
+            let expected: &[&str] = if name.starts_with("draft/") {
+                &["draft", "proposed"]
+            } else if name.contains('/') {
+                &["vendor"]
+            } else {
+                &["stable"]
+            };
+            assert!(
+                expected.contains(&status.as_str()),
+                "{name} is documented as `{status}`, expected one of {expected:?}"
+            );
+            assert!(
+                spec.contains("](") && spec.ends_with(')'),
+                "{name} has no specification link: {spec}"
+            );
+        }
+
+        let count = Cap::ALL.len();
+        for (file, text, phrase) in [
+            (
+                "docs/reference/capabilities.md",
+                doc,
+                format!("**{count} negotiable capabilities**"),
+            ),
+            (
+                "docs/reference/capabilities.md",
+                doc,
+                format!("Counted as **{count}**"),
+            ),
+            ("README.md", readme, format!("IRCv3-{count}_capabilities")),
+            (
+                "README.md",
+                readme,
+                format!("{count} negotiable capabilities"),
+            ),
+        ] {
+            assert!(
+                text.contains(&phrase),
+                "{file} should say `{phrase}` (the server implements {count} capabilities)"
+            );
+        }
+    }
+
     #[test]
     fn parse_req_known_and_unknown() {
         assert_eq!(

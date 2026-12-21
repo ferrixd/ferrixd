@@ -13,6 +13,101 @@ existing charybdis-family network (solanum, …), mark a link with
 `protocol = "ts6"` — see [Bridging to TS6 IRCds](#bridging-to-ts6-ircds)
 below.
 
+## Topology model and terms
+
+A ferrixd network is a **spanning tree** of servers: every pair of
+servers is connected by **exactly one path** of active links. This is the
+only topology ferrixd runs; it is enforced, not just recommended. The
+documentation uses these words with these meanings:
+
+| Term | Meaning in ferrixd |
+| --- | --- |
+| **link** | one authenticated mutual-TLS connection between two directly connected servers (a `[[links]]` block on each side) |
+| **tree** / **link tree** | the network's topology: servers connected by links without any cycle, so there is one path between any two servers |
+| **multi-hop** | servers that are not directly linked reach each other *through* intermediate servers on that path (`A — B — C`: A reaches C via B) |
+| **hub** | a server with more than one link; everything behind it splits off if it goes down |
+| **leaf** | a server with exactly one link |
+| **standby link** | a configured link that would close a cycle; it is refused while the tree already connects both ends, and keeps re-dialling so it can take over after a split |
+| **mesh** | *not* a federation topology in ferrixd. Servers never form a full or partial mesh of active links. The word appears only for **calls** ("mesh calls": peer-to-peer media between participants' browsers, see [Calls](/guide/calls-e2ee)) |
+
+### Supported and refused topologies
+
+```
+Two servers            Chain (multi-hop)        Star (hub and leaves)
+                                                        B
+ A ──── B              A ──── B ──── C                  │
+                                                  C ─── A ─── D
+                                                        │
+                                                        E
+
+Tree (any shape)                 Cycle — refused while the tree is up
+                                         A
+ A ──── B ──── C                       ╱   ╲
+        │                             B ─── C      third link: ERROR
+        D ──── E                                   "… already reachable …",
+                                                   retried every 30 s
+```
+
+All tree shapes work, with any depth. A link that would make a cycle is
+refused at the handshake — it is configured but not active.
+
+### Routing
+
+Every server knows the whole tree: each server introduction (`SSERVER`)
+names its uplink. A frame is sent to every link **except the one it arrived
+on**, which reaches every server exactly once (spanning-tree flooding);
+channel traffic is sent only to links behind which the channel has members,
+once per link. Each hop is an ordered TLS stream and there is one path, so
+frames from one server arrive everywhere in the order they were sent. Frames
+from different servers have no common order.
+
+### Reconnect behaviour
+
+- The side with a `connect` address **dials**; it retries about 30 s
+  after each attempt ends until the link is up, and re-dials after any
+  drop. The other side only accepts. Exception: a link added with `REHASH`
+  and brought up with `CONNECT` gets one attempt and no dial loop — if it
+  drops later, it is not re-dialled until the next restart (or another
+  `CONNECT`).
+- A link that drops splits off every server that was reachable only
+  through it (see [Netsplits](#netsplits)). On reconnect both sides
+  **burst** their full state again; nothing is replayed from before the
+  split except what each server's own history recorded.
+- `SQUIT` stops the auto-dial loop **on the server where it is run**:
+  the loop exits when it sees the mark. A later `CONNECT` clears the mark
+  but makes a single attempt and does not restart the loop, so if that
+  link drops again it is not re-dialled automatically (a restart starts
+  the loop again). `SQUIT` does not stop the other side: if the peer
+  dials, it re-dials after its reconnect delay and is accepted. The mark
+  is set only while the link is up — once the link has closed, `SQUIT`
+  finds no direct link and sets nothing. To keep a link down, run `SQUIT`
+  **on the dialling side while the link is up**, or remove the link from
+  the dialling side's configuration and `REHASH`.
+- A standby link is refused while another path exists. After a split it is
+  accepted on its next attempt, which starts about 30 s after the previous
+  one ended. There is no deadline: an attempt that hangs in TCP connect or
+  the TLS handshake delays the takeover beyond that. Automatic takeover
+  needs a running dial loop: a standby added later with `REHASH` and tried
+  once with `CONNECT` is not retried after a split until a restart starts
+  its loop.
+
+### Redundancy and availability limits
+
+- **No redundant active paths.** Because the topology is a tree, every hub
+  on the path between two servers is a single point of failure for them.
+  Standby links shorten the outage after a split; they do not prevent it.
+- **Recovery takes a reconnect.** Users behind a failed hub see a netsplit
+  (`*.net *.split`), and channel state is rebuilt from the bursts when the
+  tree is whole again.
+- **Each server keeps its own state.** History, registrations and accounts
+  are stored per server (accounts and the key directory are synced while
+  linked). A server that is down cannot be replaced by another one with the
+  same identity automatically; there is no failover or shared storage.
+- **Calls with an SFU** need every server to use the same SFU deployment.
+
+The design decision and its alternatives are recorded in
+[ADR 0005](/adr/0005-federation-model).
+
 ## Trust model
 
 A link is authorized by **two independent factors**:
@@ -106,9 +201,16 @@ You don't have to restart to touch a link once the server is running:
   then `CONNECT <name>`.
 - **`SQUIT <server> [:reason]`** disconnects a directly-linked peer, by
   server name or SID. The peer and everything reachable through it split
-  off through the normal netsplit path. A `SQUIT` also stops the boot-time
-  auto-dial loop for that peer — the link stays down until an operator
-  `CONNECT`s it again (which clears the mark).
+  off through the normal netsplit path. A `SQUIT` also stops this server's
+  boot-time auto-dial loop for that peer. `CONNECT` clears the mark but
+  makes one attempt and does not restart the loop: if that link drops, it
+  is not re-dialled until the next restart. The mark is local and is set
+  only while the link is up: if the peer dials this server, it re-dials
+  after its reconnect delay and is accepted, and a `SQUIT` issued after
+  the link already closed (for example because the other side ran
+  `SQUIT` first) sets no mark. To keep the link down, run `SQUIT` on the
+  dialling side while the link is up, or remove the link from the
+  dialling side's configuration and `REHASH`.
 
 Both are operator commands (`481 ERR_NOPRIVILEGES` without the flag;
 `402 ERR_NOSUCHSERVER` for an unknown name). `REHASH` refreshes the stored
@@ -263,7 +365,7 @@ network bans (`GLINE`). Relayed messages also lose their origin `msgid` and
 `server-time` across the bridge — the far side mints its own. Use the bridge
 to connect a ferrix network to a TS6 network you also operate — one
 authenticated bridge link, tree topology as always — not to join an
-adversarial mesh. Your `sid` must be TS6-shaped
+untrusted network. Your `sid` must be TS6-shaped
 (`[0-9][A-Z0-9][A-Z0-9]`, e.g. `1AA`) for the bridge to start.
 :::
 
@@ -290,8 +392,14 @@ Nick uniqueness is enforced without synchronized clocks:
   smaller network UID wins, the loser is killed. Both sides compute the
   same answer independently — no timestamp negotiation, no desync.
 
-Event ordering across the mesh uses **Lamport logical clocks**, so no NTP
-requirement exists anywhere in the protocol.
+Channels carry their creation timestamp; when a split heals, the **older**
+channel wins and the younger side loses its modes and member status (as in
+TS6). These timestamps, and `server-time` tags, come from each server's
+wall clock, so run NTP on every server: skew never makes two servers
+disagree about the result, but a server with a clock far in the past can
+win channel conflicts it should lose. The protocol also defines a Lamport
+logical clock field, which the current release does not use for ordering
+(see [ADR 0005](/adr/0005-federation-model)).
 
 ### Netsplits
 

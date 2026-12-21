@@ -19,13 +19,13 @@ const STATS: Stat[] = [
     value: 100_000,
     format: (n) => `${Math.round(n / 1000)}k`,
     label: 'concurrent connections',
-    detail: 'on one 8-core node',
+    detail: 'benchmarked: mostly idle, plaintext, one 8-core host',
   },
   {
     value: 13.8,
     format: (n) => n.toFixed(1),
     label: 'KB per connection',
-    detail: 'resident, at full load',
+    detail: 'resident, in that benchmark (TLS adds more)',
   },
   {
     value: 34,
@@ -37,7 +37,7 @@ const STATS: Stat[] = [
     value: 0,
     format: () => '0',
     label: 'lines of unsafe',
-    detail: 'forbidden workspace-wide',
+    detail: "forbidden in ferrixd's own crates",
   },
 ]
 

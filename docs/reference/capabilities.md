@@ -8,7 +8,8 @@ is configured). `draft/webpush` is also advertised under the soju vendor
 name `soju.im/webpush` (an alias, not counted).
 `sts` is advertised as well when a policy is configured, but it is not
 negotiable and not counted. They are implemented
-against the [IRCv3 specifications](https://ircv3.net/ircv3.html). Negotiation
+against the [IRCv3 specifications](https://ircv3.net/ircv3.html); the
+[capability matrix](#capability-matrix) gives each one's specification status. Negotiation
 notes:
 
 - `CAP REQ` is **all-or-nothing**: if any requested token is unknown, the
@@ -26,45 +27,76 @@ notes:
   `sts=port=<tls-port>`, TLS connections see `sts=duration=<secs>[,preload]`.
   `sts` cannot be `REQ`ed — it is advisory only.
 
-## The full set
+## Capability matrix
 
-| Capability | Spec status | What it gives the client |
-| --- | --- | --- |
-| `sasl` | ratified | authentication during registration and re-authentication later (SASL 3.2); mechanisms `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, and `WEBAUTHN` (passkeys) while `[passkeys]` is enabled; an unknown mechanism gets `908 RPL_SASLMECHS` with the list — [guide](/guide/accounts#passkeys-webauthn) |
-| `message-tags` | ratified | send/receive message tags, incl. client-only `+tags` and `TAGMSG` |
-| `server-time` | ratified | `time=` tag (millisecond UTC) on all relayed messages — essential for history |
-| `echo-message` | ratified | your own messages echoed back with their final tags (`msgid`, `time`) |
-| `account-tag` | ratified | `account=` tag on everything a logged-in user sends, users on linked servers included |
-| `away-notify` | ratified | `AWAY` changes broadcast to common channels |
-| `extended-join` | ratified | `JOIN` carries account name and realname |
-| `chghost` | ratified | in-place `user@host` changes instead of quit/rejoin fakery |
-| `setname` | ratified | live realname changes via `SETNAME`, at most `NAMELEN` characters (`FAIL SETNAME INVALID_REALNAME` / `CANNOT_CHANGE_REALNAME`) |
-| `multi-prefix` | ratified | all prefixes in `NAMES`/`WHO` (`@+nick`) |
-| `userhost-in-names` | ratified | `NAMES` entries as full `nick!user@host` |
-| `cap-notify` | ratified | `CAP NEW`/`DEL` on capability changes |
-| `invite-notify` | ratified | channel ops see `INVITE`s issued by others |
-| `batch` | ratified | grouped message delivery: `chathistory`, `labeled-response`, `netsplit` (the QUITs of a split, `*.net *.split`) and `netjoin` (the JOINs of a peer's burst, `*.net *.join`), `metadata`/`metadata-subs`, `draft/isupport`, `draft/multiline` |
-| `labeled-response` | ratified | `label=` tag echoed on all responses to a labeled command — including the `echo-message` echo itself, and on the `BATCH` reference when the handler frames its own batch (CHATHISTORY). A command with no response gets a labeled `ACK` |
-| `standard-replies` | ratified | machine-readable `FAIL`/`WARN`/`NOTE` — [codes ferrixd emits](/reference/commands#standard-replies-fail) |
-| `account-notify` | ratified | login/logout of channel members broadcast as `ACCOUNT` |
-| `extended-monitor` | ratified | `MONITOR` watchers also receive `AWAY`/`ACCOUNT`/`SETNAME`/`CHGHOST` for monitored nicks (each gated on the matching cap) |
-| `no-implicit-names` | ratified | suppress the automatic `NAMES` reply on `JOIN` (explicit `NAMES` still answers) — faster joins for clients that don't need member lists |
-| `sts` | ratified | strict transport security policy (`[server].sts` config); advertised per connection, never `REQ`able |
-| `draft/chathistory` | draft | server-side history replay; the batch start carries `draft/chathistory-end` (a message tag, so only with `message-tags`) when no further page exists; it can be missing when a page exactly fills the limit, and `AROUND` never carries it — [reference](/reference/chathistory) |
-| `draft/metadata-2` | draft | key-value metadata on users and channels via `METADATA`, incl. `SUB`/`UNSUB`/`SUBS` subscriptions, `SYNC`, and push notifications when a subscribed key changes; value `max-subs=20` (custom keys: at most 20 per target and 300 bytes each; profile keys have their own limits) — [commands](/reference/commands#history-metadata) |
-| `draft/multiline` | draft | multi-line messages in a batch; the cap's value carries the limits (`max-bytes=4096,max-lines=100`, line feeds between lines count), which are enforced (`FAIL BATCH MULTILINE_MAX_LINES/MULTILINE_MAX_BYTES`), as are one target and one command per batch. Client batches follow the client-batch framework (`FAIL BATCH INVALID_REFTAG/UNKNOWN_TYPE/TIMEOUT`, 30 s). Capable recipients receive a real batch; everyone else gets the lines as individual messages (the spec's fallback) |
-| `draft/account-registration` | draft | account self-registration via `REGISTER` / `VERIFY`; value `custom-account-name,max-password-length=256`, plus `before-connect` when `[account_registration] before_connect` is on and `email-required` when `[account_registration] verification` is on. `draft/ACCOUNTREQUIRED` is never advertised: no setting makes an account mandatory for connecting |
-| `draft/read-marker` | draft | per-account read markers via `MARKREAD`, synced across a user's connections |
-| `draft/event-playback` | draft | `CHATHISTORY` also replays JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events |
-| `draft/message-redaction` | draft | delete sent messages from history via `REDACT` (author or channel op), federated over S2S |
-| `draft/channel-rename` | draft | rename channels in place via `RENAME`; non-supporting members get a PART/JOIN resync |
-| `draft/pre-away` | draft | set `AWAY` before registration completes (bouncers, multi-connection clients) |
-| `draft/extended-isupport` | draft | receive `RPL_ISUPPORT` during CAP negotiation, before `RPL_WELCOME`, and on request with the `ISUPPORT` command (also before registration); with `batch`, every 005 comes in a `draft/isupport` batch |
-| `draft/oper-tag` | draft | a bare `draft/oper` tag on the messages an IRC operator sends and on their channel `JOIN`s (users on linked servers included; not on `WALLOPS`, and not in anonymous `+a` channels), visible to every client that negotiated the cap |
-| `draft/webpush` | proposed | Web Push subscriptions via `WEBPUSH REGISTER`/`UNREGISTER`; direct messages and mentions are pushed, encrypted for the browser (RFC 8291), to a closed tab. Also offered as `soju.im/webpush`; the VAPID key is in `ISUPPORT VAPID` — [guide](/guide/web-push). Offered only with `[webpush] enabled = true` |
-| `soju.im/search` | vendor | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
-| `ferrix.chat/calls` | vendor | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
-| `ferrix.chat/e2ee` | vendor (experimental) | end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
+Every capability ferrixd negotiates, with the standardisation status of
+its specification and the scope of the implementation. Spec status:
+
+| Status | Meaning |
+| --- | --- |
+| `stable` | a ratified IRCv3 specification; the name will not change |
+| `draft` | an IRCv3 draft (`draft/` prefix): implemented against the current draft text, tracked in [`ci/ircv3-drafts.toml`](https://github.com/ferrixd/ferrixd/blob/main/ci/ircv3-drafts.toml); it may change, and is excluded from the 1.x stability promise |
+| `proposed` | implemented from an open upstream proposal that is not yet merged as a draft |
+| `vendor` | a vendor-specific extension (`vendor.example/name`), not an IRCv3 specification — `soju.im/*` from the soju bouncer, `ferrix.chat/*` defined by ferrixd |
+
+The *maturity* of the features behind these capabilities (stable, beta,
+experimental) is a separate question, answered in
+[Feature Maturity](/reference/maturity).
+
+| Capability | Spec status | Specification | Offered | Implementation scope & limitations |
+| --- | --- | --- | --- | --- |
+| `sasl` | stable | [ircv3.net](https://ircv3.net/specs/extensions/sasl-3.2) | always | authentication during registration and re-authentication later (SASL 3.2); mechanisms `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, and `WEBAUTHN` (passkeys) while `[passkeys]` is enabled; an unknown mechanism gets `908 RPL_SASLMECHS` with the list — [guide](/guide/accounts#passkeys-webauthn) |
+| `message-tags` | stable | [ircv3.net](https://ircv3.net/specs/extensions/message-tags) | always | send/receive message tags, incl. client-only `+tags` and `TAGMSG` |
+| `server-time` | stable | [ircv3.net](https://ircv3.net/specs/extensions/server-time) | always | `time=` tag (millisecond UTC) on all relayed messages — essential for history |
+| `echo-message` | stable | [ircv3.net](https://ircv3.net/specs/extensions/echo-message) | always | your own messages echoed back with their final tags (`msgid`, `time`) |
+| `account-tag` | stable | [ircv3.net](https://ircv3.net/specs/extensions/account-tag) | always | `account=` tag on everything a logged-in user sends, users on linked servers included |
+| `away-notify` | stable | [ircv3.net](https://ircv3.net/specs/extensions/away-notify) | always | `AWAY` changes broadcast to common channels |
+| `extended-join` | stable | [ircv3.net](https://ircv3.net/specs/extensions/extended-join) | always | `JOIN` carries account name and realname |
+| `chghost` | stable | [ircv3.net](https://ircv3.net/specs/extensions/chghost) | always | in-place `user@host` changes instead of quit/rejoin fakery |
+| `setname` | stable | [ircv3.net](https://ircv3.net/specs/extensions/setname) | always | live realname changes via `SETNAME`, at most `NAMELEN` characters (`FAIL SETNAME INVALID_REALNAME` / `CANNOT_CHANGE_REALNAME`) |
+| `multi-prefix` | stable | [ircv3.net](https://ircv3.net/specs/extensions/multi-prefix) | always | all prefixes in `NAMES`/`WHO` (`@+nick`) |
+| `userhost-in-names` | stable | [ircv3.net](https://ircv3.net/specs/extensions/userhost-in-names) | always | `NAMES` entries as full `nick!user@host` |
+| `cap-notify` | stable | [ircv3.net](https://ircv3.net/specs/extensions/capability-negotiation#cap-notify) | always | `CAP NEW`/`DEL` on capability changes |
+| `invite-notify` | stable | [ircv3.net](https://ircv3.net/specs/extensions/invite-notify) | always | channel ops see `INVITE`s issued by others |
+| `batch` | stable | [ircv3.net](https://ircv3.net/specs/extensions/batch) | always | grouped message delivery: `chathistory`, `labeled-response`, `netsplit` (the QUITs of a split, `*.net *.split`) and `netjoin` (the JOINs of a peer's burst, `*.net *.join`), `metadata`/`metadata-subs`, `draft/isupport`, `draft/multiline` |
+| `labeled-response` | stable | [ircv3.net](https://ircv3.net/specs/extensions/labeled-response) | always | `label=` tag echoed on all responses to a labeled command — including the `echo-message` echo itself, and on the `BATCH` reference when the handler frames its own batch (CHATHISTORY). A command with no response gets a labeled `ACK` |
+| `standard-replies` | stable | [ircv3.net](https://ircv3.net/specs/extensions/standard-replies) | always | machine-readable `FAIL`/`WARN`/`NOTE` — [codes ferrixd emits](/reference/commands#standard-replies-fail) |
+| `account-notify` | stable | [ircv3.net](https://ircv3.net/specs/extensions/account-notify) | always | login/logout of channel members broadcast as `ACCOUNT` |
+| `extended-monitor` | stable | [ircv3.net](https://ircv3.net/specs/extensions/extended-monitor) | always | `MONITOR` watchers also receive `AWAY`/`ACCOUNT`/`SETNAME`/`CHGHOST` for monitored nicks (each gated on the matching cap) |
+| `no-implicit-names` | stable | [ircv3.net](https://ircv3.net/specs/extensions/no-implicit-names) | always | suppress the automatic `NAMES` reply on `JOIN` (explicit `NAMES` still answers) — faster joins for clients that don't need member lists |
+| `sts` | stable | [ircv3.net](https://ircv3.net/specs/extensions/sts) | `[server].sts` configured (never `REQ`able) | strict transport security policy (`[server].sts` config); advertised per connection, never `REQ`able |
+| `draft/chathistory` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/chathistory.md) | always | server-side history replay; the batch start carries `draft/chathistory-end` (a message tag, so only with `message-tags`) when no further page exists; it can be missing when a page exactly fills the limit, and `AROUND` never carries it — [reference](/reference/chathistory) |
+| `draft/metadata-2` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/metadata.md) | always | key-value metadata on users and channels via `METADATA`, incl. `SUB`/`UNSUB`/`SUBS` subscriptions, `SYNC`, and push notifications when a subscribed key changes; value `max-subs=20` (custom keys: at most 20 per target and 300 bytes each; profile keys have their own limits) — [commands](/reference/commands#history-metadata) |
+| `draft/multiline` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/multiline.md) | always | multi-line messages in a batch; the cap's value carries the limits (`max-bytes=4096,max-lines=100`, line feeds between lines count), which are enforced (`FAIL BATCH MULTILINE_MAX_LINES/MULTILINE_MAX_BYTES`), as are one target and one command per batch. Client batches follow the client-batch framework (`FAIL BATCH INVALID_REFTAG/UNKNOWN_TYPE/TIMEOUT`, 30 s). Capable recipients receive a real batch; everyone else gets the lines as individual messages (the spec's fallback) |
+| `draft/account-registration` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/account-registration.md) | always | account self-registration via `REGISTER` / `VERIFY`; value `custom-account-name,max-password-length=256`, plus `before-connect` when `[account_registration] before_connect` is on and `email-required` when `[account_registration] verification` is on. `draft/ACCOUNTREQUIRED` is never advertised: no setting makes an account mandatory for connecting |
+| `draft/read-marker` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/read-marker.md) | always | per-account read markers via `MARKREAD`, synced across a user's connections |
+| `draft/event-playback` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/chathistory.md) | always | `CHATHISTORY` also replays JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events |
+| `draft/message-redaction` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/message-redaction.md) | always | delete sent messages from history via `REDACT` (author or channel op), federated over S2S |
+| `draft/channel-rename` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/channel-rename.md) | always | rename channels in place via `RENAME`; non-supporting members get a PART/JOIN resync |
+| `draft/pre-away` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/pre-away.md) | always | set `AWAY` before registration completes (bouncers, multi-connection clients) |
+| `draft/extended-isupport` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/extended-isupport.md) | always | receive `RPL_ISUPPORT` during CAP negotiation, before `RPL_WELCOME`, and on request with the `ISUPPORT` command (also before registration); with `batch`, every 005 comes in a `draft/isupport` batch |
+| `draft/oper-tag` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/oper-tag.md) | always | a bare `draft/oper` tag on the messages an IRC operator sends and on their channel `JOIN`s (users on linked servers included; not on `WALLOPS`, and not in anonymous `+a` channels), visible to every client that negotiated the cap |
+| `draft/webpush` | proposed | [open proposal](https://github.com/ircv3/ircv3-specifications/pulls?q=webpush) | `[webpush] enabled = true` | Web Push subscriptions via `WEBPUSH REGISTER`/`UNREGISTER`; direct messages and mentions are pushed, encrypted for the browser (RFC 8291), to a closed tab. Also offered as `soju.im/webpush`; the VAPID key is in `ISUPPORT VAPID` — [guide](/guide/web-push). Offered only with `[webpush] enabled = true` |
+| `soju.im/search` | vendor | [soju docs](https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md) | `[persistence]` with `search = true` (default on) | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
+| `ferrix.chat/calls` | vendor | [ferrixd docs](/guide/calls-e2ee#calls) | `[calls] enabled = true` | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
+| `ferrix.chat/e2ee` | vendor | [ferrixd docs](/guide/calls-e2ee#end-to-end-encryption-key-directory) | `[e2ee] enabled = true` | **experimental**: end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
+
+Counted as **34**: every row except `sts`. The matrix is checked
+against the implementation by a unit test (`cap::tests::capability_matrix_matches_the_implementation`):
+a capability added to the code without a row here, a row for a capability the
+server does not implement, a spec status that contradicts the name, or a
+wrong count in this page or the README fails CI.
+
+### What the matrix does not cover
+
+- Draft **tags**, **batch types** and **ISUPPORT tokens** (`+draft/react`,
+  `draft/multiline-concat`, `draft/isupport`, `draft/ICON`, …) are tracked
+  in `ci/ircv3-drafts.toml` alongside the capabilities they belong to.
+- Conformance is tested with [irctest](https://github.com/progval/irctest)
+  in CI; the expected failures are listed in
+  [`ci/irctest/`](https://github.com/ferrixd/ferrixd/tree/main/ci/irctest).
+  A passing capability negotiation does not mean every client renders the
+  feature; see [Known Limitations](/guide/known-limitations#clients-and-compatibility).
 
 ## Server features that are not capabilities
 

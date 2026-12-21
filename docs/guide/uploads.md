@@ -1,4 +1,11 @@
-# File Uploads
+# File Uploads <Badge type="info" text="Beta" />
+
+::: tip What "zero-knowledge" covers
+Encrypted uploads hide file contents from the **upload store**. The
+link, key included, is sent as a chat message, so the chat server and
+anyone who can read the message can open the file — see
+[Encryption & Trust Model](/guide/encryption#encrypted-file-storage).
+:::
 
 ferrixd can host files your users share — images, documents and voice
 messages — so web and mobile clients don't depend on third-party pastebins.
@@ -82,8 +89,10 @@ type not allowed), `429` (upload rate), `503`
 
 ## End-to-end encryption
 
-Uploads are **end-to-end encrypted by default**, and the server works on
-the zero-knowledge principle: it never sees what it stores.
+Uploads are **end-to-end encrypted by default**: the upload store holds only
+ciphertext and never sees a key. The keys travel inside chat messages, so
+this hides files from the store, not from the chat server
+([trust model](/guide/encryption#encrypted-file-storage)).
 
 ```toml
 [filehost]

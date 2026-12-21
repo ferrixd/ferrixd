@@ -35,14 +35,24 @@ cycle and is refused with `ERROR :Server … already exists`. After the
 handshake, both sides **burst** (below), then exchange deltas.
 `PING`/`PONG` keep the link verified.
 
-## Ordering: Lamport clocks
+## Ordering and conflict resolution
 
-Events carry a **Lamport logical clock** — a monotonic counter merged on
-receive (`observe`), incremented on send (`tick`). This gives the network
-a consistent happens-before ordering with **no synchronized wall clocks**;
-there is no TS6-style timestamp negotiation and no clock-skew failure
-mode. Deterministic tie-breaks (e.g. nick collisions) use network UIDs,
-which both sides compute identically.
+- **Per-origin order.** The network is a tree, so there is one path between
+  two servers, and each hop is an ordered TLS stream: frames from one
+  server arrive everywhere in the order it sent them. There is no global
+  order across servers.
+- **Lamport field (reserved).** `s2s::Lamport` implements a Lamport logical
+  clock (incremented on send with `tick`, merged on receive with
+  `observe`), and `UID` carries a `<lamport>` parameter. The current
+  implementation sends `0` there and ignores the received value; no
+  conflict rule depends on it. Receivers must accept any value.
+- **Nick collisions** are resolved by network UID (the smaller UID wins),
+  which both sides compute identically — no clock involved.
+- **Channel conflicts** use the channel creation timestamp carried by
+  `SJOIN`/`SMODE` (Unix seconds, from the creating server's wall clock): the
+  older channel wins a netjoin, as in TS6. Servers should run NTP.
+
+See [ADR 0005](/adr/0005-federation-model) for the reasoning.
 
 ## Message kinds
 

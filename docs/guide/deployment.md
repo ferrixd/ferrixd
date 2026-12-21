@@ -178,11 +178,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.9.1, :1.9, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.10.0, :1.10, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/ferrixd/ferrixd:1.9.1`. To build locally instead, the
+`image: ghcr.io/ferrixd/ferrixd:1.10.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
@@ -236,7 +236,7 @@ ferrixd ctl backup /backup/ferrixd-$(date +%F).db
 It first waits until every message the server had accepted when the
 command arrived is committed — except writes that had already failed, which
 are lost and counted in `failed_before_backup` (see the
-[durability promise](/guide/history#durability-promise)), then copies the
+[durability promise](/guide/persistence#delivery-is-not-persistence)), then copies the
 database with SQLite's online backup API while the server keeps running.
 The copy is self-contained (no `-wal` file) and carries a manifest — also
 printed by the command — stating its **recovery point**:

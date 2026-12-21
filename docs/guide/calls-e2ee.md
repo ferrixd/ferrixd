@@ -1,4 +1,10 @@
-# Calls & End-to-End Encryption
+# Calls & End-to-End Encryption <Badge type="info" text="Beta" />
+
+::: tip Scope of encryption
+Which data is end-to-end encrypted and which is readable by the server is
+summarised in [Encryption & Trust Model](/guide/encryption). In short:
+call media can be, chat messages are not.
+:::
 
 ferrixd ships two opt-in vendor extensions for modern clients:
 
@@ -179,7 +185,7 @@ period), `disabled` (calls were switched off), `answered-elsewhere`,
 `rejected-elsewhere`. Calls to users on [linked servers](#across-linked-servers)
 work the same way.
 
-#### Who may call you — `CALL PRIVACY`
+#### Who may call you — `CALL PRIVACY` {#who-may-call-you-call-privacy}
 
 ```
 CALL PRIVACY [all|accounts|channels|none]
@@ -456,7 +462,7 @@ Calls work across [linked servers](/guide/federation):
   of a shortened digest), not which participant holds which key.
 - No recording.
 
-## End-to-end encryption key directory
+## End-to-end encryption key directory <Badge type="warning" text="Experimental" />
 
 ```toml
 [e2ee]

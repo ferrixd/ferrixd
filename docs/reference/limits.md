@@ -3,6 +3,8 @@
 Every bound in the system, in one place. **Config-adjustable** limits live
 in `[limits]` (see the [configuration reference](/reference/config));
 **fixed** limits are protocol constants or deliberate hard bounds.
+Functional gaps and known weaknesses (rather than numeric bounds) are
+collected in [Known Limitations](/guide/known-limitations).
 
 ## Wire & parsing
 

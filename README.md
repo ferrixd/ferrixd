@@ -7,9 +7,8 @@
 
 **The Ferrous IRC Daemon**
 
-A from-scratch, memory-safe, IRCv3-complete IRC server in Rust —<br>
-TLS-first, federated over mutual TLS, and load-tested to
-100,000 concurrent connections on a single node.
+An IRC server written from scratch in memory-safe Rust —<br>
+TLS-first, with extensive IRCv3 support and federation over mutual TLS.
 
 [![CI](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
@@ -27,100 +26,116 @@ TLS-first, federated over mutual TLS, and load-tested to
 
 </div>
 
-IRC is the simplest federated chat protocol that actually works: plain text
-over a socket, readable with `openssl s_client`, implementable in an
-afternoon. What it never had was a server built like it matters — memory-safe,
-spec-complete, hostile-input-proof, and honest about persistence. **ferrixd**
-is that server: element 26, oxidised into software.
+IRC is a simple federated chat protocol: plain text over a socket,
+readable with `openssl s_client`. **ferrixd** is a new implementation of
+it, written with a few priorities: memory safety (no `unsafe` code in its
+own crates), careful handling of hostile input, close tracking of the
+IRCv3 specifications, and documentation that says what is and is not
+guaranteed — for example
+[when a message is durable](https://ferrixd.github.io/ferrixd/guide/persistence).
 
-**Version 1.9.1** builds on the stable 1.0 line: a security-hardened, IRCv3
-server with persistent message history, a federated server-to-server mesh, a
-sandboxed WASM plugin host, and a demonstrated density of ~100k concurrent
-connections per node. 1.4 was the platform release — a first-party
-**web client** and **admin dashboard**, **file uploads**, **message search**,
-an experimental **E2EE key directory**, **multiclient / always-on** sessions,
-account **self-service**, built-in **ACME**, a **control socket**
-(`ferrixd ctl`), **JSON logs**, **DNSBL**, the rest of **RFC 2811/2812** and
-**Plugin ABI v4**. 1.5 completed **voice and video calls** — 1:1 across
-devices and in channels, via mesh or a LiveKit-compatible SFU, across linked
-servers, with screen sharing and **end-to-end encrypted media** — and made
-operations verifiable (backups with a stated recovery point,
-`ferrixd verify-backup`, drain progress, S2S certificate rotation). New in
-1.6: **post-quantum TLS** on every endpoint (hybrid ML-KEM + ECDHE, per BSI
-TR-02102) and **post-quantum call encryption** (ML-KEM-1024 + ECDH P-384);
-**passkeys** — passwordless login with WebAuthn (SASL `WEBAUTHN`);
-account-bound **profiles** with avatars; and in the web client **voice
-messages** with a waveform player, **screen sharing with sound** and a
-redesigned interface. New in 1.7: **zero-knowledge file uploads** —
-attachments, voice messages and avatars are end-to-end encrypted in the
-browser (AES-256-GCM, the key only in the link's `#fragment`), so the
-upload store only ever holds ciphertext (the links, keys included, travel
-in chat messages: hiding files from the server operator also needs
-end-to-end encrypted messages). Optional features stay off by default;
-post-quantum key exchange is preferred (with a classical fallback) and
-uploads, when enabled, must be encrypted unless the operator allows plain
-files. New in 1.8: the results of a full **security audit** (login
-throttling, "stay logged in" with revocable **login tokens** instead of a
-stored password, unregistered-channel history that does not outlive its channel), a
-rebuilt **admin dashboard** for daily operations, **Markdown** and an
-**emoji picker** in the web client, and **IRCv3** brought up to the current
-specifications. The
-[documentation](https://ferrixd.github.io/ferrixd/) (source in
+**Version 1.10.0** is the current release of the 1.x line, which has been
+stable since 1.0 (July 2026). 1.10 is a transparency release: it adds no
+features, and documents instead what each feature guarantees, how mature
+it is, and where its limits are. The 1.x line includes:
+
+- the IRC core with **34 negotiable IRCv3 capabilities**, server-side
+  **message history** with SQLite persistence, **search**, accounts with
+  SASL and **passkeys**, channel registration and moderation tools;
+- **federation** over pinned mutual-TLS links in a loop-free tree, and a
+  **TS6 bridge** to charybdis-family servers;
+- a sandboxed **WASM plugin host** (`wasmi`, fuel- and memory-bounded);
+- a first-party **web client** and **admin dashboard**, **file uploads**
+  encrypted in the browser, **Web Push**, and **voice and video calls**
+  with optional end-to-end encrypted media;
+- **post-quantum hybrid TLS** key exchange (ML-KEM + ECDHE) on every
+  endpoint, built-in ACME, a control socket (`ferrixd ctl`) with online
+  backups, Prometheus metrics and JSON logs.
+
+Much of this is recent: most platform features arrived in December 2026
+and are marked **Beta**. Before you rely on a feature, check:
+
+- [Feature Maturity](https://ferrixd.github.io/ferrixd/reference/maturity) —
+  Stable, Beta or Experimental, per feature;
+- [Known Limitations](https://ferrixd.github.io/ferrixd/guide/known-limitations) —
+  every known gap in one place;
+- [Encryption & Trust Model](https://ferrixd.github.io/ferrixd/guide/encryption) —
+  what is end-to-end encrypted (call media), what is encrypted before
+  storage but readable by the chat server, which sees the keys in the
+  links (uploads), and what the server operator can read (chat messages);
+- [Security Reviews](https://ferrixd.github.io/ferrixd/internals/security-reviews) —
+  internal and AI-assisted reviews so far; no independent audit yet.
+
+The [documentation](https://ferrixd.github.io/ferrixd/) (source in
 [`docs/`](docs/), deployed via GitHub Pages) covers installation, the full
 configuration and command reference, operators, federation, and the plugin API
-in depth — this README is the short tour.
+in depth — this README is the short tour; the [CHANGELOG](CHANGELOG.md) has
+the history of every release.
 
 ## Highlights
 
 <table>
 <tr>
 <td width="33%" valign="top">
-<b>🦀 Memory-safe to the wire</b><br>
-Zero <code>unsafe</code> code, forbidden at the workspace level. The zero-copy
-parser is fuzzed in its own audited crate and never panics on hostile input.
+<b>🦀 Memory-safe Rust</b><br>
+<code>unsafe_code = "forbid"</code> in ferrixd's own crates (dependencies
+such as rustls and SQLite are not covered). The zero-copy parser lives in its
+own crate, is fuzzed in CI and is designed to reject malformed input
+without panicking.
+(<a href="https://ferrixd.github.io/ferrixd/internals/security#memory-safety">details</a>)
 </td>
 <td width="33%" valign="top">
-<b>🔐 TLS-first, hardened by default</b><br>
-TLS is the primary transport. SASL <code>PLAIN</code>, <code>EXTERNAL</code>,
-and <code>SCRAM-SHA-256</code> over Argon2id-hashed accounts, verified in
-constant time.
+<b>🔐 TLS-first</b><br>
+TLS is the primary transport; plaintext is loopback-only unless explicitly
+allowed. SASL <code>PLAIN</code>, <code>EXTERNAL</code>,
+<code>SCRAM-SHA-256</code> and passkeys over Argon2id-hashed accounts.
+(<a href="https://ferrixd.github.io/ferrixd/guide/encryption">what TLS does and does not protect</a>)
 </td>
 <td width="33%" valign="top">
-<b>📡 IRCv3-complete</b><br>
-34 negotiable capabilities, from <code>server-time</code> and
-<code>message-tags</code> to <code>draft/chathistory</code>,
-<code>soju.im/search</code>, encrypted Web Push and live
-<code>CAP NEW/DEL</code>.
+<b>📡 Extensive IRCv3 support</b><br>
+34 negotiable capabilities — 19 ratified, 12 drafts or proposals, and
+vendor extensions — from <code>server-time</code> to
+<code>draft/chathistory</code>, checked with irctest in CI.
+(<a href="https://ferrixd.github.io/ferrixd/reference/capabilities#capability-matrix">capability matrix</a>)
 </td>
 </tr>
 <tr>
 <td valign="top">
-<b>🕸️ Federated, without the folklore</b><br>
-Mutual-TLS certificate pinning, Lamport clocks instead of synchronized wall
-time, deterministic nick-collision resolution, and clean netsplits across
-multi-hop link trees.
+<b>🕸️ Federated over a link tree</b><br>
+Mutual-TLS certificate pinning, origin checks on every frame,
+deterministic nick-collision resolution, and clean netsplits across
+multi-hop, loop-free link trees.
+(<a href="https://ferrixd.github.io/ferrixd/guide/federation#topology-model-and-terms">topology</a>)
 </td>
 <td valign="top">
 <b>🧱 History that survives restarts</b><br>
-Server-side chathistory with msgid continuity, backed by SQLite write-behind.
-Registered channels restore topic, modes, and founder after a restart.
+Server-side chathistory with msgid continuity, persisted to SQLite by a
+background writer — with a documented loss window on crashes. Registered channels keep
+topic, modes and founder.
+(<a href="https://ferrixd.github.io/ferrixd/guide/persistence">durability</a>)
 </td>
 <td valign="top">
 <b>🧩 Sandboxed WASM plugins</b><br>
-Moderation hooks run in a pure-Rust interpreter under a per-call fuel budget —
-a runaway plugin traps, it never wedges the server.
+Hooks run in a pure-Rust interpreter under a per-call fuel budget and a
+memory cap — a runaway plugin traps (and fails open) instead of blocking
+the server. Actions need explicit grants.
+(<a href="https://ferrixd.github.io/ferrixd/adr/0004-wasmi-plugin-runtime">design</a>)
 </td>
 </tr>
 <tr>
 <td valign="top">
-<b>🛡️ Built to be attacked</b><br>
-Bounded SendQ, token-bucket rate limits, per-IP throttling, ping timeouts,
-K/D/G-lines, HMAC host cloaking, and fail-closed configuration.
+<b>🛡️ Designed for hostile networks</b><br>
+Bounded SendQ, token-bucket rate limits, per-IP throttling, login
+throttling, ping timeouts, K/D/G-lines, HMAC host cloaking, and a config
+parser that rejects unknown keys.
+(<a href="https://ferrixd.github.io/ferrixd/reference/limits">limits</a>)
 </td>
 <td valign="top">
-<b>⚡ 100k connections per node</b><br>
-~13.8 KB of memory per connection at 100,000 concurrent clients on an 8-core
-host — one async task per connection, sharded state instead of a global lock.
+<b>⚡ Dense by design</b><br>
+Benchmarked at ~100k mostly idle <em>plaintext</em> connections on one
+8-core host (~13.8 KB each); TLS costs more and is not yet benchmarked at
+that scale. One async task per connection, sharded state.
+(<a href="loadtest/">method</a>)
 </td>
 <td valign="top">
 <b>📦 One static binary</b><br>
@@ -198,14 +213,18 @@ light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
 **file uploads** (`soju.im/FILEHOST`) to a local directory or any S3-compatible
 store with quotas and retention — **end-to-end encrypted by default**:
 files, voice messages and avatars are encrypted in the browser
-(AES-256-GCM, key only in the link's `#fragment`), so the server works on
-the zero-knowledge principle and its upload store only ever holds ciphertext. **Voice and video calls** — 1:1 across
+(AES-256-GCM, key only in the link's `#fragment`), so the upload store
+holds only ciphertext. The link, key included, travels in a chat message,
+which the server can read — see
+[Encryption & Trust Model](https://ferrixd.github.io/ferrixd/guide/encryption).
+**Voice and video calls** — 1:1 across
 several devices and in channels, through a peer-to-peer mesh or a
 LiveKit-compatible SFU, with screen sharing (including the shared app's
 or window's sound), moderation and end-to-end
 encrypted media (post-quantum hybrid: ML-KEM-1024 + ECDH P-384) — work across linked servers and are built into the web
-client. An experimental **E2EE key directory** brokers Signal-style prekey
-bundles.
+client. An **experimental** E2EE key directory brokers Signal-style prekey
+bundles for third-party clients; the web client does not encrypt chat
+messages end to end.
 
 *Docs: [Web Client & Admin](https://ferrixd.github.io/ferrixd/guide/web-client) ·
 [File Uploads](https://ferrixd.github.io/ferrixd/guide/uploads) ·
@@ -213,10 +232,12 @@ bundles.
 
 ### Federation (S2S)
 
-An authenticated server-to-server mesh: mutual-TLS
-**certificate-fingerprint pinning** (rotated through an overlap of two pins,
-`next_fingerprint` + `rotation_ends`) + `PASS`/`SERVER` handshake + Lamport
-logical clocks. On link-up, servers **burst** their full state to each other —
+Authenticated server-to-server links that form a **loop-free tree**
+(one path between any two servers — see
+[topology](https://ferrixd.github.io/ferrixd/guide/federation#topology-model-and-terms)):
+mutual-TLS **certificate-fingerprint pinning** (rotated through an overlap
+of two pins, `next_fingerprint` + `rotation_ends`) + `PASS`/`SERVER`
+handshake. On link-up, servers **burst** their full state to each other —
 users (with away status), channel members with `@`/`+` prefixes, topics,
 modes, and ban lists. After that, everything propagates live:
 
@@ -262,17 +283,20 @@ checked at load and an audit trail for network actions — see the
 
 ### Hardening
 
-- `unsafe_code = "forbid"` across the whole workspace.
+- `unsafe_code = "forbid"` across the workspace's own crates (dependencies
+  are reviewed with `cargo-deny`, not by this lint).
 - **Post-quantum TLS** on every endpoint: hybrid ML-KEM + ECDHE
   (`SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768`) as BSI
   TR-02102 recommends, preferred by default and enforceable with
   `post_quantum = "require"`. End-to-end encrypted calls agree their keys
   with ML-KEM-1024 + ECDH P-384 as well.
 - No `panic!`/`unwrap`/`expect` in the data path — enforced as clippy lints
-  promoted to errors in CI.
+  promoted to errors in CI. This is designed to minimise runtime panics; it
+  does not exclude every panic (indexing, dependencies).
 - The parser lives in its own dependency-light crate
   ([`ferrix-protocol`](crates/ferrix-protocol/)) so it can be fuzzed and
-  audited in isolation; it never panics on hostile input, and client message
+  reviewed in isolation; it is designed to return errors rather than panic
+  on malformed input (checked by a fuzz run in CI), and client message
   tags (4094 B, the IRCv3 client limit) and body (512 B) have separate length
   budgets.
 - DoS controls: bounded SendQ, per-connection token-bucket rate limiting,
@@ -280,10 +304,14 @@ checked at load and an audit trail for network actions — see the
 
 ### Performance & observability
 
-Load-tested to **~100k concurrent connections** on an 8-core host at
-**~1.38 GB RSS (~13.8 KB/connection)**, scaling linearly with a fixed
-worker-thread count (one async task per connection, not one OS thread) — see
-[`loadtest/`](loadtest/) for the generator and methodology — including a
+Benchmarked at **~100k mostly idle plaintext connections** on one 8-core
+host at **~1.38 GB RSS (~13.8 KB/connection)**, with the load generator on
+the same machine, scaling linearly from 10k with a fixed worker-thread count
+(one async task per connection, not one OS thread). TLS adds on the order of
+tens of KB per connection and has not been benchmarked at that scale; see
+[`loadtest/`](loadtest/) for the generator, methodology and conditions, and
+[Known Limitations](https://ferrixd.github.io/ferrixd/guide/known-limitations#performance-and-benchmarks)
+for what the numbers do not show. The load generator also has a
 `traffic` mode that measures p50/p95/p99 end-to-end delivery latency under
 active message load (many small channels, one large channel, slow receivers,
 reconnect storms with history replay). A Prometheus
@@ -358,7 +386,7 @@ irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.9.1` (PowerShell: `... install v1.9.1`);
+`sh -s -- install --version v1.10.0` (PowerShell: `... install v1.10.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -422,7 +450,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/ferrixd/ferrixd:latest` (or a version tag such as
-`1.9.1`). Map `8443` as well when you enable the `[web]` listener.
+`1.10.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and
@@ -497,10 +525,18 @@ cargo +nightly fuzz run parse_message
 **1.0.0 is the first stable release.** Within the 1.x series, the
 configuration schema, the client-facing protocol (commands, numerics, the
 advertised capability set), the CLI, the plugin ABI, and the S2S wire protocol
-are covered by semantic versioning — servers of different 1.x versions
-interoperate on a link. Draft IRCv3 capabilities track their upstream
-specifications and may change with them. The Rust library APIs are *not*
-covered: the daemon is the product.
+are covered by semantic versioning — servers of different 1.x versions are
+designed to interoperate on a link (not yet covered by automated
+cross-version tests). Draft IRCv3 capabilities track their upstream
+specifications and may change with them, and **experimental** features may
+change in a minor release. The Rust library APIs are *not* covered: the
+daemon is the product.
+
+Stable is a property of the interfaces, not a statement that every feature
+is production-proven: see
+[Feature Maturity](https://ferrixd.github.io/ferrixd/reference/maturity).
+Which versions receive fixes, and for how long, is set by the
+[release & support policy](https://ferrixd.github.io/ferrixd/internals/release-policy).
 
 See the [CHANGELOG](CHANGELOG.md) for what shipped, and
 [the roadmap](https://ferrixd.github.io/ferrixd/internals/roadmap) for what

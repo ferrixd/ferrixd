@@ -2,10 +2,18 @@
 
 ## Supported versions
 
-| Version | Supported                  |
-| ------- | -------------------------- |
-| 1.x     | ✅ security fixes           |
-| < 1.0   | ❌ pre-release, unsupported |
+| Version | Supported                                                   |
+| ------- | ----------------------------------------------------------- |
+| 1.10.x  | ✅ bug and security fixes (current minor line)               |
+| 1.9.x   | ✅ security and data-loss fixes until 2027-03-21             |
+| ≤ 1.8   | ❌ upgrade to 1.10 (drop-in within 1.x)                      |
+| < 1.0   | ❌ pre-release, unsupported                                  |
+
+The current minor line gets bug and security fixes. Every superseded
+minor line gets security and data-loss fixes for 90 days after its
+successor is released, even if further minor releases follow within that
+window. See the
+[release & support policy](https://ferrixd.github.io/ferrixd/internals/release-policy).
 
 ## Reporting a vulnerability
 
@@ -48,6 +56,13 @@ The daemon as configured by a reasonable operator, in particular:
   refuses it otherwise.
 - Resource exhaustion that the documented limits are meant to bound, when those
   limits have been raised past their defaults.
+
+## Reviews and audits
+
+ferrixd has had internal, AI-assisted security reviews and automated
+checks, but **no independent external audit** yet. What was reviewed, when,
+how, and with which limits is recorded in
+[Security Reviews](https://ferrixd.github.io/ferrixd/internals/security-reviews).
 
 ## Hardening
 

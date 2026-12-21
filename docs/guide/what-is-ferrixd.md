@@ -1,10 +1,13 @@
 # What is ferrixd?
 
-**ferrixd** (*Ferrous IRC Daemon*) is an RFC-conformant, IRCv3-complete IRC
-server written from scratch in Rust. It exists because IRC — the oldest
-federated chat protocol still in daily use — deserved a server built with
-modern engineering standards: memory safety, attack resistance, honest
-persistence, and high connection density.
+**ferrixd** (*Ferrous IRC Daemon*) is an IRC server written from scratch in
+Rust, following the IRC RFCs and with extensive IRCv3 support
+([capability matrix](/reference/capabilities#capability-matrix)). It was
+built around a few priorities: memory safety, robust handling of hostile
+input, clearly documented persistence guarantees, and high connection
+density. How mature each feature is, and what it cannot do yet, is
+documented in [Feature Maturity](/reference/maturity) and
+[Known Limitations](/guide/known-limitations).
 
 The name is a chemistry joke that got out of hand: **Fe**, element 26, is
 iron; Rust is what iron becomes; ferrixd is an IRC daemon written in Rust.
@@ -14,7 +17,7 @@ The logo is iron's periodic-table tile.
 
 A single static binary that is:
 
-- **A complete IRC server.** Registration, channels, modes, topics, WHO/WHOIS,
+- **A full IRC server.** Registration, channels, modes, topics, WHO/WHOIS,
   MOTD, LUSERS, MONITOR, LIST — the full classic surface, including the RFC
   2811 channel types (`&` local, `+` modeless) and the RFC 2812 service and
   `TRACE` commands, with consistent `ascii` or `rfc1459` case mapping.
@@ -46,9 +49,9 @@ A single static binary that is:
   [Web Client & Admin](/guide/web-client), [File Uploads](/guide/uploads)
   and [Calls & E2EE](/guide/calls-e2ee).
 - **A federation node.** Servers link over mutual TLS with pinned certificate
-  fingerprints and form a multi-hop mesh: cross-server channels, messages,
-  WHOIS, netsplit cleanup, and deterministic nick-collision resolution — no
-  synchronized clocks required. A TS6 bridge links to charybdis/solanum.
+  fingerprints and form a multi-hop link tree (loop-free, enforced):
+  cross-server channels, messages, WHOIS, netsplit cleanup, and
+  deterministic nick-collision resolution by network UID. A TS6 bridge links to charybdis/solanum.
   See [Federation](/guide/federation).
 - **Extensible, safely.** Moderation hooks, bots and automations can be
   written as sandboxed WASM plugins executed under a fuel and memory budget
@@ -68,14 +71,15 @@ more on.
 
 ## What makes it different
 
-### Memory safety is not negotiable
+### Memory safety first
 
-`unsafe_code = "forbid"` applies to the entire workspace — not "minimal
-unsafe", **zero**. The wire parser, the security-critical hot path, lives in
+`unsafe_code = "forbid"` applies to all of ferrixd's own crates — no
+`unsafe` blocks at all (dependencies such as rustls, ring, tokio and SQLite
+contain their own). The wire parser, the security-critical hot path, lives in
 its own dependency-light crate (`ferrix-protocol`) so it can be fuzzed and
-audited in isolation. It parses without copying, never panics on hostile
-input, and CI promotes `panic!`/`unwrap`/`expect` in the data path to
-build errors.
+reviewed in isolation. It parses without copying and is designed to return
+errors rather than panic on malformed input; CI runs a fuzzing smoke test
+and promotes `panic!`/`unwrap`/`expect` in the data path to build errors.
 
 ### TLS is the transport, not an option
 
@@ -83,13 +87,16 @@ The primary listener is TLS. A plaintext listener exists for local testing
 only: binding it to a non-loopback address is a **configuration error**
 unless you explicitly set `allow_plain_nonlocal = true`. Every TLS endpoint
 prefers **hybrid post-quantum key exchange** (ML-KEM + ECDHE, as BSI
-TR-02102 recommends): traffic of every connection that negotiates a hybrid
-group stays safe from a future quantum computer. Clients without it still
+TR-02102 recommends), so recorded traffic of a connection that negotiates a
+hybrid group is protected against a future quantum computer as long as
+either half of the hybrid holds. Clients without it still
 connect with classical ECDHE; `post_quantum = "require"` refuses them; see
 [TLS Certificates](/guide/tls#post-quantum-key-exchange).
 Passwords are hashed
 with Argon2id and verified in constant time; hosts can be cloaked with an
-HMAC so they are unforgeable.
+HMAC, which other users cannot reverse or forge without the cloak key. What
+TLS protects — and what the server can still read — is set out in
+[Encryption & Trust Model](/guide/encryption).
 
 ### Designed for hostile networks
 
@@ -103,9 +110,13 @@ shows up in the [metrics](/reference/metrics).
 ### Density as a feature
 
 One async task per connection — not one thread — over a fixed worker pool and
-sharded shared state. Load-tested to **~100,000 concurrent connections** on
-an 8-core host at ~1.38 GB RSS (~13.8 KB per connection), scaling linearly.
-The methodology and generator live in the repository's `loadtest/` directory.
+sharded shared state. Benchmarked at **~100,000 mostly idle plaintext
+connections** on one 8-core host at ~1.38 GB RSS (~13.8 KB per connection),
+scaling linearly from 10k, with the load generator on the same machine. TLS
+adds memory per connection and has not been benchmarked at that scale yet.
+The methodology and generator live in the repository's `loadtest/` directory;
+the limits of these numbers are listed in
+[Known Limitations](/guide/known-limitations#performance-and-benchmarks).
 
 ## What it is not
 
@@ -119,9 +130,9 @@ The methodology and generator live in the repository's `loadtest/` directory.
   (served by the daemon itself, see [Web Client & Admin](/guide/web-client)),
   but there is no central service, sign-up portal or telemetry behind it.
 - **Not a media server.** Calls are signalled through the server, but audio
-  and video flow peer-to-peer (or through your own TURN server, such as
-  coturn); ferrixd never relays media. The E2EE key directory brokers keys,
-  it never sees plaintext.
+  and video flow peer-to-peer, or through a TURN server or a
+  LiveKit-compatible SFU that you run; ferrixd itself does not relay media.
+  The experimental E2EE key directory stores only public keys.
 - **Not finished deciding what IRC should be.** Draft capabilities
   (`draft/…`) are implemented as drafts and will track the specs as they
   stabilize.

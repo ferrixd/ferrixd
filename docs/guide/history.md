@@ -90,51 +90,25 @@ What you get:
 
 ### Write path (and what a crash can cost)
 
-Writes are **write-behind**: messages are appended to an unbounded queue
-drained by a dedicated writer thread, batching up to 256 inserts per
-transaction into SQLite (WAL mode). This keeps the hot path free of disk
-I/O — a slow disk slows history durability, never message delivery.
+Writes are **write-behind**: a message is delivered first and queued for
+SQLite, where a dedicated writer thread commits it in batches (WAL mode).
+This keeps disk latency out of delivery — a slow disk slows history
+durability, never message delivery — at the price of a short window in
+which a delivered message is not yet on disk. A clean shutdown waits up to
+2 s for the queue, `ferrixd ctl drain --wait` exits 0 only once everything
+accepted before its barrier is committed (3 on timeout, 4 if writes were
+given up on during the drain; batches that failed before the drain began
+show only in `ferrixd_persist_failed_total`), and a crash
+loses what was not yet committed (normally a few milliseconds of traffic).
 
-The trade-off: an unclean crash can lose the last instants of unflushed
-history. On graceful shutdown (Ctrl-C / SIGTERM) the queue is drained with
-a 2-second grace period.
-
-### Durability promise
-
-Every write (a message, a redaction, a rename, an account's DM erasure)
-goes through the same queue, and the server tracks each one:
-
-| State | Meaning |
-| --- | --- |
-| **accepted** | queued for persistence. For a message this is the moment the server assigns its `msgid` and delivers it — a client that saw the msgid (live or as an `echo-message`) saw an accepted message. |
-| **committed** | the writer's SQLite transaction containing it has committed. It survives a crash from here on. |
-| **failed** | the writer gave up after retrying for about a minute (9 attempts, each waiting up to 5 s on a lock, with back-off in between) (the database stayed locked or unwritable), or at once on an error retrying cannot fix (a corrupt file). It is lost and counted in `ferrixd_persist_failed_total`. |
-
-`accepted − committed − failed` is the backlog still at risk
-(`ferrixd_persist_pending`). A locked database (an external `sqlite3`
-shell, a slow disk) delays commits but does not drop them: the writer
-waits up to 5 s per attempt and retries with back-off.
-
-What each operation guarantees:
-
-- **`ferrixd ctl drain`** shuts down only after every accepted operation is
-  committed or failed — see [`drain --wait`](/guide/deployment#graceful-drain).
-- **`ferrixd ctl backup`** waits until every operation accepted *before the
-  backup started* is committed (except writes that had already failed, which
-  are lost), then copies. The copy states this point as
-  its *guaranteed* row/msgid; messages accepted while the copy runs may or
-  may not be in it — never fewer than guaranteed. Writes that had already
-  *failed* before the backup are lost and cannot be in any copy; the
-  manifest counts them (`failed_before_backup`), and a write that fails
-  while the backup waits makes it refuse. See
-  [Deployment → Backup](/guide/deployment#backup).
-- **SIGTERM / Ctrl-C** waits up to 2 s for the queue.
-- **A crash or `kill -9`** loses what was accepted but not committed —
-  normally a few milliseconds of traffic.
+When exactly a message is durable, what each way of stopping the server
+does, the metrics that show the backlog, and the settings involved are
+documented on one page: **[Persistence & Durability](/guide/persistence)**.
 
 ### Retention on disk
 
-The on-disk table is pruned at startup to the most recent **100,000 rows**;
+At startup the on-disk table drops rows whose ID is at or below the newest
+ID minus **100,000** (an ID window: after redactions fewer rows remain);
 within a run it grows with traffic. The in-memory rings are what serve
 requests — disk exists to survive restarts, not as an unbounded archive.
 If you need long-term archival, scrape it from SQLite directly (schema in
@@ -180,7 +154,7 @@ moments of being sent rather than instantly. Disable search with
 | Feature | Interaction |
 | --- | --- |
 | `echo-message` | your own messages come back with their `msgid`, so your client can correlate |
-| `draft/multiline` | multiline batches are recorded and replayed as their parts |
+| `draft/multiline` | a multiline batch is recorded as one message (the batch msgid) and replayed as a nested `draft/multiline` batch; clients without the cap get one message per non-blank line |
 | `draft/message-redaction` | `REDACT` removes the message from memory, disk and the search index |
 | `draft/channel-rename` | a renamed channel keeps its history (and search results) |
 | Plugins | a message [vetoed by a plugin](/guide/plugins) is never recorded |

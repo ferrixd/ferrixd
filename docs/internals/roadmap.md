@@ -35,11 +35,14 @@ Covered by semantic versioning; these will not change incompatibly within 1.x:
 | Plugin ABI           | hook signatures and the memory contract ([reference](/reference/plugin-abi))                                    |
 | S2S wire protocol    | frames extend only backwards-compatibly; older forms stay parseable, so mixed-version 1.x networks interoperate |
 
-Two deliberate exceptions:
+Three deliberate exceptions:
 
 - **Draft IRCv3 capabilities** (`draft/*`) track their upstream specifications
   and change when those do. When a draft is ratified, ferrixd adopts the
   ratified name (and `cap-notify` clients learn about it live).
+- **Experimental features** (marked in [Feature Maturity](/reference/maturity),
+  currently the `ferrix.chat/e2ee` key directory) may change incompatibly in
+  a minor release, announced in the changelog.
 - **The Rust library APIs** (`ferrixd`, `ferrix-protocol`) are not covered. The
   daemon is the product; the crates are its implementation.
 
