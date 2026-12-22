@@ -79,11 +79,14 @@ Uploads keep their own SQLite index next to the upload store.
   (`ferrixd_persist_failed_total`).
 - **Negative — single node, single writer.** Each server of a federated
   network has its own database; there is no shared or replicated store and
-  no high-availability failover. At startup, history rows with an id at or
-  below the newest id minus 100,000 are deleted — fewer than 100,000 rows
-  can remain when redactions and erasures left gaps — and only `load_limit` rows are loaded back: ferrixd is not a
-  long-term archive. Behaviour with very large archives is not yet
-  benchmarked ([#113](https://github.com/ferrixd/ferrixd/issues/113)).
+  no high-availability failover. History rows with an id at or below the
+  newest id minus `retain_messages` (default 100,000) are deleted, at
+  startup and (since 1.11) continuously while running — fewer rows can
+  remain when redactions and erasures left gaps — and only `load_limit`
+  rows are loaded back, so `CHATHISTORY` is not a long-term archive.
+  Archives of up to 10 million messages are benchmarked
+  ([Benchmarks](/internals/benchmarks#sqlite-archive), #113): `SEARCH` and
+  writes stay usable, but disk use and restart time grow with the archive.
 - **Code that depends on this decision:** `persist.rs` (writer, retries,
   pruning), `history.rs` (`PersistSink`, progress counters, flush
   barriers), `chanreg.rs` (synchronous store and migrations), `search.rs`,

@@ -331,6 +331,8 @@ recv_rate = 10
 # load_limit = 5000               # recent messages to load into RAM at startup
 # search = true                   # full-text SEARCH (soju.im/search) over history
 # search_max_results = 100
+# retain_messages = 100000        # history rows kept on disk (an id window,
+#                                 # pruned while running); 0 keeps everything
 
 # --- Prometheus metrics endpoint (optional; bind to loopback) ---
 # [metrics]

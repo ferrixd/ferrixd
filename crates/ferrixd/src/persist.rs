@@ -20,8 +20,9 @@ use crate::history::{
     MessageKind, PersistItem, PersistOp, PersistProgress, PersistSink, StoredMessage,
 };
 
-/// Rows kept in the database (older rows are pruned at startup).
-const RETAIN_ROWS: i64 = 100_000;
+/// Rows kept in the database by default (older rows are pruned at startup);
+/// `[persistence] retain_messages` overrides it.
+pub const DEFAULT_RETAIN_ROWS: u64 = 100_000;
 /// Maximum inserts coalesced into a single transaction.
 const BATCH: usize = 256;
 /// How long one write waits for a lock held by another connection (a
@@ -70,9 +71,20 @@ pub(crate) fn kind_from_i64(value: i64) -> MessageKind {
     }
 }
 
-/// Open the database, ensure the schema, prune, load the most recent
-/// `load_limit` messages, and spawn the write-behind writer thread.
+/// Open the database, ensure the schema, prune to the default retention,
+/// load the most recent `load_limit` messages, and spawn the write-behind
+/// writer thread.
 pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, PersistSink)> {
+    open_with_retention(path, load_limit, Some(DEFAULT_RETAIN_ROWS))
+}
+
+/// [`open`], keeping the rows within `retain` ids of the newest at startup
+/// (`None` keeps everything).
+pub fn open_with_retention(
+    path: &str,
+    load_limit: usize,
+    retain: Option<u64>,
+) -> Result<(Loaded, PersistSink)> {
     let connection = Connection::open(path).with_context(|| format!("opening database {path}"))?;
     connection
         .busy_timeout(BUSY_TIMEOUT)
@@ -97,12 +109,14 @@ pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, PersistSink)> {
     ensure_search_index(&connection).context("initialising the search index")?;
 
     // Bound the table size.
-    connection
-        .execute(
-            "DELETE FROM history WHERE id <= (SELECT COALESCE(MAX(id), 0) FROM history) - ?1",
-            params![RETAIN_ROWS],
-        )
-        .context("pruning history")?;
+    if let Some(retain) = retain {
+        connection
+            .execute(
+                "DELETE FROM history WHERE id <= (SELECT COALESCE(MAX(id), 0) FROM history) - ?1",
+                params![i64::try_from(retain).unwrap_or(i64::MAX)],
+            )
+            .context("pruning history")?;
+    }
 
     let loaded = load(&connection, load_limit).context("loading history")?;
 
@@ -131,7 +145,7 @@ pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, PersistSink)> {
                 }
             }
             let _stopped = Stopped(&writer_progress);
-            writer_loop(connection, rx, &writer_progress);
+            writer_loop(connection, rx, &writer_progress, retain);
         })
         .context("spawning persistence thread")?;
 
@@ -142,13 +156,21 @@ pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, PersistSink)> {
 /// FTS5 table over `history.body`, kept in step by triggers, so every write
 /// path (store, redaction, pruning, rename) maintains it without extra code.
 /// A database from before 1.4 is indexed once, on first open.
+///
+/// The whole migration is one transaction: a process stopped part-way
+/// leaves either no index (built on the next start) or a complete one. An
+/// index an interrupted migration of an earlier release left incomplete is
+/// rebuilt too: there the table was created and the rebuild never ran, so
+/// it indexes nothing, or (once that release started again and its
+/// triggers indexed new messages) only the messages stored since.
 fn ensure_search_index(connection: &Connection) -> rusqlite::Result<()> {
-    let existed: bool = connection.query_row(
+    let tx = connection.unchecked_transaction()?;
+    let existed: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'history_fts')",
         [],
         |row| row.get(0),
     )?;
-    connection.execute_batch(
+    tx.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
             body, content='history', content_rowid='id',
             tokenize='unicode61 remove_diacritics 2'
@@ -165,13 +187,30 @@ fn ensure_search_index(connection: &Connection) -> rusqlite::Result<()> {
          END;
          CREATE INDEX IF NOT EXISTS idx_history_time ON history(time_ms);",
     )?;
-    if !existed {
-        connection.execute(
+    // Every indexed row has a `docsize` entry, and pruning removes a row's
+    // entry with the row: in a complete index the oldest stored message is
+    // indexed. One that never was filled lacks it, whether it indexes
+    // nothing or only what was stored since. One lookup, at any size.
+    let unfilled: bool = existed
+        && tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history)
+                AND NOT EXISTS (SELECT 1 FROM history_fts_docsize
+                                WHERE id = (SELECT MIN(id) FROM history))",
+            [],
+            |row| row.get(0),
+        )?;
+    if unfilled {
+        warn!(
+            "the message search index is missing stored messages (an interrupted migration?); rebuilding it"
+        );
+    }
+    if !existed || unfilled {
+        tx.execute(
             "INSERT INTO history_fts(history_fts) VALUES ('rebuild')",
             [],
         )?;
     }
-    Ok(())
+    tx.commit()
 }
 
 fn load(connection: &Connection, load_limit: usize) -> Result<Loaded> {
@@ -216,7 +255,9 @@ fn writer_loop(
     connection: Connection,
     mut rx: mpsc::UnboundedReceiver<PersistItem>,
     progress: &PersistProgress,
+    retain: Option<u64>,
 ) {
+    let mut pruner = retain.map(Pruner::new);
     // Targets whose last erasure failed: rows of an earlier channel are
     // still stored under them (see `PersistOp::Rename`'s fence).
     let mut stuck: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -227,17 +268,38 @@ fn writer_loop(
     // Erasures whose batch failed for good, retried until they commit.
     let mut deferred: Vec<DeferredErase> = Vec::new();
     let mut next_retry = std::time::Instant::now();
-    loop {
-        // While erasures wait, the writer wakes now and then to retry them
-        // (an idle queue would otherwise never bring them back).
-        let first = if deferred.is_empty() {
+    'writer: loop {
+        // Pruning and index merging run in steps between batches. With no
+        // batch waiting they go on by themselves: a server that falls
+        // silent must not keep expired rows until its next message.
+        let mut next = None;
+        if let Some(pruner) = pruner.as_mut().filter(|p| p.step_due()) {
+            match rx.try_recv() {
+                Ok(item) => next = Some(item),
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    pruner.step(&connection, progress.last_row.load(Ordering::SeqCst));
+                    continue;
+                }
+            }
+        }
+        // While erasures or a failed prune wait, the writer wakes now and
+        // then to retry them (an idle queue would otherwise never bring them
+        // back).
+        let prune_waits = pruner.as_ref().is_some_and(|p| p.retry_at.is_some());
+        let first = if next.is_some() {
+            next
+        } else if deferred.is_empty() && !prune_waits {
             rx.blocking_recv()
         } else {
             loop {
-                if std::time::Instant::now() >= next_retry {
+                if pruner.as_ref().is_some_and(Pruner::step_due) {
+                    continue 'writer;
+                }
+                if !deferred.is_empty() && std::time::Instant::now() >= next_retry {
                     retry_deferred(&connection, &mut deferred, &mut stuck, &mut unmoved);
                     next_retry = std::time::Instant::now() + ERASE_RETRY;
-                    if deferred.is_empty() {
+                    if deferred.is_empty() && !prune_waits {
                         break rx.blocking_recv();
                     }
                 }
@@ -272,6 +334,9 @@ fn writer_loop(
                     progress.last_row.fetch_max(row, Ordering::SeqCst);
                 }
                 progress.committed.fetch_add(ops, Ordering::SeqCst);
+                if let Some(pruner) = pruner.as_mut() {
+                    pruner.step(&connection, progress.last_row.load(Ordering::SeqCst));
+                }
             }
             Err(err) => {
                 warn!(%err, ops, "history persistence write failed; giving up on this batch");
@@ -287,6 +352,192 @@ fn writer_loop(
         }
     }
 }
+
+/// Rows deleted per pruning step: small enough that a step (with its
+/// search-index deletions) never holds up the writer noticeably.
+const PRUNE_STEP: i64 = 2000;
+/// How far past the retention window the archive may grow before the writer
+/// prunes (at most; a tenth of a smaller window), so it prunes in steps
+/// rather than after every batch.
+const PRUNE_SLACK: u64 = 10_000;
+
+/// Pages of search-index merging per step (one step after a batch, while
+/// a merge is due): about 0.1 s of work at most on a heavily pruned index.
+const MERGE_PAGES: i64 = 200;
+
+/// Keeps the archive within the retention window while the server runs
+/// (the same window `open` prunes to at startup), so it never grows
+/// unbounded over a long uptime and a restart has little to delete.
+///
+/// Deleting a row from the external-content FTS5 index writes a delete
+/// marker into a new index segment; FTS5's automatic merging never folds
+/// those into the old, large segments, so a continuously pruned index
+/// fragments and prefix searches slow down (30 ms instead of 5 ms on a
+/// 100,000-row window, see docs/internals/benchmarks.md). Once a quarter of
+/// the window has been pruned since the last merge, the writer merges the
+/// whole index again, [`MERGE_PAGES`] at a time between its batches, so the
+/// work per pruned row stays the same at any window size. A round ends when
+/// a step finds nothing to merge, or after about as many pages as the index
+/// had when it started: while writes keep arriving each batch adds a small
+/// segment, so a merge of everything always finds a little more to do.
+#[derive(Debug)]
+struct Pruner {
+    retain: u64,
+    /// Rows at or below this id are known to be gone.
+    pruned_through: u64,
+    /// Rows below the cutoff may remain (or were not looked for yet): the
+    /// next step prunes whatever the slack.
+    catching_up: bool,
+    /// The last step deleted a full [`PRUNE_STEP`], so another should follow
+    /// without waiting for a batch.
+    more: bool,
+    /// The last step failed (the database was locked, say): when to try
+    /// again if no batch does so before.
+    retry_at: Option<std::time::Instant>,
+    /// How long the next failure waits: doubles from [`PRUNE_RETRY`] to
+    /// [`ERASE_RETRY`], and starts over after a step that worked.
+    retry_in: Duration,
+    /// Rows deleted since the last index merge was started.
+    deleted_since_merge: u64,
+    /// Merge steps left in the current round (0: no merge in progress).
+    merge_steps: u64,
+    /// The current round's first step has run.
+    merge_started: bool,
+}
+
+impl Pruner {
+    fn new(retain: u64) -> Self {
+        Self {
+            retain,
+            pruned_through: 0,
+            // Check once after the first batch (the startup prune normally
+            // left nothing to do).
+            catching_up: true,
+            more: false,
+            retry_at: None,
+            retry_in: PRUNE_RETRY,
+            deleted_since_merge: 0,
+            merge_steps: 0,
+            merge_started: false,
+        }
+    }
+
+    /// Whether a step is due even without a new batch.
+    fn step_due(&self) -> bool {
+        match self.retry_at {
+            Some(at) => std::time::Instant::now() >= at,
+            None => self.more || self.merge_steps > 0,
+        }
+    }
+
+    /// Rows pruned between two index merges: a quarter of the window.
+    fn merge_after(&self) -> u64 {
+        (self.retain / 4).max(1)
+    }
+
+    /// Start a merge round: as many steps as the index has pages, plus one.
+    fn start_merge(&mut self, connection: &Connection) {
+        let pages: i64 = connection
+            .query_row("SELECT COUNT(*) FROM history_fts_data", [], |r| r.get(0))
+            .unwrap_or(0);
+        self.merge_steps = u64::try_from(pages / MERGE_PAGES).unwrap_or(0) + 1;
+        self.merge_started = false;
+    }
+
+    /// One step of a due index merge. A step that changes nothing beyond
+    /// the command itself means the index is merged. The first step of a
+    /// round passes a negative budget, which starts a merge of the
+    /// segments there are; the later ones a positive budget, which
+    /// continues it (a negative one would start over with the segments
+    /// the batches in between added).
+    fn merge_step(&mut self, connection: &Connection) {
+        let before = connection.total_changes();
+        let budget = if self.merge_started {
+            MERGE_PAGES
+        } else {
+            -MERGE_PAGES
+        };
+        self.merge_started = true;
+        match connection.execute(
+            "INSERT INTO history_fts(history_fts, rank) VALUES('merge', ?1)",
+            params![budget],
+        ) {
+            Ok(_) if connection.total_changes().saturating_sub(before) <= 1 => {
+                self.merge_steps = 0;
+            }
+            Ok(_) => self.merge_steps = self.merge_steps.saturating_sub(1),
+            Err(err) => {
+                self.merge_steps = 0;
+                warn!(%err, "merging the search index failed; retrying after the next prune");
+            }
+        }
+    }
+
+    /// The slack: a tenth of the window, at most [`PRUNE_SLACK`].
+    fn slack(&self) -> u64 {
+        (self.retain / 10).clamp(1, PRUNE_SLACK)
+    }
+
+    /// After a committed batch, and between batches while
+    /// [`Self::step_due`]: once the window has moved `PRUNE_SLACK`
+    /// rows past what was pruned (or a previous step was full), delete one
+    /// step of the oldest rows. A failure is logged and retried behind the
+    /// next batch, or after a while without one.
+    fn step(&mut self, connection: &Connection, last_row: u64) {
+        if self.merge_steps > 0 {
+            self.merge_step(connection);
+        }
+        self.more = false;
+        self.retry_at = None;
+        // The window ends at the newest row stored, as at startup: a batch
+        // can store rows and then erase them, which leaves the high-water
+        // mark above it. (One index lookup.)
+        let newest = connection
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM history", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_or(last_row, |id| u64::try_from(id).unwrap_or(0));
+        let cutoff = newest.saturating_sub(self.retain);
+        if cutoff == 0
+            || (!self.catching_up && cutoff < self.pruned_through.saturating_add(self.slack()))
+        {
+            return;
+        }
+        let cutoff_i = i64::try_from(cutoff).unwrap_or(i64::MAX);
+        let deleted = connection.execute(
+            "DELETE FROM history WHERE id IN
+                (SELECT id FROM history WHERE id <= ?1 ORDER BY id LIMIT ?2)",
+            params![cutoff_i, PRUNE_STEP],
+        );
+        if let Ok(n) = deleted {
+            self.retry_in = PRUNE_RETRY;
+            self.deleted_since_merge = self.deleted_since_merge.saturating_add(n as u64);
+            if self.merge_steps == 0 && self.deleted_since_merge >= self.merge_after() {
+                self.deleted_since_merge = 0;
+                self.start_merge(connection);
+            }
+        }
+        match deleted {
+            Ok(n) if i64::try_from(n).unwrap_or(i64::MAX) >= PRUNE_STEP => {
+                self.catching_up = true;
+                self.more = true;
+            }
+            Ok(_) => {
+                self.catching_up = false;
+                self.pruned_through = cutoff;
+            }
+            Err(err) => {
+                self.catching_up = true;
+                self.retry_at = Some(std::time::Instant::now() + self.retry_in);
+                warn!(%err, retry_secs = self.retry_in.as_secs(), "pruning old history rows failed; retrying");
+                self.retry_in = (self.retry_in * 2).min(ERASE_RETRY);
+            }
+        }
+    }
+}
+
+/// How long after a failed prune the first retry comes.
+const PRUNE_RETRY: Duration = Duration::from_secs(1);
 
 /// How often an erasure whose batch failed is tried again.
 const ERASE_RETRY: Duration = Duration::from_secs(30);
@@ -788,6 +1039,360 @@ mod tests {
             new: new.to_owned(),
             fence: Some((map.clone(), seq)),
         }
+    }
+
+    /// A path for a test's database in a directory of its own, which is
+    /// removed when the guard is dropped.
+    #[allow(clippy::unwrap_used)]
+    fn scratch() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        (dir, path)
+    }
+
+    /// A pre-1.4 database (no search index) with three messages.
+    #[allow(clippy::unwrap_used)]
+    fn pre_search_database() -> (tempfile::TempDir, std::path::PathBuf) {
+        let (dir, path) = scratch();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, folded TEXT NOT NULL,
+                 msgid TEXT NOT NULL, time_ms INTEGER NOT NULL, source TEXT NOT NULL, account TEXT,
+                 kind INTEGER NOT NULL, target TEXT NOT NULL, body TEXT NOT NULL);
+                 INSERT INTO history (folded, msgid, time_ms, source, kind, target, body) VALUES
+                   ('#a', 'm1', 1, 'x!u@h', 0, '#a', 'needle one'),
+                   ('#a', 'm2', 2, 'x!u@h', 0, '#a', 'hay'),
+                   ('#a', 'm3', 3, 'x!u@h', 0, '#a', 'needle three');",
+            )
+            .unwrap();
+        (dir, path)
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn needles(path: &std::path::Path) -> usize {
+        let index = crate::search::SearchIndex::open(path, 10).unwrap();
+        index
+            .search(&crate::search::Query {
+                targets: vec!["#a".to_owned()],
+                text: Some("needle".to_owned()),
+                limit: 10,
+                ..crate::search::Query::default()
+            })
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_old_database_is_indexed_on_first_open() {
+        let (_dir, path) = pre_search_database();
+        let _ = open(&path.display().to_string(), 10).unwrap();
+        assert_eq!(needles(&path), 2);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_index_an_interrupted_migration_left_empty_is_rebuilt() {
+        // An earlier release created the index table, then stopped before
+        // the rebuild: the table exists, but indexes nothing.
+        let (_dir, path) = pre_search_database();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE VIRTUAL TABLE history_fts USING fts5(
+                    body, content='history', content_rowid='id',
+                    tokenize='unicode61 remove_diacritics 2');",
+            )
+            .unwrap();
+        assert_eq!(needles(&path), 0, "the broken state finds nothing");
+        let _ = open(&path.display().to_string(), 10).unwrap();
+        assert_eq!(needles(&path), 2, "the next start repairs the index");
+        // A complete index is not rebuilt again (and stays correct).
+        let _ = open(&path.display().to_string(), 10).unwrap();
+        assert_eq!(needles(&path), 2);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_index_holding_only_later_messages_is_rebuilt() {
+        // As above, but that release then started again: it found the
+        // table, skipped the rebuild, and its trigger indexed each new
+        // message. The older ones stayed unindexed.
+        let (_dir, path) = pre_search_database();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE VIRTUAL TABLE history_fts USING fts5(
+                    body, content='history', content_rowid='id',
+                    tokenize='unicode61 remove_diacritics 2');
+                 CREATE TRIGGER history_fts_insert AFTER INSERT ON history BEGIN
+                    INSERT INTO history_fts(rowid, body) VALUES (new.id, new.body);
+                 END;
+                 INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
+                    VALUES ('#a', 'm4', 4, 'x!u@h', 0, '#a', 'needle four');",
+            )
+            .unwrap();
+        assert_eq!(needles(&path), 1, "only the later message is found");
+        let _ = open(&path.display().to_string(), 10).unwrap();
+        assert_eq!(needles(&path), 3, "the next start indexes all of them");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_window_ends_at_the_newest_stored_row_not_the_high_water_mark() {
+        // Rows 1-100 are stored; rows up to 200 were written and erased
+        // again (the high-water mark is 200). A window of 100 keeps all of
+        // 1-100, as the startup prune would.
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+                 INSERT INTO history (id, body) SELECT i, 'x' FROM n;",
+            )
+            .unwrap();
+        let mut pruner = Pruner::new(100);
+        pruner.step(&connection, 200);
+        let left: i64 = connection
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 100);
+        // The window is one of ids: the next row stored (id 201, ids are
+        // never reused) ends it at 201, so 1-101 fall out of it.
+        connection
+            .execute("INSERT INTO history (id, body) VALUES (201, 'y')", [])
+            .unwrap();
+        pruner.step(&connection, 201);
+        let ids: Vec<i64> = connection
+            .prepare("SELECT id FROM history")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, vec![201]);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_migration_stopped_part_way_leaves_no_half_index() {
+        // The migration is one transaction: a failure inside it (here, the
+        // rebuild fails because `history` lacks a column the index reads)
+        // rolls back the index table and its triggers.
+        let (_dir, path) = scratch();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, time_ms INTEGER);
+                 INSERT INTO history (folded, time_ms) VALUES ('#a', 1);",
+            )
+            .unwrap();
+        assert!(ensure_search_index(&connection).is_err());
+        let left: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'history_fts%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            left, 0,
+            "nothing of the index survives the failed migration"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_writer_keeps_the_archive_within_the_retention_window() {
+        let (_dir, path) = scratch();
+        let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(100)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for n in 0..500u64 {
+            let m = Arc::new(StoredMessage {
+                msgid: format!("p{n}"),
+                time_ms: n,
+                source: "a!u@h".to_owned(),
+                account: None,
+                kind: MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: format!("line {n}"),
+            });
+            assert!(sink.send(PersistOp::Store("#a".to_owned(), m)));
+            if n % 50 == 49 {
+                let (ack, done) = tokio::sync::oneshot::channel();
+                assert!(sink.send(PersistOp::Flush(ack)));
+                rt.block_on(done).unwrap();
+            }
+        }
+        let c = Connection::open(&path).unwrap();
+        let (count, oldest, newest): (i64, i64, String) = c
+            .query_row(
+                "SELECT COUNT(*), MIN(id), (SELECT msgid FROM history ORDER BY id DESC LIMIT 1) FROM history",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(newest, "p499");
+        // At most the window plus its slack (10) and one batch (50).
+        assert!((100..=160).contains(&count), "{count} rows kept");
+        assert!(oldest > 340, "the oldest rows were pruned: {oldest}");
+        // The search index follows (its triggers delete the entries).
+        let indexed: i64 = c
+            .query_row("SELECT COUNT(*) FROM history_fts_docsize", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(indexed, count);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn expired_rows_are_pruned_without_further_messages() {
+        let (_dir, path) = scratch();
+        let message = |n: u64| {
+            Arc::new(StoredMessage {
+                msgid: format!("g{n}"),
+                time_ms: n,
+                source: "a!u@h".to_owned(),
+                account: None,
+                kind: MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: format!("line {n}"),
+            })
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // The window is large enough that no index merge becomes due, which
+        // would keep the writer stepping as well.
+        let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(40_000)).unwrap();
+        for n in 0..5000 {
+            assert!(sink.send(PersistOp::Store("#a".to_owned(), message(n))));
+        }
+        let flush = || {
+            let (ack, done) = tokio::sync::oneshot::channel();
+            assert!(sink.send(PersistOp::Flush(ack)));
+            rt.block_on(done).unwrap();
+        };
+        flush();
+        // The ids jump (rows written and erased again use them up), so one
+        // more message expires all 5,000 rows: more than two pruning steps.
+        let c = Connection::open(&path).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute(
+            "UPDATE sqlite_sequence SET seq = 1000000 WHERE name = 'history'",
+            [],
+        )
+        .unwrap();
+        assert!(sink.send(PersistOp::Store("#a".to_owned(), message(5000))));
+        flush();
+        // Then silence.
+        let count = || -> i64 {
+            c.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+                .unwrap()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while count() > 1 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(count(), 1, "only the newest message is in the window");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_failed_prune_is_retried_without_further_messages() {
+        let (_dir, path) = scratch();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(100)).unwrap();
+        let send = |range: std::ops::Range<u64>| {
+            for n in range {
+                let m = Arc::new(StoredMessage {
+                    msgid: format!("r{n}"),
+                    time_ms: n,
+                    source: "a!u@h".to_owned(),
+                    account: None,
+                    kind: MessageKind::PrivMsg,
+                    target: "#a".to_owned(),
+                    text: format!("line {n}"),
+                });
+                assert!(sink.send(PersistOp::Store("#a".to_owned(), m)));
+            }
+            let (ack, done) = tokio::sync::oneshot::channel();
+            assert!(sink.send(PersistOp::Flush(ack)));
+            rt.block_on(done).unwrap();
+        };
+        send(0..50);
+        let c = Connection::open(&path).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER no_prune BEFORE DELETE ON history
+             BEGIN SELECT RAISE(ABORT, 'locked, say'); END;",
+        )
+        .unwrap();
+        send(50..300);
+        let count = || -> i64 {
+            c.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(), 300, "the prune failed");
+        // What was in the way goes; no message follows.
+        c.execute_batch("DROP TRIGGER no_prune").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while count() > 100 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(count(), 100);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_pruned_search_index_is_merged_as_it_goes() {
+        // Pruning leaves delete markers in new index segments that FTS5's
+        // own merging never folds into the old ones; the writer merges the
+        // index once a quarter of the window was pruned. Without that, this
+        // index grows to several times the blocks of a fresh one.
+        let (_dir, path) = scratch();
+        let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for n in 0..12_000u64 {
+            let m = Arc::new(StoredMessage {
+                msgid: format!("m{n}"),
+                time_ms: n,
+                source: "a!u@h".to_owned(),
+                account: None,
+                kind: MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: format!("word{} common text {}", n % 97, n % 13),
+            });
+            assert!(sink.send(PersistOp::Store("#a".to_owned(), m)));
+            if n % 300 == 299 {
+                let (ack, done) = tokio::sync::oneshot::channel();
+                assert!(sink.send(PersistOp::Flush(ack)));
+                rt.block_on(done).unwrap();
+            }
+        }
+        let (ack, done) = tokio::sync::oneshot::channel();
+        assert!(sink.send(PersistOp::Flush(ack)));
+        rt.block_on(done).unwrap();
+        drop(sink);
+        let c = Connection::open(&path).unwrap();
+        let blocks = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM history_fts_data", [], |r| r.get(0))
+                .unwrap()
+        };
+        let kept = blocks(&c);
+        c.execute("INSERT INTO history_fts(history_fts) VALUES('rebuild')", [])
+            .unwrap();
+        let fresh = blocks(&c);
+        assert!(
+            kept <= fresh * 2,
+            "{kept} index blocks, {fresh} when rebuilt"
+        );
     }
 
     #[test]

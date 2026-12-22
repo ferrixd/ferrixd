@@ -1,0 +1,313 @@
+{
+  "tool": "ci/perf/compare.py",
+  "rounds": 3,
+  "benchmark": {
+    "traffic": [
+      "--profile",
+      "bench",
+      "--drain",
+      "5"
+    ],
+    "connect": [
+      "--tls",
+      "--count",
+      "500",
+      "--concurrency",
+      "100",
+      "--hold",
+      "3"
+    ],
+    "description": "bench profile: 300 clients in one channel, 10 senders at 4 msg/s for 20 s (40 lines/s, ~12,000 deliveries/s), SQLite history on; then 500 TLS connections set up 100 at a time and held 3 s"
+  },
+  "results": [
+    {
+      "metric": "deliveries_per_sec",
+      "unit": "deliveries/s",
+      "better": "higher",
+      "base_median": 11959.3303,
+      "head_median": 11959.0279,
+      "change_pct": -0.0,
+      "spread_pct": 0.0,
+      "warn_pct": 3.0,
+      "fail_pct": 10.0,
+      "verdict": "ok",
+      "base_rounds": [
+        11959.2971,
+        11959.3303,
+        11959.7169
+      ],
+      "head_rounds": [
+        11959.2163,
+        11959.0075,
+        11959.0279
+      ]
+    },
+    {
+      "metric": "latency_p50_ms",
+      "unit": "ms",
+      "better": "lower",
+      "base_median": 1.07,
+      "head_median": 1.125,
+      "change_pct": 5.1,
+      "spread_pct": 15.3,
+      "warn_pct": 30.0,
+      "fail_pct": 100.0,
+      "verdict": "ok",
+      "base_rounds": [
+        1.132,
+        1.07,
+        0.968
+      ],
+      "head_rounds": [
+        1.125,
+        1.126,
+        1.023
+      ]
+    },
+    {
+      "metric": "latency_p95_ms",
+      "unit": "ms",
+      "better": "lower",
+      "base_median": 1.692,
+      "head_median": 1.812,
+      "change_pct": 7.1,
+      "spread_pct": 25.9,
+      "warn_pct": 40.0,
+      "fail_pct": 150.0,
+      "verdict": "ok",
+      "base_rounds": [
+        1.963,
+        1.692,
+        1.525
+      ],
+      "head_rounds": [
+        1.812,
+        1.817,
+        1.57
+      ]
+    },
+    {
+      "metric": "latency_p99_ms",
+      "unit": "ms",
+      "better": "lower",
+      "base_median": 1.972,
+      "head_median": 2.106,
+      "change_pct": 6.8,
+      "spread_pct": 33.2,
+      "warn_pct": 50.0,
+      "fail_pct": 200.0,
+      "verdict": "ok",
+      "base_rounds": [
+        2.457,
+        1.972,
+        1.803
+      ],
+      "head_rounds": [
+        2.106,
+        2.252,
+        1.862
+      ]
+    },
+    {
+      "metric": "cpu_ms_per_1k_deliveries",
+      "unit": "ms CPU",
+      "better": "lower",
+      "base_median": 7.8177,
+      "head_median": 7.9431,
+      "change_pct": 1.6,
+      "spread_pct": 16.0,
+      "warn_pct": 15.0,
+      "fail_pct": 40.0,
+      "verdict": "ok",
+      "base_rounds": [
+        8.0268,
+        7.8177,
+        6.7726
+      ],
+      "head_rounds": [
+        8.1104,
+        7.9431,
+        7.4415
+      ]
+    },
+    {
+      "metric": "rss_peak_mib",
+      "unit": "MiB",
+      "better": "lower",
+      "base_median": 21.3594,
+      "head_median": 21.3398,
+      "change_pct": -0.1,
+      "spread_pct": 0.8,
+      "warn_pct": 10.0,
+      "fail_pct": 30.0,
+      "verdict": "ok",
+      "base_rounds": [
+        21.3477,
+        21.3594,
+        21.4844
+      ],
+      "head_rounds": [
+        21.332,
+        21.3398,
+        21.4961
+      ]
+    },
+    {
+      "metric": "tls_setup_p95_ms",
+      "unit": "ms",
+      "better": "lower",
+      "base_median": 103.517,
+      "head_median": 115.765,
+      "change_pct": 11.8,
+      "spread_pct": 20.0,
+      "warn_pct": 40.0,
+      "fail_pct": 150.0,
+      "verdict": "ok",
+      "base_rounds": [
+        109.059,
+        103.517,
+        90.46
+      ],
+      "head_rounds": [
+        115.765,
+        121.308,
+        98.136
+      ]
+    },
+    {
+      "metric": "tls_cpu_ms_per_connection",
+      "unit": "ms CPU",
+      "better": "lower",
+      "base_median": 1.22,
+      "head_median": 1.42,
+      "change_pct": 16.4,
+      "spread_pct": 26.8,
+      "warn_pct": 20.0,
+      "fail_pct": 50.0,
+      "verdict": "ok",
+      "base_rounds": [
+        1.22,
+        1.2,
+        1.24
+      ],
+      "head_rounds": [
+        1.42,
+        1.5,
+        1.12
+      ]
+    },
+    {
+      "metric": "rss_kib_per_tls_connection",
+      "unit": "KiB",
+      "better": "lower",
+      "base_median": 15.976,
+      "head_median": 15.952,
+      "change_pct": -0.2,
+      "spread_pct": 14.8,
+      "warn_pct": 15.0,
+      "fail_pct": 40.0,
+      "verdict": "ok",
+      "base_rounds": [
+        14.528,
+        16.112,
+        15.976
+      ],
+      "head_rounds": [
+        17.192,
+        14.824,
+        15.952
+      ]
+    }
+  ],
+  "correctness_failures": [],
+  "raw": {
+    "base": [
+      {
+        "deliveries_per_sec": 11959.297074973438,
+        "delivery_ratio": 1.0,
+        "missing": 0,
+        "latency_p50_ms": 1.132,
+        "latency_p95_ms": 1.963,
+        "latency_p99_ms": 2.457,
+        "cpu_ms_per_1k_deliveries": 8.02675585284281,
+        "rss_peak_mib": 21.34765625,
+        "tls_setup_p95_ms": 109.059,
+        "tls_cpu_ms_per_connection": 1.2199999999999998,
+        "rss_kib_per_tls_connection": 14.528,
+        "connect_failed": 0
+      },
+      {
+        "deliveries_per_sec": 11959.330266143734,
+        "delivery_ratio": 1.0,
+        "missing": 0,
+        "latency_p50_ms": 1.07,
+        "latency_p95_ms": 1.692,
+        "latency_p99_ms": 1.972,
+        "cpu_ms_per_1k_deliveries": 7.817725752508361,
+        "rss_peak_mib": 21.359375,
+        "tls_setup_p95_ms": 103.517,
+        "tls_cpu_ms_per_connection": 1.2000000000000002,
+        "rss_kib_per_tls_connection": 16.112,
+        "connect_failed": 0
+      },
+      {
+        "deliveries_per_sec": 11959.716920676317,
+        "delivery_ratio": 1.0,
+        "missing": 0,
+        "latency_p50_ms": 0.968,
+        "latency_p95_ms": 1.525,
+        "latency_p99_ms": 1.803,
+        "cpu_ms_per_1k_deliveries": 6.7725752508361206,
+        "rss_peak_mib": 21.484375,
+        "tls_setup_p95_ms": 90.46,
+        "tls_cpu_ms_per_connection": 1.2399999999999998,
+        "rss_kib_per_tls_connection": 15.976,
+        "connect_failed": 0
+      }
+    ],
+    "head": [
+      {
+        "deliveries_per_sec": 11959.216252762875,
+        "delivery_ratio": 1.0,
+        "missing": 0,
+        "latency_p50_ms": 1.125,
+        "latency_p95_ms": 1.812,
+        "latency_p99_ms": 2.106,
+        "cpu_ms_per_1k_deliveries": 8.110367892976589,
+        "rss_peak_mib": 21.33203125,
+        "tls_setup_p95_ms": 115.765,
+        "tls_cpu_ms_per_connection": 1.42,
+        "rss_kib_per_tls_connection": 17.192,
+        "connect_failed": 0
+      },
+      {
+        "deliveries_per_sec": 11959.007482504301,
+        "delivery_ratio": 1.0,
+        "missing": 0,
+        "latency_p50_ms": 1.126,
+        "latency_p95_ms": 1.817,
+        "latency_p99_ms": 2.252,
+        "cpu_ms_per_1k_deliveries": 7.94314381270903,
+        "rss_peak_mib": 21.33984375,
+        "tls_setup_p95_ms": 121.308,
+        "tls_cpu_ms_per_connection": 1.5,
+        "rss_kib_per_tls_connection": 14.824,
+        "connect_failed": 0
+      },
+      {
+        "deliveries_per_sec": 11959.02789487083,
+        "delivery_ratio": 1.0,
+        "missing": 0,
+        "latency_p50_ms": 1.023,
+        "latency_p95_ms": 1.57,
+        "latency_p99_ms": 1.862,
+        "cpu_ms_per_1k_deliveries": 7.441471571906354,
+        "rss_peak_mib": 21.49609375,
+        "tls_setup_p95_ms": 98.136,
+        "tls_cpu_ms_per_connection": 1.12,
+        "rss_kib_per_tls_connection": 15.952,
+        "connect_failed": 0
+      }
+    ]
+  }
+}

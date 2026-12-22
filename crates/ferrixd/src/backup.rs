@@ -55,8 +55,9 @@ const DEFAULT_LOAD_LIMIT: usize = 100_000;
 pub fn attach_persistence(server: &Arc<Server>, persistence: &PersistenceConfig) -> Result<()> {
     let path = persistence.path.display().to_string();
     server.set_persistence_path(persistence.path.clone());
-    let (loaded, sink) = crate::persist::open(&path, persistence.load_limit)
-        .context("opening history persistence")?;
+    let (loaded, sink) =
+        crate::persist::open_with_retention(&path, persistence.load_limit, persistence.retention())
+            .context("opening history persistence")?;
     let count = loaded.messages.len();
     for (folded, message) in loaded.messages {
         server.history.load(&folded, message);
@@ -225,11 +226,19 @@ fn stamp_manifest(
     };
     let bound = i64::try_from(guaranteed_row).unwrap_or(i64::MAX);
     // The newest row at or below the guaranteed mark (a later redaction may
-    // have deleted the exact row).
-    let guaranteed = row_of(
+    // have deleted the exact row). Retention may have pruned them all before
+    // the copy was made; the copy then holds the whole window from its
+    // oldest row on.
+    let guaranteed = match row_of(
         "SELECT id, msgid FROM history WHERE id <= ?1 ORDER BY id DESC LIMIT 1",
         bound,
-    )?;
+    )? {
+        None if bound > 0 => row_of(
+            "SELECT id, msgid FROM history WHERE id > ?1 ORDER BY id LIMIT 1",
+            bound,
+        )?,
+        found => found,
+    };
     let high = row_of(
         "SELECT id, msgid FROM history WHERE id <= ?1 ORDER BY id DESC LIMIT 1",
         i64::MAX,
@@ -421,6 +430,8 @@ fn verify_restored(
             load_limit,
             search: true,
             search_max_results: 100,
+            // A restore test checks what the backup holds; it never prunes.
+            retain_messages: 0,
         },
     )?;
 
@@ -577,6 +588,31 @@ mod tests {
         assert!(report["warnings"][0].as_str().unwrap().contains("manifest"));
         assert_eq!(report["uploads"]["status"], "not_checked");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_whose_guaranteed_rows_were_pruned_still_names_a_recovery_point() {
+        // The queue was flushed at row 3, but before the copy was made more
+        // messages arrived and retention pruned rows 1-5.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("backup.db");
+        {
+            let (_, _sink) = crate::persist::open(&db.display().to_string(), 10).unwrap();
+        }
+        let copy = Connection::open(&db).unwrap();
+        copy.execute_batch(
+            "INSERT INTO history (id, folded, msgid, time_ms, source, kind, target, body) VALUES
+               (6, '#a', 'm6', 6, 'x!u@h', 0, '#a', 'six'),
+               (7, '#a', 'm7', 7, 'x!u@h', 0, '#a', 'seven');",
+        )
+        .unwrap();
+        let mut manifest = json!({});
+        stamp_manifest(&copy, &mut manifest, 3).unwrap();
+        drop(copy);
+        assert_eq!(manifest["guaranteed_through"]["msgid"], "m6");
+        let report = verify(&db, Some(dir.path()), false, Some(&[])).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["guaranteed"]["retrievable"], true);
     }
 
     #[test]

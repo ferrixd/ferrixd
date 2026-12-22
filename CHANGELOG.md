@@ -6,6 +6,129 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-12-22
+
+The performance and reliability release. Its numbers are measured and
+published, and the regressions it found are fixed. Upgrades and restores
+from backups are now tested on every build (from selected releases; from
+every earlier release weekly).
+The one change operators may notice: the history archive on disk is now
+kept within its retention window **while the server runs**, not only at
+startup.
+
+### Upgrading from 1.10
+
+- **No configuration changes required.** The binary opens every database
+  written by 1.0.0 to 1.10.0 (selected releases on every build, all of
+  them weekly; see below), and the
+  defaults keep the earlier behaviour: 100,000 history rows on disk.
+- **The archive no longer grows between restarts.** 1.10 and earlier
+  pruned the history table only at startup, so a long uptime grew it
+  without bound and the next start spent the time deleting it: 56 s at
+  10 million messages in the [benchmark](https://ferrixd.github.io/ferrixd/internals/benchmarks#sqlite-archive).
+  The writer now deletes rows that leave the window in small steps between
+  its batches. To keep that cheap it lets the archive run over the window by
+  up to a tenth (at most 10,000 rows) before it prunes again. A larger
+  backlog is worked off even when no messages arrive, and a step that
+  failed (a locked database, say) is retried. It also merges the search index once a quarter of the window
+  has been pruned: deleting rows from an FTS5 index leaves delete markers
+  that its own merging never folds in, and a continuously pruned index
+  searched 5–10 times slower than a fresh one. On a server that has been up a long time, the first start of
+  1.11 still has that one large prune to do. The file does not shrink by
+  itself: SQLite reuses the freed pages, or reclaim them with `VACUUM` while
+  the server is stopped.
+- **Keeping more history** is now a setting: `[persistence]
+  retain_messages` (`0` keeps everything). See the benchmark for the disk,
+  search and restart cost of large archives.
+- **Rolling back** to 1.10.x needs no conversion: 1.11 adds no tables or
+  columns (tested: a database written by 1.11 opens in 1.10.0 and 1.9.1).
+  If you set `retain_messages`, remove it first: older releases reject
+  keys they don't know and won't start. Back up before upgrading anyway; the
+  [upgrade guide](https://ferrixd.github.io/ferrixd/guide/deployment#upgrades)
+  lists the prerequisites.
+
+### Added
+
+- **`[persistence] retain_messages`**: how many history rows stay on disk
+  (an ID window, default 100,000 as before; `0` keeps everything).
+- **Published benchmarks** ([Benchmarks](https://ferrixd.github.io/ferrixd/internals/benchmarks)),
+  each with its raw reports in `loadtest/results/` and the command that
+  reproduces it (`loadtest/run-benchmarks.py`):
+  - TLS against plaintext at 1,000 and 10,000 connections: memory and CPU
+    per connection, and setup times per step (#109);
+  - message load and fan-out, in small channels, one large channel, with
+    slow receivers, and during reconnect storms, plaintext and TLS (#110);
+  - SQLite archives of 100,000, 1 million and 10 million messages: write
+    throughput, search latency, concurrent writes and searches, the effect
+    on delivery, disk use and restart time, with a retention recommendation
+    (#113);
+  - WASM plugins: 0, 1, 4 and 8 plugins on every message, and a budget
+    recommendation (#114);
+  - a soak run with reconnect storms, comparing memory, CPU, latency and
+    database size at its start and end (#111).
+- **Load generator**: `--tls` for every mode; `loadtest connect`, which
+  measures connection setup per step and the server's memory and CPU per
+  connection; the `soak` and `bench` profiles; `--sample-every` time
+  series; server RSS and database size before and after a run; and
+  `loadtest wat` for benchmark plugins.
+- **Upgrade tests** (#118). Reference databases were written by the real
+  1.0.0, 1.3.1, 1.6.0, 1.9.1 and 1.10.0 binaries. `tests/upgrade.rs` opens
+  each one and checks that accounts still log in, channel founders, history
+  order and msgids, search and `verify-backup` are intact, and that a
+  second open changes nothing. The CI `upgrade` job upgrades a live 1.0.0,
+  1.9.1 and 1.10.0 server in place and checks it over IRC. The weekly
+  reliability workflow does the same from every release.
+- **Backup and restore drill** (#136). `ci/restore/restore.py` backs up a
+  running server while it writes, including uploads (index and files).
+  It verifies the backup, restores it into an isolated instance and
+  compares accounts, channels, history and upload contents over IRC and
+  HTTP, and row by row. It reports the backup, verification and
+  restore-to-serving durations. It runs on every build (CI `restore`) and,
+  larger, weekly.
+- **Performance comparison in CI** (#112). The `perf` job builds the base
+  and the head of a change and runs them alternately on one runner. It
+  compares the median throughput, latency, CPU, memory and TLS setup
+  against per-metric tolerances (`ci/perf/baseline.json`). It warns, and
+  writes a job summary and an artifact. A metric whose rounds spread wider
+  than its tolerance is reported as inconclusive instead of failing on
+  noise.
+- **Reliability workflow** (`.github/workflows/reliability.yml`, weekly
+  and on demand). It runs a soak (5 hours on a hosted runner, or 72 hours
+  when dispatched on a self-hosted one) summarised by
+  `ci/soak/summarize.py`, upgrades from every release, and a large restore
+  drill.
+- **Cross-feature test matrix** (#148) in
+  [Internals › Test Matrix](https://ferrixd.github.io/ferrixd/internals/test-matrix).
+  It lists the prioritised feature combinations with their tests, and the
+  regression tests for fixed integration bugs. CI checks that every test
+  it names exists. There are new tests for plugins with persistence, and
+  for reconnecting at the read marker. The PR template asks for the
+  matrix to be updated.
+
+### Changed
+
+- **Retention runs continuously.** See *Upgrading* above.
+- **`SEARCH` with text is much faster on large archives.** The query now
+  walks the full-text index newest-first and stops at its limit, instead
+  of sorting every match. At 1 million messages, a common word in one
+  channel went from 230 ms to 29 ms, and a search across every channel
+  from 438 ms to 9 ms. Results are the same: the newest matches,
+  oldest-first.
+
+### Fixed
+
+- **An interrupted search-index migration could leave `SEARCH` empty for
+  good.** The first open of a pre-search database creates the full-text
+  index and fills it. If the process stopped in between, the next start
+  found the index and skipped the fill. The migration is now one
+  transaction, and an index that is missing stored messages (empty, or
+  holding only those stored after the interruption) is rebuilt, with a
+  warning.
+- **A backup taken while retention was pruning could state no recovery
+  point.** With a very small window and heavy traffic, every message up to
+  the backup's mark can expire before the copy is made. The manifest now
+  names the oldest message in the copy instead of none.
+
 ## [1.10.0] — 2026-12-21
 
 The stabilisation and transparency release. No changes to server

@@ -1309,6 +1309,23 @@ pub struct PersistenceConfig {
     /// Most results one `SEARCH` returns.
     #[serde(default = "default_search_max_results")]
     pub search_max_results: usize,
+    /// How many of the newest message ids are kept; older rows are deleted
+    /// at startup and, in steps, while the server runs. `0` keeps
+    /// everything (the archive then only grows).
+    #[serde(default = "default_retain_messages")]
+    pub retain_messages: u64,
+}
+
+impl PersistenceConfig {
+    /// The retention window (`None` = keep everything).
+    #[must_use]
+    pub fn retention(&self) -> Option<u64> {
+        (self.retain_messages > 0).then_some(self.retain_messages)
+    }
+}
+
+fn default_retain_messages() -> u64 {
+    crate::persist::DEFAULT_RETAIN_ROWS
 }
 
 fn default_true() -> bool {

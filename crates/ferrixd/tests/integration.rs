@@ -5882,6 +5882,7 @@ fn persistent_context(db: &std::path::Path) -> ConnContext {
             load_limit: 10_000,
             search: true,
             search_max_results: 100,
+            retain_messages: ferrixd::persist::DEFAULT_RETAIN_ROWS,
         },
     )
     .unwrap();
@@ -9400,4 +9401,182 @@ async fn search_replays_a_multiline_message_as_one() {
     assert_eq!(lines.len(), 2, "{found}");
     assert!(lines[0].ends_with(":alpha first"), "{found}");
     assert!(lines[1].ends_with(":omega last"), "{found}");
+}
+
+// ---------------------------------------------------------------------------
+// Cross-feature combinations (docs/internals/test-matrix.md)
+// ---------------------------------------------------------------------------
+
+/// A plugin that blocks any channel message containing `!`.
+fn bang_blocker() -> ferrixd::plugin::PluginHost {
+    let wat_src = r#"(module
+      (memory (export "memory") 1)
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_message") (param $ptr i32) (param $len i32) (result i32)
+        (local $i i32)
+        (local.set $i (local.get $ptr))
+        (block $done
+          (loop $scan
+            (br_if $done (i32.ge_u (local.get $i) (i32.add (local.get $ptr) (local.get $len))))
+            (if (i32.eq (i32.load8_u (local.get $i)) (i32.const 33))
+              (then (return (i32.const 1))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $scan)))
+        (i32.const 0)))"#;
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.load_bytes("bang", &wat::parse_str(wat_src).unwrap())
+        .unwrap();
+    host
+}
+
+/// WASM plugins × message processing × persistence: what a plugin blocks is
+/// neither delivered nor stored; what it rewrites is stored as rewritten.
+/// After a restart, history and search show exactly what members saw. (The
+/// channel is registered: an unregistered one created afresh starts with
+/// an empty history.)
+#[tokio::test]
+async fn persistence_stores_what_the_plugins_let_through_as_they_left_it() {
+    let dir = empty_dir("plugin-persist");
+    let db = dir.path().join("ferrixd.db");
+    let caps = "batch draft/chathistory server-time message-tags soju.im/search";
+    let start = |plugins: ferrixd::plugin::PluginHost| {
+        let ctx = persistent_context(&db);
+        ctx.server.accounts.set_password("alice", "pw").unwrap();
+        ctx.server.attach_plugins(plugins);
+        ctx
+    };
+
+    // 1. The blocker: "spam!" is dropped, "hello" passes.
+    let ctx = start(bang_blocker());
+    let mut alice = Conn::spawn(ctx.clone(), 12900);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12901);
+    bob.register_caps("bob", caps).await;
+    for c in [&mut alice, &mut bob] {
+        c.send("JOIN #mix").await;
+        c.expect("End of /NAMES").await;
+    }
+    alice.send("REGISTER #mix").await;
+    alice.expect("REGISTER SUCCESS").await;
+    alice.send("PRIVMSG #mix :spam!").await;
+    alice.send("PRIVMSG #mix :hello there").await;
+    let seen = bob.expect("hello there").await;
+    assert!(
+        !seen.contains("spam!"),
+        "a blocked message was delivered: {seen}"
+    );
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // 2. A rewriter (every message becomes "aaaaa"), after a restart.
+    let ctx = start(growing_plugin(5));
+    let mut alice = Conn::spawn(ctx.clone(), 12902);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12903);
+    bob.register_caps("bob", caps).await;
+    for c in [&mut alice, &mut bob] {
+        c.send("JOIN #mix").await;
+        c.expect("End of /NAMES").await;
+    }
+    alice.send("PRIVMSG #mix :original words").await;
+    bob.expect("PRIVMSG #mix :aaaaa").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // 3. Restarted without plugins: history and search agree with what
+    // was delivered.
+    let ctx = start(ferrixd::plugin::PluginHost::new(
+        ferrixd::plugin::DEFAULT_FUEL,
+    ));
+    let mut carol = Conn::spawn(ctx.clone(), 12904);
+    carol.register_caps("carol", caps).await;
+    carol.send("JOIN #mix").await;
+    carol.expect("End of /NAMES").await;
+    carol.send("CHATHISTORY LATEST #mix * 50").await;
+    let replay = carol.expect("BATCH -").await;
+    assert!(replay.contains("PRIVMSG #mix :hello there"), "{replay}");
+    assert!(replay.contains("PRIVMSG #mix :aaaaa"), "{replay}");
+    assert!(
+        !replay.contains("spam!"),
+        "a blocked message was stored: {replay}"
+    );
+    assert!(
+        !replay.contains("original words"),
+        "the pre-rewrite text was stored: {replay}"
+    );
+    for (query, found) in [("hello", true), ("spam", false), ("original", false)] {
+        carol.send(&format!("SEARCH in=#mix;text={query}")).await;
+        let result = carol.expect("BATCH -").await;
+        assert_eq!(
+            result.contains("PRIVMSG #mix :"),
+            found,
+            "SEARCH {query}: {result}"
+        );
+    }
+}
+
+/// The `time` tag of the first line containing `needle`.
+fn server_time_of<'a>(lines: &'a str, needle: &str) -> &'a str {
+    let line = lines
+        .split("\r\n")
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle}: {lines}"));
+    line.split([';', ' ', '@'])
+        .find_map(|t| t.strip_prefix("time="))
+        .unwrap_or_else(|| panic!("no time tag: {line}"))
+}
+
+/// Message history × reconnect × read markers: the marker an account set
+/// before disconnecting comes back on the next JOIN, and `CHATHISTORY
+/// AFTER` it returns exactly what was posted after it — including what
+/// arrived while the account was away.
+#[tokio::test]
+async fn a_reconnect_resumes_at_the_read_marker_with_the_missed_messages() {
+    let ctx = test_context();
+    ctx.server.accounts.set_password("alice", "pw").unwrap();
+    let caps = "batch draft/chathistory draft/read-marker server-time message-tags";
+    let mut alice = Conn::spawn(ctx.clone(), 12910);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12911);
+    bob.register("bob").await;
+    for c in [&mut alice, &mut bob] {
+        c.send("JOIN #resume").await;
+        c.expect("End of /NAMES").await;
+    }
+    for n in 1..=3 {
+        bob.send(&format!("PRIVMSG #resume :before {n}")).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let seen = alice.expect("before 3").await;
+    let marker = server_time_of(&seen, "before 2").to_owned();
+    alice
+        .send(&format!("MARKREAD #resume timestamp={marker}"))
+        .await;
+    alice
+        .expect(&format!("MARKREAD #resume timestamp={marker}"))
+        .await;
+    alice.send("QUIT :away").await;
+    drop(alice);
+
+    for n in 1..=2 {
+        bob.send(&format!("PRIVMSG #resume :missed {n}")).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    bob.sync().await;
+
+    let mut alice = Conn::spawn(ctx.clone(), 12912);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    alice.send("JOIN #resume").await;
+    let joined = alice
+        .expect(&format!("MARKREAD #resume timestamp={marker}"))
+        .await;
+    assert!(joined.contains("JOIN"), "{joined}");
+    alice
+        .send(&format!("CHATHISTORY AFTER #resume timestamp={marker} 50"))
+        .await;
+    let replay = alice.expect("BATCH -").await;
+    let texts: Vec<&str> = replay
+        .split("\r\n")
+        .filter(|l| l.contains("PRIVMSG #resume :"))
+        .filter_map(|l| l.split("PRIVMSG #resume :").nth(1))
+        .collect();
+    assert_eq!(texts, ["before 3", "missed 1", "missed 2"], "{replay}");
 }
