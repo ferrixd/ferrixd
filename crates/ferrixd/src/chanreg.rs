@@ -758,11 +758,8 @@ mod tests {
 
     #[test]
     fn upsert_survives_reopen() {
-        let path = std::env::temp_dir()
-            .join(format!("ferrixd-chanreg-{}.db", std::process::id()))
-            .display()
-            .to_string();
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chanreg.db").display().to_string();
 
         let record = RegisteredChannel {
             folded: "#room".to_owned(),
@@ -792,17 +789,12 @@ mod tests {
         assert_eq!(got.mode_flags, MODE_NO_EXTERNAL | MODE_MODERATED);
         assert_eq!(got.key.as_deref(), Some("sekret"));
         assert_eq!(got.limit, Some(42));
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn e2ee_devices_survive_reopen() {
-        let path = std::env::temp_dir()
-            .join(format!("ferrixd-e2ee-{}.db", std::process::id()))
-            .display()
-            .to_string();
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e2ee.db").display().to_string();
         {
             let (store, _) = ChanRegStore::open(&path).unwrap();
             store.save_device("alice", "phone", Some("{}"), 7);
@@ -820,16 +812,12 @@ mod tests {
             ],
             "a removal is kept as a tombstone"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn account_upsert_survives_reopen_with_scram_creds() {
-        let path = std::env::temp_dir()
-            .join(format!("ferrixd-accreg-{}.db", std::process::id()))
-            .display()
-            .to_string();
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accreg.db").display().to_string();
 
         let creds = crate::scram::derive("hunter2", b"0123456789abcdef", 4096);
         let record = AccountRecord {
@@ -933,16 +921,12 @@ mod tests {
         later.updated_ms = 5;
         assert!(!store.update_existing_account("alice", &later));
         assert!(store.load_accounts().is_empty());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn a_1_3_accounts_table_is_migrated_in_place() {
-        let path = std::env::temp_dir()
-            .join(format!("ferrixd-accmig-{}.db", std::process::id()))
-            .display()
-            .to_string();
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accmig.db").display().to_string();
         {
             let old = Connection::open(&path).unwrap();
             old.execute_batch(
@@ -961,6 +945,5 @@ mod tests {
         assert_eq!(loaded[0].display, "Bob");
         assert!(loaded[0].verified, "1.3 accounts stay usable");
         assert!(loaded[0].fingerprints.is_empty());
-        let _ = std::fs::remove_file(&path);
     }
 }

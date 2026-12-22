@@ -153,8 +153,8 @@ mod tests {
 
     #[test]
     fn overrides_roundtrip_and_parse() {
-        let path = std::env::temp_dir().join(format!("ferrixd-ov-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overrides.json");
         assert_eq!(Overrides::load(&path).unwrap(), Overrides::default());
         let mut ov = Overrides::default();
         *ov.slot("calls").unwrap() = Some(true);
@@ -166,6 +166,5 @@ mod tests {
         assert_eq!(parse_value("ON"), Some(Some(true)));
         assert_eq!(parse_value("default"), Some(None));
         assert_eq!(parse_value("maybe"), None);
-        let _ = std::fs::remove_file(&path);
     }
 }
