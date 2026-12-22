@@ -1305,7 +1305,11 @@ mod tests {
     async fn a_socket_path_at_the_length_limit_still_binds() {
         use std::os::unix::fs::PermissionsExt;
         // The final path uses all 107 bytes; the staged one would not fit.
-        let base = tempfile::Builder::new().prefix("fxl").tempdir().unwrap();
+        // A short, fixed root: a long TMPDIR must not leave no room.
+        let base = tempfile::Builder::new()
+            .prefix("fxl")
+            .tempdir_in("/tmp")
+            .unwrap();
         let prefix = base.path().as_os_str().len() + 1;
         let dir = base.path().join("d".repeat(107 - prefix - 3));
         let path = dir.join("cs");
