@@ -5,7 +5,7 @@ the platform features arrived in December 2026. *Implemented* is not the
 same as *proven in production*. This page gives every major feature a
 maturity status, separately from whether it exists.
 
-**Last reviewed:** 1.10.0 (2026-12-21). The status is reviewed for every
+**Last reviewed:** 1.12.0 (2026-12-22). The status is reviewed for every
 minor release as part of the
 [release checklist](/internals/release-policy#release-checklist).
 
@@ -78,9 +78,9 @@ behaviour is solid, but the name and details follow upstream.
 | In-memory history and `CHATHISTORY` | Stable | 1.0 | follows the `draft/chathistory` spec |
 | SQLite persistence (write-behind) | Stable | 1.0 | [durability window](/guide/persistence) by design |
 | Multi-line messages stored as one message | Beta | 1.9.1 | changed in December 2026 |
-| Message search (`soju.im/search`) | Beta | 1.4 | not benchmarked on large archives ([#113](https://github.com/ferrixd/ferrixd/issues/113)) |
+| Message search (`soju.im/search`) | Beta | 1.4 | [measured](/internals/benchmarks#sqlite-archive) up to 10 million messages |
 | Redaction, channel rename, read markers, event playback | Beta | 1.0 | draft specifications, reworked up to 1.8 |
-| Online backup (`ctl backup`) and `verify-backup` | Beta | 1.5 | automated restore tests planned ([#136](https://github.com/ferrixd/ferrixd/issues/136)) |
+| Online backup (`ctl backup`) and `verify-backup` | Beta | 1.5 | [restore drill](/internals/benchmarks#backup-and-restore) on every build since 1.11 |
 
 ### Federation
 
@@ -88,8 +88,8 @@ behaviour is solid, but the name and details follow upstream.
 | --- | --- | --- | --- |
 | Native S2S links (tree, pinned mutual TLS, bursts, netsplits) | Stable | 1.0 | [topology limits](/guide/federation#redundancy-and-availability-limits) |
 | Live link management (`CONNECT`, `SQUIT`), certificate rotation with two pins | Stable / Beta | 1.1 / 1.5 | rotation: Beta |
-| Mixed-version 1.x networks | Beta | 1.0 | not yet covered by automated tests ([#120](https://github.com/ferrixd/ferrixd/issues/120)) |
-| TS6 bridge (charybdis/solanum) | Beta | 1.1 | several frames are dropped at the bridge; interop not systematically validated ([#121](https://github.com/ferrixd/ferrixd/issues/121)) |
+| Mixed-version 1.x networks | Beta | 1.0 | tested with every minor line since 1.12: [matrix](/reference/server-compatibility#ferrixd-releases) |
+| TS6 bridge (charybdis/solanum) | Beta | 1.1 | tested against solanum since 1.12; some features do not cross: [matrix](/reference/server-compatibility#ts6-servers) |
 
 ### Web, uploads and calls
 
@@ -117,7 +117,7 @@ behaviour is solid, but the name and details follow upstream.
 
 ### Deprecated
 
-None at 1.10.0.
+None at 1.12.0.
 
 ### Planned
 
@@ -125,7 +125,6 @@ None at 1.10.0.
 | --- | --- |
 | End-to-end encrypted messages in the web client | [roadmap](/internals/roadmap#horizon) |
 | Ratified IRCv3 names as drafts graduate | [capabilities](/reference/capabilities#draft-specifications-and-ratification) |
-| Latency thresholds and performance regression tests in CI | [#112](https://github.com/ferrixd/ferrixd/issues/112) |
 | WASM plugin SDK | [#129](https://github.com/ferrixd/ferrixd/issues/129) |
 | Version-specific documentation | [#145](https://github.com/ferrixd/ferrixd/issues/145) |
 

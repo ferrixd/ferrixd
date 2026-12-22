@@ -257,8 +257,13 @@ pub enum LinkMessage {
     /// `SSETNAME <uid> :<realname>` — a user changed their real name
     /// (IRCv3 `setname`).
     Ssetname { uid: String, realname: String },
-    /// `SCHGHOST <uid> <host>` — a user's displayed host changed.
-    Schghost { uid: String, host: String },
+    /// `SCHGHOST <uid> <host> [<user>]` — a user's displayed host changed, and
+    /// with it the user name if one is given (ignored before 1.12).
+    Schghost {
+        uid: String,
+        host: String,
+        user: Option<String>,
+    },
     /// `SWALLOPS <source> :<text>` — an operator broadcast to umode `+w`
     /// users, network-wide. `source` is the sender's display prefix.
     Swallops { source: String, text: String },
@@ -681,11 +686,13 @@ impl LinkMessage {
                 .param(uid)
                 .trailing(realname)
                 .build(),
-            LinkMessage::Schghost { uid, host } => Line::bare()
-                .command("SCHGHOST")
-                .param(uid)
-                .param(host)
-                .build(),
+            LinkMessage::Schghost { uid, host, user } => {
+                let mut line = Line::bare().command("SCHGHOST").param(uid).param(host);
+                if let Some(user) = user {
+                    line = line.param(user);
+                }
+                line.build()
+            }
             LinkMessage::Service {
                 sid,
                 name,
@@ -963,6 +970,7 @@ impl LinkMessage {
             "SCHGHOST" => Some(LinkMessage::Schghost {
                 uid: s(0)?,
                 host: s(1)?,
+                user: s(2),
             }),
             "SVC" => Some(LinkMessage::Service {
                 sid: s(0)?,
@@ -1557,6 +1565,12 @@ mod tests {
         roundtrip(LinkMessage::Schghost {
             uid: "42BAAAAAA".into(),
             host: "staff.b.net".into(),
+            user: None,
+        });
+        roundtrip(LinkMessage::Schghost {
+            uid: "42BAAAAAA".into(),
+            host: "staff.b.net".into(),
+            user: Some("~new".into()),
         });
         roundtrip(LinkMessage::Service {
             sid: "1AB".to_owned(),

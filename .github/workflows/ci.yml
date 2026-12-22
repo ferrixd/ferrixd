@@ -52,6 +52,9 @@ jobs:
           python3 ci/soak/test_summarize.py
           python3 ci/perf/test_compare.py
           python3 ci/upgrade/test_ircclient.py
+          python3 -m venv "$RUNNER_TEMP/irctest-venv"
+          "$RUNNER_TEMP/irctest-venv/bin/pip" install --quiet --require-hashes -r ci/irctest/requirements.txt
+          "$RUNNER_TEMP/irctest-venv/bin/python" ci/irctest/test_compare.py
 
   # `rust-version` in Cargo.toml is a promise; this job keeps it honest. It
   # reads the version from the manifest so the two can never disagree.
@@ -137,10 +140,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          repository: progval/irctest
-          path: irctest
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -149,34 +148,17 @@ jobs:
           python-version: "3.12"
       - name: Build ferrixd
         run: cargo build --release -p ferrixd
-      - name: Install irctest
-        working-directory: irctest
-        run: |
-          sudo apt-get install -y --no-install-recommends faketime
-          pip install -r requirements.txt
-          cp ../ci/irctest/ferrixd.py irctest/controllers/ferrixd.py
-      - name: Run irctest
-        working-directory: irctest
-        env:
-          FERRIXD_BIN: ${{ github.workspace }}/target/release/ferrixd
-        run: |
-          # ServicesLinksTestCase expects a separate services server linked
-          # as My.Little.Services; ferrixd's services are built in, so that
-          # topology does not exist.
-          pytest --controller irctest.controllers.ferrixd \
-            -m 'not implementation-specific and not deprecated' \
-            -k 'not ServicesLinksTestCase' \
-            --junitxml=irctest.xml -q -p no:cacheprovider || true
-      - name: Compare with the expected failures
-        working-directory: irctest
-        run: python3 ../ci/irctest/compare.py irctest.xml
+      - name: Install faketime
+        run: sudo apt-get install -y --no-install-recommends faketime
+      - name: Run irctest and compare with the expected failures
+        run: ci/irctest/run.sh target/release/ferrixd irctest-run
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: irctest-report
           path: |
-            irctest/irctest.xml
-            irctest/failures.txt
+            irctest-run/irctest-results.*
+            irctest-run/pytest.log
 
   # Active message load with end-to-end latency (loadtest/README.md). The
   # `ci` profile is a smoke run: it gates on lost deliveries only — no
@@ -233,7 +215,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [v1.0.0, v1.9.1, v1.10.0]
+        from: [v1.0.0, v1.9.1, v1.10.0, v1.11.0]
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -252,6 +234,70 @@ jobs:
         with:
           name: upgrade-${{ matrix.from }}-logs
           path: upgrade-run/server.log
+
+  # Servers of different releases must form one network: this build linked
+  # with released binaries, in chains of three (ci/federation/interop.py).
+  # reliability.yml does it with every minor line, weekly.
+  federation:
+    name: federation with older releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p ferrixd
+      - name: Download the older releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for tag in v1.0.0 v1.9.1 v1.10.0 v1.11.0; do
+            ci/upgrade/fetch-release.sh "$tag" "old/$tag"
+          done
+      - name: Link them with this build
+        run: |
+          python3 ci/federation/interop.py versions --new target/release/ferrixd \
+            --old old/*/ferrixd --workdir federation-run --out federation-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: federation-report
+          path: |
+            federation-report.json
+            federation-run/**/server.log
+
+  # The TS6 bridge against a real solanum, at the commit pinned in
+  # ci/ts6/build-solanum.sh.
+  ts6:
+    name: TS6 interoperability (solanum)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build ferrixd
+        run: cargo build --release -p ferrixd
+      - name: Build solanum
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build flex bison libltdl-dev libsqlite3-dev libssl-dev
+          ci/ts6/build-solanum.sh "$PWD/solanum"
+      - name: Link it with this build
+        run: |
+          python3 ci/federation/interop.py ts6 --new target/release/ferrixd \
+            --solanum "$PWD/solanum" --workdir ts6-run --out ts6-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ts6-report
+          path: |
+            ts6-report.json
+            ts6-run/**/*log
 
   # Back up a running server the documented way, restore it into an
   # isolated instance and compare everything, uploads included.

@@ -6,6 +6,81 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.12.0] — 2026-12-22
+
+The interoperability release. Linked servers now agree on every channel
+again after a netsplit, the TS6 bridge speaks the protocol the way solanum
+does, and which servers, clients and protocol tests work with ferrixd is
+tested and published.
+
+### Upgrading from 1.11
+
+- **No configuration or database changes.** Replace the binary and restart.
+- **Linked networks can be updated one server at a time.** 1.12 links with
+  every 1.x release (tested against the last release of each line); there are
+  no new frames, and one gained an optional field that older servers ignore.
+  The new netsplit rules hold between a 1.12 server and its direct peers, and everywhere once all servers run 1.12. See
+  [rolling updates](https://ferrixd.github.io/ferrixd/reference/server-compatibility#rolling-updates).
+- **After a netsplit a channel may end up with a different topic, key or
+  limit than before 1.12:** both halves now settle on the newest topic, one
+  key and the larger limit, where they used to swap them.
+- **solanum:** set `burst_away = yes` there if away messages should cross
+  when the link comes up, and load `extensions/extb_account` for account
+  bans.
+- **Rolling back** to 1.11, 1.10 or 1.9 needs no conversion (tested).
+
+### Added
+
+- **Federation tests with several servers** (#119). Three and four real
+  servers are cut apart, changed on both sides and reconnected; afterwards
+  every server must report the same users and channels.
+- **Federation tests between releases** (#120). This build is linked with
+  older releases, on the outside and in the middle of a chain: four releases
+  on every push, all minor lines weekly.
+- **TS6 tests against a real solanum** (#121), on every push, with a pinned
+  solanum.
+- **[Server Compatibility](https://ferrixd.github.io/ferrixd/reference/server-compatibility)**:
+  supported versions and TS6 servers, features that need a newer server,
+  rolling updates, and what crosses the TS6 bridge (#120, #121).
+- **[Client Compatibility](https://ferrixd.github.io/ferrixd/reference/client-compatibility)**:
+  WeeChat, Irssi, HexChat, Halloy and The Lounge, tested by hand feature by
+  feature, with settings (#125).
+- **[IRC Conformance](https://ferrixd.github.io/ferrixd/reference/conformance)**:
+  every release carries its irctest results, with the pinned suite version,
+  the known deviations and the reasons for skipped tests (#124).
+
+### Changed
+
+- **TS6 bridge** (#121): modes, ban lists and topics are translated in both
+  directions, and modes the other side does not know are left out. Channels
+  created after the link came up are announced.
+- `WHOIS` and `WHO` show the name of a remote user's server instead of its
+  ID, and `WHO` marks remote operators.
+
+### Fixed
+
+- **Netsplits** (#119):
+  - servers that had set different topics, keys or limits swapped them
+    instead of agreeing;
+  - the losing side of a channel conflict kept its bans;
+  - a removed `+n` or `+t` came back on servers that linked later;
+  - the saved topic and modes of a registered channel did not reach other
+    servers.
+  - a ban list or mode change from another server reached clients in one
+    `MODE` line with more parameters than a message may have.
+- **TS6** (#121):
+  - users with long user names or unusual hosts were killed by the other
+    side;
+  - channel flags behind a mode with a parameter were lost in a burst;
+  - logouts did not cross the bridge;
+  - a user name changed by a login was not taken over;
+  - a user leaving very many channels at once could overflow the queue of
+    another link and close it;
+  - a TS6 server could change a local `&` channel of the same name;
+  - a plugin's change of more than 10 modes at once was cut off by solanum,
+    and its topic skipped when it replaced one from the same second;
+  - ferrixd's operators were not shown as such in solanum's `WHOIS`.
+
 ## [1.11.0] — 2026-12-22
 
 The performance and reliability release. Its numbers are measured and
@@ -1861,7 +1936,9 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.10.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.12.0
+[1.11.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.11.0
 [1.10.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.10.0
 [1.9.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.1
 [1.9.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.0

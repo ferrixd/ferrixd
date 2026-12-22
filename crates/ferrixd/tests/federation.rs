@@ -1,0 +1,829 @@
+//! Federation consistency: three and four servers, joined by real mutual-TLS
+//! links through a proxy that can be cut, must hold the same network state
+//! after every partition and reconnect.
+//!
+//! Each test drives real clients against the `serve` loop and then compares
+//! **everything a server knows about the network** (users, channels, members
+//! and their status, modes, lists, topics, timestamps) between all servers,
+//! rather than single replies.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use ferrix_protocol::Limits;
+use ferrixd::account::AccountStore;
+use ferrixd::casemap::CaseMapping;
+use ferrixd::config::{LinkConfig, LinkProtocol, TlsConfig};
+use ferrixd::connection::ConnContext;
+use ferrixd::state::{Server, ServerInfo};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+/// How long the network may take to converge after its links are up.
+const CONVERGE: Duration = Duration::from_secs(20);
+
+// ---------------------------------------------------------------------------
+// The network under test
+// ---------------------------------------------------------------------------
+
+struct Node {
+    server: Arc<Server>,
+    ctx: ConnContext,
+    dir: tempfile::TempDir,
+    cert: PathBuf,
+    key: PathBuf,
+    fingerprint: String,
+    addr: SocketAddr,
+}
+
+impl Node {
+    fn tls(&self) -> TlsConfig {
+        TlsConfig {
+            cert: Some(self.cert.clone()),
+            key: Some(self.key.clone()),
+            self_signed_dev: false,
+            dev_hostnames: Vec::new(),
+            reload_interval_secs: 0,
+            acme: None,
+            post_quantum: Default::default(),
+        }
+    }
+}
+
+/// A link between two nodes, running through a proxy: cutting it closes both
+/// TCP connections without either server being told, as a dead route does.
+struct Cable {
+    a: usize,
+    b: usize,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+struct Net {
+    nodes: Vec<Node>,
+    cables: Vec<Cable>,
+    port: u16,
+}
+
+impl Net {
+    /// `n` unlinked servers `s0.test` (SID `10A`), `s1.test` (`20B`), …
+    async fn new(n: usize) -> Self {
+        let mut nodes = Vec::new();
+        let mut listeners = Vec::new();
+        for i in 0..n {
+            let name = format!("s{i}.test");
+            let dir = tempfile::Builder::new()
+                .prefix("ferrixd-fed-")
+                .tempdir()
+                .unwrap();
+            let generated =
+                ferrixd::tls::generate_self_signed_pem(&["localhost".to_owned()]).unwrap();
+            let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+            std::fs::write(&cert, &generated.cert_pem).unwrap();
+            std::fs::write(&key, &generated.key_pem).unwrap();
+            let server = Server::new(ServerInfo {
+                name,
+                sid: format!("{}0{}", i + 1, char::from(b'A' + u8::try_from(i).unwrap())),
+                network: "FedNet".to_owned(),
+                description: format!("node {i}"),
+                icon: None,
+                version: "ferrixd-test".to_owned(),
+                created: "2026-12-22 00:00:00 UTC".to_owned(),
+                casemapping: CaseMapping::Ascii,
+                chantypes: "#&".to_owned(),
+                motd: Vec::new(),
+                history_len: 200,
+                history_max_targets: 1000,
+                max_channels: 50,
+                cloak_key: None,
+                sts: None,
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            nodes.push(Node {
+                ctx: ConnContext {
+                    server: server.clone(),
+                    limits: Limits::default(),
+                    max_line: 8704,
+                    registration_timeout: Duration::from_secs(5),
+                    max_clients_per_ip: 100,
+                    sendq_lines: 4096,
+                    recv_burst: 1000,
+                    recv_rate: 1000,
+                    ping_interval: Duration::from_secs(120),
+                },
+                server,
+                dir,
+                cert,
+                key,
+                fingerprint: generated.fingerprint,
+                addr: listener.local_addr().unwrap(),
+            });
+            listeners.push(listener);
+        }
+        // Everyone may link with everyone; which links exist is the test's
+        // choice.
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let node = &nodes[i];
+            let mut text = format!(
+                "[server]\nname = \"{}\"\nnetwork = \"FedNet\"\ntls_bind = \"127.0.0.1:0\"\n\
+                 [tls]\ncert = {:?}\nkey = {:?}\n",
+                node.server.info.name,
+                node.cert.display().to_string(),
+                node.key.display().to_string(),
+            );
+            for (j, peer) in nodes.iter().enumerate() {
+                if i != j {
+                    text.push_str(&format!(
+                        "[[links]]\nname = \"{}\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n",
+                        peer.server.info.name, peer.fingerprint
+                    ));
+                }
+            }
+            let path = node.dir.path().join("ferrixd.toml");
+            std::fs::write(&path, text).unwrap();
+            node.server.set_config_path(path);
+            node.server.rehash().expect("REHASH");
+            // Not in the file, so only after the `REHASH`.
+            let hash = AccountStore::hash_password("operpw", "root").unwrap();
+            node.server.opers.upsert_password("root", hash);
+            let tls = ferrixd::tls::SharedServerTls::new(
+                ferrixd::tls::build_server_config(&node.tls()).unwrap(),
+            );
+            tokio::spawn(ferrixd::link::run_link_listener(
+                listener,
+                tls,
+                node.server.clone(),
+            ));
+        }
+        Self {
+            nodes,
+            cables: Vec::new(),
+            port: 20_000,
+        }
+    }
+
+    /// Link `a` (dialling) with `b`, and wait until both have the link.
+    async fn link(&mut self, a: usize, b: usize) {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let target = self.nodes[b].addr;
+        let carry = tokio::spawn(async move {
+            if let Ok((mut near, _)) = proxy.accept().await
+                && let Ok(mut far) = TcpStream::connect(target).await
+            {
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            }
+        });
+        let peer = LinkConfig {
+            name: self.nodes[b].server.info.name.clone(),
+            connect: Some(proxy_addr),
+            fingerprint: self.nodes[b].fingerprint.clone(),
+            password: "s3cret".to_owned(),
+            protocol: LinkProtocol::Ferrix,
+            ..Default::default()
+        };
+        let client = ferrixd::tls::build_link_client_config(&self.nodes[a].tls()).unwrap();
+        let server = self.nodes[a].server.clone();
+        let dial = tokio::spawn(async move {
+            let _ = ferrixd::link::connect_now(peer, server, client).await;
+        });
+        self.cables.push(Cable {
+            a,
+            b,
+            tasks: vec![carry, dial],
+        });
+        let (x, y) = (&self.nodes[a].server, &self.nodes[b].server);
+        wait_for("the link to come up", || {
+            x.direct_link(&y.info.name).is_some() && y.direct_link(&x.info.name).is_some()
+        })
+        .await;
+    }
+
+    /// Cut the link between `a` and `b` and wait until both noticed.
+    async fn cut(&mut self, a: usize, b: usize) {
+        let at = self
+            .cables
+            .iter()
+            .position(|c| (c.a, c.b) == (a, b) || (c.a, c.b) == (b, a))
+            .expect("no such link");
+        // Only the carrier dies; the dialling server finds out by itself.
+        self.cables.remove(at).tasks[0].abort();
+        let (x, y) = (&self.nodes[a].server, &self.nodes[b].server);
+        wait_for("both ends to drop the link", || {
+            x.direct_link(&y.info.name).is_none() && y.direct_link(&x.info.name).is_none()
+        })
+        .await;
+    }
+
+    /// A registered client on server `node`.
+    async fn client(&mut self, node: usize, nick: &str) -> Conn {
+        self.port += 1;
+        let mut conn = Conn::spawn(self.nodes[node].ctx.clone(), self.port);
+        conn.send(&format!("NICK {nick}")).await;
+        conn.send(&format!("USER {nick} 0 * :Real {nick}")).await;
+        conn.expect(" 001 ").await;
+        conn
+    }
+
+    /// A client on server `node` logged in as `account` (its nick, too).
+    async fn sasl_client(&mut self, node: usize, account: &str, password: &str) -> Conn {
+        self.port += 1;
+        let mut conn = Conn::spawn(self.nodes[node].ctx.clone(), self.port);
+        conn.send("CAP REQ :sasl").await;
+        conn.expect("ACK").await;
+        conn.send(&format!("NICK {account}")).await;
+        conn.send(&format!("USER {account} 0 * :Real {account}"))
+            .await;
+        conn.send("AUTHENTICATE PLAIN").await;
+        conn.expect("AUTHENTICATE +").await;
+        let payload =
+            base64::engine::general_purpose::STANDARD.encode(format!("\0{account}\0{password}"));
+        conn.send(&format!("AUTHENTICATE {payload}")).await;
+        conn.expect(" 903 ").await;
+        conn.send("CAP END").await;
+        conn.expect(" 001 ").await;
+        conn
+    }
+
+    /// Wait until every server in `group` holds the same state, and return it.
+    async fn converged_in(&self, group: &[usize]) -> View {
+        let deadline = tokio::time::Instant::now() + CONVERGE;
+        loop {
+            let views: Vec<View> = group.iter().map(|&i| view(&self.nodes[i].server)).collect();
+            if views.windows(2).all(|w| w[0] == w[1]) {
+                // Equal once may be a coincidence mid-burst: equal and
+                // unchanged a little later is not.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if group
+                    .iter()
+                    .all(|&i| view(&self.nodes[i].server) == views[0])
+                {
+                    return views[0].clone();
+                }
+            }
+            if tokio::time::Instant::now() > deadline {
+                let mut text = String::new();
+                for (slot, &i) in group.iter().enumerate().skip(1) {
+                    text.push_str(&diff(group[0], &views[0], i, &views[slot]));
+                }
+                panic!("the network did not converge:\n{text}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn converged(&self) -> View {
+        let all: Vec<usize> = (0..self.nodes.len()).collect();
+        self.converged_in(&all).await
+    }
+}
+
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// One network's state as one server sees it: `kind name` → description.
+type View = BTreeMap<String, String>;
+
+/// Everything `server` knows that all servers have to agree on.
+fn view(server: &Arc<Server>) -> View {
+    let mut out = View::new();
+    let mut nick_of: BTreeMap<String, String> = BTreeMap::new();
+    let mut user = |uid: String, nick: &str, rest: String| {
+        nick_of.insert(uid.clone(), nick.to_owned());
+        out.insert(format!("user {nick}"), format!("{uid} {rest}"));
+    };
+    for entry in server.clients_snapshot() {
+        let d = entry.data.lock();
+        if d.registered {
+            user(
+                server.local_uid(entry.id),
+                &d.nick,
+                format!(
+                    "{}@{} account={:?} away={:?} oper={} invisible={} bot={} :{}",
+                    d.user, d.host, d.account, d.away, d.oper, d.invisible, d.bot, d.realname
+                ),
+            );
+        }
+    }
+    for u in server.remote_users_snapshot() {
+        user(
+            u.uid.clone(),
+            &u.nick,
+            format!(
+                "{}@{} account={:?} away={:?} oper={} invisible={} bot={} :{}",
+                u.user, u.host, u.account, u.away, u.oper, u.invisible, u.bot, u.realname
+            ),
+        );
+    }
+    for channel in server.channels_snapshot() {
+        let d = channel.data.lock();
+        if d.name.starts_with('&') {
+            continue;
+        }
+        let mut members = BTreeSet::new();
+        for (id, m) in &d.members {
+            let uid = server.local_uid(*id);
+            members.insert(format!(
+                "{uid}:{}{}",
+                u8::from(m.prefix.op),
+                u8::from(m.prefix.voice)
+            ));
+        }
+        for (uid, m) in &d.remote_members {
+            members.insert(format!(
+                "{uid}:{}{}",
+                u8::from(m.prefix.op),
+                u8::from(m.prefix.voice)
+            ));
+        }
+        let list = |bans: &[ferrixd::state::Ban]| -> Vec<String> {
+            let mut masks: Vec<String> = bans.iter().map(|b| b.mask.clone()).collect();
+            masks.sort();
+            masks
+        };
+        out.insert(format!("{} members", d.name), format!("{members:?}"));
+        out.insert(
+            format!("{} modes", d.name),
+            format!("{:?}", d.modes.render(true)),
+        );
+        out.insert(
+            format!("{} lists", d.name),
+            format!(
+                "b={:?} e={:?} I={:?}",
+                list(&d.bans),
+                list(&d.exceptions),
+                list(&d.invex)
+            ),
+        );
+        out.insert(
+            format!("{} topic", d.name),
+            format!(
+                "{:?}",
+                d.topic
+                    .as_ref()
+                    .map(|t| (t.text.clone(), t.set_by.clone(), t.set_at))
+            ),
+        );
+        out.insert(format!("{} created", d.name), d.created_at.to_string());
+    }
+    out
+}
+
+fn diff(i: usize, a: &View, j: usize, b: &View) -> String {
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    keys.into_iter()
+        .filter(|k| a.get(*k) != b.get(*k))
+        .map(|k| {
+            format!(
+                "  {k}\n    s{i}: {}\n    s{j}: {}\n",
+                a.get(k).map_or("-", String::as_str),
+                b.get(k).map_or("-", String::as_str)
+            )
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Clients
+// ---------------------------------------------------------------------------
+
+struct Conn {
+    writer: WriteHalf<DuplexStream>,
+    reader: BufReader<ReadHalf<DuplexStream>>,
+}
+
+impl Conn {
+    fn spawn(ctx: ConnContext, port: u16) -> Self {
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let peer = format!("127.0.0.1:{port}").parse().unwrap();
+        tokio::spawn(ferrixd::connection::serve(
+            server, peer, ctx, None, false, None,
+        ));
+        let (rd, writer) = tokio::io::split(client);
+        Self {
+            writer,
+            reader: BufReader::new(rd),
+        }
+    }
+
+    async fn send(&mut self, line: &str) {
+        self.writer
+            .write_all(format!("{line}\r\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn expect(&mut self, needle: &str) -> String {
+        let mut acc = String::new();
+        loop {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {needle:?}; got:\n{acc}"))
+                .expect("read error");
+            assert!(n != 0, "EOF before {needle:?}; got:\n{acc}");
+            acc.push_str(&line);
+            if line.contains(needle) {
+                return acc;
+            }
+        }
+    }
+
+    /// Send `line` and wait until the server has processed it; returns what
+    /// arrived in between.
+    async fn run(&mut self, line: &str) -> String {
+        self.send(line).await;
+        self.send("PING :sync-barrier").await;
+        self.expect("sync-barrier").await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Users, memberships, status, topics, modes and lists reach a server two
+/// hops away, in the burst and live, and a partition removes exactly the
+/// users behind it.
+#[tokio::test]
+async fn three_servers_agree_through_a_partition_and_a_reconnect() {
+    let mut net = Net::new(3).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    alice.run("TOPIC #hall :before linking").await;
+    alice.run("MODE #hall +iklb key 25 *!*@bad.example").await;
+
+    // The burst carries it over two hops.
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let state = net.converged().await;
+    assert!(state["#hall topic"].contains("before linking"), "{state:?}");
+    assert!(state["#hall lists"].contains("bad.example"), "{state:?}");
+
+    // Live changes from the far end.
+    alice.run("MODE #hall -ik key").await;
+    let mut carol = net.client(2, "carol").await;
+    net.converged().await;
+    carol.run("JOIN #hall").await;
+    carol.run("AWAY :lunch").await;
+    net.converged().await;
+    alice.run("MODE #hall +ov carol carol").await;
+    net.converged().await;
+    carol.run("TOPIC #hall :from the far end").await;
+    carol.send("OPER root operpw").await;
+    carol.expect(" 381 ").await;
+    let mut bob = net.client(1, "bob").await;
+    bob.run("JOIN #hall").await;
+    let whole = net.converged().await;
+    assert!(whole["#hall topic"].contains("from the far end"));
+    assert!(whole["user carol"].contains("away=Some(\"lunch\")"));
+    assert!(whole["user carol"].contains("oper=true"));
+
+    // s2 is cut off: both sides keep only their own users.
+    net.cut(1, 2).await;
+    let left = net.converged_in(&[0, 1]).await;
+    assert!(left.contains_key("user alice") && !left.contains_key("user carol"));
+    let right = net.converged_in(&[2]).await;
+    assert!(right.contains_key("user carol") && !right.contains_key("user bob"));
+    alice.expect("QUIT :*.net *.split").await;
+
+    // The same servers over another path: the state is whole again.
+    net.link(2, 0).await;
+    assert_eq!(net.converged().await, whole);
+
+    // And messages reach everyone once.
+    alice.run("PRIVMSG #hall :hello after the split").await;
+    for conn in [&mut bob, &mut carol] {
+        conn.expect("hello after the split").await;
+        assert!(!conn.run("PING x").await.contains("hello after the split"));
+    }
+}
+
+/// `WHOIS` and `WHO` name a remote user's server, however far away it is, and
+/// `WHO` marks a remote operator.
+#[tokio::test]
+async fn remote_users_are_shown_with_their_server_s_name() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    alice.send("OPER root operpw").await;
+    alice.expect(" 381 ").await;
+    let mut bob = net.client(1, "bob").await;
+    let mut carol = net.client(2, "carol").await;
+    net.converged().await;
+    for (conn, nick) in [(&mut bob, "bob"), (&mut carol, "carol")] {
+        let whois = conn.run("WHOIS alice").await;
+        assert!(
+            whois.contains(&format!(" 312 {nick} alice s0.test :node 0")),
+            "{whois}"
+        );
+        let who = conn.run("WHO alice").await;
+        assert!(who.contains(" s0.test alice H*"), "{who}");
+    }
+}
+
+/// Both halves change the same channel during a split: every server has to
+/// settle on the same topic, key, limit, modes and lists.
+#[tokio::test]
+async fn conflicting_changes_during_a_split_converge() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #c").await;
+    net.converged().await;
+    let mut carol = net.client(2, "carol").await;
+    carol.run("JOIN #c").await;
+    net.converged().await;
+    alice.run("MODE #c +o carol").await;
+    net.converged().await;
+
+    net.cut(0, 1).await;
+    alice.run("TOPIC #c :left").await;
+    alice.run("MODE #c +kl aaa 10").await;
+    alice.run("MODE #c -n+m").await;
+    alice.run("MODE #c +b *!*@left.example").await;
+    carol.run("TOPIC #c :right").await;
+    carol.run("MODE #c +kl zzz 20").await;
+    carol.run("MODE #c +b *!*@right.example").await;
+
+    net.link(0, 1).await;
+    let state = net.converged().await;
+    assert!(state["#c lists"].contains("left.example"));
+    assert!(state["#c lists"].contains("right.example"));
+    // Equal channel timestamps merge: a flag set on either side stays set.
+    assert!(state["#c modes"].contains("mn"), "{}", state["#c modes"]);
+}
+
+/// The same channel created independently on both halves: the older one wins,
+/// and nothing of the younger one's authority survives on any server.
+#[tokio::test]
+async fn the_older_channel_wins_everywhere() {
+    let mut net = Net::new(3).await;
+    net.link(1, 2).await;
+    let mut old = net.client(0, "old").await;
+    old.run("JOIN #dup").await;
+    old.run("MODE #dup +b *!*@old.example").await;
+    let mut young = net.client(2, "young").await;
+    young.run("JOIN #dup").await;
+    young.run("MODE #dup +ikl sesame 5").await;
+    young.run("MODE #dup +b *!*@young.example").await;
+    // Creation times have one-second resolution; make the order explicit.
+    let folded = net.nodes[0].server.fold("#dup");
+    let channel = net.nodes[0].server.find_channel(&folded).unwrap();
+    channel.data.lock().created_at -= 100;
+
+    net.link(0, 1).await;
+    let state = net.converged().await;
+    let uid = |nick: &str| {
+        state[&format!("user {nick}")]
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(state["#dup members"].contains(&format!("{}:10", uid("old"))));
+    assert!(state["#dup members"].contains(&format!("{}:00", uid("young"))));
+    assert_eq!(state["#dup modes"], r#"("+nt", [])"#);
+    assert!(!state["#dup lists"].contains("young.example"), "{state:?}");
+    assert!(state["#dup lists"].contains("old.example"), "{state:?}");
+}
+
+/// A default mode an operator switched off (`-nt`) stays off on servers that
+/// learn the channel from a burst.
+#[tokio::test]
+async fn a_cleared_default_mode_survives_the_burst() {
+    let mut net = Net::new(3).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #open").await;
+    alice.run("MODE #open -nt").await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let state = net.converged().await;
+    assert_eq!(state["#open modes"], r#"("+", [])"#);
+}
+
+/// A registered channel comes back with its saved modes and topic: the other
+/// servers, which hold no registration, have to learn them, whichever side
+/// the first member joins on.
+#[tokio::test]
+async fn a_registered_channel_s_saved_state_reaches_the_others() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    net.nodes[0]
+        .server
+        .accounts
+        .set_password("alice", "pw")
+        .unwrap();
+    let mut alice = net.sasl_client(0, "alice", "pw").await;
+    alice.run("JOIN #reg").await;
+    let reply = alice.run("REGISTER #reg").await;
+    assert!(
+        !reply.contains("FAIL") && !reply.contains(" 421 "),
+        "{reply}"
+    );
+    alice.run("TOPIC #reg :kept").await;
+    alice.run("MODE #reg +sm-nt").await;
+    alice.run("PART #reg").await;
+    let mut carol = net.client(2, "carol").await;
+    carol.run("JOIN #reg").await;
+    let state = net.converged().await;
+    assert!(state["#reg topic"].contains("kept"), "{state:?}");
+    // `-nt` too: the `+nt` carol's server gave the channel was no choice.
+    assert_eq!(state["#reg modes"], r#"("+ms", [])"#, "{state:?}");
+    carol.run("PART #reg").await;
+    net.converged().await;
+    alice.run("JOIN #reg").await;
+    let state = net.converged().await;
+    assert!(state["#reg topic"].contains("kept"), "{state:?}");
+    assert_eq!(state["#reg modes"], r#"("+ms", [])"#, "{state:?}");
+}
+
+/// The same after a split: `+nt` nobody touched on one half, `-nt` set on
+/// the other. Both halves have to come to the same, whoever bursts first.
+#[tokio::test]
+async fn untouched_defaults_converge_after_a_split() {
+    for cleared_on in [0, 2] {
+        let mut net = Net::new(3).await;
+        net.link(0, 1).await;
+        net.link(1, 2).await;
+        let mut op = net.client(cleared_on, "op").await;
+        op.run("JOIN #d").await;
+        net.converged().await;
+        let mut other = net.client(2 - cleared_on, "other").await;
+        other.run("JOIN #d").await;
+        net.converged().await;
+        net.cut(0, 1).await;
+        op.run("MODE #d -nt").await;
+        net.link(0, 1).await;
+        net.converged().await;
+    }
+}
+
+/// The same nick taken on both halves: every server keeps the same holder.
+#[tokio::test]
+async fn nick_collisions_leave_one_holder_everywhere() {
+    let mut net = Net::new(4).await;
+    net.link(0, 1).await;
+    net.link(2, 3).await;
+    // Colliding pairs at every distance from the healed link, joined to a
+    // channel, so that memberships of the losers have to go too.
+    let mut conns = Vec::new();
+    for (node, nick) in [
+        (0, "near"),
+        (3, "near"),
+        (1, "edge"),
+        (2, "edge"),
+        (0, "mixed"),
+        (2, "mixed"),
+    ] {
+        let mut conn = net.client(node, nick).await;
+        conn.run("JOIN #n").await;
+        conns.push(conn);
+    }
+    net.link(1, 2).await;
+    let state = net.converged().await;
+    for nick in ["near", "edge", "mixed"] {
+        let uid = state[&format!("user {nick}")].split(' ').next().unwrap();
+        // SIDs ascend with the node number: the left half's users win.
+        assert!(uid.starts_with("10A") || uid.starts_with("20B"), "{uid}");
+        assert!(state["#n members"].contains(uid));
+    }
+    assert_eq!(state["#n members"].matches(':').count(), 3, "{state:?}");
+}
+
+/// A small deterministic generator (SplitMix64): a failing seed reproduces.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        usize::try_from((z ^ (z >> 31)) % u64::try_from(below).unwrap()).unwrap()
+    }
+}
+
+/// Random operations on four servers while links are cut and re-made in
+/// random places: after each heal every server holds the same state.
+async fn random_partitions(seed: u64) {
+    let mut rng = Rng(seed);
+    let mut net = Net::new(4).await;
+    let mut edges = vec![(0, 1), (1, 2), (2, 3)];
+    for &(a, b) in &edges {
+        net.link(a, b).await;
+    }
+    let mut clients = Vec::new();
+    for i in 0..8 {
+        let mut conn = net.client(i % 4, &format!("u{i}")).await;
+        conn.send("OPER root operpw").await;
+        conn.expect(" 381 ").await;
+        clients.push(conn);
+    }
+    net.converged().await;
+    for round in 0..4 {
+        // Cut one link: a tree falls into exactly two parts.
+        let (a, b) = edges.remove(rng.next(edges.len()));
+        net.cut(a, b).await;
+        for step in 0..30 {
+            let who = rng.next(clients.len());
+            let chan = format!("#r{}", rng.next(3));
+            let line = match rng.next(12) {
+                0..=2 => format!("JOIN {chan}"),
+                3 => format!("PART {chan}"),
+                4 => format!("TOPIC {chan} :topic {round}.{step}"),
+                5 => format!("MODE {chan} +k key{}", rng.next(50)),
+                6 => format!("MODE {chan} +l {}", 20 + rng.next(50)),
+                7 => format!("MODE {chan} +b *!*@h{}.example", rng.next(20)),
+                8 => format!(
+                    "MODE {chan} {}{}",
+                    ["+", "-"][rng.next(2)],
+                    ["m", "s", "n", "t"][rng.next(4)]
+                ),
+                9 => format!("MODE {chan} +v u{}", rng.next(8)),
+                10 => format!("NICK n{}", rng.next(6)),
+                _ => [format!("AWAY :gone {step}"), "AWAY".to_owned()][rng.next(2)].clone(),
+            };
+            clients[who].send(&line).await;
+        }
+        for (i, conn) in clients.iter_mut().enumerate() {
+            // A client killed by an earlier collision is replaced.
+            let alive = net.nodes[i % 4]
+                .server
+                .clients_snapshot()
+                .iter()
+                .any(|c| c.data.lock().realname == format!("Real u{i}"));
+            if alive {
+                conn.run("PING x").await;
+            }
+        }
+        // Heal through a random link between the two parts.
+        let mut left = BTreeSet::from([a]);
+        while let Some(&(x, y)) = edges
+            .iter()
+            .find(|(x, y)| left.contains(x) != left.contains(y))
+        {
+            left.extend([x, y]);
+        }
+        let right: Vec<usize> = (0..4).filter(|n| !left.contains(n)).collect();
+        let left: Vec<usize> = left.into_iter().collect();
+        let (x, y) = (left[rng.next(left.len())], right[rng.next(right.len())]);
+        net.link(x, y).await;
+        edges.push((x, y));
+        net.converged().await;
+        for (i, conn) in clients.iter_mut().enumerate() {
+            let alive = net.nodes[i % 4]
+                .server
+                .clients_snapshot()
+                .iter()
+                .any(|c| c.data.lock().realname == format!("Real u{i}"));
+            if !alive {
+                net.port += 1;
+                *conn = Conn::spawn(net.nodes[i % 4].ctx.clone(), net.port);
+                conn.send(&format!("NICK r{round}x{i}")).await;
+                conn.send(&format!("USER u{i} 0 * :Real u{i}")).await;
+                conn.expect(" 001 ").await;
+                conn.send("OPER root operpw").await;
+                conn.expect(" 381 ").await;
+            }
+        }
+        net.converged().await;
+    }
+}
+
+#[tokio::test]
+async fn random_partitions_converge_seed_1() {
+    random_partitions(1).await;
+}
+
+#[tokio::test]
+async fn random_partitions_converge_seed_2() {
+    random_partitions(2).await;
+}
+
+#[tokio::test]
+async fn random_partitions_converge_seed_3() {
+    random_partitions(3).await;
+}
+
+#[tokio::test]
+async fn random_partitions_converge_seed_4() {
+    random_partitions(4).await;
+}

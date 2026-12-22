@@ -101,6 +101,9 @@ With a client that speaks IRCv3 (most do), try:
 The server replays recent channel history in a `batch`, each message carrying
 the same `msgid` it had when delivered live.
 
+Which clients support which of ferrixd's features is listed in
+[Client Compatibility](/reference/client-compatibility).
+
 ## 6. Try the web client (optional)
 
 ferrixd serves its own browser client. `--dev` does not enable it, so stop

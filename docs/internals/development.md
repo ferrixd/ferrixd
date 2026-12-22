@@ -65,8 +65,9 @@ non-negotiable:
   suite (`not implementation-specific and not deprecated`) against a
   release build with ferrixd's controller (`ci/irctest/ferrixd.py`). The
   expected-failures baseline (`ci/irctest/expected-failures.txt`) is empty,
-  so any failure fails the job; see `ci/irctest/README.md` to run it
-  locally (install `faketime` so the time-dependent tests run quickly).
+  so any failure fails the job. `ci/irctest/run.sh` runs it locally
+  (install `faketime` so the time-dependent tests run quickly); the
+  results are published [per release](/reference/conformance).
 - **Spec drift**: `ci/ircv3-drafts.toml` pins every implemented draft spec;
   the weekly `spec-watch` workflow reports upstream changes and likely
   ratifications ([policy](/reference/capabilities#draft-specifications-and-ratification)).

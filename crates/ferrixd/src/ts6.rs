@@ -1,4 +1,4 @@
-//! TS6 bridge — linking with charybdis-family IRCds (solanum, ratbox, …).
+//! TS6 bridge — linking with charybdis-family IRCds (solanum).
 //!
 //! ferrixd's native S2S protocol (see [`crate::s2s`]) is the internal lingua
 //! franca: every state change crosses the network as a [`LinkMessage`]. This
@@ -15,11 +15,14 @@
 //! nine chars: a 3-char SID plus six `[A-Z0-9]`), so a per-link [`UidMapper`]
 //! allocates TS6-shaped aliases and translates references in both directions.
 //!
-//! Deliberate simplifications, documented in the book: timestamps sent to the
-//! peer are our wall clock (channel TS = creation time), and TS conflicts are
-//! resolved by trusting the peer's view rather than the full TS6 rules —
-//! appropriate for bridging a ferrix network to an existing TS6 network over
-//! one authenticated link, not for adversarial meshes.
+//! The reference implementation is solanum: its `doc/technical/ts6.md`, and
+//! its source where the two differ (noted at the frames concerned).
+//! `ci/federation/interop.py ts6` runs the bridge against a real one.
+//!
+//! Deliberate simplifications, documented in the book: nick timestamps sent
+//! to the peer are our wall clock, so a nick collision across the bridge may
+//! end differently than inside either network. Channel timestamps are real,
+//! and channel conflicts follow the TS6 rules on both sides.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,8 +34,21 @@ use crate::state::{MemberPrefix, Server, now_unix};
 use crate::wire::Line;
 
 /// The CAPAB set we advertise: quit storms, ban/except/invex bursts, extended
-/// user introductions, encapsulated commands, and topic bursts.
-pub const OUR_CAPAB: &str = "QS EX IE EUID ENCAP TB";
+/// user introductions, encapsulated commands, topic bursts, and messages to a
+/// channel's `@`/`+` members only (`CHW`).
+pub const OUR_CAPAB: &str = "QS EX IE CHW EUID ENCAP TB";
+
+/// Bytes one line may take on a TS6 link, less the CRLF.
+const TS6_LINE_BYTES: usize = 510;
+
+/// The longest host name a TS6 server accepts for a user.
+const TS6_HOST_BYTES: usize = 63;
+
+/// The longest user name a TS6 server accepts for a user.
+const TS6_USER_BYTES: usize = 10;
+
+/// The channel flags both sides know under the same letter and meaning.
+const SHARED_FLAGS: &str = "imnpst";
 
 /// Whether `s` is a well-formed TS6 SID: `[0-9][A-Z0-9][A-Z0-9]`.
 #[must_use]
@@ -66,6 +82,22 @@ pub struct UidMapper {
     to_ts6: HashMap<String, String>,
     to_ferrix: HashMap<String, String>,
     next: u64,
+    /// Whether the lines being encoded are our burst: what it says about a
+    /// channel is merged by the peer, never taken away from it.
+    pub bursting: bool,
+    /// The users the peer was told about, as of the last line encoded. Lines
+    /// wait in a queue, so what the server knows by now can be ahead of them.
+    identities: HashMap<String, Identity>,
+}
+
+/// What a `SIGNON` says about a user.
+#[derive(Debug)]
+struct Identity {
+    nick: String,
+    user: String,
+    host: String,
+    /// `0` if logged out.
+    account: String,
 }
 
 impl UidMapper {
@@ -85,6 +117,74 @@ impl UidMapper {
         self.to_ts6.insert(ferrix_uid.to_owned(), alias.clone());
         self.to_ferrix.insert(alias.clone(), ferrix_uid.to_owned());
         Some(alias)
+    }
+
+    /// Follow what `msg` tells the peer about a user.
+    fn note_identity(&mut self, msg: &LinkMessage, server: &Server) {
+        let account = |name: &str| if name == "*" { "0" } else { name }.to_owned();
+        match msg {
+            LinkMessage::Uid {
+                uid,
+                nick,
+                user,
+                host,
+                account: name,
+                ..
+            } => {
+                let identity = Identity {
+                    nick: nick.clone(),
+                    user: user.clone(),
+                    host: host.clone(),
+                    account: account(name),
+                };
+                self.identities.insert(uid.clone(), identity);
+            }
+            LinkMessage::Nick { uid, nick } => {
+                if let Some(known) = self.identities.get_mut(uid) {
+                    known.nick.clone_from(nick);
+                }
+            }
+            LinkMessage::Schghost { uid, host, user } => {
+                if let Some(known) = self.identities.get_mut(uid) {
+                    known.host.clone_from(host);
+                    if let Some(user) = user {
+                        known.user.clone_from(user);
+                    }
+                }
+            }
+            LinkMessage::Saccount { uid, account: name } => {
+                if let Some(known) = self.identities.get_mut(uid) {
+                    known.account = account(name);
+                }
+            }
+            LinkMessage::Quit { uid, .. } | LinkMessage::Kill { uid, .. } => {
+                self.identities.remove(uid);
+            }
+            // The users behind it are gone without a line of their own.
+            LinkMessage::Squit { .. } => {
+                self.identities
+                    .retain(|uid, _| server.nick_of_uid(uid).is_some());
+            }
+            _ => {}
+        }
+    }
+
+    /// `:<uid> SIGNON <nick> <user> <host> <ts> <account|0>`: all of a user's
+    /// identity at once.
+    fn signon(&mut self, uid: &str) -> Vec<Bytes> {
+        let (Some(alias), Some(known)) = (self.to_ts6(uid), self.identities.get(uid)) else {
+            return Vec::new();
+        };
+        vec![
+            Line::server(&alias)
+                .command("SIGNON")
+                .param(&known.nick)
+                .param(&ts6_user(&known.user))
+                .param(&ts6_host(&known.host))
+                .param(&now_unix().to_string())
+                .param(&known.account)
+                .build(),
+        ]
     }
 
     /// The ferrix UID behind a TS6 identifier: an allocated alias maps back,
@@ -139,6 +239,8 @@ pub enum Ts6In {
         host: String,
         account: Option<String>,
         realname: String,
+        /// The user modes it arrives with (`+i`, `+oi`, …).
+        umodes: String,
     },
     /// `:<uid> NICK <newnick> [<ts>]`
     Nick { uid: String, nick: String },
@@ -167,6 +269,16 @@ pub enum Ts6In {
         channels: String,
         reason: String,
     },
+    /// `:<uid> JOIN 0` — the user leaves every channel.
+    PartAll { uid: String },
+    /// `:<sid> BMASK <ts> <chan> <b|e|I> :<masks>` — a list in a burst.
+    Bmask {
+        source: String,
+        channel: String,
+        ts: u64,
+        letter: char,
+        masks: Vec<String>,
+    },
     /// `:<uid> PRIVMSG|NOTICE <target> :<text>`
     Msg {
         source: String,
@@ -190,13 +302,17 @@ pub enum Ts6In {
         target: String,
         reason: String,
     },
-    /// `:<uid> TOPIC <chan> :<text>`
+    /// `:<uid> TOPIC <chan> :<text>`, or from a server
+    /// `:<sid> TOPIC <chan> <setby> <ts> :<text>`
     Topic {
         source: String,
         channel: String,
+        /// Setter and time, when the frame names them.
+        set: Option<(String, u64)>,
         text: String,
     },
-    /// `:<sid> TB <chan> <ts> [<setby>] :<text>` — topic burst.
+    /// `:<sid> TB <chan> <ts> [<setby>] :<text>` or
+    /// `:<source> ETB <chants> <chan> <ts> <setby> :<text>` — topic burst.
     Tb {
         channel: String,
         set_at: u64,
@@ -216,6 +332,17 @@ pub enum Ts6In {
         uid: String,
         account: Option<String>,
     },
+    /// `:<uid> MODE <uid> :<umodes>` — a user's own modes.
+    Umode { uid: String, flags: String },
+    /// `:<uid> SIGNON <nick> <user> <host> <ts> <account|0>` — a login or
+    /// logout that may change nick, user name and host with it.
+    Signon {
+        uid: String,
+        nick: String,
+        user: String,
+        host: String,
+        account: Option<String>,
+    },
     /// `:<source> WALLOPS :<text>` (also `OPERWALL`/`GLOBOPS`) — an operator
     /// broadcast, fanned out to our `+w` users.
     Wallops { source: String, text: String },
@@ -233,10 +360,35 @@ pub enum Ts6In {
     Save { uid: String },
     /// `ERROR :<reason>`
     Error { reason: String },
-    /// Recognised but deliberately not bridged (PONG, user MODE, …).
+    /// Recognised but deliberately not bridged (PONG, KLINE, …).
     Ignore,
     /// Not a command we know; carried for logging.
     Unknown(String),
+}
+
+impl Ts6In {
+    /// Whether this is about a `&` channel. Those are local to one server, so
+    /// a peer has no say in ours (see `LinkMessage::names_local_channel`).
+    #[must_use]
+    pub fn names_local_channel(&self) -> bool {
+        let local = |name: &str| {
+            name.split(',')
+                .any(|name| crate::casemap::is_local_channel(name.trim_start_matches(['@', '+'])))
+        };
+        match self {
+            Ts6In::Sjoin { channel, .. }
+            | Ts6In::Join { channel, .. }
+            | Ts6In::Bmask { channel, .. }
+            | Ts6In::Tmode { channel, .. }
+            | Ts6In::Kick { channel, .. }
+            | Ts6In::Topic { channel, .. }
+            | Ts6In::Tb { channel, .. }
+            | Ts6In::Invite { channel, .. } => local(channel),
+            Ts6In::Part { channels, .. } => local(channels),
+            Ts6In::Msg { target, .. } => local(target),
+            _ => false,
+        }
+    }
 }
 
 /// Parse one decoded TS6 line into a semantic event. Malformed known commands
@@ -299,6 +451,7 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
                     host,
                     account: (account != "*").then_some(account),
                     realname,
+                    umodes: s(3).unwrap_or_default(),
                 }
             }
             _ => Ts6In::Ignore,
@@ -313,6 +466,7 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
                 host,
                 account: None,
                 realname,
+                umodes: s(3).unwrap_or_default(),
             },
             _ => Ts6In::Ignore,
         },
@@ -354,6 +508,17 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
                 args,
             }
         }
+        "JOIN" if p.len() == 1 && p[0] == "0" => Ts6In::PartAll { uid: src() },
+        "BMASK" => match (s(1), s(2), s(3)) {
+            (Some(channel), Some(letter), Some(masks)) => Ts6In::Bmask {
+                source: src(),
+                channel,
+                ts: p.first().and_then(|v| v.parse().ok()).unwrap_or(0),
+                letter: letter.chars().next().unwrap_or(' '),
+                masks: masks.split_whitespace().map(str::to_owned).collect(),
+            },
+            _ => Ts6In::Ignore,
+        },
         "JOIN" => match s(1) {
             // JOIN <ts> <chan> + — a post-burst single-user join.
             Some(channel) => Ts6In::Join {
@@ -404,13 +569,40 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
             },
             _ => Ts6In::Ignore,
         },
-        "TOPIC" => match s(0) {
-            Some(channel) => Ts6In::Topic {
+        "TOPIC" => match (s(0), p.len()) {
+            // A server names the setter and time: TOPIC <chan> <who> <ts> :<text>
+            (Some(channel), 4..) => Ts6In::Topic {
                 source: src(),
                 channel,
+                set: s(1).zip(p[2].parse().ok()),
+                text: s(3).unwrap_or_default(),
+            },
+            (Some(channel), _) => Ts6In::Topic {
+                source: src(),
+                channel,
+                set: None,
                 text: s(1).unwrap_or_default(),
             },
-            None => Ts6In::Ignore,
+            (None, _) => Ts6In::Ignore,
+        },
+        // ETB <chants> <chan> <ts> <setby> :<text>
+        "ETB" => match (s(1), p.get(2).and_then(|v| v.parse().ok()), s(3), s(4)) {
+            // Nothing to merge in an emptied topic: it was cleared.
+            (Some(channel), Some(set_at), Some(set_by), Some(text)) if text.is_empty() => {
+                Ts6In::Topic {
+                    source: src(),
+                    channel,
+                    set: Some((set_by, set_at)),
+                    text,
+                }
+            }
+            (Some(channel), Some(set_at), Some(set_by), Some(text)) => Ts6In::Tb {
+                channel,
+                set_at,
+                set_by,
+                text,
+            },
+            _ => Ts6In::Ignore,
         },
         "TB" => {
             // TB <chan> <ts> [<setby>] :<text>
@@ -435,7 +627,7 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
         }
         "AWAY" => Ts6In::Away {
             uid: src(),
-            reason: s(0),
+            reason: s(0).filter(|r| !r.is_empty()),
         },
         "KILL" => match s(0) {
             Some(target) => Ts6In::Kill {
@@ -473,6 +665,31 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
             },
             _ => Ts6In::Ignore,
         },
+        // MODE <uid> :<umodes>, or the deprecated channel form without a TS.
+        "MODE" => match (s(0), s(1)) {
+            (Some(channel), Some(flags)) if channel.starts_with('#') => Ts6In::Tmode {
+                source: src(),
+                channel,
+                ts: 0,
+                flags,
+                args: p[2..].iter().map(|a| (*a).to_owned()).collect(),
+            },
+            (Some(uid), Some(flags)) if source.as_deref() == Some(uid.as_str()) => {
+                Ts6In::Umode { uid, flags }
+            }
+            _ => Ts6In::Ignore,
+        },
+        // SIGNON <nick> <user> <host> <ts> <account|0>
+        "SIGNON" => match (s(0), s(1), s(2), s(4)) {
+            (Some(nick), Some(user), Some(host), Some(account)) => Ts6In::Signon {
+                uid: src(),
+                nick,
+                user,
+                host,
+                account: (account != "0" && account != "*").then_some(account),
+            },
+            _ => Ts6In::Ignore,
+        },
         // Operator broadcasts, in all three spellings solanum may use.
         "WALLOPS" | "OPERWALL" | "GLOBOPS" => match s(0) {
             Some(text) => Ts6In::Wallops {
@@ -501,75 +718,192 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
         "ERROR" => Ts6In::Error {
             reason: s(0).unwrap_or_default(),
         },
-        "PONG" | "MODE" | "SVINFO2" | "RESV" | "UNRESV" | "XLINE" | "UNXLINE" | "BAN" | "ETB"
-        | "EOB" | "SNOTE" | "CONNECT" | "ADMIN" | "INFO" | "LINKS" | "MOTD" | "STATS" | "TIME"
-        | "TRACE" | "USERS" | "VERSION" | "WHOIS" | "LOCOPS" | "SIGNON" | "REHASH" | "DLINE"
-        | "UNDLINE" | "KLINE" | "UNKLINE" | "NICKDELAY" | "KNOCK" | "CERTFP" => Ts6In::Ignore,
+        "PONG" | "SVINFO2" | "RESV" | "UNRESV" | "XLINE" | "UNXLINE" | "BAN" | "MLOCK" | "EOB"
+        | "SNOTE" | "CONNECT" | "ADMIN" | "INFO" | "LINKS" | "MOTD" | "STATS" | "TIME"
+        | "TRACE" | "USERS" | "VERSION" | "WHOIS" | "LOCOPS" | "REHASH" | "DLINE" | "UNDLINE"
+        | "KLINE" | "UNKLINE" | "NICKDELAY" | "KNOCK" | "CERTFP" | "OPER" => Ts6In::Ignore,
         other => Ts6In::Unknown(other.to_owned()),
     }
 }
 
-/// Walk a mode `flags` string and translate its argument list between the two
-/// dialects. `map_uid` rewrites `o`/`v` prefix targets; `key_arg_on_remove`
-/// controls the `-k` convention (TS6 carries a `*` argument, ferrix none).
-fn translate_mode_args(
-    flags: &str,
-    args: &[String],
-    key_arg_on_remove: bool,
-    mut map_uid: impl FnMut(&str) -> Option<String>,
-) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
+/// One mode change: whether it sets, the letter, and its argument.
+type ModeStep = (bool, char, Option<String>);
+
+/// Split a mode string into its steps. `takes_arg` says which letters carry an
+/// argument (when setting, when removing) in the dialect it is written in.
+fn mode_steps(flags: &str, args: &[String], takes_arg: fn(bool, char) -> bool) -> Vec<ModeStep> {
     let mut rest = args.iter();
     let mut adding = true;
+    let mut steps = Vec::new();
     for c in flags.chars() {
         match c {
             '+' => adding = true,
             '-' => adding = false,
-            'o' | 'v' => {
-                if let Some(arg) = rest.next() {
-                    if let Some(mapped) = map_uid(arg) {
-                        out.push(mapped);
-                    } else {
-                        out.push(arg.clone());
-                    }
-                }
-            }
-            'k' => {
-                if adding {
-                    if let Some(arg) = rest.next() {
-                        out.push(arg.clone());
-                    }
-                } else {
-                    // TS6 sends `-k *`; ferrix sends `-k` bare. Consume or
-                    // synthesise the placeholder as the target dialect expects.
-                    if !key_arg_on_remove {
-                        let _ = rest.next(); // drop the inbound `*`
-                    } else {
-                        out.push("*".to_owned());
-                    }
-                }
-            }
-            'l' => {
-                if adding && let Some(arg) = rest.next() {
-                    out.push(arg.clone());
-                }
-            }
-            'b' | 'e' | 'I' => {
-                if let Some(arg) = rest.next() {
-                    out.push(arg.clone());
-                }
-            }
-            _ => {}
+            c if takes_arg(adding, c) => steps.push((adding, c, rest.next().cloned())),
+            c => steps.push((adding, c, None)),
         }
     }
-    out
+    steps
 }
 
-/// Translate inbound TS6 mode arguments to ferrix conventions, unaliasing
-/// `o`/`v` targets that refer to our users.
+/// The inverse of [`mode_steps`]; no steps give an empty string.
+fn join_steps(steps: Vec<ModeStep>) -> (String, Vec<String>) {
+    let mut flags = String::new();
+    let mut args = Vec::new();
+    let mut sign = None;
+    for (adding, letter, arg) in steps {
+        if sign != Some(adding) {
+            flags.push(if adding { '+' } else { '-' });
+            sign = Some(adding);
+        }
+        flags.push(letter);
+        args.extend(arg);
+    }
+    (flags, args)
+}
+
+/// Which modes carry an argument on a TS6 link. More than we support: an
+/// unknown one that has an argument must not shift the ones after it.
+fn ts6_takes_arg(adding: bool, letter: char) -> bool {
+    matches!(letter, 'o' | 'v' | 'b' | 'e' | 'I' | 'q' | 'k')
+        || (adding && matches!(letter, 'l' | 'f' | 'j'))
+}
+
+/// Which modes carry an argument in our own dialect (`-k` has none).
+fn ferrix_takes_arg(adding: bool, letter: char) -> bool {
+    matches!(letter, 'o' | 'v' | 'b' | 'e' | 'I') || (adding && matches!(letter, 'k' | 'l'))
+}
+
+/// A list mask as a TS6 peer writes it: the account extban is `$a:` there.
+/// `None` for a mask that cannot be sent.
+fn mask_to_ts6(mask: &str) -> Option<String> {
+    // A mask with a leading `:` makes solanum drop the link, and it takes
+    // what follows a `$` for the channel to forward to.
+    if mask.is_empty() || mask.starts_with(':') || mask.contains(' ') {
+        return None;
+    }
+    Some(match mask.strip_prefix("~a:") {
+        Some(account) => format!("$a:{}", account.replace('$', "?")),
+        None => mask.replace('$', "?"),
+    })
+}
+
+/// A list mask as we write it. `None` for an extended ban of a kind we do not
+/// have: read as an ordinary mask it would match other users.
+fn mask_to_ferrix(mask: &str) -> Option<String> {
+    let (account, rest) = match mask.strip_prefix("$a:") {
+        Some(rest) => (true, rest),
+        None if mask.starts_with('$') => return None,
+        None => (false, mask),
+    };
+    // `<mask>$<channel>` forwards the banned user; we only ban.
+    let rest = rest.split('$').next().unwrap_or(rest);
+    if rest.is_empty() {
+        return None;
+    }
+    Some(if account {
+        format!("~a:{rest}")
+    } else {
+        rest.to_owned()
+    })
+}
+
+/// Translate inbound TS6 modes: `o`/`v` targets that are our users get their
+/// UID back, masks our spelling, and modes we do not have are dropped with
+/// their arguments. The flags are empty when nothing is left.
 #[must_use]
-pub fn mode_args_to_ferrix(flags: &str, args: &[String], mapper: &UidMapper) -> Vec<String> {
-    translate_mode_args(flags, args, false, |uid| Some(mapper.to_ferrix(uid)))
+pub fn modes_to_ferrix(flags: &str, args: &[String], mapper: &UidMapper) -> (String, Vec<String>) {
+    let steps = mode_steps(flags, args, ts6_takes_arg)
+        .into_iter()
+        .filter_map(|(adding, letter, arg)| {
+            let arg = match letter {
+                'o' | 'v' => Some(mapper.to_ferrix(&arg?)),
+                'b' | 'e' | 'I' => Some(mask_to_ferrix(&arg?)?),
+                'k' | 'l' if adding => Some(arg?),
+                'k' | 'l' => None, // TS6 sends `-k *`, we send `-k`
+                c if SHARED_FLAGS.contains(c) => None,
+                _ => return None,
+            };
+            Some((adding, letter, arg))
+        })
+        .collect();
+    join_steps(steps)
+}
+
+/// Translate our modes for a TS6 peer, step by step.
+fn modes_to_ts6(flags: &str, args: &[String], mapper: &mut UidMapper) -> Vec<ModeStep> {
+    mode_steps(flags, args, ferrix_takes_arg)
+        .into_iter()
+        .filter_map(|(adding, letter, arg)| {
+            let arg = match letter {
+                'o' | 'v' => Some(mapper.to_ts6(&arg?)?),
+                'b' | 'e' | 'I' => Some(mask_to_ts6(&arg?)?),
+                'k' | 'l' if adding => Some(arg?),
+                'k' => Some("*".to_owned()),
+                'l' => None,
+                // `+a` and our `+q` (quiet) mean nothing, or something else,
+                // to a TS6 server.
+                c if SHARED_FLAGS.contains(c) => None,
+                _ => return None,
+            };
+            Some((adding, letter, arg))
+        })
+        .collect()
+}
+
+/// Whether a channel (or `@#channel` message target) exists for a TS6 peer:
+/// it has no modeless `+channels`, and `&channels` never leave a server.
+fn bridged_channel(name: &str) -> bool {
+    name.trim_start_matches(['@', '+']).starts_with('#')
+}
+
+/// `host` as a TS6 server accepts it. Anything else makes it kill the user.
+fn ts6_host(host: &str) -> String {
+    let mut out: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | ':') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    // A leading `:` would start the line's last parameter.
+    if out.starts_with(':') {
+        out.insert(0, '0');
+    }
+    out.truncate(TS6_HOST_BYTES);
+    if out.is_empty() {
+        "unknown".to_owned()
+    } else {
+        out
+    }
+}
+
+/// `user` as a TS6 server accepts it (see [`ts6_host`]).
+fn ts6_user(user: &str) -> String {
+    let out: String = user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-.[]\\^_`{|}~".contains(*c))
+        .take(TS6_USER_BYTES)
+        .collect();
+    if out.is_empty() {
+        "user".to_owned()
+    } else {
+        out
+    }
+}
+
+/// The user modes a TS6 server tracks for remote users as we do: `o` and `i`.
+/// Empty when `flags` has neither.
+#[must_use]
+pub fn shared_umodes(flags: &str) -> String {
+    let steps = mode_steps(flags, &[], |_, _| false)
+        .into_iter()
+        .filter(|(_, letter, _)| matches!(letter, 'o' | 'i'))
+        .collect();
+    join_steps(steps).0
 }
 
 /// The display prefix for a burst member: `@` (op), `+` (voice), both, or none.
@@ -607,11 +941,30 @@ pub fn encode_outbound(
             .find_remote_user(&folded)
             .and_then(|u| mapper.to_ts6(&u.uid))
     };
+    // The TS6 identifier of whoever made a change: a user, or the server a
+    // plugin or service acted for (`*` is this one).
+    let actor = |mapper: &mut UidMapper, source: &str| -> Option<String> {
+        if source == "*" {
+            return Some(our_sid.to_owned());
+        }
+        server
+            .sid_of_server_name(source)
+            .filter(|sid| valid_sid(sid))
+            .or_else(|| mapper.to_ts6(source))
+    };
+    let sender = |mapper: &mut UidMapper, source: &str| -> Option<String> {
+        uid_for_source(mapper, source).or_else(|| {
+            server
+                .sid_of_server_name(source)
+                .filter(|sid| valid_sid(sid))
+        })
+    };
     let channel_ts = |channel: &str| {
         server
             .find_channel(&server.fold(channel))
             .map_or_else(now_unix, |c| c.data.lock().created_at)
     };
+    mapper.note_identity(msg, server);
     match msg {
         LinkMessage::Uid {
             sid,
@@ -627,51 +980,48 @@ pub fn encode_outbound(
                 return Vec::new();
             };
             let ts = now_unix().to_string();
+            let (oper, invisible) = server.oper_and_invisible(uid);
+            let mut umodes = "+".to_owned();
+            umodes.extend(invisible.then_some('i'));
+            umodes.extend(oper.then_some('o'));
+            let (user, host) = (ts6_user(user), ts6_host(host));
+            // solanum drops the link over an empty real name.
+            let realname = if realname.trim().is_empty() {
+                nick
+            } else {
+                realname
+            };
+            let introduction = |command: &'static str| {
+                Line::server(sid)
+                    .command(command)
+                    .param(nick)
+                    .param("2")
+                    .param(&ts)
+                    .param(&umodes)
+                    .param(&user)
+                    .param(&host)
+                    .param("0")
+                    .param(&alias)
+            };
+            let mut lines = Vec::new();
             if peer_caps.contains("EUID") {
-                vec![
-                    Line::server(sid)
-                        .command("EUID")
-                        .param(nick)
-                        .param("2")
-                        .param(&ts)
-                        .param("+i")
-                        .param(user)
-                        .param(host)
-                        .param("0")
-                        .param(&alias)
-                        .param(host)
+                lines.push(
+                    introduction("EUID")
+                        .param(&host)
                         .param(account)
                         .trailing(realname)
                         .build(),
-                ]
+                );
             } else {
-                let mut lines = vec![
-                    Line::server(sid)
-                        .command("UID")
-                        .param(nick)
-                        .param("2")
-                        .param(&ts)
-                        .param("+i")
-                        .param(user)
-                        .param(host)
-                        .param("0")
-                        .param(&alias)
-                        .trailing(realname)
-                        .build(),
-                ];
+                lines.push(introduction("UID").trailing(realname).build());
                 if account != "*" {
-                    lines.push(
-                        Line::server(our_sid)
-                            .command("ENCAP")
-                            .param("*")
-                            .param("SU")
-                            .param(&alias)
-                            .param(account)
-                            .build(),
-                    );
+                    lines.push(login_line(&alias, account));
                 }
-                lines
             }
+            if umodes.contains('o') {
+                lines.push(oper_line(&alias));
+            }
+            lines
         }
         LinkMessage::Nick { uid, nick } => match mapper.to_ts6(uid) {
             Some(alias) => vec![
@@ -701,10 +1051,8 @@ pub fn encode_outbound(
             text,
             ..
         } => {
-            let (Some(src), Some(dst)) = (
-                uid_for_source(mapper, source),
-                uid_for_source(mapper, target),
-            ) else {
+            let (Some(src), Some(dst)) = (sender(mapper, source), uid_for_source(mapper, target))
+            else {
                 return Vec::new();
             };
             vec![
@@ -721,16 +1069,28 @@ pub fn encode_outbound(
             notice,
             text,
             ..
-        } => match uid_for_source(mapper, source) {
-            Some(src) => vec![
+        } => match sender(mapper, source) {
+            Some(src) if bridged_channel(channel) => vec![
                 Line::server(&src)
                     .command(if *notice { "NOTICE" } else { "PRIVMSG" })
                     .param(channel)
                     .trailing(text)
                     .build(),
             ],
-            None => Vec::new(),
+            _ => Vec::new(),
         },
+        // From here on, nothing about a channel the peer cannot have.
+        LinkMessage::Sjoin { channel, .. }
+        | LinkMessage::Spart { channel, .. }
+        | LinkMessage::Stopic { channel, .. }
+        | LinkMessage::Smode { channel, .. }
+        | LinkMessage::Skick { channel, .. }
+        | LinkMessage::Sknock { channel, .. }
+        | LinkMessage::Sinvite { channel, .. }
+            if !bridged_channel(channel) =>
+        {
+            Vec::new()
+        }
         LinkMessage::Sjoin {
             channel,
             uid,
@@ -782,31 +1142,57 @@ pub fn encode_outbound(
             set_at,
             text,
         } => {
-            if source == "*" {
-                // Burst topic: TB carries the original setter and timestamp.
-                if !peer_caps.contains("TB") || text.is_empty() {
-                    return Vec::new();
-                }
+            let from_server = source == "*" || server.sid_of_server_name(source).is_some();
+            let Some(src) = actor(mapper, source) else {
+                return Vec::new();
+            };
+            if !from_server {
                 return vec![
-                    Line::server(our_sid)
-                        .command("TB")
-                        .param(channel)
-                        .param(&set_at.to_string())
-                        .param(set_by)
-                        .trailing(text)
-                        .build(),
-                ];
-            }
-            match mapper.to_ts6(source) {
-                Some(src) => vec![
                     Line::server(&src)
                         .command("TOPIC")
                         .param(channel)
                         .trailing(text)
                         .build(),
-                ],
-                None => Vec::new(),
+                ];
             }
+            if source == "*" && text.is_empty() {
+                return Vec::new();
+            }
+            let set_by = set_by.split(' ').next().filter(|s| !s.is_empty());
+            let set_by = set_by.unwrap_or(our_name);
+            let set_at = set_at.to_string();
+            vec![if peer_caps.contains("EOPMOD") {
+                // The newer topic wins, as between our own servers.
+                Line::server(&src)
+                    .command("ETB")
+                    .param(&channel_ts(channel).to_string())
+                    .param(channel)
+                    .param(&set_at)
+                    .param(set_by)
+                    .trailing(text)
+                    .build()
+            } else if source != "*" {
+                Line::server(&src)
+                    .command("TOPIC")
+                    .param(channel)
+                    .param(set_by)
+                    .param(&set_at)
+                    .trailing(text)
+                    .build()
+            } else if peer_caps.contains("TB") {
+                // Without ETB the *older* topic wins there: charybdis and
+                // solanum both compare that way, whatever their TS6
+                // description says.
+                Line::server(&src)
+                    .command("TB")
+                    .param(channel)
+                    .param(&set_at)
+                    .param(set_by)
+                    .trailing(text)
+                    .build()
+            } else {
+                return Vec::new();
+            }]
         }
         LinkMessage::Smode {
             channel,
@@ -815,25 +1201,15 @@ pub fn encode_outbound(
             flags,
             args,
         } => {
-            let src = if source == "*" {
-                our_sid.to_owned()
-            } else {
-                match mapper.to_ts6(source) {
-                    Some(src) => src,
-                    None => return Vec::new(),
-                }
+            let Some(src) = actor(mapper, source) else {
+                return Vec::new();
             };
-            let args = translate_mode_args(flags, args, true, |uid| mapper.to_ts6(uid));
             let ts = if *ts > 0 { *ts } else { channel_ts(channel) };
-            let mut line = Line::server(&src)
-                .command("TMODE")
-                .param(&ts.to_string())
-                .param(channel)
-                .param(flags);
-            for arg in &args {
-                line = line.param(arg);
+            let steps = modes_to_ts6(flags, args, mapper);
+            if source == "*" {
+                return burst_modes(&src, channel, ts, steps, mapper.bursting);
             }
-            vec![line.build()]
+            tmode(&src, channel, ts, steps)
         }
         LinkMessage::Skick {
             channel,
@@ -841,12 +1217,7 @@ pub fn encode_outbound(
             target,
             reason,
         } => {
-            let src = if source == "*" {
-                Some(our_sid.to_owned())
-            } else {
-                mapper.to_ts6(source)
-            };
-            let (Some(src), Some(dst)) = (src, mapper.to_ts6(target)) else {
+            let (Some(src), Some(dst)) = (actor(mapper, source), mapper.to_ts6(target)) else {
                 return Vec::new();
             };
             vec![
@@ -868,19 +1239,11 @@ pub fn encode_outbound(
             }
             None => Vec::new(),
         },
+        // `SU` logs out too, but only a configured services server may send
+        // it. A user's own `SIGNON` is taken from any.
+        LinkMessage::Saccount { uid, account } if account == "*" => mapper.signon(uid),
         LinkMessage::Saccount { uid, account } => match mapper.to_ts6(uid) {
-            Some(alias) => {
-                let line = Line::server(our_sid)
-                    .command("ENCAP")
-                    .param("*")
-                    .param("SU")
-                    .param(&alias);
-                vec![if account == "*" {
-                    line.build()
-                } else {
-                    line.param(account).build()
-                }]
-            }
+            Some(alias) => vec![login_line(&alias, account)],
             None => Vec::new(),
         },
         LinkMessage::Kill { uid, reason } => match mapper.to_ts6(uid) {
@@ -895,25 +1258,30 @@ pub fn encode_outbound(
         },
         // Realname changes have no TS6 equivalent; drop them at the bridge.
         LinkMessage::Ssetname { .. } => Vec::new(),
-        // Umodes: only `+o`/`-o` has a TS6 equivalent worth sending, as a user
-        // MODE line from the user itself.
-        LinkMessage::Sumode { uid, flags } => match mapper.to_ts6(uid) {
-            Some(alias) if flags.contains('o') => vec![
-                Line::server(&alias)
-                    .command("MODE")
-                    .param(&alias)
-                    .param(if flags.starts_with('-') { "-o" } else { "+o" })
-                    .build(),
-            ],
+        LinkMessage::Sumode { uid, flags } => match (mapper.to_ts6(uid), shared_umodes(flags)) {
+            (Some(alias), flags) if !flags.is_empty() => {
+                let mut lines = vec![
+                    Line::server(&alias)
+                        .command("MODE")
+                        .param(&alias)
+                        .trailing(&flags)
+                        .build(),
+                ];
+                if mode_steps(&flags, &[], |_, _| false).contains(&(true, 'o', None)) {
+                    lines.push(oper_line(&alias));
+                }
+                lines
+            }
             _ => Vec::new(),
         },
+        // Only a peer that says it relays knocks takes one (solanum does not).
         LinkMessage::Sknock {
-            source,
-            channel,
-            mask: _,
+            source, channel, ..
         } => match mapper.to_ts6(source) {
-            Some(alias) => vec![Line::server(&alias).command("KNOCK").param(channel).build()],
-            None => Vec::new(),
+            Some(alias) if peer_caps.contains("KNOCK") => {
+                vec![Line::server(&alias).command("KNOCK").param(channel).build()]
+            }
+            _ => Vec::new(),
         },
         // Message redaction, channel rename and tags-only messages cannot be
         // mapped onto TS6; dropped at the bridge (documented divergence). A
@@ -924,25 +1292,28 @@ pub fn encode_outbound(
         | LinkMessage::TagMessage { .. }
         | LinkMessage::MultilineStart { .. }
         | LinkMessage::MultilineEnd { .. } => Vec::new(),
-        LinkMessage::Schghost { uid, host } => match mapper.to_ts6(uid) {
-            // charybdis-family servers accept an encapsulated CHGHOST.
-            Some(alias) => vec![
-                Line::server(our_sid)
-                    .command("ENCAP")
-                    .param("*")
-                    .param("CHGHOST")
-                    .param(&alias)
-                    .param(host)
-                    .build(),
-            ],
+        // Only `SIGNON` changes a user name.
+        LinkMessage::Schghost {
+            uid, user: Some(_), ..
+        } => mapper.signon(uid),
+        LinkMessage::Schghost { uid, host, .. } => match mapper.to_ts6(uid) {
+            // Servers that know EUID take the bare form, and only that one
+            // reaches the servers behind them.
+            Some(alias) => {
+                let line = Line::server(our_sid);
+                let line = if peer_caps.contains("EUID") {
+                    line.command("CHGHOST")
+                } else {
+                    line.command("ENCAP").param("*").param("CHGHOST")
+                };
+                vec![line.param(&alias).param(&ts6_host(host)).build()]
+            }
             None => Vec::new(),
         },
-        LinkMessage::Swallops { source, text } => vec![
-            Line::server(source)
-                .command("WALLOPS")
-                .trailing(text)
-                .build(),
-        ],
+        LinkMessage::Swallops { source, text } => {
+            let src = sender(mapper, source).unwrap_or_else(|| our_sid.to_owned());
+            vec![Line::server(&src).command("WALLOPS").trailing(text).build()]
+        }
         LinkMessage::Sinvite {
             source,
             target,
@@ -1016,6 +1387,143 @@ pub fn encode_outbound(
     }
 }
 
+/// `:<uid> ENCAP * LOGIN <account>`, which any server may relay for its user.
+fn login_line(alias: &str, account: &str) -> Bytes {
+    Line::server(alias)
+        .command("ENCAP")
+        .param("*")
+        .param("LOGIN")
+        .param(account)
+        .build()
+}
+
+/// `:<uid> ENCAP * OPER <name>`: solanum's `WHOIS` shows a remote operator
+/// only once it has a name for them. This form carries no solanum privilege
+/// set, which our operators do not have; the name says where they are one.
+fn oper_line(alias: &str) -> Bytes {
+    Line::server(alias)
+        .command("ENCAP")
+        .param("*")
+        .param("OPER")
+        .param("ferrixd")
+        .build()
+}
+
+/// Most mode arguments solanum takes from one line (`MAXMODEPARAMSSERV`).
+const TMODE_ARGS: usize = 10;
+
+/// `TMODE` for `steps`, in as many lines as they need.
+fn tmode(src: &str, channel: &str, ts: u64, steps: Vec<ModeStep>) -> Vec<Bytes> {
+    let ts = ts.to_string();
+    let line = |steps: Vec<ModeStep>| {
+        let (flags, args) = join_steps(steps);
+        let mut line = Line::server(src)
+            .command("TMODE")
+            .param(&ts)
+            .param(channel)
+            .param(&flags);
+        for arg in &args {
+            line = line.param(arg);
+        }
+        line.build()
+    };
+    let head = line(Vec::new()).len();
+    let mut lines = Vec::new();
+    let mut now: Vec<ModeStep> = Vec::new();
+    let (mut bytes, mut args) = (head, 0);
+    for step in steps {
+        let takes = usize::from(step.2.is_some());
+        // Sign, letter, space and argument.
+        let size = 3 + step.2.as_ref().map_or(0, String::len);
+        if !now.is_empty() && (bytes + size > TS6_LINE_BYTES || args + takes > TMODE_ARGS) {
+            lines.push(line(std::mem::take(&mut now)));
+            (bytes, args) = (head, 0);
+        }
+        bytes += size;
+        args += takes;
+        now.push(step);
+    }
+    if !now.is_empty() {
+        lines.push(line(now));
+    }
+    lines
+}
+
+/// The state of a channel, for a peer to *merge* with its own (a `TMODE`
+/// would replace a key or limit instead): flags, key and limit in an `SJOIN`
+/// without members, lists as `BMASK`.
+fn burst_modes(
+    src: &str,
+    channel: &str,
+    ts: u64,
+    steps: Vec<ModeStep>,
+    bursting: bool,
+) -> Vec<Bytes> {
+    let ts_param = ts.to_string();
+    let mut lines = Vec::new();
+    let (mut simple, mut lists, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for step in steps {
+        match step {
+            (true, 'b' | 'e' | 'I', _) => lists.push(step),
+            (true, 'o' | 'v', _) => rest.push(step),
+            (true, ..) => simple.push(step),
+            // Our burst does not take anything away from the peer's side.
+            (false, ..) if bursting => {}
+            (false, ..) => rest.push(step),
+        }
+    }
+    // Flags first: solanum's SJOIN loses a flag that follows a mode with an
+    // argument (`+kn key` sets no `n`).
+    simple.sort_by_key(|(_, _, arg)| arg.is_some());
+    if !simple.is_empty() {
+        let (flags, args) = join_steps(simple);
+        let mut line = Line::server(src)
+            .command("SJOIN")
+            .param(&ts_param)
+            .param(channel)
+            .param(&flags);
+        for arg in &args {
+            line = line.param(arg);
+        }
+        lines.push(line.trailing("").build());
+    }
+    for letter in ['b', 'e', 'I'] {
+        // An empty one, less its CRLF, is what every line costs.
+        let head = bmask(src, &ts_param, channel, letter, "").len() - 2;
+        let room = TS6_LINE_BYTES.saturating_sub(head);
+        let mut masks = String::new();
+        for mask in lists
+            .iter()
+            .filter(|(_, l, _)| *l == letter)
+            .filter_map(|(_, _, arg)| arg.as_deref())
+        {
+            if !masks.is_empty() && masks.len() + 1 + mask.len() > room {
+                lines.push(bmask(src, &ts_param, channel, letter, &masks));
+                masks.clear();
+            }
+            if !masks.is_empty() {
+                masks.push(' ');
+            }
+            masks.push_str(mask);
+        }
+        if !masks.is_empty() {
+            lines.push(bmask(src, &ts_param, channel, letter, &masks));
+        }
+    }
+    lines.extend(tmode(src, channel, ts, rest));
+    lines
+}
+
+fn bmask(src: &str, ts: &str, channel: &str, letter: char, masks: &str) -> Bytes {
+    Line::server(src)
+        .command("BMASK")
+        .param(ts)
+        .param(channel)
+        .param(&letter.to_string())
+        .trailing(masks)
+        .build()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1023,6 +1531,26 @@ mod tests {
 
     fn parse_line(line: &str) -> Ts6In {
         parse_ts6(&Message::parse(line.as_bytes()).unwrap())
+    }
+
+    /// A plugin can change any number of modes at once.
+    #[test]
+    fn tmode_is_split_to_what_solanum_reads() {
+        for (count, width) in [(25, 10), (12, 90)] {
+            let masks: Vec<String> = (0..count).map(|i| format!("{i:0width$}!*@*")).collect();
+            let steps = masks.iter().map(|m| (true, 'b', Some(m.clone())));
+            let mut seen = Vec::new();
+            for line in tmode("1AA", "#c", 5, steps.collect()) {
+                assert!(line.len() <= 512, "{} bytes", line.len());
+                let line = String::from_utf8(line.to_vec()).unwrap();
+                let params: Vec<&str> = line.trim_end().split(' ').skip(2).collect();
+                assert!(params.len() - 3 <= 10, "{line}");
+                assert_eq!(params[2], format!("+{}", "b".repeat(params.len() - 3)));
+                seen.extend(params[3..].iter().map(|m| (*m).to_owned()));
+            }
+            assert_eq!(seen, masks);
+        }
+        assert!(tmode("1AA", "#c", 5, Vec::new()).is_empty());
     }
 
     #[test]
@@ -1099,6 +1627,7 @@ mod tests {
                 host: "host.example".into(),
                 account: Some("alice".into()),
                 realname: "Alice".into(),
+                umodes: "+i".into(),
             }
         );
         assert_eq!(
@@ -1111,6 +1640,7 @@ mod tests {
                 host: "h.example".into(),
                 account: None,
                 realname: "Bob".into(),
+                umodes: "+i".into(),
             }
         );
         assert_eq!(
@@ -1197,19 +1727,154 @@ mod tests {
                 origin: "irc.solanum.example".into()
             }
         );
-        assert_eq!(parse_line(":42XAAAAAB MODE 42XAAAAAB :+w"), Ts6In::Ignore);
+        assert_eq!(
+            parse_line(":42XAAAAAB MODE 42XAAAAAB :+w"),
+            Ts6In::Umode {
+                uid: "42XAAAAAB".into(),
+                flags: "+w".into()
+            }
+        );
     }
 
     #[test]
-    fn mode_arg_translation_handles_key_conventions() {
-        let mapper = UidMapper::default();
+    fn modes_translate_both_ways() {
+        let mut mapper = UidMapper::default();
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         // TS6 `-k *` drops the placeholder on the way in…
         assert_eq!(
-            mode_args_to_ferrix("-k+o", &["*".to_owned(), "42XAAAAAB".to_owned()], &mapper),
-            vec!["42XAAAAAB".to_owned()]
+            modes_to_ferrix("-k+o", &v(&["*", "42XAAAAAB"]), &mapper),
+            ("-k+o".to_owned(), v(&["42XAAAAAB"]))
         );
         // …and ferrix `-k` (bare) gains one on the way out.
-        let out = translate_mode_args("-k", &[], true, |_| None);
-        assert_eq!(out, vec!["*".to_owned()]);
+        assert_eq!(
+            join_steps(modes_to_ts6("-k", &[], &mut mapper)),
+            ("-k".to_owned(), v(&["*"]))
+        );
+        // Modes we do not have go with their arguments; the rest keep theirs.
+        assert_eq!(
+            modes_to_ferrix(
+                "+zqfjlb-qr",
+                &v(&["*!*@quiet", "#over", "5:3", "9", "*!*@bad", "*!*@quiet"]),
+                &mapper
+            ),
+            ("+lb".to_owned(), v(&["9", "*!*@bad"]))
+        );
+        assert_eq!(modes_to_ferrix("+z", &[], &mapper), (String::new(), vec![]));
+        // Our +q and +a are not theirs.
+        assert_eq!(
+            join_steps(modes_to_ts6("+qms", &[], &mut mapper)),
+            ("+ms".to_owned(), vec![])
+        );
+    }
+
+    #[test]
+    fn masks_translate_both_ways() {
+        assert_eq!(mask_to_ts6("~a:eve").unwrap(), "$a:eve");
+        assert_eq!(mask_to_ferrix("$a:eve").unwrap(), "~a:eve");
+        assert_eq!(mask_to_ferrix("*!*@h$#over").unwrap(), "*!*@h");
+        assert_eq!(mask_to_ferrix("$j:#chan"), None);
+        assert_eq!(mask_to_ferrix("$a"), None);
+        assert_eq!(mask_to_ts6(":x!*@*"), None);
+        assert_eq!(mask_to_ts6("a$b!*@*").unwrap(), "a?b!*@*");
+    }
+
+    #[test]
+    fn a_user_fits_what_a_ts6_server_accepts() {
+        assert_eq!(ts6_user("~abcdefghij"), "~abcdefghi");
+        assert_eq!(ts6_user("+é"), "user");
+        assert_eq!(ts6_host("::1"), "0::1");
+        assert_eq!(ts6_host("a_b.example"), "a-b.example");
+        assert_eq!(ts6_host(&"h".repeat(80)).len(), 63);
+    }
+
+    #[test]
+    fn a_burst_merges_instead_of_overwriting() {
+        let v = |lines: Vec<Bytes>| {
+            lines
+                .iter()
+                .map(|l| String::from_utf8_lossy(l).trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let step = |a, c, s: &str| (a, c, (!s.is_empty()).then(|| s.to_owned()));
+        let steps = vec![
+            step(true, 'k', "key"),
+            step(true, 's', ""),
+            step(false, 'n', ""),
+            step(true, 'b', "*!*@a"),
+            step(true, 'b', "*!*@b"),
+            step(true, 'e', "*!*@c"),
+        ];
+        let merged = [
+            ":1AA SJOIN 5 #c +sk key :",
+            ":1AA BMASK 5 #c b :*!*@a *!*@b",
+            ":1AA BMASK 5 #c e :*!*@c",
+        ];
+        assert_eq!(v(burst_modes("1AA", "#c", 5, steps.clone(), true)), merged);
+        // Later, a cleared mode is news about a channel only we had.
+        let mut later = merged.map(str::to_owned).to_vec();
+        later.push(":1AA TMODE 5 #c -n".to_owned());
+        assert_eq!(v(burst_modes("1AA", "#c", 5, steps, false)), later);
+
+        let long: Vec<ModeStep> = (0..12)
+            .map(|i| step(true, 'b', &format!("{}!*@{i}", "x".repeat(90))))
+            .collect();
+        let lines = burst_modes("1AA", "#c", 5, long, true);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| l.len() <= 512));
+    }
+
+    #[test]
+    fn parses_the_frames_solanum_adds() {
+        assert_eq!(
+            parse_line(":42X BMASK 5 #c b :*!*@a $a:x"),
+            Ts6In::Bmask {
+                source: "42X".into(),
+                channel: "#c".into(),
+                ts: 5,
+                letter: 'b',
+                masks: vec!["*!*@a".into(), "$a:x".into()],
+            }
+        );
+        assert_eq!(
+            parse_line(":42XAAAAAB SIGNON bob ~bob h.example 9 0"),
+            Ts6In::Signon {
+                uid: "42XAAAAAB".into(),
+                nick: "bob".into(),
+                user: "~bob".into(),
+                host: "h.example".into(),
+                account: None,
+            }
+        );
+        assert_eq!(
+            parse_line(":42XAAAAAB JOIN 0"),
+            Ts6In::PartAll {
+                uid: "42XAAAAAB".into()
+            }
+        );
+        assert_eq!(
+            parse_line(":42XAAAAAB AWAY :"),
+            Ts6In::Away {
+                uid: "42XAAAAAB".into(),
+                reason: None
+            }
+        );
+        assert_eq!(
+            parse_line(":42X TOPIC #c bob 7 :hi"),
+            Ts6In::Topic {
+                source: "42X".into(),
+                channel: "#c".into(),
+                set: Some(("bob".into(), 7)),
+                text: "hi".into(),
+            }
+        );
+        assert_eq!(
+            parse_line(":42X ETB 5 #c 7 bob :hi"),
+            Ts6In::Tb {
+                channel: "#c".into(),
+                set_at: 7,
+                set_by: "bob".into(),
+                text: "hi".into(),
+            }
+        );
     }
 }

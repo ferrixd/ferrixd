@@ -4,9 +4,11 @@
 
 | Version | Supported                                                   |
 | ------- | ----------------------------------------------------------- |
-| 1.10.x  | ✅ bug and security fixes (current minor line)               |
+| 1.12.x  | ✅ bug and security fixes (current minor line)               |
+| 1.11.x  | ✅ security and data-loss fixes until 2027-03-22             |
+| 1.10.x  | ✅ security and data-loss fixes until 2027-03-22             |
 | 1.9.x   | ✅ security and data-loss fixes until 2027-03-21             |
-| ≤ 1.8   | ❌ upgrade to 1.10 (drop-in within 1.x)                      |
+| ≤ 1.8   | ❌ upgrade to 1.12 (drop-in within 1.x)                      |
 | < 1.0   | ❌ pre-release, unsupported                                  |
 
 The current minor line gets bug and security fixes. Every superseded

@@ -135,6 +135,43 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The conformance results of this release, attached to it as
+  # irctest-results.{md,json,xml} (docs/reference/conformance.md). A job of
+  # its own: failures are published like passes, and hold up no binaries.
+  irctest:
+    name: irctest results
+    needs: sanity
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build ferrixd
+        run: cargo build --release --locked -p ferrixd
+      - name: Install faketime
+        run: sudo apt-get install -y --no-install-recommends faketime
+      - name: Run irctest
+        run: ci/irctest/run.sh target/release/ferrixd irctest-run
+      # Not named ferrixd-*: the release job collects every artifact that is.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: irctest-report
+          path: irctest-run/irctest-results.*
+          if-no-files-found: error
+      - name: Attach the results to the release
+        if: ${{ !cancelled() && github.event_name == 'release' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber irctest-run/irctest-results.*
+
   # Publish a ready-to-run multi-arch container image to the GitHub Container
   # Registry (ghcr.io → GitHub Packages). It reuses the static musl binaries
   # built above (amd64 + arm64), so there is no emulated compile — the image
@@ -262,6 +299,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: ferrixd-*
           path: dist
           merge-multiple: true
 

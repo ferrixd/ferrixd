@@ -5,7 +5,7 @@ for which versions, and with which limits — so that "audited" is never
 read as more than it was.
 
 ::: warning No independent external audit yet
-As of 1.10.0, **no independent third party has audited ferrixd**. All
+As of 1.12.0, **no independent third party has audited ferrixd**. All
 reviews listed here were done by the project itself, with AI-assisted
 tooling, or by automated services. Preparing an external assessment is
 tracked in [#128](https://github.com/ferrixd/ferrixd/issues/128).

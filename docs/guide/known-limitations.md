@@ -2,7 +2,7 @@
 
 The technical limits and known gaps of ferrixd, collected in one place.
 Each entry links to the page with the details and, where work is planned,
-to the GitHub issue that tracks it. This page describes **1.10.0**; it is
+to the GitHub issue that tracks it. This page describes **1.12.0**; it is
 reviewed with every minor release.
 
 For the maturity of each feature see [Feature Maturity](/reference/maturity);
@@ -39,12 +39,10 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **No encryption at rest.** The SQLite database holds messages, accounts
   and metadata in plaintext (passwords as hashes).
   [Encryption & Trust Model](/guide/encryption)
-- **Large archives and migrations are untested at scale.** SQLite behaviour
-  with large message archives is not benchmarked
-  ([#113](https://github.com/ferrixd/ferrixd/issues/113)); schema migrations
-  and version upgrades are not tested automatically
-  ([#118](https://github.com/ferrixd/ferrixd/issues/118)); backup and restore
-  are not validated automatically ([#136](https://github.com/ferrixd/ferrixd/issues/136)).
+- **Large archives cost time.** Search, restart and disk use up to 10
+  million messages are measured in
+  [Benchmarks](/internals/benchmarks#sqlite-archive); nothing larger has
+  been tried.
 - **Not everything is persisted.** Read markers, upload tokens, `MONITOR`
   lists, live sessions and calls, and the modes of unregistered channels
   start over after a restart.
@@ -69,14 +67,23 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **TS6 bridge scope.** `TAGMSG` (client tags, reactions), `REDACT`,
   `RENAME`, `SETNAME` and `GLINE` are dropped at the bridge, multi-line
   messages cross it as single lines (`SMULTI` is dropped); messages lose their origin `msgid` and `server-time`. The
-  local `sid` must be TS6-shaped. Interoperability with solanum and other
-  TS6 servers is not systematically tested
-  ([#121](https://github.com/ferrixd/ferrixd/issues/121)).
-  [Federation → Bridging to TS6](/guide/federation#bridging-to-ts6-ircds)
-- **Mixed versions and consistency** are designed for (frames extend only
-  backwards-compatibly) but not covered by automated tests across versions
-  ([#120](https://github.com/ferrixd/ferrixd/issues/120)) or by dedicated
-  consistency tests ([#119](https://github.com/ferrixd/ferrixd/issues/119)).
+  local `sid` must be TS6-shaped. Channel modes only one side knows are not
+  enforced on the other, and a nick collision may disconnect both users.
+  Only solanum is tested.
+  [Server Compatibility → TS6 servers](/reference/server-compatibility#ts6-servers)
+- **Mixed versions** link with each other within 1.x, but releases before
+  1.12 can disagree about a channel after a netsplit, and a feature works
+  only if every server on the path knows it.
+  [Server Compatibility → Rolling updates](/reference/server-compatibility#rolling-updates)
+- **Crossing changes on a healthy link.** A burst settles conflicts; live
+  changes do not carry enough to do so. If two operators on two servers set
+  different topics, keys or limits for the same channel within the time a
+  frame needs to cross, each server keeps the other's until the next change
+  or relink.
+- **Merged channels can bring a removed ban back.** After a split, a ban or
+  mode removed on one side returns if the other side still had it
+  ([Federation → Nick collisions](/guide/federation#nick-collisions)). Lists
+  merged past their size limit keep only what fits on each server.
 
 ## Clients and compatibility
 
@@ -95,12 +102,13 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   [File Uploads](/guide/uploads#end-to-end-encryption)
 - **`CAP REQ` is all-or-nothing**, as the spec requires: one unknown token
   rejects the whole request.
-- **No client compatibility matrix yet** — which IRC clients have been
-  tried against ferrixd, with which features, is not documented
-  ([#125](https://github.com/ferrixd/ferrixd/issues/125)). The irctest
-  conformance suite runs in CI with no expected failures, but with the
-  services-link tests deselected (ferrixd's services are built in), and its
-  results are not yet published ([#124](https://github.com/ferrixd/ferrixd/issues/124)).
+- **Clients differ in what they show.** Which features WeeChat, Irssi,
+  HexChat, Halloy and The Lounge support against ferrixd is listed in
+  [Client Compatibility](/reference/client-compatibility).
+- **Metadata follows the previous draft.** ferrixd implements
+  `draft/metadata-2`; the current draft is `draft/metadata-3`, so clients
+  that only know the new name see no metadata, and irctest skips its
+  metadata tests. [IRC Conformance](/reference/conformance)
 
 ## Web client, media and browsers
 
@@ -149,22 +157,21 @@ The published numbers are narrow measurements, not capacity guarantees:
   connections from 4 loopback source addresses on one 8-core / 31 GB Linux
   host, with the generator on the same machine and `max_clients_per_ip`
   raised; 99.7 % registered. Real deployments use TLS, which adds on the
-  order of tens of KB per connection and is not yet benchmarked
-  ([#109](https://github.com/ferrixd/ferrixd/issues/109)).
+  order of tens of KB per connection; it is measured only up to 10,000
+  connections ([#109](https://github.com/ferrixd/ferrixd/issues/109),
+  [Benchmarks](/internals/benchmarks#tls-and-connection-density)).
   [`loadtest/`](https://github.com/ferrixd/ferrixd/tree/main/loadtest)
 - **Latency figures** from the `traffic` mode come from a 4-CPU container
   running a debug build on the same host as the generator; they show
-  relative behaviour, not production latency. Benchmarks of active load and
-  fan-out at scale are tracked in
-  [#110](https://github.com/ferrixd/ferrixd/issues/110).
-- **No performance gates in CI.** The CI load test gates only on lost
-  deliveries; latency and memory thresholds are not enforced
-  ([#112](https://github.com/ferrixd/ferrixd/issues/112)), and there are no
-  soak tests for long-term stability
+  relative behaviour, not production latency.
+- **CI compares, it does not measure capacity.** Every change is compared
+  with its base on a shared runner, which finds large regressions only
+  ([Regression checks](/internals/benchmarks#regression-checks-in-ci)). The
+  72-hour soak on dedicated hardware has not been run
   ([#111](https://github.com/ferrixd/ferrixd/issues/111)).
 - **Plugins** run in an interpreter, synchronously, on the path of the event
-  they filter; their resource use is not benchmarked
-  ([#114](https://github.com/ferrixd/ferrixd/issues/114)).
+  they filter; see the
+  [budget recommendation](/internals/benchmarks#budget-recommendation).
 - **Hardware sizing** guidance does not exist yet
   ([#138](https://github.com/ferrixd/ferrixd/issues/138)).
 
@@ -186,5 +193,5 @@ The published numbers are narrow measurements, not capacity guarantees:
   functionally on each platform ([#140](https://github.com/ferrixd/ferrixd/issues/140)).
 - **Support window.** Only the latest minor release receives general bug
   fixes; superseded minor lines get security and data-loss fixes for 90
-  days after their successor (1.9.x until 2027-03-21). See the
+  days after their successor. See the
   [release and support policy](/internals/release-policy#supported-versions).
