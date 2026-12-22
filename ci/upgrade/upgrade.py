@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import signal
 import sqlite3
@@ -262,7 +261,7 @@ def run(args: argparse.Namespace) -> int:
     finally:
         stop(proc)
 
-    help_text = subprocess.run([args.new, "--help"], capture_output=True, text=True).stdout
+    help_text = subprocess.run([args.new, "--help"], capture_output=True, text=True, check=False).stdout
     if "verify-backup" in help_text:
         copy = workdir / "copy.db"
         con = sqlite3.connect(db)
