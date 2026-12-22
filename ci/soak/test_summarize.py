@@ -3,14 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
+from unittest import mock
 
-SUMMARIZE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "summarize.py")
+import summarize
 
 
 def report(**disconnects):
@@ -34,27 +35,32 @@ def report(**disconnects):
     }
 
 
-def summarize(content):
+def run(content):
+    """The exit code and the output of `summarize.py` on this report."""
     with tempfile.TemporaryDirectory() as scratch:
         path = os.path.join(scratch, "report.json")
         with open(path, "w") as out:
             json.dump(content, out)
-        env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
-        return subprocess.run([sys.executable, SUMMARIZE, path], capture_output=True, text=True, env=env)
+        # An empty --summary: a CI run must not get the test's summaries.
+        argv = ["summarize.py", path, "--summary", ""]
+        printed = io.StringIO()
+        with mock.patch("sys.argv", argv), contextlib.redirect_stdout(printed):
+            code = summarize.main()
+        return code, printed.getvalue()
 
 
 class Summarize(unittest.TestCase):
     def test_a_clean_run_passes(self):
-        run = summarize(report())
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("**Flags:** none", run.stdout)
+        code, text = run(report())
+        self.assertEqual(code, 0, text)
+        self.assertIn("**Flags:** none", text)
 
     def test_unexpected_disconnects_of_any_group_fail_the_run(self):
         for group in ("setup_failed", "normal", "slow", "reconnecting"):
             with self.subTest(group):
-                run = summarize(report(**{group: 1}))
-                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-                self.assertIn("disconnects:", run.stdout)
+                code, text = run(report(**{group: 1}))
+                self.assertEqual(code, 1, text)
+                self.assertIn("disconnects:", text)
 
 
 if __name__ == "__main__":
