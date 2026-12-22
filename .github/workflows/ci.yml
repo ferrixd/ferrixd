@@ -233,7 +233,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [v1.0.0, v1.9.1, v1.10.0]
+        from: [v1.0.0, v1.9.1, v1.10.0, v1.11.0]
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -252,6 +252,70 @@ jobs:
         with:
           name: upgrade-${{ matrix.from }}-logs
           path: upgrade-run/server.log
+
+  # Servers of different releases must form one network: this build linked
+  # with released binaries, in chains of three (ci/federation/interop.py).
+  # reliability.yml does it with every minor line, weekly.
+  federation:
+    name: federation with older releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p ferrixd
+      - name: Download the older releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for tag in v1.0.0 v1.9.1 v1.10.0 v1.11.0; do
+            ci/upgrade/fetch-release.sh "$tag" "old/$tag"
+          done
+      - name: Link them with this build
+        run: |
+          python3 ci/federation/interop.py versions --new target/release/ferrixd \
+            --old old/*/ferrixd --workdir federation-run --out federation-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: federation-report
+          path: |
+            federation-report.json
+            federation-run/**/server.log
+
+  # The TS6 bridge against a real solanum, at the commit pinned in
+  # ci/ts6/build-solanum.sh.
+  ts6:
+    name: TS6 interoperability (solanum)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build ferrixd
+        run: cargo build --release -p ferrixd
+      - name: Build solanum
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build flex bison libltdl-dev libsqlite3-dev libssl-dev
+          ci/ts6/build-solanum.sh "$PWD/solanum"
+      - name: Link it with this build
+        run: |
+          python3 ci/federation/interop.py ts6 --new target/release/ferrixd \
+            --solanum "$PWD/solanum" --workdir ts6-run --out ts6-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ts6-report
+          path: |
+            ts6-report.json
+            ts6-run/**/*log
 
   # Back up a running server the documented way, restore it into an
   # isolated instance and compare everything, uploads included.

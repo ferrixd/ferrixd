@@ -1,0 +1,138 @@
+# Server Compatibility
+
+Which servers can form one network with ferrixd, how that is tested, and
+what does not work between them. For setting up links see
+[Federation](/guide/federation).
+
+## How it is tested
+
+[`ci/federation/interop.py`](https://github.com/ferrixd/ferrixd/blob/main/ci/federation/interop.py)
+starts chains of three real servers. For each partner P there are two:
+*this build – P – this build* and *P – this build – P*, so both dial, accept
+and relay for others. On every chain it checks:
+
+| Check | What has to hold |
+| --- | --- |
+| link | both links come up, and every server knows the other two |
+| burst | users, accounts, operators, away messages, channels, status, modes, keys, limits, topics and ban, exception and invite lists that existed before the link are the same everywhere |
+| live | joins, parts, kicks, modes, topics, nick changes, away changes and invitations from every server arrive on all of them |
+| messages | channel messages, notices, direct messages and `@#channel` messages arrive between all servers, once, from the right sender |
+| partition | a link is cut, both sides change the same channel, the link returns, and all servers agree again |
+| features | reactions, redactions, realname changes, channel renames and multi-line messages are seen exactly by those who can see them, and the network still agrees afterwards |
+
+What a server believes is read over IRC (`NAMES`, `MODE`, `TOPIC`,
+`WHOIS`), as a user would see it.
+
+## ferrixd releases
+
+**Every 1.x release links with every other 1.x release.** The S2S protocol
+is covered by the [stability promise](/internals/roadmap#stability-promise-1-x),
+and frames a server does not know are ignored. Supported combinations are
+those of two [supported releases](/internals/release-policy#supported-versions);
+older ones work but get no fixes.
+
+Result for 1.12 linked with the last release of each earlier line:
+
+| Linked with | link | burst | live | messages | partition | features |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1.11.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.10.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.9.1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.8.2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.7.1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.6.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.5.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.4.1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.3.1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.2.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.1.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 1.0.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+CI repeats this on every push with 1.0.0, 1.9.1, 1.10.0 and 1.11.0, and
+weekly with all of them. Only pairs that include the current build are
+tested, not two older releases with each other.
+
+### Features that need a newer server
+
+A feature works between two users if every server **on the path between
+them** knows it. A server in between that does not know a frame drops it.
+
+| Feature | Needs | Behind an older server |
+| --- | --- | --- |
+| Messages, reactions, redactions, channel renames, realname changes, bans | 1.0 | — |
+| Account registrations, bot pseudo-clients, key directory, held nicks | 1.4 | accounts registered elsewhere are unknown there; plugin bots are not visible |
+| Channel calls across servers | 1.5 | the call stays on its side |
+| Multi-line messages as one message | 1.9.1 | every line arrives as a message of its own |
+| Agreement after a netsplit in all cases | 1.12 | see below |
+
+### Rolling updates
+
+Update one server at a time: stop it, replace the binary, start it. Its
+users reconnect, its links re-dial, and each link bursts the full state.
+The order does not matter for compatibility. Updating **hubs first** gives
+the leaves new features, and the 1.12 netsplit rules, sooner.
+
+While releases before 1.12 are still linked:
+
+- **A netsplit can leave them disagreeing.** Two directly linked servers
+  older than 1.12 that set different topics or keys during a split still
+  swap them. Next to a 1.12 server both take its result.
+- **A removed `+n` or `+t` is not in their burst**, so a server that links
+  later has the default back until someone sets the mode again.
+- **The losing side of a channel conflict keeps its bans** on a server
+  older than 1.12.
+- **`CONNECT` does not exist in 1.0.** Such a server only re-dials by
+  itself, about every 30 s.
+
+None of this damages anything for good: it ends with the next change to the
+setting concerned, or when the last old server is updated and has relinked.
+
+## TS6 servers
+
+A link with [`protocol = "ts6"`](/guide/federation#bridging-to-ts6-ircds)
+connects a ferrixd network to a TS6 one.
+
+| Server | Status | Basis |
+| --- | --- | --- |
+| **solanum** (commit [`62bd42a`](https://github.com/solanum-ircd/solanum/tree/62bd42a18d9b72fecce0bc7140467cb9ee1ed0fe)) | supported, the reference implementation | the checks above against the real server, on every push |
+| **charybdis 4.1** | expected to work, not tested | solanum's end-of-life predecessor; the bridge's frames were compared with its source |
+| ratbox, ircd-hybrid and other TS6 descendants | not supported | their protocol has diverged; no `EUID` |
+
+solanum publishes no releases, so a commit is pinned
+([`ci/ts6/build-solanum.sh`](https://github.com/ferrixd/ferrixd/blob/main/ci/ts6/build-solanum.sh)).
+
+### What crosses the bridge
+
+| Feature | ferrixd → TS6 | TS6 → ferrixd | Notes |
+| --- | --- | --- | --- |
+| Users: nick, user, host, realname | ✅ | ✅ | user names are cut to 10 characters and hosts to 63; characters TS6 refuses are replaced |
+| User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side |
+| Accounts (login and logout) | ✅ | ✅ | |
+| Away, nick changes, host changes, quits, kills | ✅ | ✅ | |
+| Channels, `@`/`+` status, creation time | ✅ | ✅ | `#` channels only |
+| Channel modes `+imnpst`, `+k`, `+l` | ✅ | ✅ | keys of up to 23 characters |
+| Other channel modes | ❌ | ❌ | not enforced on the other side (solanum's `+q`, `+r`, `+z`, `+f`, `+j`, …) |
+| Ban, exception and invite lists | ✅ | ✅ | the account ban `~a:name` is `$a:name` there; other extended bans do not cross |
+| Topics with setter and time | ✅ | ✅ | solanum cuts them to 390 bytes |
+| `PRIVMSG`, `NOTICE`, `@#channel` | ✅ | ✅ | the far side gives them its own `msgid` and time |
+| Invitations, kicks, parts | ✅ | ✅ | |
+| `KNOCK` | ✅ | ❌ | |
+| `WALLOPS`, `OPERWALL` | ✅ | ✅ | an `OPERWALL` reaches our `+w` users |
+| Netsplits, reconnects, servers behind the peer | ✅ | ✅ | |
+| Multi-line messages | as single lines | — | |
+| Reactions and other `TAGMSG`, `REDACT`, `RENAME`, `SETNAME` | ❌ | — | |
+| Network bans (`GLINE`, `KLINE`) | ❌ | ❌ | ban on both sides |
+
+### Limits of the bridge
+
+- **Nick collisions may cost both users their connection.** ferrixd decides
+  collisions by UID, TS6 by nick timestamps; ferrixd has none to send.
+- **A renamed channel splits.** `RENAME` does not cross: members on the TS6
+  side stay in the old channel.
+- **Services on the TS6 side** cannot log users of the ferrixd side in.
+- **`casemapping` must be `rfc1459`** on the ferrixd network, as TS6 servers
+  use it. With another one, two nicks or channels can be the same on one
+  side only.
+- **Run NTP.** solanum refuses a link when the clocks differ by more than
+  its `ts_max_delta`.
+- **One bridge per TS6 network**, as links form a tree.

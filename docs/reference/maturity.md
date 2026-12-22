@@ -88,8 +88,8 @@ behaviour is solid, but the name and details follow upstream.
 | --- | --- | --- | --- |
 | Native S2S links (tree, pinned mutual TLS, bursts, netsplits) | Stable | 1.0 | [topology limits](/guide/federation#redundancy-and-availability-limits) |
 | Live link management (`CONNECT`, `SQUIT`), certificate rotation with two pins | Stable / Beta | 1.1 / 1.5 | rotation: Beta |
-| Mixed-version 1.x networks | Beta | 1.0 | not yet covered by automated tests ([#120](https://github.com/ferrixd/ferrixd/issues/120)) |
-| TS6 bridge (charybdis/solanum) | Beta | 1.1 | several frames are dropped at the bridge; interop not systematically validated ([#121](https://github.com/ferrixd/ferrixd/issues/121)) |
+| Mixed-version 1.x networks | Beta | 1.0 | tested with every minor line since 1.12: [matrix](/reference/server-compatibility#ferrixd-releases) |
+| TS6 bridge (charybdis/solanum) | Beta | 1.1 | tested against solanum since 1.12; some features do not cross: [matrix](/reference/server-compatibility#ts6-servers) |
 
 ### Web, uploads and calls
 

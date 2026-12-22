@@ -69,13 +69,14 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **TS6 bridge scope.** `TAGMSG` (client tags, reactions), `REDACT`,
   `RENAME`, `SETNAME` and `GLINE` are dropped at the bridge, multi-line
   messages cross it as single lines (`SMULTI` is dropped); messages lose their origin `msgid` and `server-time`. The
-  local `sid` must be TS6-shaped. Interoperability with solanum and other
-  TS6 servers is not systematically tested
-  ([#121](https://github.com/ferrixd/ferrixd/issues/121)).
-  [Federation → Bridging to TS6](/guide/federation#bridging-to-ts6-ircds)
-- **Mixed versions and consistency** are designed for (frames extend only
-  backwards-compatibly) but not covered by automated tests across versions
-  ([#120](https://github.com/ferrixd/ferrixd/issues/120)).
+  local `sid` must be TS6-shaped. Channel modes only one side knows are not
+  enforced on the other, and a nick collision may disconnect both users.
+  Only solanum is tested.
+  [Server Compatibility → TS6 servers](/reference/server-compatibility#ts6-servers)
+- **Mixed versions** link with each other within 1.x, but releases before
+  1.12 can disagree about a channel after a netsplit, and a feature works
+  only if every server on the path knows it.
+  [Server Compatibility → Rolling updates](/reference/server-compatibility#rolling-updates)
 - **Crossing changes on a healthy link.** A burst settles conflicts; live
   changes do not carry enough to do so. If two operators on two servers set
   different topics, keys or limits for the same channel within the time a
