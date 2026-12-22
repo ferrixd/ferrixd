@@ -18,7 +18,8 @@
 //! Example: loadtest 127.0.0.1:6667 100000 4 30 100
 //!
 //! `loadtest traffic …` instead measures active message load and end-to-end
-//! delivery latency; see `traffic.rs` and the README.
+//! delivery latency, and `loadtest connect …` measures connection setup and
+//! density, in plaintext or TLS; see `traffic.rs`, `connect.rs` and the README.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +31,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpSocket;
 use tokio::sync::Semaphore;
 
+mod connect;
+mod net;
 mod traffic;
 
 struct Stats {
@@ -44,6 +47,22 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("traffic") {
         std::process::exit(traffic::run(&args[2..]).await);
+    }
+    if args.get(1).map(String::as_str) == Some("wat") {
+        // `loadtest wat <in.wat> <out.wasm>`: build a benchmark plugin.
+        let (Some(input), Some(output)) = (args.get(2), args.get(3)) else {
+            eprintln!("usage: loadtest wat <in.wat> <out.wasm>");
+            std::process::exit(64);
+        };
+        match wat::parse_file(input).map(|wasm| std::fs::write(output, wasm)) {
+            Ok(Ok(())) => std::process::exit(0),
+            Ok(Err(err)) => eprintln!("writing {output}: {err}"),
+            Err(err) => eprintln!("{input}: {err}"),
+        }
+        std::process::exit(1);
+    }
+    if args.get(1).map(String::as_str) == Some("connect") {
+        std::process::exit(connect::run(&args[2..]).await);
     }
     let addr: SocketAddr = args
         .get(1)

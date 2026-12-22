@@ -1,0 +1,161 @@
+//! Connecting a load client: plaintext or TLS, from a chosen loopback source
+//! address, with the time each step took.
+//!
+//! The TLS client accepts any server certificate (load runs target a
+//! self-signed dev listener) but still verifies the handshake signature with
+//! the ring provider's algorithms, so the CPU cost of a handshake is the
+//! cost a real client imposes on the server.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::net::TcpSocket;
+use tokio_rustls::TlsConnector;
+
+/// The reading side of a load connection.
+pub type Reader = BufReader<Box<dyn AsyncRead + Unpin + Send>>;
+/// The writing side of a load connection.
+pub type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// How long the steps of one connection took.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timing {
+    /// TCP connect (SYN → established).
+    pub tcp: Duration,
+    /// TLS handshake after the TCP connect; zero in plaintext.
+    pub tls: Duration,
+}
+
+/// Opens connections, in plaintext or TLS.
+#[derive(Clone)]
+pub struct Dialer {
+    tls: Option<TlsConnector>,
+}
+
+impl std::fmt::Debug for Dialer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dialer")
+            .field("tls", &self.tls.is_some())
+            .finish()
+    }
+}
+
+impl Dialer {
+    pub fn new(tls: bool) -> Self {
+        if !tls {
+            return Self { tls: None };
+        }
+        // The classic ring provider: the generator offers X25519 (and the
+        // NIST curves), not the hybrid post-quantum groups the daemon
+        // prefers, so a handshake here is the cost of a classic client.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap_or_else(|e| {
+                eprintln!("TLS configuration: {e}");
+                std::process::exit(64)
+            })
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+            .with_no_client_auth();
+        Self {
+            tls: Some(TlsConnector::from(Arc::new(config))),
+        }
+    }
+
+    /// Connect to `addr` from `127.0.0.<src>`.
+    pub async fn connect(
+        &self,
+        addr: SocketAddr,
+        src: Ipv4Addr,
+    ) -> io::Result<(Reader, Writer, Timing)> {
+        let started = Instant::now();
+        let socket = TcpSocket::new_v4()?;
+        socket.bind(SocketAddr::new(IpAddr::V4(src), 0))?;
+        let stream = socket.connect(addr).await?;
+        stream.set_nodelay(true).ok();
+        let tcp = started.elapsed();
+        let Some(connector) = &self.tls else {
+            let (rd, wr) = stream.into_split();
+            return Ok((
+                BufReader::new(Box::new(rd) as Box<dyn AsyncRead + Unpin + Send>),
+                Box::new(wr),
+                Timing {
+                    tcp,
+                    tls: Duration::ZERO,
+                },
+            ));
+        };
+        let name = ServerName::try_from("localhost").map_err(io::Error::other)?;
+        let tls_started = Instant::now();
+        let stream = connector.connect(name, stream).await?;
+        let tls = tls_started.elapsed();
+        let (rd, wr) = tokio::io::split(stream);
+        Ok((
+            BufReader::new(Box::new(rd) as Box<dyn AsyncRead + Unpin + Send>),
+            Box::new(wr),
+            Timing { tcp, tls },
+        ))
+    }
+}
+
+/// The source address for client `id` spread over `src_ips` loopback addresses.
+pub fn source(id: usize, src_ips: usize) -> Ipv4Addr {
+    Ipv4Addr::new(127, 0, 0, (1 + (id % src_ips.max(1))) as u8)
+}
+
+/// Accepts any certificate; verifies handshake signatures for real.
+#[derive(Debug)]
+struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for AnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
