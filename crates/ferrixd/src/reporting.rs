@@ -20,7 +20,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as Memory};
 use std::time::Duration;
 
 use base64::Engine;
@@ -287,19 +286,15 @@ fn signed_text(method: &str, path: &str, timestamp: u64, body: &[u8]) -> String 
 /// The timestamp for the next request: the time, but later than that of the
 /// request before it. A service takes no timestamp twice from one key, and
 /// delisting may follow a report within the same second.
-fn next_timestamp(last: &AtomicU64, now: u64) -> u64 {
+fn next_timestamp(last: &Mutex<u64>, now: u64) -> u64 {
+    let mut last = last.lock();
     // Far ahead means the clock was set back; services allow 5 minutes.
-    let next = |last: u64| {
-        if last > now.saturating_add(60) {
-            now
-        } else {
-            now.max(last.saturating_add(1))
-        }
+    *last = if *last > now.saturating_add(60) {
+        now
+    } else {
+        now.max(last.saturating_add(1))
     };
-    let before = last
-        .fetch_update(Memory::Relaxed, Memory::Relaxed, |last| Some(next(last)))
-        .unwrap_or_else(|last| last);
-    next(before)
+    *last
 }
 
 /// Sign and send one request.
@@ -311,7 +306,7 @@ async fn send(
     body: &[u8],
 ) -> Result<(), String> {
     let path = Url::parse(url).map_err(|e| e.to_string())?.path;
-    static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<u64> = Mutex::new(0);
     let timestamp = next_timestamp(&LAST, now_unix());
     let signature = identity.sign(&signed_text(method, &path, timestamp, body));
     let (key, timestamp) = (identity.public(), timestamp.to_string());
@@ -657,7 +652,7 @@ mod tests {
 
     #[test]
     fn timestamps_never_repeat() {
-        let last = AtomicU64::new(0);
+        let last = Mutex::new(0);
         assert_eq!(next_timestamp(&last, 1000), 1000);
         assert_eq!(next_timestamp(&last, 1000), 1001);
         assert_eq!(next_timestamp(&last, 1000), 1002);
