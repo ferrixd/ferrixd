@@ -639,19 +639,41 @@ async fn a_registered_channel_s_saved_state_reaches_the_others() {
         "{reply}"
     );
     alice.run("TOPIC #reg :kept").await;
-    alice.run("MODE #reg +sm-t").await;
+    alice.run("MODE #reg +sm-nt").await;
     alice.run("PART #reg").await;
     let mut carol = net.client(2, "carol").await;
     carol.run("JOIN #reg").await;
     let state = net.converged().await;
     assert!(state["#reg topic"].contains("kept"), "{state:?}");
-    assert!(state["#reg modes"].contains('s'), "{state:?}");
+    // `-nt` too: the `+nt` carol's server gave the channel was no choice.
+    assert_eq!(state["#reg modes"], r#"("+ms", [])"#, "{state:?}");
     carol.run("PART #reg").await;
     net.converged().await;
     alice.run("JOIN #reg").await;
     let state = net.converged().await;
     assert!(state["#reg topic"].contains("kept"), "{state:?}");
-    assert!(state["#reg modes"].contains('s'), "{state:?}");
+    assert_eq!(state["#reg modes"], r#"("+ms", [])"#, "{state:?}");
+}
+
+/// The same after a split: `+nt` nobody touched on one half, `-nt` set on
+/// the other. Both halves have to come to the same, whoever bursts first.
+#[tokio::test]
+async fn untouched_defaults_converge_after_a_split() {
+    for cleared_on in [0, 2] {
+        let mut net = Net::new(3).await;
+        net.link(0, 1).await;
+        net.link(1, 2).await;
+        let mut op = net.client(cleared_on, "op").await;
+        op.run("JOIN #d").await;
+        net.converged().await;
+        let mut other = net.client(2 - cleared_on, "other").await;
+        other.run("JOIN #d").await;
+        net.converged().await;
+        net.cut(0, 1).await;
+        op.run("MODE #d -nt").await;
+        net.link(0, 1).await;
+        net.converged().await;
+    }
 }
 
 /// The same nick taken on both halves: every server keeps the same holder.

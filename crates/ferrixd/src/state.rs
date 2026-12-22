@@ -1600,6 +1600,7 @@ pub(crate) struct BridgeIdentity {
     pub nick: String,
     pub user: String,
     pub host: String,
+    pub account: Option<String>,
     pub oper: bool,
     pub invisible: bool,
 }
@@ -4873,7 +4874,9 @@ impl Server {
         //    Every channel frame carries the channel's creation timestamp so the
         //    peer can resolve a netjoin conflict in favour of the older channel.
         for channel in self.channels_snapshot() {
-            let d = channel.data.lock();
+            let mut d = channel.data.lock();
+            // The peer merges what it is told now as settings.
+            d.untouched_defaults = false;
             let ts = d.created_at;
             for (id, member) in &d.members {
                 link.send(
@@ -8038,7 +8041,6 @@ impl Server {
     /// `origin` is the peer that brought the channel, if one did. Call after
     /// the first member's `SJOIN` went out, or they do not know the channel.
     pub fn propagate_created_channel(&self, channel: &ChannelEntry, origin: Option<&str>) {
-        use crate::s2s::LinkMessage;
         if self.links.is_empty() {
             return;
         }
@@ -8046,6 +8048,23 @@ impl Server {
         if d.name.starts_with('&') {
             return;
         }
+        let restored = self.registered_channels.contains_key(&self.fold(&d.name));
+        drop(d);
+        let lines = self.created_channel_lines(channel);
+        for link in self.links.iter() {
+            if restored || (link.ts6 && origin != Some(link.sid.as_str())) {
+                for line in &lines {
+                    link.send(line.clone());
+                }
+            }
+        }
+    }
+
+    /// The topic, if it was restored from a registration, and the modes of a
+    /// channel that was just created here, for the peers.
+    pub(crate) fn created_channel_lines(&self, channel: &ChannelEntry) -> Vec<Bytes> {
+        use crate::s2s::LinkMessage;
+        let d = channel.data.lock();
         let restored = self.registered_channels.contains_key(&self.fold(&d.name));
         let mut lines = Vec::new();
         if let Some(topic) = d.topic.as_ref().filter(|_| restored) {
@@ -8068,13 +8087,7 @@ impl Server {
             args,
         };
         lines.push(msg.to_line());
-        for link in self.links.iter() {
-            if restored || (link.ts6 && origin != Some(link.sid.as_str())) {
-                for line in &lines {
-                    link.send(line.clone());
-                }
-            }
-        }
+        lines
     }
 
     /// Propagate a local topic change to all peers (S2S).
@@ -8774,6 +8787,12 @@ impl Server {
             }
             (user.clone(), old_user, old_host)
         };
+        for channel in self.remote_membership_channels(uid) {
+            if let Some(member) = channel.data.lock().remote_members.get_mut(uid) {
+                member.user.clone_from(&user.user);
+                member.host.clone_from(&user.host);
+            }
+        }
         let line = self.remote_user_event(
             &user,
             Line::user(&user.nick, &old_user, &old_host)
@@ -9007,6 +9026,7 @@ impl Server {
                 return; // we are the older (or equal) side: nothing to give up
             }
             d.created_at = peer_ts;
+            d.untouched_defaults = false;
 
             // Build the deltas that take our view down to a blank channel, so
             // local clients see exactly what they lost.
@@ -9138,6 +9158,7 @@ impl Server {
                 nick: d.nick.clone(),
                 user: d.user.clone(),
                 host: d.host.clone(),
+                account: d.account.clone(),
                 oper: d.oper,
                 invisible: d.invisible,
             });
@@ -9146,6 +9167,7 @@ impl Server {
             nick: u.nick,
             user: u.user,
             host: u.host,
+            account: u.account,
             oper: u.oper,
             invisible: u.invisible,
         })
@@ -9326,14 +9348,20 @@ impl Server {
         // A mode set while we merge would be undone by what we worked out
         // without it, so the merge starts again if the modes have changed.
         let conflict = loop {
-            let (before, created_at, local, sids) = {
+            let (before, untouched, created_at, local, sids) = {
                 let d = channel.data.lock();
                 let sids: HashSet<String> = d
                     .remote_members
                     .values()
                     .map(|m| m.server_sid.clone())
                     .collect();
-                (d.modes.clone(), d.created_at, !d.members.is_empty(), sids)
+                (
+                    d.modes.clone(),
+                    d.untouched_defaults,
+                    d.created_at,
+                    !d.members.is_empty(),
+                    sids,
+                )
             };
             let shared = local
                 || sids
@@ -9343,7 +9371,7 @@ impl Server {
                 self.remote_mode(channel_name, "*", ts, flags, args);
                 return BurstOutcome::Taken;
             }
-            let (flags, args, conflict) = merge_burst_modes(&before, flags, args);
+            let (flags, args, conflict) = merge_burst_modes(&before, untouched, flags, args);
             if flags.is_empty()
                 || self
                     .apply_modes_to(channel_name, "*", ts, &flags, &args, Some(&before))
@@ -9512,6 +9540,9 @@ impl Server {
                         }
                         if let Some(bm) = BOOL_MODES.iter().find(|m| m.letter == c) {
                             (bm.set)(&mut d.modes, adding);
+                            if (bm.get)(&ChannelModes::default()) {
+                                d.untouched_defaults = false;
+                            }
                             accum.push(adding, c);
                         }
                     }
@@ -10794,6 +10825,7 @@ impl ChannelEntry {
                 members: HashMap::new(),
                 remote_members: HashMap::new(),
                 modes,
+                untouched_defaults: true,
                 bans: Vec::new(),
                 exceptions: Vec::new(),
                 invex: Vec::new(),
@@ -10850,6 +10882,12 @@ pub struct ChannelData {
     pub remote_members: HashMap<String, RemoteMember>,
     /// Channel modes.
     pub modes: ChannelModes,
+    /// `+n`/`+t` are still what the channel got when it was created here:
+    /// nobody has set or cleared them, and no peer was told of them in a
+    /// burst. Such a default gives way to a peer's `-n`/`-t` (a
+    /// registration's). Once told in a burst it no longer may: the peer
+    /// merges it as a setting, and both sides have to come to the same.
+    pub untouched_defaults: bool,
     /// `+b` ban list (hostmask patterns).
     pub bans: Vec<Ban>,
     /// `+e` ban-exception list — a match overrides a `+b` ban.
@@ -11163,6 +11201,7 @@ fn cleared_default_modes(channel: &str, modes: &ChannelModes) -> String {
 /// having had our burst, may have ended up with something else.
 fn merge_burst_modes(
     ours: &ChannelModes,
+    untouched: bool,
     flags: &str,
     args: &[String],
 ) -> (String, Vec<String>, bool) {
@@ -11210,6 +11249,12 @@ fn merge_burst_modes(
             _ => {
                 let mode = BOOL_MODES.iter().find(|m| m.letter == c);
                 if let Some(mode) = mode.filter(|m| (m.get)(&defaults)) {
+                    // Ours is only what every new channel starts with, theirs
+                    // is a choice: a registration restored, say.
+                    if !adding && untouched {
+                        out.push(false, c);
+                        continue;
+                    }
                     // One side has a default mode, the other cleared it: the
                     // mode stays, whichever side hears of it first.
                     let differs = (mode.get)(ours) != adding;
@@ -11418,6 +11463,7 @@ fn seed_from_registration(channel: &ChannelEntry, record: &RegisteredChannel) {
     }
     d.modes.key = record.key.clone();
     d.modes.limit = record.limit.map(|v| v as usize);
+    d.untouched_defaults = false;
 }
 
 /// Build a registration record from a channel's current topic and modes.
@@ -11501,6 +11547,31 @@ mod tests {
         server.remote_join("#general", "2BBaaa", MemberPrefix::default(), 0);
         let channel = server.find_channel("#general").expect("channel exists");
         (server, channel)
+    }
+
+    /// The `+nt` a new channel starts with gives way to a peer's `-nt`, until
+    /// it has gone out in a burst: then the peer takes it for a setting.
+    #[test]
+    fn default_modes_give_way_until_they_are_burst() {
+        for burst in [false, true] {
+            let (server, channel) = server_with_remote_channel();
+            let (alice, _lines) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+            let alice = Member {
+                entry: alice,
+                prefix: MemberPrefix::default(),
+            };
+            channel.data.lock().members.insert(1, alice);
+            if burst {
+                let (tx, _rx) = mpsc::channel::<Bytes>(256);
+                let link = LinkHandle::new("3CC".into(), "irc.c".into(), "C".into(), tx);
+                server.try_register_link(link).unwrap();
+                assert!(!server.burst_lines("3CC").is_empty());
+            }
+            server.remote_burst_mode("2BB", "#general", 0, "+s-nt", &[]);
+            let modes = channel.data.lock().modes.clone();
+            assert!(modes.secret);
+            assert_eq!((modes.no_external, modes.topic_lock), (burst, burst));
+        }
     }
 
     /// A peer can send a whole ban list in one frame. Clients get it in lines

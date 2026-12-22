@@ -207,8 +207,14 @@ other's value, and the two swapped topics, keys and limits):
 | Mode flags | a flag set on either half is set |
 | Key (`+k`) | the greater one, compared byte by byte |
 | Limit (`+l`) | the larger one |
-| Ban, exception and invite lists | both halves' entries |
+| Ban, exception and invite lists | both halves' entries, up to 100 per list |
 | Topic | the one set last; for the same second, the greater text, then the greater setter |
+
+Two limits to this. A list holds 100 entries: if the halves together have
+more, each keeps its own and takes the other's only up to that number, so the
+lists can differ until someone removes entries. And `+n`/`+t` count as set
+only once somebody has set them or a burst has carried them: the `+nt` a
+server has just given a new channel gives way to a peer's `-n`/`-t`.
 
 When a server settles on a value that is not the one the peer sent,
 it restates it (`STOPIC`/`SMODE` with source `*`) to that peer and to its

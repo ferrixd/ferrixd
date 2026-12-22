@@ -17,6 +17,7 @@ case "$prefix" in
   ;;
 esac
 src="$(mktemp -d)"
+trap 'rm -rf "$src"' EXIT
 git -C "$src" init --quiet
 git -C "$src" fetch --quiet --depth 1 https://github.com/solanum-ircd/solanum "$commit"
 git -C "$src" checkout --quiet FETCH_HEAD
@@ -24,5 +25,4 @@ meson setup "$src/build" "$src" --prefix="$prefix" \
   -Dopenssl=enabled -Dmbedtls=disabled -Dgnutls=disabled
 meson compile -C "$src/build"
 meson install -C "$src/build" --quiet
-rm -rf "$src"
 echo "solanum $commit installed under $prefix"

@@ -16,9 +16,9 @@ and relay for others. On every chain it checks:
 | link | both links come up, and every server knows the other two |
 | burst | users, accounts, operators, away messages, channels, status, modes, keys, limits, topics and ban, exception and invite lists that existed before the link are the same everywhere |
 | live | joins, parts, kicks, modes, topics, nick changes, away changes and invitations from every server arrive on all of them |
-| messages | channel messages, notices, direct messages and `@#channel` messages arrive between all servers, once, from the right sender |
+| messages | channel messages, notices, direct messages and `@#channel` messages arrive between all servers, from the right sender |
 | partition | a link is cut, both sides change the same channel, the link returns, and all servers agree again |
-| features | reactions, redactions, realname changes, channel renames and multi-line messages are seen exactly by those who can see them, and the network still agrees afterwards |
+| features | reactions, redactions and realname changes are seen exactly by those who can see them, and so are channel renames (in *this build – P – this build*); every line of a multi-line message arrives, as one message or several; the network still agrees afterwards |
 
 What a server believes is read over IRC (`NAMES`, `MODE`, `TOPIC`,
 `WHOIS`), as a user would see it.
@@ -78,14 +78,17 @@ While releases before 1.12 are still linked:
   older than 1.12 that set different topics or keys during a split still
   swap them. Next to a 1.12 server both take its result.
 - **A removed `+n` or `+t` is not in their burst**, so a server that links
-  later has the default back until someone sets the mode again.
+  later has the default back, and may pass it on. Remove the mode again once
+  all servers run 1.12.
+- **A user name changed by a login on a TS6 server** does not reach them;
+  they show the old one until they relink.
 - **The losing side of a channel conflict keeps its bans** on a server
   older than 1.12.
 - **`CONNECT` does not exist in 1.0.** Such a server only re-dials by
   itself, about every 30 s.
 
-None of this damages anything for good: it ends with the next change to the
-setting concerned, or when the last old server is updated and has relinked.
+None of this damages anything for good: a wrong setting is corrected by
+setting it again, the rest ends when the last old server has been updated.
 
 ## TS6 servers
 
@@ -116,7 +119,7 @@ solanum publishes no releases, so a commit is pinned
 | Topics with setter and time | ✅ | ✅ | solanum cuts them to 390 bytes |
 | `PRIVMSG`, `NOTICE`, `@#channel` | ✅ | ✅ | the far side gives them its own `msgid` and time |
 | Invitations, kicks, parts | ✅ | ✅ | |
-| `KNOCK` | ✅ | ❌ | |
+| `KNOCK` | ❌ for solanum | ❌ | sent only to a TS6 server that announces the `KNOCK` capability, which solanum does not |
 | `WALLOPS`, `OPERWALL` | ✅ | ✅ | an `OPERWALL` reaches our `+w` users |
 | Netsplits, reconnects, servers behind the peer | ✅ | ✅ | |
 | Multi-line messages | as single lines | — | |

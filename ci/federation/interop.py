@@ -122,7 +122,7 @@ class Run:
             sync(n.observers[i])
             self.channels.append(f"#own{i}")
         u[0].send("JOIN #keyed")
-        u[0].send("MODE #keyed +kI sesame *!*@trusted.example")
+        u[0].send("MODE #keyed +kIe sesame *!*@trusted.example *!*@exempt.example")
         account_ban = "~a:troll" if n.servers[0].kind == "ferrixd" else "$a:troll"
         u[0].send(f"MODE #keyed +bb {account_ban} *!*@bad.example")
         sync(u[0])
@@ -177,6 +177,7 @@ class Run:
             "*!*@bad.example",
         }, keyed)
         require(keyed["346"] == {"*!*@trusted.example"}, keyed)
+        require(keyed["348"] == {"*!*@exempt.example"}, keyed)
 
     def live(self) -> None:
         n, u = self.n, self.users

@@ -50,7 +50,10 @@ version of a client may do more.
 2. No dialog for it, but the command works, typed as it is:
    `/quote REGISTER * * <password>` (in Halloy `/raw REGISTER * * <password>`)
    registers the current nick and logs in. Afterwards, set up SASL in the
-   client.
+   client. On a server that requires e-mail verification, give the address
+   in place of the second `*` and
+   [confirm it with `VERIFY`](/guide/accounts#e-mail-verification-verify)
+   first.
 3. The Lounge stays connected and keeps its own history from the moment it
    joined.
 4. The reply arrives as an ordinary message.

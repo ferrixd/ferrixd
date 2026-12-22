@@ -18,8 +18,8 @@ tested and published.
 - **No configuration or database changes.** Replace the binary and restart.
 - **Linked networks can be updated one server at a time.** 1.12 links with
   every 1.x release (tested against the last release of each line); there are
-  no new frames, and one gained an optional field that older servers ignore. The new netsplit rules hold between a 1.12 server and its
-  direct peers, and everywhere once all servers run 1.12. See
+  no new frames, and one gained an optional field that older servers ignore.
+  The new netsplit rules hold between a 1.12 server and its direct peers, and everywhere once all servers run 1.12. See
   [rolling updates](https://ferrixd.github.io/ferrixd/reference/server-compatibility#rolling-updates).
 - **After a netsplit a channel may end up with a different topic, key or
   limit than before 1.12:** both halves now settle on the newest topic, one
@@ -74,6 +74,7 @@ tested and published.
   - channel flags behind a mode with a parameter were lost in a burst;
   - logouts did not cross the bridge;
   - a user name changed by a login was not taken over;
+  - a TS6 server could change a local `&` channel of the same name;
   - a plugin's change of more than 10 modes at once was cut off by solanum,
     and its topic skipped when it replaced one from the same second;
   - ferrixd's operators were not shown as such in solanum's `WHOIS`.

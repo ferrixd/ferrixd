@@ -5335,6 +5335,9 @@ impl Session {
                                 continue;
                             }
                             (bm.set)(&mut data.modes, adding);
+                            if (bm.get)(&state::ChannelModes::default()) {
+                                data.untouched_defaults = false;
+                            }
                             accum.push(adding, other);
                         } else {
                             self.numeric(

@@ -285,6 +285,31 @@ pub enum Ts6In {
     Unknown(String),
 }
 
+impl Ts6In {
+    /// Whether this is about a `&` channel. Those are local to one server, so
+    /// a peer has no say in ours (see `LinkMessage::names_local_channel`).
+    #[must_use]
+    pub fn names_local_channel(&self) -> bool {
+        let local = |name: &str| {
+            name.split(',')
+                .any(|name| crate::casemap::is_local_channel(name.trim_start_matches(['@', '+'])))
+        };
+        match self {
+            Ts6In::Sjoin { channel, .. }
+            | Ts6In::Join { channel, .. }
+            | Ts6In::Bmask { channel, .. }
+            | Ts6In::Tmode { channel, .. }
+            | Ts6In::Kick { channel, .. }
+            | Ts6In::Topic { channel, .. }
+            | Ts6In::Tb { channel, .. }
+            | Ts6In::Invite { channel, .. } => local(channel),
+            Ts6In::Part { channels, .. } => local(channels),
+            Ts6In::Msg { target, .. } => local(target),
+            _ => false,
+        }
+    }
+}
+
 /// Parse one decoded TS6 line into a semantic event. Malformed known commands
 /// come back as [`Ts6In::Ignore`] (dropped, never a link error): a TS6 peer
 /// may legitimately send extended forms we don't track.
@@ -1136,19 +1161,11 @@ pub fn encode_outbound(
             Some(alias) if account == "*" => {
                 // `SU` logs out too, but only a configured services server
                 // may send it. A user's own `SIGNON` is taken from any.
-                let Some(identity) = server.bridge_identity(uid) else {
-                    return Vec::new();
-                };
-                vec![
-                    Line::server(&alias)
-                        .command("SIGNON")
-                        .param(&identity.nick)
-                        .param(&ts6_user(&identity.user))
-                        .param(&ts6_host(&identity.host))
-                        .param(&now_unix().to_string())
-                        .param("0")
-                        .build(),
-                ]
+                let identity = server.bridge_identity(uid);
+                identity
+                    .map(|identity| signon_line(&alias, &identity, None))
+                    .into_iter()
+                    .collect()
             }
             Some(alias) => vec![login_line(&alias, account)],
             None => Vec::new(),
@@ -1199,6 +1216,15 @@ pub fn encode_outbound(
         | LinkMessage::TagMessage { .. }
         | LinkMessage::MultilineStart { .. }
         | LinkMessage::MultilineEnd { .. } => Vec::new(),
+        // Only `SIGNON` changes a user name.
+        LinkMessage::Schghost {
+            uid, user: Some(_), ..
+        } => match (mapper.to_ts6(uid), server.bridge_identity(uid)) {
+            (Some(alias), Some(identity)) => {
+                vec![signon_line(&alias, &identity, identity.account.as_deref())]
+            }
+            _ => Vec::new(),
+        },
         LinkMessage::Schghost { uid, host, .. } => match mapper.to_ts6(uid) {
             // Servers that know EUID take the bare form, and only that one
             // reaches the servers behind them.
@@ -1288,6 +1314,23 @@ pub fn encode_outbound(
         | LinkMessage::CallModerate { .. }
         | LinkMessage::CallInvite { .. } => Vec::new(),
     }
+}
+
+/// `:<uid> SIGNON <nick> <user> <host> <ts> <account|0>`: all of a user's
+/// identity at once.
+fn signon_line(
+    alias: &str,
+    identity: &crate::state::BridgeIdentity,
+    account: Option<&str>,
+) -> Bytes {
+    Line::server(alias)
+        .command("SIGNON")
+        .param(&identity.nick)
+        .param(&ts6_user(&identity.user))
+        .param(&ts6_host(&identity.host))
+        .param(&now_unix().to_string())
+        .param(account.unwrap_or("0"))
+        .build()
 }
 
 /// `:<uid> ENCAP * LOGIN <account>`, which any server may relay for its user.

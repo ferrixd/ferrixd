@@ -19,9 +19,9 @@ if printf '%s\n' "$assets" | grep -qx "$asset.sha256"; then
 else
   echo "$tag has no $asset: building it from the tag"
   src="$(mktemp -d)"
+  trap 'rm -rf "$src"' EXIT
   git clone --quiet --depth 1 --branch "$tag" "https://github.com/$repo" "$src"
   (cd "$src" && RUSTFLAGS="" cargo build --release --locked -p ferrixd)
   cp "$src/target/release/ferrixd" "$dest/ferrixd"
-  rm -rf "$src"
 fi
 "$dest/ferrixd" --version

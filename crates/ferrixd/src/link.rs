@@ -1346,7 +1346,12 @@ where
         let Ok(parsed) = Message::parse_with(&frame, &TS6_LIMITS) else {
             continue;
         };
-        match ts6::parse_ts6(&parsed) {
+        let event = ts6::parse_ts6(&parsed);
+        if event.names_local_channel() {
+            warn!(%peer_sid, "dropping TS6 frame about a server-local & channel");
+            continue;
+        }
+        match event {
             Ts6In::Sid {
                 name,
                 sid,
@@ -1475,9 +1480,12 @@ where
                     .iter()
                     .filter(|(uid, _)| server.remote_uid_authorized(peer_sid, uid))
                     .count()
-                    + 1;
+                    + 1
+                    // A registered channel's saved topic and modes.
+                    + if server.is_channel_registered(&server.fold(&channel)) { 2 } else { 0 };
                 let mut created = None;
                 let mut settled = None;
+                let mut restored = Vec::new();
                 server
                     .forward_reserved(peer_sid, max_lines, || {
                         let mut forward = Vec::with_capacity(max_lines);
@@ -1499,16 +1507,30 @@ where
                                 .to_line(),
                             );
                         }
+                        let is_new = created.is_some();
                         let (mut flags, args) =
                             ts6::modes_to_ferrix(&flags, &args, &ctx.mapper.lock());
                         // A channel that is new here starts `+nt`; the peer's
                         // has just the modes it names.
                         let registered = server.is_channel_registered(&server.fold(&channel));
-                        if created.is_some() && !registered {
+                        // New here and not registered: the modes below are all
+                        // there is to say about it.
+                        let created = created.filter(|_| registered);
+                        if is_new && !registered {
                             let off: String = "nt".chars().filter(|c| !flags.contains(*c)).collect();
                             if !off.is_empty() {
                                 flags = format!("{flags}-{off}");
                             }
+                        }
+                        // Registered here: its saved `-n`/`-t` hold against
+                        // what solanum gives every new channel.
+                        if let Some(channel) = &created {
+                            let modes = channel.data.lock().modes.clone();
+                            flags.retain(|c| match c {
+                                'n' => modes.no_external,
+                                't' => modes.topic_lock,
+                                _ => true,
+                            });
                         }
                         if !flags.is_empty() {
                             let outcome =
@@ -1529,14 +1551,15 @@ where
                                 }
                             }
                         }
+                        if let Some(channel) = created {
+                            restored = server.created_channel_lines(&channel);
+                            forward.extend(restored.iter().cloned());
+                        }
                         forward
                     })
                     .await;
-                if let Some(line) = settled {
+                for line in settled.into_iter().chain(restored) {
                     server.send_to_link(peer_sid, line);
-                }
-                if let Some(channel) = created {
-                    server.propagate_created_channel(&channel, Some(peer_sid));
                 }
             }
             Ts6In::Bmask {
@@ -3248,6 +3271,130 @@ mod tests {
         lines = vec![":9ZZ BMASK 9 #new b :*!*@forged"];
         apply_ts6(&server, &lines).await.unwrap();
         assert_eq!(channel.data.lock().bans.len(), 2);
+    }
+
+    /// `&` channels are ours alone: a TS6 peer's frames about one that has
+    /// the same name here change nothing.
+    #[tokio::test]
+    async fn ts6_frames_about_a_local_channel_are_dropped() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let (channel, _) = server.get_or_create_channel("&here", "&here");
+        let alice = ts6_local(&server, 1, "alice");
+        channel.data.lock().members.insert(
+            alice.id,
+            crate::state::Member {
+                entry: alice.clone(),
+                prefix: MemberPrefix::default(),
+            },
+        );
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob",
+            ":42X SJOIN 1 &here +m :@42XAAAAAB",
+            ":42XAAAAAB JOIN 1 &here +",
+            ":42X BMASK 0 &here b :*!*@bad",
+            ":42X TMODE 0 &here +s",
+            ":42X TOPIC &here bob 10 :theirs",
+            ":42X TB &here 10 bob :theirs",
+            ":42X ETB 0 &here 10 bob :theirs",
+            ":42X KICK &here 1AA1 :out",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        assert!(server.find_remote_user("bob").is_some());
+        let d = channel.data.lock();
+        assert!(d.bans.is_empty() && d.topic.is_none() && d.remote_members.is_empty());
+        assert_eq!(d.modes.render(true).0, "+nt");
+        assert_eq!(d.members.len(), 1);
+    }
+
+    /// Everything a new channel sends to a link fits the room held for it,
+    /// also on a TS6 link, which is told the modes of every new channel.
+    #[tokio::test]
+    async fn a_ts6_sjoin_that_creates_a_channel_stays_within_its_room() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let (tx, mut rx) = mpsc::channel::<Bytes>(256);
+        let other = LinkHandle::new("43X".to_owned(), "irc.t".to_owned(), "T".to_owned(), tx);
+        server.try_register_link(other.bridged()).unwrap();
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob",
+            ":42X SJOIN 9 #new +nt :@42XAAAAAB",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        let mut sent = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
+        }
+        let about: Vec<_> = sent.iter().filter(|l| l.contains("#new")).collect();
+        // One member and the modes: the two lines that were reserved.
+        assert_eq!(about.len(), 2, "{sent:#?}");
+    }
+
+    /// A solanum user recreating a channel registered here: the `+nt` solanum
+    /// gives every new channel does not undo the saved `-nt`.
+    #[tokio::test]
+    async fn a_ts6_sjoin_does_not_undo_a_registration_s_modes() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let (channel, _) = server.get_or_create_channel("#reg", "#reg");
+        {
+            let mut d = channel.data.lock();
+            d.modes.no_external = false;
+            d.modes.topic_lock = false;
+            d.modes.secret = true;
+        }
+        assert!(server.register_channel("#reg", "alice"));
+        server.reap_channel("#reg");
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob",
+            ":42X SJOIN 9 #reg +nt :@42XAAAAAB",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        let channel = server.find_channel("#reg").unwrap();
+        assert_eq!(channel.data.lock().modes.render(true).0, "+s");
+    }
+
+    /// A user name changed by a `SIGNON` shows in the user's channels, and
+    /// reaches a TS6 network behind another link.
+    #[tokio::test]
+    async fn a_changed_user_name_is_taken_over_everywhere() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h bob :Bob",
+            ":42X SJOIN 9 #new +nt :@42XAAAAAB",
+            ":42XAAAAAB SIGNON bob robert h2 6 bob",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        let channel = server.find_channel("#new").unwrap();
+        let mask = channel.data.lock().remote_members["42XAAAAAB"].hostmask();
+        assert_eq!(mask, "bob!robert@h2");
+
+        let uid = "42XAAAAAB".to_owned();
+        let change = |user: Option<&str>| LinkMessage::Schghost {
+            uid: uid.clone(),
+            host: "h2".to_owned(),
+            user: user.map(str::to_owned),
+        };
+        let intro = LinkMessage::Uid {
+            sid: "42X".to_owned(),
+            uid: uid.clone(),
+            lamport: 5,
+            nick: "bob".to_owned(),
+            user: "~bob".to_owned(),
+            host: "h".to_owned(),
+            account: "bob".to_owned(),
+            realname: "Bob".to_owned(),
+        };
+        let got = ts6_encoded(
+            &server,
+            &["EUID", "ENCAP"],
+            &[intro, change(Some("robert")), change(None)],
+        );
+        let words: Vec<&str> = got[got.len() - 2].split(' ').collect();
+        assert_eq!(words[1..5], ["SIGNON", "bob", "robert", "h2"], "{got:?}");
+        assert_eq!(words[6].trim_start_matches(':'), "bob", "{got:?}");
+        assert!(got.last().unwrap().contains(" CHGHOST "), "{got:?}");
     }
 
     /// Run the TS6 read loop of link `42X` over `lines`, to the end.

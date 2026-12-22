@@ -36,10 +36,10 @@ marks='not implementation-specific and not deprecated'
 tests='not ServicesLinksTestCase'
 # The WebSocket tests' client would send its connections to a proxy.
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
+selection="-m '$marks' -k '$tests'${*:+ $*}"
 set -- --controller irctest.controllers.ferrixd -m "$marks" -k "$tests" -p no:cacheprovider "$@"
 # With -n, pytest does not say how many tests the selection leaves out.
-"$out/venv/bin/python" -m pytest --controller irctest.controllers.ferrixd \
-  -m "$marks" -k "$tests" -p no:cacheprovider --collect-only -q > "$out/collected.log" 2>&1 || true
+"$out/venv/bin/python" -m pytest "$@" -n 0 --collect-only -q > "$out/collected.log" 2>&1 || true
 # 1 means that tests failed, which compare.py judges. Anything else (an
 # interrupted run, an error in pytest) leaves an incomplete report.
 status=0
@@ -54,5 +54,5 @@ fi
 
 "$out/venv/bin/python" "$here/compare.py" "$out/irctest-results.xml" \
   --server "$("$bin" --version)" --irctest "$commit" \
-  --selection "-m '$marks' -k '$tests'" --log "$out/collected.log" \
+  --selection "$selection" --log "$out/collected.log" \
   --out "$out/irctest-results"

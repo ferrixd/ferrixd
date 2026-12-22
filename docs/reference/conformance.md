@@ -8,7 +8,7 @@ tests.
 
 ## Results per release
 
-Every push runs the suite in CI. From 1.12.0 on, every release has its
+CI runs the suite on every pull request and every push to `main` and `dev`. From 1.12.0 on, every release has its
 results attached on the
 [releases page](https://github.com/ferrixd/ferrixd/releases):
 
@@ -56,6 +56,7 @@ cargo build --release -p ferrixd
 ci/irctest/run.sh target/release/ferrixd irctest-run
 ```
 
+The directory has to be new or empty; use another one for the next run.
 Append `-n 4` to run four tests at a time.
 
 What clients make of these features is a different question: see
