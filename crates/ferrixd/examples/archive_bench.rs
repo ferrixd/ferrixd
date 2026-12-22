@@ -18,7 +18,10 @@
 //! kind and stage), `--concurrent-secs` (length of the mixed phase per
 //! stage), `--search-threads` (searchers in the mixed phase),
 //! `--write-rate` (messages/s offered in the mixed phase), `--startup`
-//! (also time a restart with the default retention, on a copy), `--out`.
+//! (also time a restart with the default retention, on a copy), `--retain`
+//! (keep the archive within this window while writing, as the server does
+//! with `retain_messages`; default: keep everything, so the stages grow one
+//! archive), `--out`.
 //! See `docs/internals/benchmarks.md` for the results and their reading.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -53,6 +56,7 @@ struct Args {
     write_rate: u64,
     startup: bool,
     out: Option<PathBuf>,
+    retain: Option<u64>,
 }
 
 fn parse() -> Args {
@@ -66,6 +70,7 @@ fn parse() -> Args {
         write_rate: 2000,
         startup: true,
         out: None,
+        retain: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -81,6 +86,7 @@ fn parse() -> Args {
             "--write-rate" => a.write_rate = v.parse().unwrap(),
             "--startup" => a.startup = v.parse().unwrap(),
             "--out" => a.out = Some(PathBuf::from(v)),
+            "--retain" => a.retain = Some(v.parse().unwrap()),
             other => panic!("unknown flag {other}"),
         }
         i += 2;
@@ -227,9 +233,10 @@ fn main() {
     let db = args.dir.join("archive.db");
     let base_ms = 1_700_000_000_000u64;
 
-    // Keep everything: the stages grow one archive.
-    let (_, sink) = ferrixd::persist::open_with_retention(&db.display().to_string(), 0, None)
-        .expect("opening the archive");
+    // By default keep everything: the stages grow one archive.
+    let (_, sink) =
+        ferrixd::persist::open_with_retention(&db.display().to_string(), 0, args.retain)
+            .expect("opening the archive");
     let progress = sink.progress().clone();
     let index = SearchIndex::open(&db, 100).expect("opening the search index");
     let sink = Arc::new(sink);
@@ -353,6 +360,7 @@ fn main() {
             "concurrent_secs": args.concurrent.as_secs_f64(),
             "search_threads": args.search_threads,
             "write_rate": args.write_rate,
+            "retain": args.retain,
             "body_words": "6-20 (55% common, 40% middle, 5% rare)",
         },
         "stages": stages,

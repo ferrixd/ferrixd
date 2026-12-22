@@ -335,9 +335,25 @@ const PRUNE_STEP: i64 = 2000;
 /// rather than after every batch.
 const PRUNE_SLACK: u64 = 10_000;
 
+/// Pages of search-index merging per step (one step after a batch, while
+/// a merge is due): about 0.1 s of work at most on a heavily pruned index.
+const MERGE_PAGES: i64 = 200;
+
 /// Keeps the archive within the retention window while the server runs
 /// (the same window `open` prunes to at startup), so it never grows
 /// unbounded over a long uptime and a restart has little to delete.
+///
+/// Deleting a row from the external-content FTS5 index writes a delete
+/// marker into a new index segment; FTS5's automatic merging never folds
+/// those into the old, large segments, so a continuously pruned index
+/// fragments and prefix searches slow down (30 ms instead of 5 ms on a
+/// 100,000-row window, see docs/internals/benchmarks.md). Once a quarter of
+/// the window has been pruned since the last merge, the writer merges the
+/// whole index again, [`MERGE_PAGES`] at a time between its batches, so the
+/// work per pruned row stays the same at any window size. A round ends when
+/// a step finds nothing to merge, or after about as many pages as the index
+/// had when it started: while writes keep arriving each batch adds a small
+/// segment, so a merge of everything always finds a little more to do.
 #[derive(Debug)]
 struct Pruner {
     retain: u64,
@@ -345,6 +361,10 @@ struct Pruner {
     pruned_through: u64,
     /// The last step was a full one: rows below the cutoff may remain.
     catching_up: bool,
+    /// Rows deleted since the last index merge was started.
+    deleted_since_merge: u64,
+    /// Merge steps left in the current round (0: no merge in progress).
+    merge_steps: u64,
 }
 
 impl Pruner {
@@ -355,6 +375,40 @@ impl Pruner {
             // Check once after the first batch (the startup prune normally
             // left nothing to do).
             catching_up: true,
+            deleted_since_merge: 0,
+            merge_steps: 0,
+        }
+    }
+
+    /// Rows pruned between two index merges: a quarter of the window.
+    fn merge_after(&self) -> u64 {
+        (self.retain / 4).max(1)
+    }
+
+    /// Start a merge round: as many steps as the index has pages, plus one.
+    fn start_merge(&mut self, connection: &Connection) {
+        let pages: i64 = connection
+            .query_row("SELECT COUNT(*) FROM history_fts_data", [], |r| r.get(0))
+            .unwrap_or(0);
+        self.merge_steps = u64::try_from(pages / MERGE_PAGES).unwrap_or(0) + 1;
+    }
+
+    /// One step of a due index merge. A step that changes nothing beyond
+    /// the command itself means the index is merged.
+    fn merge_step(&mut self, connection: &Connection) {
+        let before = connection.total_changes();
+        match connection.execute(
+            "INSERT INTO history_fts(history_fts, rank) VALUES('merge', ?1)",
+            params![-MERGE_PAGES],
+        ) {
+            Ok(_) if connection.total_changes().saturating_sub(before) <= 1 => {
+                self.merge_steps = 0;
+            }
+            Ok(_) => self.merge_steps = self.merge_steps.saturating_sub(1),
+            Err(err) => {
+                self.merge_steps = 0;
+                warn!(%err, "merging the search index failed; retrying after the next prune");
+            }
         }
     }
 
@@ -368,6 +422,9 @@ impl Pruner {
     /// step of the oldest rows. A failure is logged and retried at the next
     /// batch; the startup prune covers it anyway.
     fn step(&mut self, connection: &Connection, last_row: u64) {
+        if self.merge_steps > 0 {
+            self.merge_step(connection);
+        }
         let cutoff = last_row.saturating_sub(self.retain);
         if cutoff == 0
             || (!self.catching_up && cutoff < self.pruned_through.saturating_add(self.slack()))
@@ -380,6 +437,13 @@ impl Pruner {
                 (SELECT id FROM history WHERE id <= ?1 ORDER BY id LIMIT ?2)",
             params![cutoff_i, PRUNE_STEP],
         );
+        if let Ok(n) = deleted {
+            self.deleted_since_merge = self.deleted_since_merge.saturating_add(n as u64);
+            if self.merge_steps == 0 && self.deleted_since_merge >= self.merge_after() {
+                self.deleted_since_merge = 0;
+                self.start_merge(connection);
+            }
+        }
         match deleted {
             Ok(n) if i64::try_from(n).unwrap_or(i64::MAX) >= PRUNE_STEP => self.catching_up = true,
             Ok(_) => {
@@ -1039,6 +1103,56 @@ mod tests {
         assert_eq!(indexed, count);
         drop(c);
         drop(sink);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_pruned_search_index_is_merged_as_it_goes() {
+        // Pruning leaves delete markers in new index segments that FTS5's
+        // own merging never folds into the old ones; the writer merges the
+        // index once a quarter of the window was pruned. Without that, this
+        // index grows to several times the blocks of a fresh one.
+        let path = std::env::temp_dir().join(format!("ferrixd-merge-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(1000)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for n in 0..12_000u64 {
+            let m = Arc::new(StoredMessage {
+                msgid: format!("m{n}"),
+                time_ms: n,
+                source: "a!u@h".to_owned(),
+                account: None,
+                kind: MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: format!("word{} common text {}", n % 97, n % 13),
+            });
+            assert!(sink.send(PersistOp::Store("#a".to_owned(), m)));
+            if n % 300 == 299 {
+                let (ack, done) = tokio::sync::oneshot::channel();
+                assert!(sink.send(PersistOp::Flush(ack)));
+                rt.block_on(done).unwrap();
+            }
+        }
+        let (ack, done) = tokio::sync::oneshot::channel();
+        assert!(sink.send(PersistOp::Flush(ack)));
+        rt.block_on(done).unwrap();
+        drop(sink);
+        let c = Connection::open(&path).unwrap();
+        let blocks = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM history_fts_data", [], |r| r.get(0))
+                .unwrap()
+        };
+        let kept = blocks(&c);
+        c.execute("INSERT INTO history_fts(history_fts) VALUES('rebuild')", [])
+            .unwrap();
+        let fresh = blocks(&c);
+        assert!(
+            kept <= fresh * 2,
+            "{kept} index blocks, {fresh} when rebuilt"
+        );
+        drop(c);
         let _ = std::fs::remove_file(&path);
     }
 
