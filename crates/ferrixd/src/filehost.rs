@@ -1109,8 +1109,8 @@ mod tests {
 
     #[tokio::test]
     async fn local_uploads_respect_policy() {
-        let dir = std::env::temp_dir().join(format!("ferrixd-filehost-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("uploads");
         let config = FilehostConfig {
             enabled: true,
             max_bytes: 100,
@@ -1190,7 +1190,6 @@ mod tests {
         assert!(host.get(&up.id).await.is_none());
         assert_eq!(host.purge_account("alice").await, 1);
         assert_eq!(host.usage("alice"), 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A well-framed encrypted container of `len` bytes.
@@ -1202,9 +1201,8 @@ mod tests {
 
     #[tokio::test]
     async fn encryption_is_required_by_default() {
-        let dir =
-            std::env::temp_dir().join(format!("ferrixd-filehost-e2ee-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("uploads");
         let config = FilehostConfig {
             enabled: true,
             max_bytes: 1000,
@@ -1270,6 +1268,5 @@ mod tests {
         host.upload("alice", "x", ENCRYPTED_MIME, sealed(100))
             .await
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

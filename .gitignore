@@ -34,5 +34,7 @@
 __pycache__/
 *.pyc
 
-# loadtest traffic runs (CI job working directory)
+# Working directories of the loadtest, soak and restore-drill runs
 /loadtest-run
+/soak-run
+/restore-run

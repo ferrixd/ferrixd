@@ -1309,6 +1309,23 @@ pub struct PersistenceConfig {
     /// Most results one `SEARCH` returns.
     #[serde(default = "default_search_max_results")]
     pub search_max_results: usize,
+    /// How many of the newest message ids are kept; older rows are deleted
+    /// at startup and, in steps, while the server runs. `0` keeps
+    /// everything (the archive then only grows).
+    #[serde(default = "default_retain_messages")]
+    pub retain_messages: u64,
+}
+
+impl PersistenceConfig {
+    /// The retention window (`None` = keep everything).
+    #[must_use]
+    pub fn retention(&self) -> Option<u64> {
+        (self.retain_messages > 0).then_some(self.retain_messages)
+    }
+}
+
+fn default_retain_messages() -> u64 {
+    crate::persist::DEFAULT_RETAIN_ROWS
 }
 
 fn default_true() -> bool {
@@ -2361,11 +2378,13 @@ mod tests {
     fn a_long_private_socket_directory_needs_no_procfs() {
         use std::os::unix::fs::PermissionsExt as _;
         // A short, fixed root: a long TMPDIR must not leave no room.
-        let base = std::path::Path::new("/tmp").join(format!("fxs{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let prefix = base.as_os_str().len() + 1;
+        let base = tempfile::Builder::new()
+            .prefix("fxs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let prefix = base.path().as_os_str().len() + 1;
         let fill = 100usize.checked_sub(prefix).expect("short test root");
-        let dir = base.join("d".repeat(fill));
+        let dir = base.path().join("d".repeat(fill));
         assert_eq!(dir.as_os_str().len(), 100);
         std::fs::create_dir_all(&dir).unwrap();
         let config = Config::from_toml(&format!(
@@ -2388,6 +2407,5 @@ mod tests {
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(config.check_socket_staging().unwrap(), None);
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

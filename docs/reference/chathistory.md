@@ -152,7 +152,7 @@ persisted history and search index alike.
 
 | | `CHATHISTORY` | `SEARCH` |
 | --- | --- | --- |
-| Source | the in-memory ring (`history_len` per target, reloaded from disk at start) | the whole persisted table (up to 100,000 rows) |
+| Source | the in-memory ring (`history_len` per target, reloaded from disk at start) | the whole persisted table (`retain_messages`, default 100,000 rows) |
 | Membership events (`JOIN`, `PART`, …) | replayed to `draft/event-playback` clients | never returned |
 | Kept `TAGMSG`s (reactions, `+draft/persist`) | replayed | never returned (no text) |
 | End-to-end encrypted bodies | replayed as ciphertext | never returned (ciphertext is not searchable) |
@@ -200,9 +200,10 @@ CREATE VIRTUAL TABLE history_fts USING fts5(
 Readers should treat unknown values as messages, as ferrixd does.
 
 On startup the most recent `load_limit` rows (default 5000) are loaded into
-RAM and the msgid counter reseeds past the highest loaded ID. The table is
-pruned at startup to the IDs within 100,000 of the newest one (fewer rows
-after redactions or erasures). The file is a normal
+RAM and the msgid counter reseeds past the highest loaded ID. The table
+keeps the IDs within `[persistence] retain_messages` (default 100,000) of
+the newest one, pruned at startup and continuously while the server runs
+(fewer rows after redactions or erasures; `0` keeps everything). The file is a normal
 SQLite database — safe to query read-only for archival or analytics (the
 same file also holds channel registrations, self-registered accounts, the
 channels always-on users rejoin, and the E2EE key directory).

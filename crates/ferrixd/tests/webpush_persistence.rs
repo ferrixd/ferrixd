@@ -70,10 +70,9 @@ fn renewal_survives_stale_cleanup_and_expiry_is_scoped_to_the_account() {
 
 #[test]
 fn vapid_key_and_subscription_survive_reopening_the_database() {
-    let path =
-        std::env::temp_dir().join(format!("ferrixd-webpush-store-{}.db", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("webpush.db");
     let path = path.to_str().unwrap();
-    let _ = std::fs::remove_file(path);
     let sub = subscription("phone", 30);
     let advertised_key = {
         let (store, _) = ChanRegStore::open(path).unwrap();
@@ -109,7 +108,7 @@ fn vapid_key_and_subscription_survive_reopening_the_database() {
         assert_eq!(rows[0].1.endpoint, sub.endpoint);
         assert_eq!(rows[0].1.updated_ms, sub.updated_ms);
     }
-    std::fs::remove_file(path).unwrap();
+    dir.close().unwrap();
 }
 
 #[test]
@@ -175,10 +174,9 @@ fn expired_subscriptions_are_pruned_from_the_database() {
 
 #[test]
 fn a_pre_release_push_table_gains_the_account_incarnation_once() {
-    let path =
-        std::env::temp_dir().join(format!("ferrixd-webpush-migrate-{}.db", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("webpush.db");
     let path = path.to_str().unwrap();
-    let _ = std::fs::remove_file(path);
     {
         let connection = Connection::open(path).unwrap();
         connection
@@ -199,5 +197,4 @@ fn a_pre_release_push_table_gains_the_account_incarnation_once() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1.account_created, 0);
     }
-    let _ = std::fs::remove_file(path);
 }

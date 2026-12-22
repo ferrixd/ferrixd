@@ -107,10 +107,19 @@ documented on one page: **[Persistence & Durability](/guide/persistence)**.
 
 ### Retention on disk
 
-At startup the on-disk table drops rows whose ID is at or below the newest
-ID minus **100,000** (an ID window: after redactions fewer rows remain);
-within a run it grows with traffic. The in-memory rings are what serve
-requests — disk exists to survive restarts, not as an unbounded archive.
+The on-disk table keeps the rows whose ID is within
+`[persistence] retain_messages` (default **100,000**) of the newest one (an
+ID window: after redactions fewer rows remain). Older rows are deleted at
+startup and, since 1.11, while the server runs: once the window has moved a
+tenth of its size (at most 10,000 rows) past what was pruned, the writer
+deletes the oldest rows in steps of 2,000 between its batches. A long
+uptime no longer grows the file without bound, and a restart has little
+left to delete. `retain_messages = 0` keeps everything.
+
+The in-memory rings are what serve `CHATHISTORY` — disk exists to survive
+restarts and to answer `SEARCH`. How large to let it grow is a trade-off
+of disk, search latency and restart time; the measurements and a
+recommendation are in [Benchmarks](/internals/benchmarks#sqlite-archive).
 If you need long-term archival, scrape it from SQLite directly (schema in
 the [reference](/reference/chathistory#sqlite-schema)) — it's a normal
 database file, safe to read with WAL mode.

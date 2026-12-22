@@ -1272,8 +1272,10 @@ mod tests {
     #[tokio::test]
     async fn unix_socket_round_trip() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("ferrixd-ctl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        // A short prefix: socket paths are limited to about 100 bytes. The
+        // socket's own directory does not exist yet; `serve` creates it.
+        let base = tempfile::Builder::new().prefix("fxc").tempdir().unwrap();
+        let dir = base.path().join("c");
         let path = dir.join("ctl.sock");
         serve(
             server(),
@@ -1296,7 +1298,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown command"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]
@@ -1304,10 +1305,13 @@ mod tests {
     async fn a_socket_path_at_the_length_limit_still_binds() {
         use std::os::unix::fs::PermissionsExt;
         // The final path uses all 107 bytes; the staged one would not fit.
-        let base = std::env::temp_dir().join(format!("fxl{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let prefix = base.as_os_str().len() + 1;
-        let dir = base.join("d".repeat(107 - prefix - 3));
+        // A short, fixed root: a long TMPDIR must not leave no room.
+        let base = tempfile::Builder::new()
+            .prefix("fxl")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let prefix = base.path().as_os_str().len() + 1;
+        let dir = base.path().join("d".repeat(107 - prefix - 3));
         let path = dir.join("cs");
         assert_eq!(path.as_os_str().len(), 107);
         serve(
@@ -1325,7 +1329,6 @@ mod tests {
         assert_eq!(mode, 0o600);
         let data = request(&Endpoint::Unix(path), "status", &[]).await.unwrap();
         assert_eq!(data["network"], "Net");
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

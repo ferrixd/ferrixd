@@ -85,7 +85,8 @@ impl SearchIndex {
         );
         let mut args: Vec<Value> = Vec::new();
         let fts = query.text.as_deref().and_then(fts_expression);
-        if fts.is_some() {
+        let text_search = fts.is_some();
+        if text_search {
             sql.push_str(" JOIN history_fts f ON f.rowid = h.id");
         }
         // Only messages (PRIVMSG = 0, NOTICE = 1), never membership events.
@@ -137,7 +138,17 @@ impl SearchIndex {
             sql.push_str(" AND h.time_ms < ?");
             args.push(Value::Integer(i64::try_from(before).unwrap_or(i64::MAX)));
         }
-        sql.push_str(" ORDER BY h.id DESC LIMIT ?");
+        // Newest first. With a text search, order by the index's own rowid
+        // (the same value as `h.id`): FTS5 then walks the match list from
+        // its newest end and stops once `LIMIT` rows passed the filters,
+        // instead of collecting every match of a common word and sorting
+        // them (12× faster for such a word on a 50,000-message archive,
+        // growing with the archive; see docs/internals/benchmarks.md).
+        sql.push_str(if text_search {
+            " ORDER BY f.rowid DESC LIMIT ?"
+        } else {
+            " ORDER BY h.id DESC LIMIT ?"
+        });
         let limit = query.limit.clamp(1, self.max_results);
         args.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
 
@@ -201,8 +212,8 @@ mod tests {
 
     #[tokio::test]
     async fn search_is_scoped_and_ranked() {
-        let path = std::env::temp_dir().join(format!("ferrixd-search-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search.db");
         let (_, sink) = crate::persist::open(&path.display().to_string(), 10).unwrap();
         let msg = |n: u64, src: &str, target: &str, text: &str| {
             Arc::new(StoredMessage {
@@ -290,13 +301,63 @@ mod tests {
             .map(|m| m.msgid)
             .collect();
         assert_eq!(hits, ["m4"], "the newest match wins the limit");
-        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_text_search_returns_the_newest_matches_of_its_scope() {
+        // Most matches of the word are in another channel, between and after
+        // the scope's own: the search must still return the scope's newest
+        // matches (it walks the index newest-first and filters).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let (_, sink) = crate::persist::open(&path.display().to_string(), 10).unwrap();
+        let mut quiet = Vec::new();
+        for n in 0..600u64 {
+            let (folded, text) = if n % 50 == 7 {
+                quiet.push(format!("m{n}"));
+                ("#quiet", "deploy done")
+            } else {
+                ("#busy", "deploy again")
+            };
+            let m = Arc::new(StoredMessage {
+                msgid: format!("m{n}"),
+                time_ms: n,
+                source: "a!u@h".to_owned(),
+                account: None,
+                kind: crate::history::MessageKind::PrivMsg,
+                target: folded.to_owned(),
+                text: text.to_owned(),
+            });
+            assert!(sink.send(crate::history::PersistOp::Store(folded.to_owned(), m)));
+        }
+        let (ack, done) = tokio::sync::oneshot::channel();
+        assert!(sink.send(crate::history::PersistOp::Flush(ack)));
+        done.await.unwrap();
+
+        let index = SearchIndex::open(&path, 50).unwrap();
+        let query = Query {
+            targets: vec!["#quiet".to_owned()],
+            text: Some("deploy".to_owned()),
+            limit: 3,
+            ..Query::default()
+        };
+        let hits: Vec<String> = index
+            .search(&query)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.msgid)
+            .collect();
+        assert_eq!(
+            hits,
+            quiet[quiet.len() - 3..],
+            "the newest three, oldest first"
+        );
     }
 
     #[tokio::test]
     async fn an_erased_target_stays_pending_until_the_deletion_commits() {
-        let path = std::env::temp_dir().join(format!("ferrixd-erase-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("erase.db");
         let (_, sink) = crate::persist::open(&path.display().to_string(), 10).unwrap();
         let history = crate::history::History::new(10, 10);
         history.attach_persistence(sink.clone());
@@ -305,7 +366,6 @@ mod tests {
         assert!(sink.send(crate::history::PersistOp::Flush(ack)));
         done.await.unwrap();
         assert!(!history.erase_pending("#old"));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

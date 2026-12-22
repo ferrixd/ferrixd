@@ -1,0 +1,315 @@
+{
+  "host": {
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpus": 4
+  },
+  "params": {
+    "body_words": "6-20 (55% common, 40% middle, 5% rare)",
+    "channels": 50,
+    "concurrent_secs": 10.0,
+    "queries_per_kind": 30,
+    "search_threads": 4,
+    "write_rate": 2000
+  },
+  "stages": [
+    {
+      "bulk_write": {
+        "rows": 100000,
+        "rows_per_sec": 31627.447043054068,
+        "secs": 3.161810685
+      },
+      "disk": {
+        "breakdown_bytes": {
+          "message_indexes": 3645440,
+          "messages": 14557184,
+          "other": 8192,
+          "search_index": 4460544
+        },
+        "bytes_checkpointed": 23371776,
+        "bytes_per_message": 233.71776,
+        "bytes_with_wal": 28307568,
+        "page_size": 4096,
+        "rows_stored": 100000
+      },
+      "messages": 120000,
+      "mixed": {
+        "committed_rows_per_sec": 1999.9714982061819,
+        "drain_after_secs": 5.038e-06,
+        "note": "searches serialise on the index's one connection, as in the server",
+        "offered_rows": 20000,
+        "offered_rows_per_sec": 1999.9723079834291,
+        "queue_lag_rows": {
+          "max": 76,
+          "p50": 1
+        },
+        "search_latency": {
+          "count": 2131,
+          "max_ms": 1607.766,
+          "p50_ms": 5.531,
+          "p95_ms": 78.818,
+          "p99_ms": 314.362
+        },
+        "searches": 2131,
+        "searches_per_sec": 213.09704941563436
+      },
+      "restart_default_retention": {
+        "bytes_after_prune": 27471872,
+        "loaded": 5000,
+        "note": "the prune deletes rows (and their search-index entries) but does not shrink the file; space is reused",
+        "open_secs": 0.095600704,
+        "rows_after_prune": 100000
+      },
+      "search_idle": {
+        "all_channels_middle_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 3.636,
+          "p50_ms": 1.011,
+          "p95_ms": 2.152,
+          "p99_ms": 3.636
+        },
+        "channel_common_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 4.893,
+          "p50_ms": 4.065,
+          "p95_ms": 4.356,
+          "p99_ms": 4.893
+        },
+        "channel_from_sender": {
+          "avg_hits": 3.933333333333333,
+          "count": 30,
+          "max_ms": 3.546,
+          "p50_ms": 2.767,
+          "p95_ms": 3.209,
+          "p99_ms": 3.546
+        },
+        "channel_middle_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 3.652,
+          "p50_ms": 3.378,
+          "p95_ms": 3.633,
+          "p99_ms": 3.652
+        },
+        "channel_rare_word": {
+          "avg_hits": 0.8,
+          "count": 30,
+          "max_ms": 0.367,
+          "p50_ms": 0.071,
+          "p95_ms": 0.357,
+          "p99_ms": 0.367
+        },
+        "channel_two_words_prefix": {
+          "avg_hits": 98.16666666666667,
+          "count": 30,
+          "max_ms": 7.777,
+          "p50_ms": 6.671,
+          "p95_ms": 7.419,
+          "p99_ms": 7.777
+        }
+      }
+    },
+    {
+      "bulk_write": {
+        "rows": 880000,
+        "rows_per_sec": 30566.509678813167,
+        "secs": 28.789678941
+      },
+      "disk": {
+        "breakdown_bytes": {
+          "message_indexes": 36896768,
+          "messages": 146161664,
+          "other": 8192,
+          "search_index": 44384256
+        },
+        "bytes_checkpointed": 227786752,
+        "bytes_per_message": 227.786752,
+        "bytes_with_wal": 384260384,
+        "page_size": 4096,
+        "rows_stored": 1000000
+      },
+      "messages": 1020000,
+      "mixed": {
+        "committed_rows_per_sec": 1999.9792072161724,
+        "drain_after_secs": 3.789e-06,
+        "note": "searches serialise on the index's one connection, as in the server",
+        "offered_rows": 20000,
+        "offered_rows_per_sec": 1999.9797990040422,
+        "queue_lag_rows": {
+          "max": 18,
+          "p50": 1
+        },
+        "search_latency": {
+          "count": 477,
+          "max_ms": 553.714,
+          "p50_ms": 42.793,
+          "p95_ms": 285.108,
+          "p99_ms": 501.854
+        },
+        "searches": 477,
+        "searches_per_sec": 47.69951820624641
+      },
+      "restart_default_retention": {
+        "bytes_after_prune": 231993344,
+        "loaded": 5000,
+        "note": "the prune deletes rows (and their search-index entries) but does not shrink the file; space is reused",
+        "open_secs": 4.220973043,
+        "rows_after_prune": 100000
+      },
+      "search_idle": {
+        "all_channels_middle_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 10.126,
+          "p50_ms": 8.558,
+          "p95_ms": 9.243,
+          "p99_ms": 10.126
+        },
+        "channel_common_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 30.363,
+          "p50_ms": 28.86,
+          "p95_ms": 30.311,
+          "p99_ms": 30.363
+        },
+        "channel_from_sender": {
+          "avg_hits": 38.86666666666667,
+          "count": 30,
+          "max_ms": 40.197,
+          "p50_ms": 34.129,
+          "p95_ms": 38.205,
+          "p99_ms": 40.197
+        },
+        "channel_middle_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 19.53,
+          "p50_ms": 11.79,
+          "p95_ms": 19.426,
+          "p99_ms": 19.53
+        },
+        "channel_rare_word": {
+          "avg_hits": 6.466666666666667,
+          "count": 30,
+          "max_ms": 3.199,
+          "p50_ms": 0.358,
+          "p95_ms": 2.924,
+          "p99_ms": 3.199
+        },
+        "channel_two_words_prefix": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 16.555,
+          "p50_ms": 14.926,
+          "p95_ms": 16.506,
+          "p99_ms": 16.555
+        }
+      }
+    },
+    {
+      "bulk_write": {
+        "rows": 8980000,
+        "rows_per_sec": 25099.93808187115,
+        "secs": 357.76980687
+      },
+      "disk": {
+        "breakdown_bytes": {
+          "message_indexes": 374566912,
+          "messages": 1480593408,
+          "other": 8192,
+          "search_index": 449744896
+        },
+        "bytes_checkpointed": 2306195456,
+        "bytes_per_message": 230.6195456,
+        "bytes_with_wal": 2926638888,
+        "page_size": 4096,
+        "rows_stored": 10000000
+      },
+      "messages": 10020000,
+      "mixed": {
+        "committed_rows_per_sec": 1999.9652132050712,
+        "drain_after_secs": 4.223e-06,
+        "note": "searches serialise on the index's one connection, as in the server",
+        "offered_rows": 20000,
+        "offered_rows_per_sec": 1999.965859782787,
+        "queue_lag_rows": {
+          "max": 105,
+          "p50": 1
+        },
+        "search_latency": {
+          "count": 79,
+          "max_ms": 2516.007,
+          "p50_ms": 265.596,
+          "p95_ms": 1647.74,
+          "p99_ms": 2516.007
+        },
+        "searches": 79,
+        "searches_per_sec": 7.899865146142009
+      },
+      "restart_default_retention": {
+        "bytes_after_prune": 2309660672,
+        "loaded": 5000,
+        "note": "the prune deletes rows (and their search-index entries) but does not shrink the file; space is reused",
+        "open_secs": 56.283545841,
+        "rows_after_prune": 100000
+      },
+      "search_idle": {
+        "all_channels_middle_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 114.654,
+          "p50_ms": 78.806,
+          "p95_ms": 99.77,
+          "p99_ms": 114.654
+        },
+        "channel_common_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 392.234,
+          "p50_ms": 284.436,
+          "p95_ms": 390.307,
+          "p99_ms": 392.234
+        },
+        "channel_from_sender": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 109.43,
+          "p50_ms": 81.634,
+          "p95_ms": 97.231,
+          "p99_ms": 109.43
+        },
+        "channel_middle_word": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 172.769,
+          "p50_ms": 84.947,
+          "p95_ms": 160.056,
+          "p99_ms": 172.769
+        },
+        "channel_rare_word": {
+          "avg_hits": 38.36666666666667,
+          "count": 30,
+          "max_ms": 13.547,
+          "p50_ms": 3.721,
+          "p95_ms": 13.029,
+          "p99_ms": 13.547
+        },
+        "channel_two_words_prefix": {
+          "avg_hits": 100.0,
+          "count": 30,
+          "max_ms": 126.184,
+          "p50_ms": 86.786,
+          "p95_ms": 103.08,
+          "p99_ms": 126.184
+        }
+      }
+    }
+  ],
+  "tool": "ferrixd archive_bench",
+  "version": "1.10.0",
+  "corrections": [
+    "bytes_per_message recomputed from bytes_checkpointed and the rows stored at the disk snapshot (the stage target); the run's own value divided by rows the mixed phase wrote later"
+  ]
+}

@@ -1,0 +1,981 @@
+{
+  "before_after": {
+    "db_bytes_after": 16466456,
+    "db_bytes_before": 230536,
+    "note": "before = before the first client connected; after = 3 s after the last one was told to stop",
+    "server_rss_after_kib": 47572,
+    "server_rss_before_kib": 13188
+  },
+  "commit": null,
+  "deliveries": {
+    "normal": {
+      "delivery_ratio": 1.0,
+      "expected": 432000,
+      "missing": 0,
+      "received": 432000
+    },
+    "slow": {
+      "delivery_ratio": 1.0,
+      "expected": 0,
+      "missing": 0,
+      "received": 0
+    }
+  },
+  "disconnects": {
+    "normal": 0,
+    "reconnecting": 0,
+    "setup_errors": [],
+    "setup_failed": 0,
+    "slow": 0
+  },
+  "host": {
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpus": 4,
+    "kernel": "6.18.44-fc-v3140",
+    "label": "4-vCPU cloud container (shared), generator on the same host",
+    "mem_total_kib": 16473124,
+    "os": "linux",
+    "same_host_as_server": true
+  },
+  "latency": {
+    "normal": {
+      "count": 432000,
+      "max_ms": 56.738,
+      "p50_ms": 0.429,
+      "p95_ms": 0.622,
+      "p99_ms": 1.5
+    },
+    "slow": {
+      "count": 0,
+      "max_ms": null,
+      "p50_ms": null,
+      "p95_ms": null,
+      "p99_ms": null
+    }
+  },
+  "load": {
+    "channel_size": 20,
+    "channels": 20,
+    "churn_every_secs": 20.0,
+    "clients": 400,
+    "drain_secs": 10.0,
+    "duration_secs": 1200.0,
+    "prefill_per_channel": 50,
+    "profile": "soak",
+    "rate_per_sender": 1.0,
+    "replay_limit": 50,
+    "sample_every_secs": 30.0,
+    "senders_per_channel": 2,
+    "slow_delay_ms": 50,
+    "slow_receivers": 0,
+    "source_ips": 1,
+    "stable_per_channel": 10,
+    "target": "127.0.0.1:16667",
+    "tls": false
+  },
+  "measured_secs": 1200.001342354,
+  "messages_sent": 48000,
+  "replay": {
+    "clients": 11800,
+    "failed": 0,
+    "lines_expected_min": 590000,
+    "lines_received": 590000,
+    "short": 0,
+    "time_to_replay": {
+      "count": 11800,
+      "max_ms": 1044.0,
+      "p50_ms": 43.0,
+      "p95_ms": 122.0,
+      "p99_ms": 1023.0
+    }
+  },
+  "send_rate_per_sec": 39.99995525491672,
+  "server_config": {
+    "history_len": "500 (default)",
+    "history_persistence": "sqlite",
+    "known": true,
+    "path": "/home/user/ferrixd/ci/loadtest/ferrixd.toml",
+    "plain_bind": "127.0.0.1:16667",
+    "search": true,
+    "sendq_lines": "2048 (default)"
+  },
+  "server_resources": {
+    "available": true,
+    "cpu_cores_avg": 0.03694162534271788,
+    "cpu_secs": 44.33,
+    "pid": 26610,
+    "rss_end_kib": 47572,
+    "rss_peak_kib": 48828
+  },
+  "server_version": "ferrixd-1.11.0",
+  "storms": 59,
+  "timeseries": [
+    {
+      "db_bytes": 4767464,
+      "latency_normal": {
+        "count": 10809,
+        "max_ms": 17.917,
+        "p50_ms": 0.448,
+        "p95_ms": 0.597,
+        "p99_ms": 0.702
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 10809,
+      "normal_received": 10809,
+      "replays": {
+        "done": 200,
+        "failed": 0
+      },
+      "sent": 1201,
+      "server_cpu_cores": 0.03666471015829241,
+      "server_rss_kib": 28108,
+      "storms": 1,
+      "t_secs": 30.0
+    },
+    {
+      "db_bytes": 5021464,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 14.454,
+        "p50_ms": 0.459,
+        "p95_ms": 0.592,
+        "p99_ms": 0.766
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 21609,
+      "normal_received": 21609,
+      "replays": {
+        "done": 400,
+        "failed": 0
+      },
+      "sent": 2401,
+      "server_cpu_cores": 0.03766324944489217,
+      "server_rss_kib": 29920,
+      "storms": 3,
+      "t_secs": 60.0
+    },
+    {
+      "db_bytes": 5411016,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 45.566,
+        "p50_ms": 0.436,
+        "p95_ms": 0.609,
+        "p99_ms": 1.119
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 32409,
+      "normal_received": 32409,
+      "replays": {
+        "done": 800,
+        "failed": 0
+      },
+      "sent": 3601,
+      "server_cpu_cores": 0.04033691575297452,
+      "server_rss_kib": 33444,
+      "storms": 4,
+      "t_secs": 90.0
+    },
+    {
+      "db_bytes": 5664968,
+      "latency_normal": {
+        "count": 10791,
+        "max_ms": 18.83,
+        "p50_ms": 0.419,
+        "p95_ms": 0.591,
+        "p99_ms": 0.807
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 43209,
+      "normal_received": 43200,
+      "replays": {
+        "done": 1000,
+        "failed": 0
+      },
+      "sent": 4801,
+      "server_cpu_cores": 0.03499944779154589,
+      "server_rss_kib": 35928,
+      "storms": 6,
+      "t_secs": 120.0
+    },
+    {
+      "db_bytes": 6037704,
+      "latency_normal": {
+        "count": 10809,
+        "max_ms": 19.102,
+        "p50_ms": 0.406,
+        "p95_ms": 0.568,
+        "p99_ms": 1.186
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 54009,
+      "normal_received": 54009,
+      "replays": {
+        "done": 1400,
+        "failed": 0
+      },
+      "sent": 6001,
+      "server_cpu_cores": 0.03900115412605301,
+      "server_rss_kib": 40036,
+      "storms": 7,
+      "t_secs": 150.0
+    },
+    {
+      "db_bytes": 6238408,
+      "latency_normal": {
+        "count": 10791,
+        "max_ms": 41.568,
+        "p50_ms": 0.432,
+        "p95_ms": 0.692,
+        "p99_ms": 1.47
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 64809,
+      "normal_received": 64800,
+      "replays": {
+        "done": 1600,
+        "failed": 0
+      },
+      "sent": 7201,
+      "server_cpu_cores": 0.03333071263494689,
+      "server_rss_kib": 41968,
+      "storms": 9,
+      "t_secs": 180.0
+    },
+    {
+      "db_bytes": 6701256,
+      "latency_normal": {
+        "count": 10809,
+        "max_ms": 32.716,
+        "p50_ms": 0.433,
+        "p95_ms": 0.653,
+        "p99_ms": 2.269
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 75609,
+      "normal_received": 75609,
+      "replays": {
+        "done": 2000,
+        "failed": 0
+      },
+      "sent": 8401,
+      "server_cpu_cores": 0.04067005429239566,
+      "server_rss_kib": 43672,
+      "storms": 10,
+      "t_secs": 210.0
+    },
+    {
+      "db_bytes": 6815944,
+      "latency_normal": {
+        "count": 10791,
+        "max_ms": 25.776,
+        "p50_ms": 0.42,
+        "p95_ms": 0.594,
+        "p99_ms": 1.61
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 86409,
+      "normal_received": 86400,
+      "replays": {
+        "done": 2200,
+        "failed": 0
+      },
+      "sent": 9601,
+      "server_cpu_cores": 0.03466176102113569,
+      "server_rss_kib": 43956,
+      "storms": 12,
+      "t_secs": 240.0
+    },
+    {
+      "db_bytes": 7139528,
+      "latency_normal": {
+        "count": 10809,
+        "max_ms": 21.664,
+        "p50_ms": 0.413,
+        "p95_ms": 0.564,
+        "p99_ms": 0.718
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 97209,
+      "normal_received": 97209,
+      "replays": {
+        "done": 2600,
+        "failed": 0
+      },
+      "sent": 10801,
+      "server_cpu_cores": 0.038004928737592224,
+      "server_rss_kib": 43508,
+      "storms": 13,
+      "t_secs": 270.0
+    },
+    {
+      "db_bytes": 7397576,
+      "latency_normal": {
+        "count": 10791,
+        "max_ms": 18.601,
+        "p50_ms": 0.428,
+        "p95_ms": 0.583,
+        "p99_ms": 0.895
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 108000,
+      "normal_received": 108000,
+      "replays": {
+        "done": 2800,
+        "failed": 0
+      },
+      "sent": 12000,
+      "server_cpu_cores": 0.03233373001323322,
+      "server_rss_kib": 42360,
+      "storms": 15,
+      "t_secs": 300.0
+    },
+    {
+      "db_bytes": 7733448,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 35.908,
+        "p50_ms": 0.416,
+        "p95_ms": 0.589,
+        "p99_ms": 1.78
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 118800,
+      "normal_received": 118800,
+      "replays": {
+        "done": 3200,
+        "failed": 0
+      },
+      "sent": 13200,
+      "server_cpu_cores": 0.034333482482559075,
+      "server_rss_kib": 42348,
+      "storms": 16,
+      "t_secs": 330.0
+    },
+    {
+      "db_bytes": 8011976,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 18.709,
+        "p50_ms": 0.435,
+        "p95_ms": 0.586,
+        "p99_ms": 0.786
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 129609,
+      "normal_received": 129600,
+      "replays": {
+        "done": 3400,
+        "failed": 0
+      },
+      "sent": 14401,
+      "server_cpu_cores": 0.0323332882930627,
+      "server_rss_kib": 42524,
+      "storms": 18,
+      "t_secs": 360.0
+    },
+    {
+      "db_bytes": 8310984,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 32.313,
+        "p50_ms": 0.436,
+        "p95_ms": 0.728,
+        "p99_ms": 5.372
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 140400,
+      "normal_received": 140400,
+      "replays": {
+        "done": 3800,
+        "failed": 0
+      },
+      "sent": 15600,
+      "server_cpu_cores": 0.038332720795621396,
+      "server_rss_kib": 43216,
+      "storms": 19,
+      "t_secs": 390.0
+    },
+    {
+      "db_bytes": 8650952,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 19.459,
+        "p50_ms": 0.405,
+        "p95_ms": 0.566,
+        "p99_ms": 0.677
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 151200,
+      "normal_received": 151200,
+      "replays": {
+        "done": 4000,
+        "failed": 0
+      },
+      "sent": 16800,
+      "server_cpu_cores": 0.03400098192229049,
+      "server_rss_kib": 43440,
+      "storms": 21,
+      "t_secs": 420.0
+    },
+    {
+      "db_bytes": 8896712,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 22.162,
+        "p50_ms": 0.406,
+        "p95_ms": 0.555,
+        "p99_ms": 0.739
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 162000,
+      "normal_received": 162000,
+      "replays": {
+        "done": 4400,
+        "failed": 0
+      },
+      "sent": 18000,
+      "server_cpu_cores": 0.037998958125566716,
+      "server_rss_kib": 42984,
+      "storms": 22,
+      "t_secs": 450.0
+    },
+    {
+      "db_bytes": 9158856,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 18.582,
+        "p50_ms": 0.414,
+        "p95_ms": 0.558,
+        "p99_ms": 0.718
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 172800,
+      "normal_received": 172800,
+      "replays": {
+        "done": 4600,
+        "failed": 0
+      },
+      "sent": 19200,
+      "server_cpu_cores": 0.03400008618455178,
+      "server_rss_kib": 42712,
+      "storms": 24,
+      "t_secs": 480.0
+    },
+    {
+      "db_bytes": 9470152,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 30.459,
+        "p50_ms": 0.418,
+        "p95_ms": 0.572,
+        "p99_ms": 1.467
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 183600,
+      "normal_received": 183600,
+      "replays": {
+        "done": 5000,
+        "failed": 0
+      },
+      "sent": 20400,
+      "server_cpu_cores": 0.039667004674502356,
+      "server_rss_kib": 43152,
+      "storms": 25,
+      "t_secs": 510.0
+    },
+    {
+      "db_bytes": 9818648,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 29.868,
+        "p50_ms": 0.43,
+        "p95_ms": 0.643,
+        "p99_ms": 1.208
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 194400,
+      "normal_received": 194400,
+      "replays": {
+        "done": 5200,
+        "failed": 0
+      },
+      "sent": 21600,
+      "server_cpu_cores": 0.035333254203332845,
+      "server_rss_kib": 42992,
+      "storms": 27,
+      "t_secs": 540.0
+    },
+    {
+      "db_bytes": 10125848,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 25.959,
+        "p50_ms": 0.433,
+        "p95_ms": 0.67,
+        "p99_ms": 2.563
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 205200,
+      "normal_received": 205200,
+      "replays": {
+        "done": 5600,
+        "failed": 0
+      },
+      "sent": 22800,
+      "server_cpu_cores": 0.04100023633492897,
+      "server_rss_kib": 42928,
+      "storms": 28,
+      "t_secs": 570.0
+    },
+    {
+      "db_bytes": 10412568,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 12.577,
+        "p50_ms": 0.419,
+        "p95_ms": 0.578,
+        "p99_ms": 0.914
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 216000,
+      "normal_received": 216000,
+      "replays": {
+        "done": 5800,
+        "failed": 0
+      },
+      "sent": 24000,
+      "server_cpu_cores": 0.03533390003019994,
+      "server_rss_kib": 42952,
+      "storms": 30,
+      "t_secs": 600.0
+    },
+    {
+      "db_bytes": 10707480,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 36.37,
+        "p50_ms": 0.439,
+        "p95_ms": 0.646,
+        "p99_ms": 1.265
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 226800,
+      "normal_received": 226800,
+      "replays": {
+        "done": 6200,
+        "failed": 0
+      },
+      "sent": 25200,
+      "server_cpu_cores": 0.03766639056323498,
+      "server_rss_kib": 43632,
+      "storms": 31,
+      "t_secs": 630.0
+    },
+    {
+      "db_bytes": 10973720,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 47.863,
+        "p50_ms": 0.438,
+        "p95_ms": 0.591,
+        "p99_ms": 0.809
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 237600,
+      "normal_received": 237600,
+      "replays": {
+        "done": 6400,
+        "failed": 0
+      },
+      "sent": 26400,
+      "server_cpu_cores": 0.03399875701224337,
+      "server_rss_kib": 43248,
+      "storms": 33,
+      "t_secs": 660.0
+    },
+    {
+      "db_bytes": 11297304,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 25.412,
+        "p50_ms": 0.428,
+        "p95_ms": 0.584,
+        "p99_ms": 1.319
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 248400,
+      "normal_received": 248400,
+      "replays": {
+        "done": 6800,
+        "failed": 0
+      },
+      "sent": 27600,
+      "server_cpu_cores": 0.03666728428429199,
+      "server_rss_kib": 45008,
+      "storms": 34,
+      "t_secs": 690.0
+    },
+    {
+      "db_bytes": 11567640,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 28.005,
+        "p50_ms": 0.411,
+        "p95_ms": 0.678,
+        "p99_ms": 3.521
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 259218,
+      "normal_received": 259200,
+      "replays": {
+        "done": 7000,
+        "failed": 0
+      },
+      "sent": 28802,
+      "server_cpu_cores": 0.03200024019913634,
+      "server_rss_kib": 46516,
+      "storms": 36,
+      "t_secs": 720.0
+    },
+    {
+      "db_bytes": 11928088,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 38.224,
+        "p50_ms": 0.441,
+        "p95_ms": 0.646,
+        "p99_ms": 6.376
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 270000,
+      "normal_received": 270000,
+      "replays": {
+        "done": 7400,
+        "failed": 0
+      },
+      "sent": 30000,
+      "server_cpu_cores": 0.03699936213223013,
+      "server_rss_kib": 45340,
+      "storms": 37,
+      "t_secs": 750.0
+    },
+    {
+      "db_bytes": 12169752,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 21.522,
+        "p50_ms": 0.43,
+        "p95_ms": 0.593,
+        "p99_ms": 1.011
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 280800,
+      "normal_received": 280800,
+      "replays": {
+        "done": 7600,
+        "failed": 0
+      },
+      "sent": 31200,
+      "server_cpu_cores": 0.034000554917390034,
+      "server_rss_kib": 45992,
+      "storms": 39,
+      "t_secs": 780.0
+    },
+    {
+      "db_bytes": 13148696,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 56.738,
+        "p50_ms": 0.433,
+        "p95_ms": 0.779,
+        "p99_ms": 4.648
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 291600,
+      "normal_received": 291600,
+      "replays": {
+        "done": 8000,
+        "failed": 0
+      },
+      "sent": 32400,
+      "server_cpu_cores": 0.037999769052603626,
+      "server_rss_kib": 46004,
+      "storms": 40,
+      "t_secs": 810.0
+    },
+    {
+      "db_bytes": 13148696,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 26.816,
+        "p50_ms": 0.429,
+        "p95_ms": 0.623,
+        "p99_ms": 0.876
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 302400,
+      "normal_received": 302400,
+      "replays": {
+        "done": 8200,
+        "failed": 0
+      },
+      "sent": 33600,
+      "server_cpu_cores": 0.03433358918495095,
+      "server_rss_kib": 47300,
+      "storms": 42,
+      "t_secs": 840.0
+    },
+    {
+      "db_bytes": 13148696,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 16.507,
+        "p50_ms": 0.453,
+        "p95_ms": 0.902,
+        "p99_ms": 3.095
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 313200,
+      "normal_received": 313200,
+      "replays": {
+        "done": 8600,
+        "failed": 0
+      },
+      "sent": 34800,
+      "server_cpu_cores": 0.03933334876511727,
+      "server_rss_kib": 46716,
+      "storms": 43,
+      "t_secs": 870.0
+    },
+    {
+      "db_bytes": 13365784,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 26.527,
+        "p50_ms": 0.427,
+        "p95_ms": 0.6,
+        "p99_ms": 0.954
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 324000,
+      "normal_received": 324000,
+      "replays": {
+        "done": 8800,
+        "failed": 0
+      },
+      "sent": 36000,
+      "server_cpu_cores": 0.035332762565531174,
+      "server_rss_kib": 46724,
+      "storms": 45,
+      "t_secs": 900.0
+    },
+    {
+      "db_bytes": 13681176,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 19.015,
+        "p50_ms": 0.417,
+        "p95_ms": 0.564,
+        "p99_ms": 0.955
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 334800,
+      "normal_received": 334800,
+      "replays": {
+        "done": 9200,
+        "failed": 0
+      },
+      "sent": 37200,
+      "server_cpu_cores": 0.03966732502658254,
+      "server_rss_kib": 45992,
+      "storms": 46,
+      "t_secs": 930.0
+    },
+    {
+      "db_bytes": 13947416,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 8.597,
+        "p50_ms": 0.429,
+        "p95_ms": 0.587,
+        "p99_ms": 0.814
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 345600,
+      "normal_received": 345600,
+      "replays": {
+        "done": 9400,
+        "failed": 0
+      },
+      "sent": 38400,
+      "server_cpu_cores": 0.036996585528393466,
+      "server_rss_kib": 46164,
+      "storms": 48,
+      "t_secs": 960.0
+    },
+    {
+      "db_bytes": 14254616,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 15.804,
+        "p50_ms": 0.428,
+        "p95_ms": 0.587,
+        "p99_ms": 0.969
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 356400,
+      "normal_received": 356400,
+      "replays": {
+        "done": 9800,
+        "failed": 0
+      },
+      "sent": 39600,
+      "server_cpu_cores": 0.0400040148269303,
+      "server_rss_kib": 46180,
+      "storms": 49,
+      "t_secs": 990.0
+    },
+    {
+      "db_bytes": 14541336,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 30.99,
+        "p50_ms": 0.434,
+        "p95_ms": 0.634,
+        "p99_ms": 1.073
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 367200,
+      "normal_received": 367200,
+      "replays": {
+        "done": 10000,
+        "failed": 0
+      },
+      "sent": 40800,
+      "server_cpu_cores": 0.03699889163406991,
+      "server_rss_kib": 47848,
+      "storms": 51,
+      "t_secs": 1020.0
+    },
+    {
+      "db_bytes": 14848536,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 24.571,
+        "p50_ms": 0.432,
+        "p95_ms": 0.599,
+        "p99_ms": 1.257
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 378000,
+      "normal_received": 378000,
+      "replays": {
+        "done": 10400,
+        "failed": 0
+      },
+      "sent": 42000,
+      "server_cpu_cores": 0.04133384335989315,
+      "server_rss_kib": 47868,
+      "storms": 52,
+      "t_secs": 1050.0
+    },
+    {
+      "db_bytes": 15135256,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 31.099,
+        "p50_ms": 0.452,
+        "p95_ms": 0.69,
+        "p99_ms": 2.691
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 388800,
+      "normal_received": 388800,
+      "replays": {
+        "done": 10600,
+        "failed": 0
+      },
+      "sent": 43200,
+      "server_cpu_cores": 0.03866639205537265,
+      "server_rss_kib": 47716,
+      "storms": 54,
+      "t_secs": 1080.0
+    },
+    {
+      "db_bytes": 15454744,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 37.044,
+        "p50_ms": 0.459,
+        "p95_ms": 1.105,
+        "p99_ms": 4.777
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 399600,
+      "normal_received": 399600,
+      "replays": {
+        "done": 11000,
+        "failed": 0
+      },
+      "sent": 44400,
+      "server_cpu_cores": 0.044000823245136066,
+      "server_rss_kib": 47392,
+      "storms": 55,
+      "t_secs": 1110.0
+    },
+    {
+      "db_bytes": 15720984,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 20.17,
+        "p50_ms": 0.423,
+        "p95_ms": 0.574,
+        "p99_ms": 0.797
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 410400,
+      "normal_received": 410400,
+      "replays": {
+        "done": 11200,
+        "failed": 0
+      },
+      "sent": 45600,
+      "server_cpu_cores": 0.0353326207768367,
+      "server_rss_kib": 47392,
+      "storms": 57,
+      "t_secs": 1140.0
+    },
+    {
+      "db_bytes": 16060952,
+      "latency_normal": {
+        "count": 10800,
+        "max_ms": 20.299,
+        "p50_ms": 0.418,
+        "p95_ms": 0.575,
+        "p99_ms": 0.883
+      },
+      "normal_disconnects": 0,
+      "normal_expected": 421200,
+      "normal_received": 421200,
+      "replays": {
+        "done": 11600,
+        "failed": 0
+      },
+      "sent": 46800,
+      "server_cpu_cores": 0.04000070324969721,
+      "server_rss_kib": 48828,
+      "storms": 58,
+      "t_secs": 1170.0
+    }
+  ],
+  "tool": "ferrixd loadtest traffic",
+  "transport": {
+    "note": "the generator connects to a plaintext listener",
+    "tls": false
+  },
+  "notes": [
+    "commit not recorded: a 1.11.0 working-tree build, started 2026-12-22 02:28 UTC, before the review fixes in ce28dd5 (runtime prune cutoff, FTS merge budget, load generator changes)"
+  ]
+}

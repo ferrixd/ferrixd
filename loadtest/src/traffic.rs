@@ -21,16 +21,16 @@
 //! See `loadtest/README.md` for the profiles and the report format.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpSocket;
+use tokio::io::AsyncBufReadExt;
+
+use crate::net::{Dialer, Reader, Writer};
 use tokio::sync::{Notify, Semaphore};
 
 /// A named load shape; every parameter can still be overridden by a flag.
@@ -47,6 +47,12 @@ enum Profile {
     ReconnectReplay,
     /// A tiny `SmallChannels` run for CI.
     Ci,
+    /// A long, mixed run: small channels with steady traffic, part of every
+    /// channel reconnecting and replaying history on a fixed period, with a
+    /// time series of the server's resources and latencies.
+    Soak,
+    /// A fixed, mid-sized mixed run for the CI performance comparison.
+    Bench,
 }
 
 impl Profile {
@@ -57,6 +63,8 @@ impl Profile {
             "slow-receivers" => Self::SlowReceivers,
             "reconnect-replay" => Self::ReconnectReplay,
             "ci" => Self::Ci,
+            "soak" => Self::Soak,
+            "bench" => Self::Bench,
             _ => return None,
         })
     }
@@ -68,7 +76,14 @@ impl Profile {
             Self::SlowReceivers => "slow-receivers",
             Self::ReconnectReplay => "reconnect-replay",
             Self::Ci => "ci",
+            Self::Soak => "soak",
+            Self::Bench => "bench",
         }
+    }
+
+    /// Whether part of every channel drops and reconnects (with replay).
+    fn churns(self) -> bool {
+        matches!(self, Self::ReconnectReplay | Self::Soak)
     }
 }
 
@@ -109,6 +124,15 @@ struct Params {
     host_label: Option<String>,
     out: Option<PathBuf>,
     fail_on_loss: bool,
+    /// Connect with TLS (to a TLS listener).
+    tls: bool,
+    /// Repeat the reconnect storm on this period (`soak`); `None` = one
+    /// storm a quarter into the run (`reconnect-replay`).
+    churn_every: Option<Duration>,
+    /// Record a time-series sample on this period.
+    sample_every: Option<Duration>,
+    /// The server's database, whose size (with its `-wal`) is sampled.
+    db: Option<PathBuf>,
 }
 
 impl Params {
@@ -146,6 +170,10 @@ impl Params {
             host_label: None,
             out: None,
             fail_on_loss: false,
+            tls: false,
+            churn_every: None,
+            sample_every: None,
+            db: None,
         };
         match profile {
             Profile::SmallChannels => {}
@@ -178,6 +206,26 @@ impl Params {
                 p.duration = Duration::from_secs(5);
                 p.drain = Duration::from_secs(5);
             }
+            Profile::Soak => {
+                p.clients = 400;
+                p.channel_size = 20;
+                p.senders_per_channel = 2;
+                p.rate = 1.0;
+                p.stable_per_channel = 10;
+                p.prefill = 50;
+                p.replay_limit = 50;
+                p.duration = Duration::from_secs(3600);
+                p.churn_every = Some(Duration::from_secs(300));
+                p.sample_every = Some(Duration::from_secs(60));
+            }
+            Profile::Bench => {
+                p.clients = 300;
+                p.channel_size = 0;
+                p.senders_per_channel = 10;
+                p.rate = 4.0;
+                p.duration = Duration::from_secs(20);
+                p.drain = Duration::from_secs(5);
+            }
         }
         p.pick_slow();
         p
@@ -191,8 +239,7 @@ impl Params {
             .filter(|&id| {
                 let slot = self.slot(id);
                 slot >= self.senders_per_channel
-                    && !(self.profile == Profile::ReconnectReplay
-                        && slot >= self.stable_per_channel)
+                    && !(self.profile.churns() && slot >= self.stable_per_channel)
             })
             .collect();
         self.slow_ids.clear();
@@ -232,7 +279,7 @@ impl Params {
 
     fn role(&self, id: usize) -> Role {
         let slot = self.slot(id);
-        if self.profile == Profile::ReconnectReplay && slot >= self.stable_per_channel {
+        if self.profile.churns() && slot >= self.stable_per_channel {
             return Role::Churn;
         }
         if self.slow_ids.contains(&id) {
@@ -262,6 +309,9 @@ impl Params {
             "replay_limit": self.replay_limit,
             "source_ips": self.src_ips,
             "drain_secs": self.drain.as_secs_f64(),
+            "tls": self.tls,
+            "churn_every_secs": self.churn_every.map(|d| d.as_secs_f64()),
+            "sample_every_secs": self.sample_every.map(|d| d.as_secs_f64()),
         })
     }
 }
@@ -282,7 +332,10 @@ struct Group {
     expected: AtomicU64,
     received: AtomicU64,
     disconnects: AtomicU64,
-    samples: Mutex<Vec<u32>>,
+    /// Every latency of the run, bucketed: a soak runs for days.
+    samples: Mutex<Histogram>,
+    /// Latencies since the last time-series sample (only with sampling on).
+    window: Mutex<Vec<u32>>,
 }
 
 #[derive(Debug, Default)]
@@ -291,6 +344,9 @@ struct Replay {
     lines: u64,
     expected_lines: u64,
     failed: u64,
+    /// Replays that completed with fewer history lines than requested and
+    /// stored (a truncated or empty batch).
+    short: u64,
     /// Replay attempts begun (each ends in `millis` or `failed`).
     started: u64,
     /// The report is being assembled: an attempt still running then has
@@ -323,6 +379,13 @@ struct Shared {
     /// sessions of the previous one.
     run: String,
     server_version: Mutex<Option<String>>,
+    dialer: Dialer,
+    /// Whether receivers also feed the time-series window.
+    windowed: bool,
+    /// Reconnect storms so far (each reconnect uses a fresh nick).
+    storms: AtomicU64,
+    /// The time series (`--sample-every`).
+    series: Mutex<Vec<Value>>,
 }
 
 impl Shared {
@@ -341,12 +404,12 @@ impl Shared {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: loadtest traffic <host:port> --profile <small-channels|large-channel|slow-receivers|reconnect-replay|ci>\n\
+        "usage: loadtest traffic <host:port> --profile <small-channels|large-channel|slow-receivers|reconnect-replay|soak|bench|ci>\n\
          \x20   [--clients N] [--channel-size N (0 = one channel)] [--senders N] [--rate MSG/S]\n\
          \x20   [--duration SECS] [--slow N] [--slow-delay-ms MS] [--stable N] [--prefill N]\n\
          \x20   [--replay-limit N] [--src-ips N] [--drain SECS] [--server-pid PID]\n\
          \x20   [--server-config PATH] [--commit SHA] [--host-label TEXT] [--out report.json]\n\
-         \x20   [--fail-on-loss]"
+         \x20   [--fail-on-loss] [--tls] [--churn-every SECS] [--sample-every SECS] [--db PATH]"
     );
     std::process::exit(64);
 }
@@ -392,10 +455,20 @@ fn parse_args(args: &[String]) -> Params {
             "--host-label" => p.host_label = Some(value()),
             "--out" => p.out = Some(PathBuf::from(value())),
             "--fail-on-loss" => p.fail_on_loss = true,
+            "--tls" => p.tls = true,
+            "--churn-every" => p.churn_every = Some(Duration::from_secs_f64(num!())),
+            "--sample-every" => p.sample_every = Some(Duration::from_secs_f64(num!())),
+            "--db" => p.db = Some(PathBuf::from(value())),
             _ => usage(),
         }
     }
     p.src_ips = p.src_ips.max(1);
+    for period in [p.churn_every, p.sample_every].into_iter().flatten() {
+        if period.is_zero() {
+            eprintln!("--churn-every and --sample-every must be positive");
+            usage();
+        }
+    }
     p.clients = p.clients.max(2);
     // A rate must give every sender a finite, non-zero send period.
     if !(p.rate.is_finite() && p.rate > 0.0) || !(1.0 / p.rate).is_finite() || 1.0 / p.rate < 1e-6 {
@@ -434,7 +507,13 @@ pub async fn run(args: &[String]) -> i32 {
                 .map_or(0, |d| d.as_millis() % 0xfffff)
         ),
         server_version: Mutex::new(None),
+        dialer: Dialer::new(params.tls),
+        windowed: params.sample_every.is_some(),
+        storms: AtomicU64::new(0),
+        series: Mutex::new(Vec::new()),
     });
+    let rss_before = params.server_pid.and_then(rss_kib);
+    let db_before = params.db.as_deref().map(db_bytes);
     eprintln!(
         "traffic: profile {} — {} clients in {} channel(s) against {}",
         params.profile.name(),
@@ -499,7 +578,7 @@ pub async fn run(args: &[String]) -> i32 {
 
     // 2. Readers (and, for senders, writers) per client.
     let mut tasks = Vec::new();
-    let mut writers: HashMap<usize, Arc<tokio::sync::Mutex<OwnedWriteHalf>>> = HashMap::new();
+    let mut writers: HashMap<usize, Arc<tokio::sync::Mutex<Writer>>> = HashMap::new();
     for (id, reader, writer) in conns.into_iter().flatten() {
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let role = params.role(id);
@@ -531,14 +610,41 @@ pub async fn run(args: &[String]) -> i32 {
         let (p, s, w) = (params.clone(), shared.clone(), writer.clone());
         senders.push(tokio::spawn(send_loop(p, s, id, w, deadline)));
     }
-    if params.profile == Profile::ReconnectReplay {
-        tokio::time::sleep(params.duration / 4).await;
-        eprintln!("traffic: reconnect storm");
-        shared.storm.notify_waiters();
+    let series = params.sample_every.map(|every| {
+        let (p, s) = (params.clone(), shared.clone());
+        tokio::spawn(time_series(p, s, every, started))
+    });
+    if params.profile.churns() {
+        match params.churn_every {
+            None => {
+                tokio::time::sleep(params.duration / 4).await;
+                eprintln!("traffic: reconnect storm");
+                shared.storms.fetch_add(1, Ordering::SeqCst);
+                shared.storm.notify_waiters();
+            }
+            Some(every) => {
+                let mut next = started + every;
+                while next + every / 2 < started + params.duration {
+                    tokio::time::sleep(next.saturating_duration_since(Instant::now())).await;
+                    let n = shared.storms.fetch_add(1, Ordering::SeqCst) + 1;
+                    eprintln!("traffic: reconnect storm {n}");
+                    shared.storm.notify_waiters();
+                    next += every;
+                }
+            }
+        }
     }
     let remaining = params.duration.saturating_sub(started.elapsed());
     tokio::time::sleep(remaining).await;
     shared.sending.store(false, Ordering::SeqCst);
+    let timeseries = match series {
+        Some(task) => {
+            task.abort();
+            let _ = task.await;
+            std::mem::take(&mut *shared.series.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+        None => Vec::new(),
+    };
     let mut senders_failed = 0u64;
     for sender in senders {
         if sender.await.is_err() {
@@ -572,12 +678,23 @@ pub async fn run(args: &[String]) -> i32 {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     shared.stopping.store(true, Ordering::SeqCst);
-    for task in tasks {
-        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    for mut task in tasks {
+        if tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+        {
+            // Still busy (a replay, say): end it, so that its connection
+            // is closed before the after-run sample.
+            task.abort();
+            let _ = task.await;
+        }
     }
+    // The senders' write halves: with the readers gone, dropping them
+    // closes the last connections before the after-run sample below.
+    drop(writers);
     {
         // A replay still unfinished now failed: it must not vanish from
-        // the report (a detached task records nothing after this).
+        // the report.
         let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
         let unfinished = replay.started.saturating_sub(replay.finished());
         replay.failed += unfinished;
@@ -585,7 +702,27 @@ pub async fn run(args: &[String]) -> i32 {
         replay.closed = true;
     }
 
-    let report = report(&params, &shared, setup_failed, measured, resources);
+    // Every client is gone now: what the server holds afterwards, against
+    // what it held before the first client connected, shows retained state.
+    let (rss_after, db_after) = if params.server_pid.is_some() || params.db.is_some() {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        (
+            params.server_pid.and_then(rss_kib),
+            params.db.as_deref().map(db_bytes),
+        )
+    } else {
+        (None, None)
+    };
+    let mut report = report(&params, &shared, setup_failed, measured, resources);
+    report["before_after"] = json!({
+        "server_rss_before_kib": rss_before,
+        "server_rss_after_kib": rss_after,
+        "db_bytes_before": db_before,
+        "db_bytes_after": db_after,
+        "note": "before = before the first client connected; after = 3 s after the last one was told to stop",
+    });
+    report["storms"] = json!(shared.storms.load(Ordering::SeqCst));
+    report["timeseries"] = json!(timeseries);
     print_summary(&report);
     if let Some(path) = &params.out {
         let text = serde_json::to_string_pretty(&report).unwrap_or_default();
@@ -605,8 +742,6 @@ pub async fn run(args: &[String]) -> i32 {
     0
 }
 
-type Reader = BufReader<OwnedReadHalf>;
-
 /// Connect, register as `nick` and join the client's channel; with `replay`,
 /// negotiate history capabilities first.
 async fn join(
@@ -615,22 +750,22 @@ async fn join(
     id: usize,
     nick: &str,
     replay: bool,
-) -> std::io::Result<(Reader, OwnedWriteHalf)> {
-    let src = Ipv4Addr::new(127, 0, 0, (1 + (id % params.src_ips)) as u8);
-    let socket = TcpSocket::new_v4()?;
-    socket.bind(SocketAddr::new(IpAddr::V4(src), 0))?;
-    let stream = socket.connect(params.addr).await?;
-    stream.set_nodelay(true).ok();
-    let (rd, mut wr) = stream.into_split();
-    let mut reader = BufReader::new(rd);
+) -> std::io::Result<(Reader, Writer)> {
+    let (mut reader, mut wr, _) = shared
+        .dialer
+        .connect(params.addr, crate::net::source(id, params.src_ips))
+        .await?;
     let caps = if replay {
         "CAP REQ :batch draft/chathistory server-time message-tags\r\n"
     } else {
         ""
     };
     let end = if replay { "CAP END\r\n" } else { "" };
-    wr.write_all(format!("{caps}NICK {nick}\r\nUSER {nick} 0 * :load\r\n{end}").as_bytes())
-        .await?;
+    crate::net::send(
+        &mut wr,
+        format!("{caps}NICK {nick}\r\nUSER {nick} 0 * :load\r\n{end}").as_bytes(),
+    )
+    .await?;
     let channel = params.channel_of(id);
     let mut line = String::new();
     let mut joined = false;
@@ -645,7 +780,7 @@ async fn join(
             return Err(std::io::Error::other("closed during setup"));
         }
         if let Some(token) = line.strip_prefix("PING ") {
-            wr.write_all(format!("PONG {token}").as_bytes()).await?;
+            crate::net::send(&mut wr, format!("PONG {token}").as_bytes()).await?;
         } else if word(&line, 1) == Some("004") {
             let mut version = shared
                 .server_version
@@ -656,8 +791,7 @@ async fn join(
             }
         } else if word(&line, 1) == Some("001") && !joined {
             joined = true;
-            wr.write_all(format!("JOIN #lt{channel}\r\n").as_bytes())
-                .await?;
+            crate::net::send(&mut wr, format!("JOIN #lt{channel}\r\n").as_bytes()).await?;
         } else if word(&line, 1) == Some("366") {
             return Ok((reader, wr));
         } else if matches!(
@@ -671,7 +805,7 @@ async fn join(
 }
 
 /// The `n`th space-separated word of a line without tags.
-fn word(line: &str, n: usize) -> Option<&str> {
+pub(crate) fn word(line: &str, n: usize) -> Option<&str> {
     let line = if line.starts_with('@') {
         line.split_once(' ').map_or("", |(_, rest)| rest)
     } else {
@@ -722,13 +856,13 @@ async fn receive(
     shared: Arc<Shared>,
     role: Role,
     mut reader: Reader,
-    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    writer: Arc<tokio::sync::Mutex<Writer>>,
     slow_delay: Duration,
 ) {
     let Some(group) = shared.group(role) else {
         return;
     };
-    let mut samples: Vec<u32> = Vec::new();
+    let mut samples = Histogram::default();
     let mut partial = Vec::new();
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
@@ -750,36 +884,89 @@ async fn receive(
         }
         if let Some(sent) = load_stamp(&line) {
             let latency = shared.micros().saturating_sub(sent);
-            samples.push(u32::try_from(latency).unwrap_or(u32::MAX));
+            let latency = u32::try_from(latency).unwrap_or(u32::MAX);
+            samples.record(latency);
+            // The time series reports normal receivers only; a slow
+            // receiver's window would never be drained.
+            if shared.windowed && role == Role::Normal {
+                group
+                    .window
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(latency);
+            }
             group.received.fetch_add(1, Ordering::SeqCst);
         }
         if role == Role::Slow {
-            tokio::time::sleep(slow_delay).await;
+            // In short naps, so that a long delay still ends with the run
+            // (and its samples are merged below).
+            let wake = Instant::now() + slow_delay;
+            while !shared.stopping.load(Ordering::SeqCst) {
+                let left = wake.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(left.min(Duration::from_millis(200))).await;
+            }
         }
     }
     group
         .samples
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .extend(samples);
+        .merge(&samples);
 }
 
-/// A reconnecting client (`reconnect-replay`): idle-read until the storm,
-/// then drop the connection, reconnect, replay the channel's history and
-/// time it, then idle-read until the end.
+/// A reconnecting client (`reconnect-replay`, `soak`): idle-read until a
+/// storm, then drop the connection, reconnect, replay the channel's history
+/// and time it, then idle-read until the end — or, with `--churn-every`,
+/// until the next storm, and again.
 async fn churn(
     params: Arc<Params>,
     shared: Arc<Shared>,
     id: usize,
     reader: Reader,
-    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    writer: Arc<tokio::sync::Mutex<Writer>>,
 ) {
-    let storm = shared.storm.notified();
-    tokio::pin!(storm);
-    idle(&shared, reader, writer, Some(storm.as_mut())).await;
-    if shared.stopping.load(Ordering::SeqCst) {
-        return;
+    let mut conn = Some((reader, writer));
+    loop {
+        let storm = shared.storm.notified();
+        tokio::pin!(storm);
+        match conn.take() {
+            Some((reader, writer)) => {
+                idle(&shared, reader, writer, Some(storm.as_mut())).await;
+            }
+            // The last replay failed: no connection, wait for the next storm.
+            None => loop {
+                if shared.stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::select! {
+                    () = storm.as_mut() => break,
+                    () = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            },
+        }
+        if shared.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        conn = replay_once(&params, &shared, id).await;
+        if params.churn_every.is_none() {
+            if let Some((reader, writer)) = conn {
+                idle(&shared, reader, writer, None).await;
+            }
+            return;
+        }
     }
+}
+
+/// Reconnect and replay once, recording the attempt; the connection on
+/// success.
+async fn replay_once(
+    params: &Params,
+    shared: &Shared,
+    id: usize,
+) -> Option<(Reader, Arc<tokio::sync::Mutex<Writer>>)> {
     let started = Instant::now();
     let expected_lines = params.replay_expected();
     shared
@@ -787,10 +974,12 @@ async fn churn(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .started += 1;
+    let storm = shared.storms.load(Ordering::SeqCst);
     let outcome = async {
-        let (mut reader, mut wr) =
-            join(&params, &shared, id, &format!("r{}x{id}", shared.run), true).await?;
-        wr.write_all(
+        let nick = format!("r{}x{id}s{storm}", shared.run);
+        let (mut reader, mut wr) = join(params, shared, id, &nick, true).await?;
+        crate::net::send(
+            &mut wr,
             format!(
                 "CHATHISTORY LATEST #lt{} * {}\r\n",
                 params.channel_of(id),
@@ -829,26 +1018,23 @@ async fn churn(
     }
     .await;
     let millis = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
+    if replay.closed {
+        return None;
+    }
+    replay.expected_lines += expected_lines;
     match outcome {
         Ok((lines, reader, wr)) => {
-            {
-                let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
-                if replay.closed {
-                    return;
-                }
-                replay.millis.push(millis);
-                replay.lines += lines;
-                replay.expected_lines += expected_lines;
+            replay.millis.push(millis);
+            replay.lines += lines;
+            if lines < expected_lines {
+                replay.short += 1;
             }
-            idle(&shared, reader, Arc::new(tokio::sync::Mutex::new(wr)), None).await;
+            Some((reader, Arc::new(tokio::sync::Mutex::new(wr))))
         }
         Err(_) => {
-            let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
-            if replay.closed {
-                return;
-            }
             replay.failed += 1;
-            replay.expected_lines += expected_lines;
+            None
         }
     }
 }
@@ -858,7 +1044,7 @@ async fn churn(
 async fn idle(
     shared: &Shared,
     mut reader: Reader,
-    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    writer: Arc<tokio::sync::Mutex<Writer>>,
     mut until: Option<std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>>,
 ) {
     let mut partial = Vec::new();
@@ -870,7 +1056,7 @@ async fn idle(
         let result = match until.as_mut() {
             Some(signal) => tokio::select! {
                 () = signal.as_mut() => {
-                    let _ = writer.lock().await.write_all(b"QUIT :reconnect storm\r\n").await;
+                    let _ = crate::net::send(&mut *writer.lock().await, b"QUIT :reconnect storm\r\n").await;
                     return;
                 }
                 r = read => r,
@@ -917,7 +1103,7 @@ fn batch_tag(line: &str) -> Option<&str> {
 /// Answer a `PING`. The write is bounded: a server that stops reading must
 /// not let it hold the connection's writer (which a sender then waits for)
 /// past the run.
-async fn pong(writer: &tokio::sync::Mutex<OwnedWriteHalf>, token: &str) {
+async fn pong(writer: &tokio::sync::Mutex<Writer>, token: &str) {
     let line = format!("PONG {token}");
     let deadline = tokio::time::Instant::now() + PONG_TIMEOUT;
     let _ = write_line(writer, line.as_bytes(), deadline).await;
@@ -943,11 +1129,11 @@ enum Wrote {
 }
 
 /// Write one line by `deadline`. Waiting for the writer and writing are
-/// bounded separately: a write cut off may leave a partial line, so the
-/// connection is shut down while the guard is still held, and no other task
-/// can append a line to the fragment.
+/// bounded separately: a write cut off disables the writer while the guard
+/// is still held (see [`crate::net::send_by`]), so no other task can append
+/// a line to the fragment.
 async fn write_line(
-    writer: &tokio::sync::Mutex<OwnedWriteHalf>,
+    writer: &tokio::sync::Mutex<Writer>,
     line: &[u8],
     deadline: tokio::time::Instant,
 ) -> Wrote {
@@ -955,23 +1141,16 @@ async fn write_line(
         // Nothing written: the connection is still whole.
         return Wrote::TimedOut;
     };
-    match tokio::time::timeout_at(deadline, wr.write_all(line)).await {
-        Ok(Ok(())) => Wrote::Done,
-        Ok(Err(_)) => Wrote::Failed,
-        Err(_) => {
-            // Shutting a TCP write half down does not wait for the peer.
-            let _ = wr.shutdown().await;
-            Wrote::TimedOut
-        }
+    match crate::net::send_by(&mut wr, line, deadline).await {
+        Ok(()) => Wrote::Done,
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Wrote::TimedOut,
+        Err(_) => Wrote::Failed,
     }
 }
 
 /// Write `prefill` history lines per channel (not measured), spread over the
 /// channel's senders and kept under the server's per-client flood limit.
-async fn prefill(
-    params: &Params,
-    writers: &HashMap<usize, Arc<tokio::sync::Mutex<OwnedWriteHalf>>>,
-) {
+async fn prefill(params: &Params, writers: &HashMap<usize, Arc<tokio::sync::Mutex<Writer>>>) {
     eprintln!(
         "traffic: writing {} history line(s) per channel",
         params.prefill
@@ -992,10 +1171,7 @@ async fn prefill(
         jobs.push(tokio::spawn(async move {
             for seq in 0..per_sender {
                 let line = format!("PRIVMSG #lt{channel} :history {id} {seq}\r\n");
-                if writer
-                    .lock()
-                    .await
-                    .write_all(line.as_bytes())
+                if crate::net::send(&mut *writer.lock().await, line.as_bytes())
                     .await
                     .is_err()
                 {
@@ -1017,7 +1193,7 @@ async fn send_loop(
     params: Arc<Params>,
     shared: Arc<Shared>,
     id: usize,
-    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    writer: Arc<tokio::sync::Mutex<Writer>>,
     deadline: tokio::time::Instant,
 ) {
     let channel = params.channel_of(id);
@@ -1067,6 +1243,66 @@ async fn send_loop(
         }
         seq += 1;
     }
+}
+
+/// Record one time-series sample every `every` until aborted: the server's
+/// RSS and CPU over the interval, the database size, traffic counters and
+/// the latency percentiles of the deliveries in the interval.
+async fn time_series(params: Arc<Params>, shared: Arc<Shared>, every: Duration, started: Instant) {
+    let mut last_cpu = params.server_pid.and_then(cpu_secs);
+    let mut last_at = Instant::now();
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    loop {
+        ticker.tick().await;
+        let now = Instant::now();
+        let cpu = params.server_pid.and_then(cpu_secs);
+        let cores = match (last_cpu, cpu) {
+            (Some(a), Some(b)) => {
+                Some((b - a) / now.duration_since(last_at).as_secs_f64().max(0.001))
+            }
+            _ => None,
+        };
+        last_cpu = cpu;
+        last_at = now;
+        let window = |group: &Group| {
+            let mut samples =
+                std::mem::take(&mut *group.window.lock().unwrap_or_else(|e| e.into_inner()));
+            percentiles(&mut samples)
+        };
+        let replay = {
+            let r = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
+            json!({"done": r.millis.len(), "failed": r.failed})
+        };
+        let sample = json!({
+            "t_secs": now.duration_since(started).as_secs_f64().round(),
+            "server_rss_kib": params.server_pid.and_then(rss_kib),
+            "server_cpu_cores": cores,
+            "db_bytes": params.db.as_deref().map(db_bytes),
+            "sent": shared.sent.load(Ordering::SeqCst),
+            "normal_expected": shared.normal.expected.load(Ordering::SeqCst),
+            "normal_received": shared.normal.received.load(Ordering::SeqCst),
+            "normal_disconnects": shared.normal.disconnects.load(Ordering::SeqCst),
+            "latency_normal": window(&shared.normal),
+            "replays": replay,
+            "storms": shared.storms.load(Ordering::SeqCst),
+        });
+        eprintln!("traffic: sample {sample}");
+        shared
+            .series
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sample);
+    }
+}
+
+/// The on-disk size of a SQLite database: the file plus its `-wal` and `-shm`.
+fn db_bytes(path: &std::path::Path) -> u64 {
+    let size = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::fs::metadata(std::path::Path::new(&name)).map_or(0, |m| m.len())
+    };
+    size("") + size("-wal") + size("-shm")
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,7 +1365,7 @@ impl ResourceSampler {
     }
 }
 
-fn rss_kib(pid: u32) -> Option<u64> {
+pub(crate) fn rss_kib(pid: u32) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     status
         .lines()
@@ -1138,7 +1374,7 @@ fn rss_kib(pid: u32) -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
-fn cpu_secs(pid: u32) -> Option<f64> {
+pub(crate) fn cpu_secs(pid: u32) -> Option<f64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // Fields after the parenthesised command name; utime/stime are 14 and 15.
     let after = stat.rsplit_once(')')?.1;
@@ -1162,7 +1398,7 @@ fn clock_ticks() -> f64 {
 // Report
 // ---------------------------------------------------------------------------
 
-fn percentiles(samples: &mut [u32]) -> Value {
+pub(crate) fn percentiles(samples: &mut [u32]) -> Value {
     if samples.is_empty() {
         return json!({"count": 0, "p50_ms": null, "p95_ms": null, "p99_ms": null, "max_ms": null});
     }
@@ -1180,10 +1416,93 @@ fn percentiles(samples: &mut [u32]) -> Value {
     })
 }
 
+/// Latencies in microseconds, counted in log-linear buckets: exact below
+/// 256 µs, then 128 buckets per power of two (each within 0.8 % of its
+/// values). Memory is bounded (at most 3,328 counters) however long the run;
+/// a sorted list of every sample would take ~830 MB over a 72-hour soak.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Histogram {
+    buckets: Vec<u64>,
+    count: u64,
+    max: u32,
+}
+
+impl Histogram {
+    const EXACT: u32 = 256;
+    const SUB: u32 = 128;
+
+    fn bucket(value: u32) -> usize {
+        if value < Self::EXACT {
+            return value as usize;
+        }
+        let exp = 31 - value.leading_zeros(); // >= 8
+        let sub = (value >> (exp - 7)) & (Self::SUB - 1);
+        (Self::EXACT + (exp - 8) * Self::SUB + sub) as usize
+    }
+
+    /// The middle of the values bucket `index` holds.
+    fn value_of(index: usize) -> f64 {
+        let index = index as u32;
+        if index < Self::EXACT {
+            return f64::from(index);
+        }
+        let exp = (index - Self::EXACT) / Self::SUB + 8;
+        let sub = (index - Self::EXACT) % Self::SUB;
+        let low = f64::from(Self::SUB + sub) * f64::from(1u32 << (exp - 7));
+        low + f64::from(1u32 << (exp - 7)) / 2.0
+    }
+
+    pub(crate) fn record(&mut self, value: u32) {
+        let at = Self::bucket(value);
+        if self.buckets.len() <= at {
+            self.buckets.resize(at + 1, 0);
+        }
+        self.buckets[at] += 1;
+        self.count += 1;
+        self.max = self.max.max(value);
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        if self.buckets.len() < other.buckets.len() {
+            self.buckets.resize(other.buckets.len(), 0);
+        }
+        for (mine, theirs) in self.buckets.iter_mut().zip(&other.buckets) {
+            *mine += theirs;
+        }
+        self.count += other.count;
+        self.max = self.max.max(other.max);
+    }
+
+    /// The same report as [`percentiles`] (nearest rank; `max_ms` exact).
+    pub(crate) fn report(&self) -> Value {
+        if self.count == 0 {
+            return json!({"count": 0, "p50_ms": null, "p95_ms": null, "p99_ms": null, "max_ms": null});
+        }
+        let at = |q: f64| {
+            let rank = ((q * self.count as f64).ceil() as u64).clamp(1, self.count);
+            let mut seen = 0;
+            for (index, n) in self.buckets.iter().enumerate() {
+                seen += n;
+                if seen >= rank {
+                    return Self::value_of(index).min(f64::from(self.max)) / 1000.0;
+                }
+            }
+            f64::from(self.max) / 1000.0
+        };
+        json!({
+            "count": self.count,
+            "p50_ms": at(0.50),
+            "p95_ms": at(0.95),
+            "p99_ms": at(0.99),
+            "max_ms": f64::from(self.max) / 1000.0,
+        })
+    }
+}
+
 fn group_report(group: &Group) -> (Value, Value) {
     let expected = group.expected.load(Ordering::SeqCst);
     let received = group.received.load(Ordering::SeqCst);
-    let mut samples = std::mem::take(&mut *group.samples.lock().unwrap_or_else(|e| e.into_inner()));
+    let samples = std::mem::take(&mut *group.samples.lock().unwrap_or_else(|e| e.into_inner()));
     (
         json!({
             "expected": expected,
@@ -1191,11 +1510,11 @@ fn group_report(group: &Group) -> (Value, Value) {
             "missing": expected.saturating_sub(received),
             "delivery_ratio": if expected == 0 { 1.0 } else { received as f64 / expected as f64 },
         }),
-        percentiles(&mut samples),
+        samples.report(),
     )
 }
 
-fn host_profile(label: Option<&str>) -> Value {
+pub(crate) fn host_profile(label: Option<&str>) -> Value {
     let read = |path: &str| std::fs::read_to_string(path).ok();
     let cpu_model = read("/proc/cpuinfo").and_then(|text| {
         text.lines()
@@ -1220,7 +1539,7 @@ fn host_profile(label: Option<&str>) -> Value {
     })
 }
 
-fn commit(explicit: Option<&str>) -> Option<String> {
+pub(crate) fn commit(explicit: Option<&str>) -> Option<String> {
     if let Some(sha) = explicit {
         return Some(sha.to_owned());
     }
@@ -1281,6 +1600,7 @@ fn report(
         let lines = r.lines;
         let expected = r.expected_lines;
         let failed = r.failed;
+        let short = r.short;
         let mut millis: Vec<u32> = std::mem::take(&mut r.millis)
             .into_iter()
             .map(|m| m.saturating_mul(1000))
@@ -1288,6 +1608,7 @@ fn report(
         json!({
             "clients": millis.len() as u64 + failed,
             "failed": failed,
+            "short": short,
             "lines_expected_min": expected,
             "lines_received": lines,
             "time_to_replay": percentiles(&mut millis),
@@ -1299,7 +1620,11 @@ fn report(
         "commit": commit(params.commit.as_deref()),
         "server_version": shared.server_version.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         "host": host_profile(params.host_label.as_deref()),
-        "transport": {"tls": false, "note": "the generator connects to a plaintext listener"},
+        "transport": if params.tls {
+            json!({"tls": true, "note": "TLS from the generator (any certificate accepted, handshake signatures verified)"})
+        } else {
+            json!({"tls": false, "note": "the generator connects to a plaintext listener"})
+        },
         "server_config": server_config(params.server_config.as_ref()),
         "load": params.json(),
         "measured_secs": measured.as_secs_f64(),
@@ -1314,7 +1639,7 @@ fn report(
             "slow": shared.slow.disconnects.load(Ordering::SeqCst),
             "reconnecting": shared.churn_disconnects.load(Ordering::SeqCst),
         },
-        "replay": if params.profile == Profile::ReconnectReplay { replay } else { Value::Null },
+        "replay": if params.profile.churns() { replay } else { Value::Null },
         "server_resources": resources,
     })
 }
@@ -1353,9 +1678,10 @@ fn print_summary(report: &Value) {
     if !r.is_null() {
         let t = &r["time_to_replay"];
         println!(
-            "replay: {} clients ({} failed), lines {}/{} | p50 {} ms  p95 {} ms  p99 {} ms",
+            "replay: {} clients ({} failed, {} short), lines {}/{} | p50 {} ms  p95 {} ms  p99 {} ms",
             r["clients"],
             r["failed"],
+            r["short"],
             r["lines_received"],
             r["lines_expected_min"],
             ms(&t["p50_ms"]),
@@ -1417,7 +1743,7 @@ mod tests {
         let client = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
         let (_rd, wr) = client.into_split();
-        let writer = Arc::new(tokio::sync::Mutex::new(wr));
+        let writer = Arc::new(tokio::sync::Mutex::new(Box::new(wr) as Writer));
 
         // A line far larger than the socket buffers, which the peer does not
         // read yet: its write is cut off part-way.
@@ -1460,7 +1786,7 @@ mod tests {
             .unwrap();
         let (_peer, _) = listener.accept().await.unwrap();
         let (_rd, wr) = client.into_split();
-        let writer = tokio::sync::Mutex::new(wr);
+        let writer = tokio::sync::Mutex::new(Box::new(wr) as Writer);
         let held = writer.lock().await;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
         assert_eq!(
@@ -1484,6 +1810,40 @@ mod tests {
         assert_eq!(p["p99_ms"], 99.0);
         assert_eq!(p["max_ms"], 100.0);
         assert_eq!(percentiles(&mut [])["count"], 0);
+    }
+
+    #[test]
+    fn the_histogram_reports_what_the_sorted_samples_do() {
+        // Exact below 256 µs, within 0.8 % above; max exact; merges add up.
+        let values: Vec<u32> = (1..=100_000).map(|i| i * 37 % 2_000_000 + 1).collect();
+        let mut sorted = values.clone();
+        let exact = percentiles(&mut sorted);
+        let (mut a, mut b) = (Histogram::default(), Histogram::default());
+        for (i, v) in values.iter().enumerate() {
+            if i % 2 == 0 {
+                a.record(*v)
+            } else {
+                b.record(*v)
+            }
+        }
+        a.merge(&b);
+        let bucketed = a.report();
+        assert_eq!(bucketed["count"], exact["count"]);
+        assert_eq!(bucketed["max_ms"], exact["max_ms"]);
+        for key in ["p50_ms", "p95_ms", "p99_ms"] {
+            let (got, want) = (
+                bucketed[key].as_f64().unwrap(),
+                exact[key].as_f64().unwrap(),
+            );
+            assert!((got - want).abs() <= want * 0.008, "{key}: {got} vs {want}");
+        }
+        let mut small = Histogram::default();
+        for v in [100, 200, 255] {
+            small.record(v);
+        }
+        assert_eq!(small.report()["p50_ms"], 0.2);
+        assert!(Histogram::bucket(u32::MAX) < 3_328);
+        assert_eq!(Histogram::default().report()["count"], 0);
     }
 
     #[test]

@@ -146,9 +146,10 @@ limit to SQLite. From then on:
   again (joining does not). What a restart loads back is bounded by
   `[persistence] load_limit` and the history limits: a quiet channel's
   rows can stay in SQLite yet not be replayed when other conversations
-  have filled the load since. Startup also deletes every row whose id is
-  at or below the newest id minus 100,000, before applying `load_limit`.
-  Ids are not reused, so this is not "the newest 100,000 rows": with
+  have filled the load since. Retention deletes every row whose id is
+  at or below the newest id minus `[persistence] retain_messages`
+  (default 100,000), at startup (before applying `load_limit`) and while
+  running. Ids are not reused, so this is not "the newest 100,000 rows": with
   deleted rows in between, fewer remain (a row with id 1 goes once the
   newest id reaches 100,001), and a quiet registered channel's oldest rows
   can be removed for good, not only left out of the replay;

@@ -178,11 +178,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.10.0, :1.10, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.11.0, :1.11, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/ferrixd/ferrixd:1.10.0`. To build locally instead, the
+`image: ghcr.io/ferrixd/ferrixd:1.11.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
@@ -243,7 +243,7 @@ printed by the command — stating its **recovery point**:
 
 | Field | Meaning |
 | --- | --- |
-| `guaranteed_through.row` / `.msgid` | every message up to this one is in the backup, except writes that had already failed before it (`failed_before_backup`) |
+| `guaranteed_through.row` / `.msgid` | every message up to this one that [retention](/guide/persistence) still kept is in the backup, except writes that had already failed before it (`failed_before_backup`) |
 | `high_water.row` / `.msgid` | the newest message actually in it (≥ guaranteed: messages committed while the copy ran) |
 | `messages`, `accounts`, `registered_channels` | counts in the copy |
 | `persist_failed_total`, `failed_before_backup` | persistence writes given up on since the server started, and how many of them before this backup — those messages were lost before the copy and are not in it (a failure *while* the backup waits makes it refuse instead) |
@@ -298,6 +298,45 @@ The config directory (`/etc/ferrixd`) completes the picture, plus:
 
 Restore = stop, put everything back, start.
 
+### The restore drill
+
+`ci/restore/restore.py` runs the whole procedure and checks the result, so
+you can try it before you need it:
+
+```sh
+python3 ci/restore/restore.py --binary /usr/local/bin/ferrixd --messages 3000 --out restore.json
+```
+
+1. It starts a scratch server with persistence and local uploads. It seeds
+   accounts, a registered channel, history, a DM and two uploads (one
+   plain, one encrypted), with their links posted in the channel.
+2. It backs up the running server (`ctl backup`, an online backup of the
+   uploads `index.db`, and the upload files) while a client writes,
+   from before the backup starts until after it ends. The restore must
+   hold the messages written during that time as a gap-free prefix. (At
+   this size the backup itself takes about 10 ms, so a write rarely lands
+   inside it. The report's `writes_during_backup` counts the messages the
+   client sent between the start of the database backup and the end of the
+   uploads copy; it does not show that any was stored while the database
+   was copied.)
+3. It runs `verify-backup` on the copy.
+4. It restores everything into a fresh directory and starts an isolated
+   instance on other ports.
+5. It compares the two:
+   - over IRC: logins, topic, `CHATHISTORY` (the newest 500-entry window
+     both instances serve: the same messages in the same order with the
+     same msgids, the restored window starting at most 10 entries later),
+     `SEARCH`, and that a line sent after the backup is absent;
+   - over HTTP: every upload's bytes, by SHA-256;
+   - row by row: history up to `guaranteed_through.row`, plus accounts and
+     channels.
+
+The report records `backup_secs`, `verify_backup_secs` and
+`restore_to_serving_secs`, the time from the start of the restore to the
+restored server answering. It runs on every build (CI `restore`) and,
+larger, every week. The measured durations are in
+[Benchmarks](/internals/benchmarks#backup-and-restore).
+
 ## Upgrades
 
 ```sh
@@ -314,6 +353,58 @@ admits the address you reach the dashboard from (over an SSH tunnel that
 is `127.0.0.1` or `::1`).
 
 For a **rolling restart** of one server in a network, drain it first.
+
+### Upgrade paths
+
+Within 1.x every release opens the database of every earlier one, in place;
+there is no separate migration step. The new binary converts the schema on
+its first start. That is tested, not assumed:
+
+| Test | From | Runs |
+| --- | --- | --- |
+| `crates/ferrixd/tests/upgrade.rs`: reference databases written by the real binaries, opened by the current code (accounts log in, founders, history order and msgids, search, `verify-backup`, a second open changes nothing; an interrupted migration completes) | 1.0.0, 1.3.1, 1.6.0, 1.9.1, 1.10.0 | every build |
+| `ci/upgrade/upgrade.py`: a live old server is seeded over IRC (accounts, a registered channel, history, a DM), stopped, and the new binary started on its files, then checked over IRC | 1.0.0, 1.9.1, 1.10.0 | every build (CI `upgrade`) |
+| the same | every release since 1.0.0 | weekly (`reliability.yml`) |
+
+So skipping releases is fine: 1.2 → 1.11 is one step. Two things change
+across versions by design:
+
+- **Direct messages from before 1.4.0** were filed by nick. Since 1.4.0
+  they are filed by account. The old rows are not re-filed, so after the
+  upgrade they are no longer shown to either side, because nicks are not
+  identities ([1.4.0 changelog](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md)).
+- **A pre-1.4 database gains the full-text index** on the first start,
+  which indexes the whole history table once, in one transaction. Since
+  1.11 an index that an interrupted earlier migration left incomplete is
+  rebuilt.
+
+**Before every upgrade:** take a backup (`ferrixd ctl backup`), verify it
+(`ferrixd verify-backup`), and keep the old binary. Then `check` the
+config with the new one, drain, and restart as shown above.
+
+### Rolling back
+
+To roll back, stop the new version and start the old binary again. Two
+routes work:
+
+- **Back to the previous minor release on the same database.** This is
+  tested for 1.11 → 1.10.0 and 1.11 → 1.9.1: a database 1.11 wrote opens
+  in those versions with accounts, channels, history and search intact.
+  1.11 adds no tables or columns. A release that does will say so in its
+  changelog's *Upgrading* section.
+  **The configuration has to suit the old version too.** Releases reject
+  keys they don't know, so a setting added after the version you go back
+  to stops it from starting (`unknown field`). For 1.11 that is
+  `[persistence] retain_messages`: remove it before starting 1.10 or
+  older, which keep their built-in 100,000-row window. Run
+  `ferrixd -c <config> check` with the old binary first.
+- **To anything older, or if in doubt: restore the backup** taken before
+  the upgrade (stop, put the files back, start the old binary). Messages
+  and registrations made since the backup are lost. That is the price of
+  the guarantee.
+
+Releases older than the previous minor are not tested against newer
+databases. Restore the backup instead of trying.
 
 ### Graceful drain
 

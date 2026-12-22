@@ -238,6 +238,7 @@ spoofed IP is then re-checked against D-lines. Reloadable with `REHASH`.
 [persistence]
 path = "/var/lib/ferrixd/ferrixd.db"
 load_limit = 5000               # recent messages loaded into RAM at startup
+retain_messages = 100000        # rows kept on disk (0 = keep everything)
 ```
 
 One file for everything durable: chathistory rows (with a full-text search

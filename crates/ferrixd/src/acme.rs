@@ -784,10 +784,8 @@ mod tests {
 
     #[tokio::test]
     async fn changed_files_are_reloaded_and_broken_ones_ignored() {
-        let dir = std::env::temp_dir().join(format!("ferrixd-watch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
         let write = |year: i32| {
             let (c, k) = crate::tls::tests::cert_expiring(year, 1, 1);
             std::fs::write(&key, k).unwrap();
@@ -852,13 +850,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(expiry(), 1_924_992_000);
         watcher.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn issues_a_certificate_end_to_end_against_a_fake_ca() {
-        let dir = std::env::temp_dir().join(format!("ferrixd-acme-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme");
         create_private_dir(&dir).unwrap();
 
         let responder = Arc::new(Http01::default());
@@ -886,6 +883,5 @@ mod tests {
         assert!(dir.join("account.key").exists());
         assert!(!renewal_due(&config), "a fresh certificate is not due");
         ca.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

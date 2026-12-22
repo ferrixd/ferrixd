@@ -11,6 +11,11 @@ path = "src/main.rs"
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
 serde_json = "1"
+# `loadtest wat`: builds the benchmark plugin (ci/loadtest/plugins/*.wat).
+wat = "1"
+# TLS client for `--tls` runs (ring, like the daemon: no cmake/openssl).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [profile.release]
 opt-level = 3

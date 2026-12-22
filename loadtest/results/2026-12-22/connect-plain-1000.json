@@ -1,0 +1,67 @@
+{
+  "closed_during_hold": 0,
+  "commit": "130894d6a792ba87fffa66ac00ee93473fe3439d",
+  "errors": [],
+  "established": 1000,
+  "failed": 0,
+  "host": {
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpus": 4,
+    "kernel": "6.18.44-fc-v3140",
+    "label": "4-vCPU cloud container (shared), generator on the same host",
+    "mem_total_kib": 16473124,
+    "os": "linux",
+    "same_host_as_server": true
+  },
+  "load": {
+    "chan_bucket": 0,
+    "concurrency": 500,
+    "count": 1000,
+    "hold_secs": 20.0,
+    "source_ips": 4,
+    "target": "127.0.0.1:18667"
+  },
+  "ramp_secs": 1.300972166,
+  "server_resources": {
+    "available": true,
+    "cpu_hold_cores_avg": 0.0,
+    "cpu_ms_per_connection_setup": 0.22999999999999998,
+    "cpu_ramp_cores_avg": 0.17679086917529024,
+    "cpu_ramp_secs": 0.22999999999999998,
+    "rss_before_kib": 12992,
+    "rss_established_kib": 32340,
+    "rss_peak_kib": 32340,
+    "rss_per_connection_kib": 19.348
+  },
+  "setup_ms": {
+    "note": "measured at the client, while up to `concurrency` connections set up at once",
+    "registration": {
+      "count": 1000,
+      "max_ms": 208.599,
+      "p50_ms": 11.027,
+      "p95_ms": 52.944,
+      "p99_ms": 55.069
+    },
+    "tcp_connect": {
+      "count": 1000,
+      "max_ms": 1033.034,
+      "p50_ms": 12.975,
+      "p95_ms": 1028.431,
+      "p99_ms": 1030.356
+    },
+    "tls_handshake": null,
+    "total": {
+      "count": 1000,
+      "max_ms": 1232.151,
+      "p50_ms": 28.849,
+      "p95_ms": 1039.687,
+      "p99_ms": 1045.853
+    }
+  },
+  "setup_rate_per_sec": 768.6559529360446,
+  "tool": "ferrixd loadtest connect",
+  "transport": {
+    "tls": false
+  }
+}

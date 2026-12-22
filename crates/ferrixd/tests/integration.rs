@@ -2135,8 +2135,8 @@ async fn rename_moves_channel_and_resyncs_noncap_members() {
 #[tokio::test]
 async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
     let ctx = test_context();
-    let path = std::env::temp_dir().join(format!("ferrixd-it-recreate-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
     let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
     ctx.server.history.attach_persistence(sink);
     ctx.server
@@ -2203,7 +2203,6 @@ async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
     mallory.send("SEARCH text=fresh").await;
     let own = mallory.expect("BATCH -").await;
     assert!(own.contains(":fresh"), "{own}");
-    let _ = std::fs::remove_file(&path);
 }
 
 // ------------------------------------------------- audit-backlog fixes ---
@@ -3426,8 +3425,8 @@ async fn self_service_password_cert_email_and_drop() {
 #[tokio::test]
 async fn registration_requires_email_verification_when_configured() {
     let ctx = test_context();
-    let out = std::env::temp_dir().join(format!("ferrixd-code-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("code.txt");
     ctx.server
         .registration
         .set_config(ferrixd::config::RegistrationConfig {
@@ -3481,7 +3480,6 @@ async fn registration_requires_email_verification_when_configured() {
     c.send("WHOIS bob").await;
     let whois = c.expect("318").await;
     assert!(whois.contains("330 bob bob bob"), "{whois}");
-    let _ = std::fs::remove_file(&out);
 }
 
 // ---------------------------------------------------------------------------
@@ -3499,8 +3497,8 @@ async fn search_finds_visible_messages_only() {
     plain.send("CAP REQ :soju.im/search").await;
     plain.expect("NAK").await;
 
-    let path = std::env::temp_dir().join(format!("ferrixd-it-search-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
     let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
     ctx.server.history.attach_persistence(sink);
     ctx.server
@@ -3557,7 +3555,6 @@ async fn search_finds_visible_messages_only() {
     c.expect("INVALID_PARAMS").await;
     c.send("SEARCH bogus=1").await;
     c.expect("INVALID_PARAMS").await;
-    let _ = std::fs::remove_file(&path);
 }
 
 // ---------------------------------------------------------------------------
@@ -4768,8 +4765,8 @@ async fn filehost_uploads_over_http() {
     use base64::Engine as _;
     use ferrixd::netclient::{Limits, request};
     let ctx = test_context_with_account("alice", "pw");
-    let dir = std::env::temp_dir().join(format!("ferrixd-it-uploads-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("uploads");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let host = ferrixd::filehost::FileHost::open(
@@ -4952,7 +4949,6 @@ async fn filehost_uploads_over_http() {
         .await
         .unwrap();
     assert_eq!(gone.status, 404);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4960,10 +4956,9 @@ async fn filehost_is_zero_knowledge_by_default() {
     use base64::Engine as _;
     use ferrixd::netclient::{Limits, request};
     let ctx = test_context_with_account("alice", "pw");
-    let tag = std::process::id();
-    let dir = std::env::temp_dir().join(format!("ferrixd-it-e2ee-uploads-{tag}"));
-    let root = std::env::temp_dir().join(format!("ferrixd-it-e2ee-root-{tag}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("uploads");
+    let root = tmp.path().join("root");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("index.html"), "<!doctype html><title>app</title>").unwrap();
     std::fs::write(
@@ -5105,17 +5100,14 @@ async fn filehost_is_zero_knowledge_by_default() {
             .contains("default-src 'self'")
     );
     assert_eq!(page.header("vary"), Some("Sec-Fetch-Dest"));
-
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn web_port_serves_irc_over_websocket_and_the_client() {
     use ferrixd::netclient::{Limits, request};
     let ctx = test_context();
-    let root = std::env::temp_dir().join(format!("ferrixd-it-webroot-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
     std::fs::write(
         root.join("index.html"),
         "<!doctype html><title>ferrix</title>",
@@ -5184,13 +5176,13 @@ async fn web_port_serves_irc_over_websocket_and_the_client() {
         }
     }
     assert!(welcomed, "IRC over the web port");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn admin_api_requires_an_operator_session() {
     use ferrixd::netclient::{Limits, request};
     let ctx = test_context_with_oper("root", "s3cret");
+    let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(ferrixd::httpd::serve(
@@ -5198,7 +5190,7 @@ async fn admin_api_requires_an_operator_session() {
         None,
         ferrixd::admin::AdminService::new(
             ctx.server.clone(),
-            std::env::temp_dir(),
+            dir.path().to_path_buf(),
             false,
             3600,
             None,
@@ -5409,7 +5401,8 @@ async fn register_outcomes_are_standard_replies() {
 /// fingerprint can be pinned by the peer).
 struct LinkNode {
     server: Arc<Server>,
-    dir: std::path::PathBuf,
+    /// Removed with the node.
+    dir: tempfile::TempDir,
     cert: std::path::PathBuf,
     key: std::path::PathBuf,
     fingerprint: String,
@@ -5417,18 +5410,13 @@ struct LinkNode {
 
 impl LinkNode {
     fn new(name: &str, sid: &str, tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "ferrixd-link-{tag}-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("ferrixd-link-{tag}-{name}-"))
+            .tempdir()
+            .unwrap();
         let generated = ferrixd::tls::generate_self_signed_pem(&["localhost".to_owned()]).unwrap();
-        let cert = dir.join("cert.pem");
-        let key = dir.join("key.pem");
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
         std::fs::write(&cert, &generated.cert_pem).unwrap();
         std::fs::write(&key, &generated.key_pem).unwrap();
         let server = Server::new(ServerInfo {
@@ -5471,7 +5459,7 @@ impl LinkNode {
 
     /// Write this node's config file with `links_toml` appended and `REHASH`.
     fn write_config_and_rehash(&self, links_toml: &str) {
-        let path = self.dir.join("ferrixd.toml");
+        let path = self.dir.path().join("ferrixd.toml");
         let text = format!(
             "[server]\nname = \"{name}\"\nnetwork = \"TestNet\"\ntls_bind = \"127.0.0.1:0\"\n\
              [tls]\ncert = {cert:?}\nkey = {key:?}\n{links_toml}",
@@ -5482,12 +5470,6 @@ impl LinkNode {
         std::fs::write(&path, text).unwrap();
         self.server.set_config_path(path);
         self.server.rehash().expect("REHASH");
-    }
-}
-
-impl Drop for LinkNode {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -5880,17 +5862,13 @@ async fn direct_calls_to_another_server_bind_to_one_device() {
 // Durability: backups with a recovery point (#60), drain progress (#64)
 // ---------------------------------------------------------------------------
 
-/// A fresh, empty directory for one test's databases.
-fn empty_dir(tag: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+/// A fresh, empty directory for one test's databases, removed on drop: keep
+/// it for as long as a server uses them.
+fn empty_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("ferrixd-it-{tag}-"))
+        .tempdir()
         .unwrap()
-        .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("ferrixd-it-{tag}-{}-{nanos:x}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
-    dir
 }
 
 /// A test server with SQLite persistence at `db`, opened exactly as
@@ -5904,6 +5882,7 @@ fn persistent_context(db: &std::path::Path) -> ConnContext {
             load_limit: 10_000,
             search: true,
             search_max_results: 100,
+            retain_messages: ferrixd::persist::DEFAULT_RETAIN_ROWS,
         },
     )
     .unwrap();
@@ -5941,7 +5920,7 @@ async fn sasl_register_caps(conn: &mut Conn, nick: &str, password: &str, caps: &
 #[tokio::test]
 async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     let live_dir = empty_dir("backup-live");
-    let ctx = persistent_context(&live_dir.join("ferrixd.db"));
+    let ctx = persistent_context(&live_dir.path().join("ferrixd.db"));
 
     // An account, a registered channel and messages.
     let mut alice = Conn::spawn(ctx.clone(), 11001);
@@ -5978,7 +5957,7 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     // in the persistence queue, and so does the backup's flush barrier
     // behind it. The backup is thus still pending, whatever the timing,
     // while the next write is accepted.
-    let lock = rusqlite::Connection::open(live_dir.join("ferrixd.db")).unwrap();
+    let lock = rusqlite::Connection::open(live_dir.path().join("ferrixd.db")).unwrap();
     lock.busy_timeout(Duration::from_secs(5)).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     carol.send("PRIVMSG #proj :during-0").await;
@@ -5993,7 +5972,7 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
         .unwrap()
         .failed
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let backup = live_dir.join("backup.db");
+    let backup = live_dir.path().join("backup.db");
     // Polled by hand, not spawned: its first poll runs `backup::take` up to
     // its flush barrier, which waits behind the locked writer. Once that
     // poll is pending, the barrier is queued; the write accepted after it
@@ -6056,7 +6035,8 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
 
     // The offline restore test agrees, without touching the backup.
     let before = std::fs::read(&backup).unwrap();
-    let verdict = ferrixd::backup::verify(&backup, Some(&live_dir), false, Some(&[])).unwrap();
+    let verdict =
+        ferrixd::backup::verify(&backup, Some(live_dir.path()), false, Some(&[])).unwrap();
     assert_eq!(verdict["ok"], true, "{verdict}");
     assert_eq!(verdict["guaranteed"]["retrievable"], true, "{verdict}");
     assert!(
@@ -6073,7 +6053,7 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
 
     // Restore into an empty data directory and start a server on it.
     let restore_dir = empty_dir("backup-restore");
-    let restored_db = restore_dir.join("ferrixd.db");
+    let restored_db = restore_dir.path().join("ferrixd.db");
     std::fs::copy(&backup, &restored_db).unwrap();
     let restored = persistent_context(&restored_db);
     assert_eq!(
@@ -6114,14 +6094,12 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
         "guaranteed message {guaranteed_msgid} missing: {history}"
     );
     drop(carol);
-    let _ = std::fs::remove_dir_all(&live_dir);
-    let _ = std::fs::remove_dir_all(&restore_dir);
 }
 
 #[tokio::test]
 async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
     let dir = empty_dir("drain-restart");
-    let db = dir.join("ferrixd.db");
+    let db = dir.path().join("ferrixd.db");
     let ctx = persistent_context(&db);
     let mut alice = Conn::spawn(ctx.clone(), 11011);
     alice
@@ -6173,13 +6151,12 @@ async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
         .find(|m| m.text == "last words")
         .unwrap_or_else(|| panic!("last words lost: {history:?}"));
     assert_eq!(last.msgid, msgid);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_it() {
     let dir = empty_dir("multiline-restart");
-    let db = dir.join("ferrixd.db");
+    let db = dir.path().join("ferrixd.db");
     let caps = "batch draft/multiline echo-message message-tags server-time draft/chathistory draft/message-redaction";
     let start = || {
         let ctx = persistent_context(&db);
@@ -6239,13 +6216,12 @@ async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_i
         !replay.contains("first") && !replay.contains("last"),
         "{replay}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn drain_status_names_a_delayed_sqlite_write_instead_of_completing() {
     let dir = empty_dir("drain-stall");
-    let db = dir.join("ferrixd.db");
+    let db = dir.path().join("ferrixd.db");
     let ctx = persistent_context(&db);
     let opts = ferrixd::control::Options {
         shutdown_grace: Duration::from_millis(100),
@@ -6301,7 +6277,6 @@ async fn drain_status_names_a_delayed_sqlite_write_instead_of_completing() {
     assert_eq!(done["complete"], true, "{done}");
     assert_eq!(done["persistence"]["pending"], 0, "{done}");
     assert_eq!(done["persistence"]["failed_during_drain"], 0, "{done}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -6452,7 +6427,7 @@ const VIEWER_CAPS: &str = "batch draft/chathistory message-tags soju.im/search";
 #[tokio::test]
 async fn search_and_chathistory_share_one_visibility_rule() {
     let dir = empty_dir("visibility");
-    let db = dir.join("ferrixd.db");
+    let db = dir.path().join("ferrixd.db");
     let ctx = persistent_context(&db);
     for name in ["alice", "bob", "carol", "dave"] {
         ferrixd::control::execute(
@@ -6581,7 +6556,6 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     )
     .await;
     assert_visibility("dave after restart", &mut dave, "dave", &["dm-cd"]).await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -6665,8 +6639,8 @@ async fn link_pins_rotate_through_an_explicit_overlap() {
     let hub = LinkNode::new("hub.test", "1HB", "rotate");
     let leaf = LinkNode::new("leaf.test", "2LF", "rotate");
     let old = (leaf.tls_config(), leaf.fingerprint.clone());
-    let new = leaf_identity(&leaf.dir, "new");
-    let unknown = leaf_identity(&leaf.dir, "unknown");
+    let new = leaf_identity(leaf.dir.path(), "new");
+    let unknown = leaf_identity(leaf.dir.path(), "unknown");
     let block = |extra: &str| {
         format!(
             "[[links]]\nname = \"leaf.test\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n{extra}",
@@ -6718,7 +6692,7 @@ async fn link_pins_rotate_through_an_explicit_overlap() {
 
     // An invalid REHASH (successor pin without an end; a malformed pin)
     // activates nothing: the overlap above stays in force.
-    let path = hub.dir.join("ferrixd.toml");
+    let path = hub.dir.path().join("ferrixd.toml");
     let valid = std::fs::read_to_string(&path).unwrap();
     for broken in [
         block(&format!("next_fingerprint = \"{}\"\n", new.1)),
@@ -9368,11 +9342,8 @@ async fn a_statusmsg_multiline_batch_reaches_only_the_status_members() {
 #[tokio::test]
 async fn search_replays_a_multiline_message_as_one() {
     let ctx = test_context();
-    let path = std::env::temp_dir().join(format!(
-        "ferrixd-it-search-multiline-{}.db",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
     let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
     ctx.server.history.attach_persistence(sink);
     ctx.server
@@ -9430,5 +9401,182 @@ async fn search_replays_a_multiline_message_as_one() {
     assert_eq!(lines.len(), 2, "{found}");
     assert!(lines[0].ends_with(":alpha first"), "{found}");
     assert!(lines[1].ends_with(":omega last"), "{found}");
-    let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Cross-feature combinations (docs/internals/test-matrix.md)
+// ---------------------------------------------------------------------------
+
+/// A plugin that blocks any channel message containing `!`.
+fn bang_blocker() -> ferrixd::plugin::PluginHost {
+    let wat_src = r#"(module
+      (memory (export "memory") 1)
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_message") (param $ptr i32) (param $len i32) (result i32)
+        (local $i i32)
+        (local.set $i (local.get $ptr))
+        (block $done
+          (loop $scan
+            (br_if $done (i32.ge_u (local.get $i) (i32.add (local.get $ptr) (local.get $len))))
+            (if (i32.eq (i32.load8_u (local.get $i)) (i32.const 33))
+              (then (return (i32.const 1))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $scan)))
+        (i32.const 0)))"#;
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.load_bytes("bang", &wat::parse_str(wat_src).unwrap())
+        .unwrap();
+    host
+}
+
+/// WASM plugins × message processing × persistence: what a plugin blocks is
+/// neither delivered nor stored; what it rewrites is stored as rewritten.
+/// After a restart, history and search show exactly what members saw. (The
+/// channel is registered: an unregistered one created afresh starts with
+/// an empty history.)
+#[tokio::test]
+async fn persistence_stores_what_the_plugins_let_through_as_they_left_it() {
+    let dir = empty_dir("plugin-persist");
+    let db = dir.path().join("ferrixd.db");
+    let caps = "batch draft/chathistory server-time message-tags soju.im/search";
+    let start = |plugins: ferrixd::plugin::PluginHost| {
+        let ctx = persistent_context(&db);
+        ctx.server.accounts.set_password("alice", "pw").unwrap();
+        ctx.server.attach_plugins(plugins);
+        ctx
+    };
+
+    // 1. The blocker: "spam!" is dropped, "hello" passes.
+    let ctx = start(bang_blocker());
+    let mut alice = Conn::spawn(ctx.clone(), 12900);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12901);
+    bob.register_caps("bob", caps).await;
+    for c in [&mut alice, &mut bob] {
+        c.send("JOIN #mix").await;
+        c.expect("End of /NAMES").await;
+    }
+    alice.send("REGISTER #mix").await;
+    alice.expect("REGISTER SUCCESS").await;
+    alice.send("PRIVMSG #mix :spam!").await;
+    alice.send("PRIVMSG #mix :hello there").await;
+    let seen = bob.expect("hello there").await;
+    assert!(
+        !seen.contains("spam!"),
+        "a blocked message was delivered: {seen}"
+    );
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // 2. A rewriter (every message becomes "aaaaa"), after a restart.
+    let ctx = start(growing_plugin(5));
+    let mut alice = Conn::spawn(ctx.clone(), 12902);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12903);
+    bob.register_caps("bob", caps).await;
+    for c in [&mut alice, &mut bob] {
+        c.send("JOIN #mix").await;
+        c.expect("End of /NAMES").await;
+    }
+    alice.send("PRIVMSG #mix :original words").await;
+    bob.expect("PRIVMSG #mix :aaaaa").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // 3. Restarted without plugins: history and search agree with what
+    // was delivered.
+    let ctx = start(ferrixd::plugin::PluginHost::new(
+        ferrixd::plugin::DEFAULT_FUEL,
+    ));
+    let mut carol = Conn::spawn(ctx.clone(), 12904);
+    carol.register_caps("carol", caps).await;
+    carol.send("JOIN #mix").await;
+    carol.expect("End of /NAMES").await;
+    carol.send("CHATHISTORY LATEST #mix * 50").await;
+    let replay = carol.expect("BATCH -").await;
+    assert!(replay.contains("PRIVMSG #mix :hello there"), "{replay}");
+    assert!(replay.contains("PRIVMSG #mix :aaaaa"), "{replay}");
+    assert!(
+        !replay.contains("spam!"),
+        "a blocked message was stored: {replay}"
+    );
+    assert!(
+        !replay.contains("original words"),
+        "the pre-rewrite text was stored: {replay}"
+    );
+    for (query, found) in [("hello", true), ("spam", false), ("original", false)] {
+        carol.send(&format!("SEARCH in=#mix;text={query}")).await;
+        let result = carol.expect("BATCH -").await;
+        assert_eq!(
+            result.contains("PRIVMSG #mix :"),
+            found,
+            "SEARCH {query}: {result}"
+        );
+    }
+}
+
+/// The `time` tag of the first line containing `needle`.
+fn server_time_of<'a>(lines: &'a str, needle: &str) -> &'a str {
+    let line = lines
+        .split("\r\n")
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle}: {lines}"));
+    line.split([';', ' ', '@'])
+        .find_map(|t| t.strip_prefix("time="))
+        .unwrap_or_else(|| panic!("no time tag: {line}"))
+}
+
+/// Message history × reconnect × read markers: the marker an account set
+/// before disconnecting comes back on the next JOIN, and `CHATHISTORY
+/// AFTER` it returns exactly what was posted after it — including what
+/// arrived while the account was away.
+#[tokio::test]
+async fn a_reconnect_resumes_at_the_read_marker_with_the_missed_messages() {
+    let ctx = test_context();
+    ctx.server.accounts.set_password("alice", "pw").unwrap();
+    let caps = "batch draft/chathistory draft/read-marker server-time message-tags";
+    let mut alice = Conn::spawn(ctx.clone(), 12910);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12911);
+    bob.register("bob").await;
+    for c in [&mut alice, &mut bob] {
+        c.send("JOIN #resume").await;
+        c.expect("End of /NAMES").await;
+    }
+    for n in 1..=3 {
+        bob.send(&format!("PRIVMSG #resume :before {n}")).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let seen = alice.expect("before 3").await;
+    let marker = server_time_of(&seen, "before 2").to_owned();
+    alice
+        .send(&format!("MARKREAD #resume timestamp={marker}"))
+        .await;
+    alice
+        .expect(&format!("MARKREAD #resume timestamp={marker}"))
+        .await;
+    alice.send("QUIT :away").await;
+    drop(alice);
+
+    for n in 1..=2 {
+        bob.send(&format!("PRIVMSG #resume :missed {n}")).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    bob.sync().await;
+
+    let mut alice = Conn::spawn(ctx.clone(), 12912);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    alice.send("JOIN #resume").await;
+    let joined = alice
+        .expect(&format!("MARKREAD #resume timestamp={marker}"))
+        .await;
+    assert!(joined.contains("JOIN"), "{joined}");
+    alice
+        .send(&format!("CHATHISTORY AFTER #resume timestamp={marker} 50"))
+        .await;
+    let replay = alice.expect("BATCH -").await;
+    let texts: Vec<&str> = replay
+        .split("\r\n")
+        .filter(|l| l.contains("PRIVMSG #resume :"))
+        .filter_map(|l| l.split("PRIVMSG #resume :").nth(1))
+        .collect();
+    assert_eq!(texts, ["before 3", "missed 1", "missed 2"], "{replay}");
 }

@@ -120,6 +120,8 @@ export default defineConfig({
             { text: 'Security Model', link: '/internals/security' },
             { text: 'Security Reviews', link: '/internals/security-reviews' },
             { text: 'Building & Testing', link: '/internals/development' },
+            { text: 'Test Matrix', link: '/internals/test-matrix' },
+            { text: 'Benchmarks', link: '/internals/benchmarks' },
             { text: 'Releasing', link: '/internals/releasing' },
             { text: 'Release & Support Policy', link: '/internals/release-policy' },
             { text: 'Roadmap', link: '/internals/roadmap' },

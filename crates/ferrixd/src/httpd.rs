@@ -805,7 +805,8 @@ mod tests {
 
     #[tokio::test]
     async fn static_files_refuse_traversal() {
-        let dir = std::env::temp_dir().join(format!("ferrixd-static-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         std::fs::write(dir.join("index.html"), "<p>hi").unwrap();
         std::fs::write(dir.join("assets/app.js"), "x").unwrap();
@@ -829,7 +830,6 @@ mod tests {
         assert!(get("/../etc/passwd").await.is_none());
         assert!(get("/%2e%2e/etc/passwd").await.is_none());
         assert!(get("/.git/config").await.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

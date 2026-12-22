@@ -1,0 +1,82 @@
+{
+  "tool": "ci/restore/restore.py",
+  "version": "ferrixd 1.11.0",
+  "backup_secs": 0.009,
+  "backup_bytes": {
+    "database": 585728,
+    "uploads": 294848,
+    "upload_files": 2
+  },
+  "verify_backup_secs": 0.016,
+  "verify_backup": {
+    "accounts": 2,
+    "accounts_without_credentials": [],
+    "backup": "/tmp/claude-0/s/385910940469/scratchpad/restore-run/backup/ferrixd.db",
+    "guaranteed": {
+      "messages_through": 3033,
+      "msgid": "42F-0000000000000bde",
+      "retrievable": true,
+      "row": 3033
+    },
+    "integrity": "ok",
+    "isolation": {
+      "links": false,
+      "listeners": false,
+      "plugins": false,
+      "source_modified": false
+    },
+    "manifest": {
+      "accounts": 2,
+      "completed_ms": 1797903622972,
+      "failed_before_backup": 0,
+      "format": 1,
+      "guaranteed_through": {
+        "msgid": "42F-0000000000000bde",
+        "row": 3033
+      },
+      "high_water": {
+        "msgid": "42F-0000000000000bde",
+        "row": 3033
+      },
+      "messages": 3033,
+      "persist_failed_total": 0,
+      "registered_channels": 2,
+      "server": "source.ferrixd.local",
+      "started_ms": 1797903622969,
+      "uploads": {
+        "enabled": true,
+        "note": "upload files and their index.db are outside the database; back the directory up separately",
+        "path": "/tmp/claude-0/s/385910940469/scratchpad/restore-run/source/uploads",
+        "status": "not_included",
+        "storage": "local"
+      },
+      "version": "ferrixd-1.11.0"
+    },
+    "messages": 3033,
+    "ok": true,
+    "orphaned_channels": [],
+    "problems": [],
+    "registered_channels": 2,
+    "scratch_dir": null,
+    "uploads": {
+      "enabled": true,
+      "note": "upload files and their index.db are outside the database; back the directory up separately",
+      "path": "/tmp/claude-0/s/385910940469/scratchpad/restore-run/source/uploads",
+      "status": "not_included",
+      "storage": "local"
+    },
+    "warnings": []
+  },
+  "restore_to_serving_secs": 0.202,
+  "compared": {
+    "guaranteed_row": 3033,
+    "history_rows_compared": 3033,
+    "chathistory_before_backup": 499,
+    "chathistory_restored": 497,
+    "chathistory_compared": 496,
+    "uploads": 2,
+    "accounts": 2
+  },
+  "ok": true,
+  "failures": []
+}

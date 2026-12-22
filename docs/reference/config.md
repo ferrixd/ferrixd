@@ -422,6 +422,7 @@ accounts. Omit for in-memory-only operation. See
 | --- | --- | --- | --- |
 | `path` | path | **required** | SQLite database file (created if missing; WAL mode) |
 | `load_limit` | int | `5000` | most-recent history rows loaded into RAM at startup |
+| `retain_messages` | int | `100000` | history rows kept on disk: rows with an id at or below the newest id minus this are pruned, at startup and while running. `0` keeps everything. Added in 1.11 (before, 100,000 was compiled in) |
 | `search` | bool | `true` | offer full-text message search (`soju.im/search`) over the stored history |
 | `search_max_results` | int | `100` | most results one `SEARCH` returns |
 

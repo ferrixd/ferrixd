@@ -25,12 +25,14 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **The write queue is unbounded.** If the disk cannot keep up for long,
   memory grows; a batch that still fails after its retries (about a minute while the database is locked, about 16 s for an immediate error such as a full disk) is
   dropped and counted (`ferrixd_persist_failed_total`).
-- **Not an archive.** At every start the history table drops every row
-  whose ID is 100,000 or more below the highest ID — an ID window, not a
-  row count, so after redactions or erasures fewer than 100,000 rows can
-  remain; only `load_limit` (5,000) rows are loaded back, and
-  `CHATHISTORY` serves the in-memory rings (`history_len`, 500 per target).
-  Older rows stay on disk only until the next start.
+- **Not an archive.** The history table keeps an ID window of
+  `[persistence] retain_messages` rows (default 100,000; an ID window, not
+  a row count, so after redactions or erasures fewer rows remain), pruned
+  at startup and while running. Only `load_limit` (5,000) rows are loaded
+  back at a start, and `CHATHISTORY` serves the in-memory rings
+  (`history_len`, 500 per target); `SEARCH` covers the whole table.
+  `retain_messages = 0` keeps everything, at the disk and restart cost
+  measured in [Benchmarks](/internals/benchmarks#sqlite-archive).
   [Message History](/guide/history#retention-on-disk)
 - **One server, one file.** There is no replication, no shared database
   between linked servers and no failover. Each server has its own history.

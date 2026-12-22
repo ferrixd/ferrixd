@@ -2999,9 +2999,8 @@ mod tests {
 
     #[test]
     fn kv_store_round_trips_through_disk() {
-        let dir = std::env::temp_dir().join(format!("ferrixd-kv-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("p.kv");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.kv");
         let mut kv = KvStore {
             path: Some(path.clone()),
             ..KvStore::default()
@@ -3025,7 +3024,6 @@ mod tests {
             reloaded.map.get("beta").map(Vec::as_slice),
             Some(&[0u8, 159, 146, 150][..])
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // now_ms sanity: the plugin returns block iff now_ms() > 0.
@@ -3311,9 +3309,8 @@ mod tests {
 
     #[test]
     fn manifests_gate_loading_on_grants() {
-        let dir = std::env::temp_dir().join(format!("ferrixd-pkg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let wasm = wat::parse_str(GLINER).unwrap();
         std::fs::write(dir.join("netguard.wasm"), &wasm).unwrap();
         std::fs::write(
@@ -3324,11 +3321,11 @@ mod tests {
 
         // Not granted: refused at load, with nothing loaded.
         let mut host = PluginHost::new(DEFAULT_FUEL);
-        assert_eq!(host.load_dir(&dir).unwrap(), 0);
+        assert_eq!(host.load_dir(dir).unwrap(), 0);
         // Degrade: loads, but cannot act.
         let mut host = PluginHost::new(DEFAULT_FUEL);
         host.set_missing_grants(MissingGrants::Degrade);
-        assert_eq!(host.load_dir(&dir).unwrap(), 1);
+        assert_eq!(host.load_dir(dir).unwrap(), 1);
         assert!(host.on_message("x").actions.is_empty());
         // Granted: loads and acts; manifest defaults fill the settings.
         let mut host = PluginHost::new(DEFAULT_FUEL);
@@ -3340,11 +3337,10 @@ mod tests {
             "netguard".to_owned(),
             HashMap::from([("extra".to_owned(), "1".to_owned())]),
         )]));
-        assert_eq!(host.load_dir(&dir).unwrap(), 1);
+        assert_eq!(host.load_dir(dir).unwrap(), 1);
         assert_eq!(host.on_message("x").actions.len(), 1);
         assert_eq!(host.plugin_config["netguard"]["zone"], "default");
         assert_eq!(host.plugin_config["netguard"]["extra"], "1");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

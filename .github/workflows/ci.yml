@@ -44,6 +44,15 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-features
 
+      - name: Test matrix references
+        run: python3 ci/test-matrix/check.py
+
+      - name: CI script tests
+        run: |
+          python3 ci/soak/test_summarize.py
+          python3 ci/perf/test_compare.py
+          python3 ci/upgrade/test_ircclient.py
+
   # `rust-version` in Cargo.toml is a promise; this job keeps it honest. It
   # reads the version from the manifest so the two can never disagree.
   msrv:
@@ -212,6 +221,103 @@ jobs:
         with:
           name: loadtest-report
           path: loadtest-run/loadtest-report.json
+
+  # Databases written by earlier releases must open with this build: the
+  # reference databases (crates/ferrixd/tests/upgrade.rs) run in `check`;
+  # this job upgrades a live server from the previous releases' real
+  # binaries. reliability.yml runs it from every release, weekly.
+  upgrade:
+    name: upgrade from ${{ matrix.from }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [v1.0.0, v1.9.1, v1.10.0]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p ferrixd
+      - name: Download ferrixd ${{ matrix.from }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/upgrade/fetch-release.sh "${{ matrix.from }}" old
+      - name: Upgrade a live server
+        run: python3 ci/upgrade/upgrade.py run --old old/ferrixd --new target/release/ferrixd --workdir upgrade-run
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: upgrade-${{ matrix.from }}-logs
+          path: upgrade-run/server.log
+
+  # Back up a running server the documented way, restore it into an
+  # isolated instance and compare everything, uploads included.
+  restore:
+    name: backup and restore drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p ferrixd
+      - name: Backup, restore, compare
+        run: python3 ci/restore/restore.py --binary target/release/ferrixd --workdir restore-run --out restore-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: restore-report
+          path: |
+            restore-report.json
+            restore-run/*/server.log
+
+  # The same benchmark on the base commit and on this one, interleaved on
+  # one runner (ci/perf/compare.py): regressions past the tolerances in
+  # ci/perf/baseline.json are reported as warnings and in the job summary;
+  # major ones fail the job.
+  perf:
+    name: performance comparison
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            loadtest
+      - name: Build head
+        run: |
+          cargo build --release -p ferrixd
+          cargo build --release --manifest-path loadtest/Cargo.toml
+          mkdir -p perf-bin && cp target/release/ferrixd perf-bin/head
+      - name: Build base
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git worktree add ../base "$BASE"
+          cargo build --release -p ferrixd --manifest-path ../base/Cargo.toml --target-dir target/base
+          cp target/base/release/ferrixd perf-bin/base
+      - name: Compare
+        run: |
+          python3 ci/perf/compare.py --base perf-bin/base --head perf-bin/head \
+            --loadtest loadtest/target/release/loadtest --rounds 3 \
+            --out perf-report.json --fail-on-regression
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: perf-report
+          path: perf-report.json
 
   supply-chain:
     name: cargo-deny
