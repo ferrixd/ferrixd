@@ -176,6 +176,13 @@ holding the 1.x stability promise:
   - **Web Push** (`draft/webpush`, alias `soju.im/webpush`): mentions and
     direct messages reach a closed tab, encrypted for the browser
     (RFC 8291, VAPID per RFC 8292); opt-in in the web client.
+- **1.11 — performance and reliability.** [Benchmarks](/internals/benchmarks)
+  with raw reports, history retention while the server runs, and upgrade and
+  restore tests on every build.
+- **1.12 — interoperability.** Netsplits that converge, a TS6 bridge tested
+  against solanum, and published [server](/reference/server-compatibility),
+  [client](/reference/client-compatibility) and
+  [conformance](/reference/conformance) results.
 
 ## Horizon
 

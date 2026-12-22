@@ -228,6 +228,12 @@ away, and one removed — or whose fingerprint or password changed — is
 matched against the new settings on its next attempt. A `REHASH` does not
 drop links that are already up; `SQUIT` a removed peer to disconnect it.
 
+## Updating a linked network
+
+Servers of different 1.x releases work together, so update one at a time.
+[Server Compatibility](/reference/server-compatibility#rolling-updates)
+has the tested combinations and what differs until the last one is updated.
+
 ## Rotating a link certificate
 
 A link trusts exactly the pinned fingerprint, so a certificate change on
@@ -325,7 +331,7 @@ re-close the gap. The network never runs with an active cycle.
 ## Bridging to TS6 IRCds
 
 A link can speak **TS6** — the S2S protocol of the charybdis family
-(solanum, ratbox, …) — instead of the native protocol. Mark it in the
+(tested with solanum) — instead of the native protocol. Mark it in the
 config; everything else (fingerprint pinning, password, connect/accept) is
 identical:
 
@@ -338,14 +344,29 @@ password = "shared-link-secret"
 protocol = "ts6"
 ```
 
-On the solanum side this is a regular `connect {}` block with
-`ssl_connect`/fingerprint verification. ferrixd performs the TS6 handshake
+On the solanum side this is a regular `connect {}` block:
+
+```
+connect "irc.ferrixd.example" {
+    host = "192.0.2.10";
+    port = 7001;
+    send_password = "shared-link-secret";
+    accept_password = "shared-link-secret";
+    fingerprint = "<ferrixd cert sha256, lowercase hex>";
+    class = "server";
+    flags = ssl, topicburst;
+};
+```
+
+with `certfp_method = sha256` in its `general {}` block (the fingerprint
+is then the same one ferrixd prints). Set `burst_away = yes` there too:
+without it solanum does not say who was already away when the link came up. ferrixd performs the TS6 handshake
 (`PASS … TS 6`, `CAPAB`, `SERVER`, `SVINFO`), then translates at the edge:
 
 - users cross as `EUID` (nick, host, account, realname), channels as
-  `SJOIN` with `@`/`+` prefixes plus `TMODE`/`TB` for modes and topics —
+  `SJOIN` with `@`/`+` prefixes plus `TMODE`/`BMASK`/`TB` for modes, lists and topics —
   the channel timestamp is carried and resolved in both directions;
-- messages, away state, account logins (`ENCAP LOGIN`/`SU`), kicks, kills,
+- messages, away state, account logins and logouts, kicks, kills,
   operator broadcasts (`WALLOPS`/`OPERWALL`/`GLOBOPS`), host changes
   (`CHGHOST`), invitations, nick-collision `SAVE`s, and netsplits translate
   in both directions;
@@ -366,7 +387,12 @@ network bans (`GLINE`). Relayed messages also lose their origin `msgid` and
 to connect a ferrix network to a TS6 network you also operate — one
 authenticated bridge link, tree topology as always — not to join an
 untrusted network. Your `sid` must be TS6-shaped
-(`[0-9][A-Z0-9][A-Z0-9]`, e.g. `1AA`) for the bridge to start.
+(`[0-9][A-Z0-9][A-Z0-9]`, e.g. `1AA`) for the bridge to start, and
+`casemapping` should be `rfc1459`.
+
+What crosses the bridge in each direction, which servers are supported and
+the remaining limits are listed in
+[Server Compatibility](/reference/server-compatibility#ts6-servers).
 :::
 
 ## Life on a linked network
@@ -393,8 +419,15 @@ Nick uniqueness is enforced without synchronized clocks:
   same answer independently — no timestamp negotiation, no desync.
 
 Channels carry their creation timestamp; when a split heals, the **older**
-channel wins and the younger side loses its modes and member status (as in
-TS6). These timestamps, and `server-time` tags, come from each server's
+channel wins and the younger side loses its modes, member status and ban
+lists (as in TS6). A channel that existed before the split has the same age
+on both sides, so what the halves changed meanwhile is **merged**: everyone
+keeps their status, a mode set on either side is set, ban lists are joined,
+the topic set last wins, and of two different keys or limits the greater
+one stays. A mode or ban *removed* on one side during the split therefore
+comes back when the other side still has it. The full rules are in the
+[S2S protocol](/reference/s2s-protocol#channel-timestamps-netjoin-conflicts).
+These timestamps, and `server-time` tags, come from each server's
 wall clock, so run NTP on every server: skew never makes two servers
 disagree about the result, but a server with a clock far in the past can
 win channel conflicts it should lose. The protocol also defines a Lamport
@@ -412,7 +445,11 @@ When a link drops — `SQUIT`, crash, network partition — each side:
    `*.net *.split`.
 
 When the link returns (auto-reconnect), a fresh burst restores the shared
-state. Channel history is per-server, so `CHATHISTORY` can backfill what a
+state. `crates/ferrixd/tests/federation.rs` checks this on every change: it
+runs three and four linked servers, cuts and restores links at random while
+users join, part, change nicks, modes, bans and topics, and compares the
+complete user and channel state of all servers afterwards. Channel history
+is per-server, so `CHATHISTORY` can backfill what a
 split hid from you if your server hosted the channel members that kept
 talking.
 

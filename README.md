@@ -14,6 +14,7 @@ TLS-first, with extensive IRCv3 support and federation over mutual TLS.
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
 ![IRCv3](https://img.shields.io/badge/IRCv3-34_capabilities-d4581e)
+[![irctest](https://img.shields.io/badge/irctest-results_per_release-d4581e)](https://ferrixd.github.io/ferrixd/reference/conformance)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
 **[📖 Documentation](https://ferrixd.github.io/ferrixd/)** ·
@@ -34,11 +35,12 @@ IRCv3 specifications, and documentation that says what is and is not
 guaranteed — for example
 [when a message is durable](https://ferrixd.github.io/ferrixd/guide/persistence).
 
-**Version 1.11.0** is the current release of the 1.x line, which has been
-stable since 1.0 (July 2026). 1.11 is a performance and reliability
-release: its costs are measured and
-[published](https://ferrixd.github.io/ferrixd/internals/benchmarks), and
-upgrades and restores are tested on every build. The 1.x line includes:
+**Version 1.12.0** is the current release of the 1.x line, which has been
+stable since 1.0 (July 2026). 1.12 is the interoperability release: which
+[servers](https://ferrixd.github.io/ferrixd/reference/server-compatibility)
+and [clients](https://ferrixd.github.io/ferrixd/reference/client-compatibility)
+work with ferrixd is tested and published, and linked servers agree again
+after every netsplit. The 1.x line includes:
 
 - the IRC core with **34 negotiable IRCv3 capabilities**, server-side
   **message history** with SQLite persistence, **search**, accounts with
@@ -96,7 +98,8 @@ allowed. SASL <code>PLAIN</code>, <code>EXTERNAL</code>,
 <b>📡 Extensive IRCv3 support</b><br>
 34 negotiable capabilities — 19 ratified, 12 drafts or proposals, and
 vendor extensions — from <code>server-time</code> to
-<code>draft/chathistory</code>, checked with irctest in CI.
+<code>draft/chathistory</code>, checked with irctest in CI
+(<a href="https://ferrixd.github.io/ferrixd/reference/conformance">results per release</a>).
 (<a href="https://ferrixd.github.io/ferrixd/reference/capabilities#capability-matrix">capability matrix</a>)
 </td>
 </tr>
@@ -387,7 +390,7 @@ irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.11.0` (PowerShell: `... install v1.11.0`);
+`sh -s -- install --version v1.12.0` (PowerShell: `... install v1.12.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -451,7 +454,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/ferrixd/ferrixd:latest` (or a version tag such as
-`1.11.0`). Map `8443` as well when you enable the `[web]` listener.
+`1.12.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and

@@ -3470,6 +3470,9 @@ impl Session {
                 voice: false,
             },
         );
+        if created {
+            self.server.propagate_created_channel(&channel, None);
+        }
     }
 
     fn cmd_part(&mut self, params: &[&str]) {
@@ -4548,7 +4551,7 @@ impl Session {
                         .server
                         .find_remote_user(&self.server.fold(&member.nick))
                     {
-                        reply(self, &display, &Self::who_row_remote(&user, member.prefix));
+                        reply(self, &display, &self.who_row_remote(&user, member.prefix));
                     }
                 }
             }
@@ -4565,7 +4568,7 @@ impl Session {
                 reply(
                     self,
                     "*",
-                    &Self::who_row_remote(&user, MemberPrefix::default()),
+                    &self.who_row_remote(&user, MemberPrefix::default()),
                 );
             }
         } else {
@@ -4613,7 +4616,7 @@ impl Session {
                     reply(
                         self,
                         "*",
-                        &Self::who_row_remote(&user, MemberPrefix::default()),
+                        &self.who_row_remote(&user, MemberPrefix::default()),
                     );
                 }
             }
@@ -4643,16 +4646,16 @@ impl Session {
     }
 
     /// Build a WHO result row for a user on a linked server.
-    fn who_row_remote(user: &state::RemoteUser, prefix: MemberPrefix) -> WhoRow {
+    fn who_row_remote(&self, user: &state::RemoteUser, prefix: MemberPrefix) -> WhoRow {
         WhoRow {
             nick: user.nick.clone(),
             user: user.user.clone(),
             host: user.host.clone(),
             ip: None,
-            server: user.server_sid.clone(),
+            server: self.server.server_label(&user.server_sid).0,
             realname: user.realname.clone(),
             away: user.away.is_some(),
-            oper: false,
+            oper: user.oper,
             bot: user.bot,
             account: user.account.clone(),
             idle: 0,
@@ -4772,10 +4775,11 @@ impl Session {
                         }
                     }
                 }
+                let (server, description) = self.server.server_label(&remote.server_sid);
                 self.numeric(
                     RPL_WHOISSERVER,
-                    &[&remote.nick, &remote.server_sid],
-                    Some("remote server"),
+                    &[&remote.nick, &server],
+                    Some(&description),
                 );
                 if let Some(account) = &remote.account {
                     self.numeric(
@@ -5331,6 +5335,9 @@ impl Session {
                                 continue;
                             }
                             (bm.set)(&mut data.modes, adding);
+                            if (bm.get)(&state::ChannelModes::default()) {
+                                data.untouched_defaults = false;
+                            }
                             accum.push(adding, other);
                         } else {
                             self.numeric(

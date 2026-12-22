@@ -28,7 +28,10 @@ use tracing::{debug, info, warn};
 use crate::codec::IrcCodec;
 use crate::config::{LinkConfig, LinkProtocol, PinMatch};
 use crate::s2s::LinkMessage;
-use crate::state::{LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server, now_unix};
+use crate::state::{
+    BurstOutcome, LINK_ROOM_LINES, LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server,
+    now_unix,
+};
 use crate::ts6::{self, Ts6In, UidMapper};
 use crate::wire::Line;
 
@@ -702,8 +705,12 @@ where
                 ts,
             } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    server.remote_join(&channel, &uid, MemberPrefix { op, voice }, ts);
+                    let created =
+                        server.remote_join(&channel, &uid, MemberPrefix { op, voice }, ts);
                     server.forward_to_links(peer_sid, &raw);
+                    if let Some(channel) = created {
+                        server.propagate_created_channel(&channel, Some(peer_sid));
+                    }
                 } else {
                     warn!(%peer_sid, %uid, "rejecting SJOIN with unauthorised origin");
                 }
@@ -756,7 +763,11 @@ where
                 set_at,
                 text,
             } => {
-                if link_source_authorized(server, peer_sid, &source) {
+                if source == "*" {
+                    let outcome =
+                        server.remote_burst_topic(peer_sid, &channel, &set_by, set_at, &text);
+                    relay_burst(server, peer_sid, outcome, &raw);
+                } else if link_source_authorized(server, peer_sid, &source) {
                     server.remote_topic(&channel, &source, &set_by, set_at, &text);
                     server.forward_to_links(peer_sid, &raw);
                 } else {
@@ -770,7 +781,10 @@ where
                 flags,
                 args,
             } => {
-                if link_source_authorized(server, peer_sid, &source) {
+                if source == "*" {
+                    let outcome = server.remote_burst_mode(peer_sid, &channel, ts, &flags, &args);
+                    relay_burst(server, peer_sid, outcome, &raw);
+                } else if link_source_authorized(server, peer_sid, &source) {
                     server.remote_mode(&channel, &source, ts, &flags, &args);
                     server.forward_to_links(peer_sid, &raw);
                 } else {
@@ -813,9 +827,9 @@ where
                     warn!(%peer_sid, %uid, "rejecting SSETNAME with unauthorised origin");
                 }
             }
-            LinkMessage::Schghost { uid, host } => {
+            LinkMessage::Schghost { uid, host, user } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    server.remote_chghost(&uid, &host);
+                    server.remote_chghost(&uid, &host, user.as_deref());
                     server.forward_to_links(peer_sid, &raw);
                 } else {
                     warn!(%peer_sid, %uid, "rejecting SCHGHOST with unauthorised origin");
@@ -963,6 +977,21 @@ where
         }
     }
     Ok(())
+}
+
+/// Pass a topic or mode line of a peer's burst (`raw`) on to the other links:
+/// or, where it conflicted with ours, what both settled on, which the peer
+/// gets too (one older than 1.12 has just taken our side of the conflict).
+fn relay_burst(server: &Server, peer_sid: &str, outcome: BurstOutcome, raw: &Bytes) {
+    match outcome {
+        BurstOutcome::Taken => server.forward_to_links(peer_sid, raw),
+        BurstOutcome::Same => {}
+        BurstOutcome::Settled(settled) => {
+            let line = settled.to_line();
+            server.send_to_link(peer_sid, line.clone());
+            server.forward_to_links(peer_sid, &line);
+        }
+    }
 }
 
 /// Whether `source` is a legitimate origin for state arriving on the link from
@@ -1240,7 +1269,14 @@ async fn ts6_link_writer<W>(
     W: AsyncWrite + Unpin,
 {
     let mut burst = burst.into_iter();
-    while let Some(bytes) = next_line(&mut burst, &mut rx).await {
+    ctx.mapper.lock().bursting = true;
+    loop {
+        if burst.len() == 0 {
+            ctx.mapper.lock().bursting = false;
+        }
+        let Some(bytes) = next_line(&mut burst, &mut rx).await else {
+            break;
+        };
         let body = &bytes[..bytes.len().saturating_sub(2)]; // strip CRLF
         let Ok(parsed) = Message::parse_with(body, &LINK_LIMITS) else {
             continue;
@@ -1259,6 +1295,36 @@ async fn ts6_link_writer<W>(
         }
     }
     let _ = writer.close().await;
+}
+
+/// Take `uid` out of `channels` and tell the other links, one line a channel.
+/// A TS6 user can be in any number of channels and leave them with one line,
+/// so the lines go in blocks that have room held for them.
+async fn relay_parts(
+    server: &Arc<Server>,
+    peer_sid: &str,
+    uid: &str,
+    channels: &[String],
+    reason: &str,
+) {
+    for channels in channels.chunks(LINK_ROOM_LINES) {
+        server
+            .forward_reserved(peer_sid, channels.len(), || {
+                channels
+                    .iter()
+                    .map(|channel| {
+                        server.remote_part(channel, uid, reason);
+                        LinkMessage::Spart {
+                            channel: channel.clone(),
+                            uid: uid.to_owned(),
+                            reason: reason.to_owned(),
+                        }
+                        .to_line()
+                    })
+                    .collect()
+            })
+            .await;
+    }
 }
 
 /// Apply an `SKICK` from `peer_sid` and relay it to the other links, in one
@@ -1311,7 +1377,12 @@ where
         let Ok(parsed) = Message::parse_with(&frame, &TS6_LIMITS) else {
             continue;
         };
-        match ts6::parse_ts6(&parsed) {
+        let event = ts6::parse_ts6(&parsed);
+        if event.names_local_channel() {
+            warn!(%peer_sid, "dropping TS6 frame about a server-local & channel");
+            continue;
+        }
+        match event {
             Ts6In::Sid {
                 name,
                 sid,
@@ -1353,6 +1424,7 @@ where
                 host,
                 account,
                 realname,
+                umodes,
             } => {
                 let sid = sid.unwrap_or_else(|| peer_sid.to_owned());
                 // Same origin enforcement as native links: the uid must sit in
@@ -1372,9 +1444,10 @@ where
                     realname: realname.clone(),
                 }
                 .to_line();
+                let umodes = ts6::shared_umodes(&umodes);
                 match server.accept_remote_user(RemoteUser {
                     server_sid: sid,
-                    uid,
+                    uid: uid.clone(),
                     nick,
                     user,
                     host,
@@ -1389,7 +1462,14 @@ where
                     Some(kill) => {
                         server.send_to_link(peer_sid, kill.to_line());
                     }
-                    None => server.forward_to_links(peer_sid, &fwd),
+                    None => {
+                        server.forward_to_links(peer_sid, &fwd);
+                        if !umodes.is_empty() {
+                            server.remote_umode(&uid, &umodes);
+                            let msg = LinkMessage::Sumode { uid, flags: umodes };
+                            server.forward_to_links(peer_sid, &msg.to_line());
+                        }
+                    }
                 }
             }
             Ts6In::Nick { uid, nick } => {
@@ -1431,7 +1511,14 @@ where
                     .iter()
                     .filter(|(uid, _)| server.remote_uid_authorized(peer_sid, uid))
                     .count()
-                    + usize::from(flags.len() > 1);
+                    + 1
+                    // A registered channel's saved topic and modes. A new one
+                    // may be registered while this waits.
+                    + if server.is_channel_registered(&server.fold(&channel))
+ || server.find_channel(&server.fold(&channel)).is_none() { 2 } else { 0 };
+                let mut created = None;
+                let mut settled = None;
+                let mut restored = Vec::new();
                 server
                     .forward_reserved(peer_sid, max_lines, || {
                         let mut forward = Vec::with_capacity(max_lines);
@@ -1441,7 +1528,7 @@ where
                                 continue;
                             }
                             let (op, voice) = (prefix.op, prefix.voice);
-                            server.remote_join(&channel, &uid, prefix, ts);
+                            created = server.remote_join(&channel, &uid, prefix, ts).or(created.take());
                             forward.push(
                                 LinkMessage::Sjoin {
                                     channel: channel.clone(),
@@ -1453,30 +1540,105 @@ where
                                 .to_line(),
                             );
                         }
-                        if flags.len() > 1 {
-                            let args = {
-                                let mapper = ctx.mapper.lock();
-                                ts6::mode_args_to_ferrix(&flags, &args, &mapper)
+                        let is_new = created.is_some();
+                        let (mut flags, args) =
+                            ts6::modes_to_ferrix(&flags, &args, &ctx.mapper.lock());
+                        // A channel that is new here starts `+nt`; the peer's
+                        // has just the modes it names.
+                        let registered = server.is_channel_registered(&server.fold(&channel));
+                        // New here and not registered: the modes below are all
+                        // there is to say about it.
+                        let created = created.filter(|_| registered);
+                        if is_new && !registered {
+                            let off: String = "nt".chars().filter(|c| !flags.contains(*c)).collect();
+                            if !off.is_empty() {
+                                flags = format!("{flags}-{off}");
+                            }
+                        }
+                        // Registered here: its saved `-n`/`-t` hold against
+                        // what solanum gives every new channel.
+                        if let Some(channel) = &created {
+                            let modes = channel.data.lock().modes.clone();
+                            flags.retain(|c| match c {
+                                'n' => modes.no_external,
+                                't' => modes.topic_lock,
+                                _ => true,
+                            });
+                        }
+                        if !flags.is_empty() {
+                            let outcome =
+                                server.remote_burst_mode(peer_sid, &channel, ts, &flags, &args);
+                            let msg = LinkMessage::Smode {
+                                channel,
+                                source: "*".to_owned(),
+                                ts,
+                                flags,
+                                args,
                             };
-                            server.remote_mode(&channel, "*", ts, &flags, &args);
-                            forward.push(
+                            match outcome {
+                                BurstOutcome::Taken => forward.push(msg.to_line()),
+                                BurstOutcome::Same => {}
+                                BurstOutcome::Settled(msg) => {
+                                    settled = Some(msg.to_line());
+                                    forward.extend(settled.clone());
+                                }
+                            }
+                        }
+                        if let Some(channel) = created {
+                            restored = server.created_channel_lines(&channel);
+                            forward.extend(restored.iter().cloned());
+                        }
+                        forward
+                    })
+                    .await;
+                for line in settled.into_iter().chain(restored) {
+                    server.send_to_link(peer_sid, line);
+                }
+            }
+            Ts6In::Bmask {
+                source,
+                channel,
+                ts,
+                letter,
+                masks,
+            } => {
+                if !ts6_actor(server, peer_sid, &source).0 {
+                    warn!(%peer_sid, %source, "rejecting BMASK with unauthorised origin");
+                    continue;
+                }
+                if !matches!(letter, 'b' | 'e' | 'I') {
+                    continue; // a quiet list: we have none
+                }
+                let (_, masks) = ts6::modes_to_ferrix(
+                    &letter.to_string().repeat(masks.len()),
+                    &masks,
+                    &ctx.mapper.lock(),
+                );
+                let max_lines = masks.len().div_ceil(6);
+                server
+                    .forward_reserved(peer_sid, max_lines, || {
+                        masks
+                            .chunks(6)
+                            .map(|masks| {
+                                let flags = format!("+{}", letter.to_string().repeat(masks.len()));
+                                // Lists are joined: nothing to settle.
+                                server.remote_burst_mode(peer_sid, &channel, ts, &flags, masks);
                                 LinkMessage::Smode {
-                                    channel,
+                                    channel: channel.clone(),
                                     source: "*".to_owned(),
                                     ts,
                                     flags,
-                                    args,
+                                    args: masks.to_vec(),
                                 }
-                                .to_line(),
-                            );
-                        }
-                        forward
+                                .to_line()
+                            })
+                            .collect()
                     })
                     .await;
             }
             Ts6In::Join { uid, channel, ts } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    server.remote_join(&channel, &uid, MemberPrefix::default(), ts);
+                    let created = server.remote_join(&channel, &uid, MemberPrefix::default(), ts);
                     server.forward_to_links(
                         peer_sid,
                         &LinkMessage::Sjoin {
@@ -1488,6 +1650,9 @@ where
                         }
                         .to_line(),
                     );
+                    if let Some(channel) = created {
+                        server.propagate_created_channel(&channel, Some(peer_sid));
+                    }
                 } else {
                     warn!(%peer_sid, %uid, "rejecting JOIN with unauthorised origin");
                 }
@@ -1498,18 +1663,15 @@ where
                 reason,
             } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    for channel in channels.split(',').filter(|c| !c.is_empty()) {
-                        server.remote_part(channel, &uid, &reason);
-                        server.forward_to_links(
-                            peer_sid,
-                            &LinkMessage::Spart {
-                                channel: channel.to_owned(),
-                                uid: uid.clone(),
-                                reason: reason.clone(),
-                            }
-                            .to_line(),
-                        );
-                    }
+                    let channels = channels.split(',').filter(|c| !c.is_empty());
+                    let channels: Vec<String> = channels.map(str::to_owned).collect();
+                    relay_parts(server, peer_sid, &uid, &channels, &reason).await;
+                }
+            }
+            Ts6In::PartAll { uid } => {
+                if server.remote_uid_authorized(peer_sid, &uid) {
+                    let channels = server.channels_of_remote(&uid);
+                    relay_parts(server, peer_sid, &uid, &channels, "").await;
                 }
             }
             Ts6In::Msg {
@@ -1518,12 +1680,17 @@ where
                 notice,
                 text,
             } => {
-                if !server.remote_uid_authorized(peer_sid, &source) {
+                // From a user, or from a server (services speak as theirs).
+                let (authorized, source) = ts6_actor(server, peer_sid, &source);
+                if !authorized {
                     warn!(%peer_sid, %source, "rejecting message with unauthorised origin");
                     continue;
                 }
                 let mask = server.remote_source_mask(&source);
-                if target.starts_with('#') || target.starts_with('&') {
+                if target.starts_with(['$', '=']) {
+                    continue; // to all users of a server, or to a channel's ops only
+                }
+                if target.trim_start_matches(['@', '+']).starts_with('#') {
                     // Delivers locally and relays to other peers with members.
                     // TS6 carries no msgid/time; each server mints its own.
                     server.deliver_channel_message(
@@ -1557,10 +1724,10 @@ where
                     warn!(%peer_sid, %source, "rejecting TMODE with unauthorised origin");
                     continue;
                 }
-                let args = {
-                    let mapper = ctx.mapper.lock();
-                    ts6::mode_args_to_ferrix(&flags, &args, &mapper)
-                };
+                let (flags, args) = ts6::modes_to_ferrix(&flags, &args, &ctx.mapper.lock());
+                if flags.is_empty() {
+                    continue;
+                }
                 server.remote_mode(&channel, &state_source, ts, &flags, &args);
                 server.forward_to_links(
                     peer_sid,
@@ -1603,16 +1770,18 @@ where
             Ts6In::Topic {
                 source,
                 channel,
+                set,
                 text,
             } => {
-                if !server.remote_uid_authorized(peer_sid, &source) {
+                let (authorized, source) = ts6_actor(server, peer_sid, &source);
+                if !authorized {
                     warn!(%peer_sid, %source, "rejecting TOPIC with unauthorised origin");
                     continue;
                 }
-                let set_by = server
-                    .nick_of_uid(&source)
-                    .unwrap_or_else(|| source.clone());
-                let set_at = now_unix();
+                let (set_by, set_at) = set.unwrap_or_else(|| {
+                    let nick = server.nick_of_uid(&source);
+                    (nick.unwrap_or_else(|| source.clone()), now_unix())
+                });
                 server.remote_topic(&channel, &source, &set_by, set_at, &text);
                 server.forward_to_links(
                     peer_sid,
@@ -1632,18 +1801,15 @@ where
                 set_by,
                 text,
             } => {
-                server.remote_topic(&channel, "*", &set_by, set_at, &text);
-                server.forward_to_links(
-                    peer_sid,
-                    &LinkMessage::Stopic {
-                        channel,
-                        source: "*".to_owned(),
-                        set_by,
-                        set_at,
-                        text,
-                    }
-                    .to_line(),
-                );
+                let outcome = server.remote_burst_topic(peer_sid, &channel, &set_by, set_at, &text);
+                let msg = LinkMessage::Stopic {
+                    channel,
+                    source: "*".to_owned(),
+                    set_by,
+                    set_at,
+                    text,
+                };
+                relay_burst(server, peer_sid, outcome, &msg.to_line());
             }
             Ts6In::Away { uid, reason } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
@@ -1676,6 +1842,58 @@ where
                     );
                 }
             }
+            Ts6In::Umode { uid, flags } => {
+                let flags = ts6::shared_umodes(&flags);
+                if server.remote_uid_authorized(peer_sid, &uid) && !flags.is_empty() {
+                    server.remote_umode(&uid, &flags);
+                    server
+                        .forward_to_links(peer_sid, &LinkMessage::Sumode { uid, flags }.to_line());
+                }
+            }
+            Ts6In::Signon {
+                uid,
+                nick,
+                user: username,
+                host,
+                account,
+            } => {
+                let Some(user) = server
+                    .remote_user_by_uid(&uid)
+                    .filter(|_| server.remote_uid_authorized(peer_sid, &uid))
+                else {
+                    warn!(%peer_sid, %uid, "rejecting SIGNON with unauthorised origin");
+                    continue;
+                };
+                if user.nick != nick {
+                    if let Some(kill) = server.remote_nick_change(&uid, &nick) {
+                        server.send_to_link(peer_sid, kill.to_line());
+                        continue;
+                    }
+                    let msg = LinkMessage::Nick {
+                        uid: uid.clone(),
+                        nick,
+                    };
+                    server.forward_to_links(peer_sid, &msg.to_line());
+                }
+                if user.host != host || user.user != username {
+                    let username = (user.user != username).then_some(username);
+                    server.remote_chghost(&uid, &host, username.as_deref());
+                    let msg = LinkMessage::Schghost {
+                        uid: uid.clone(),
+                        host,
+                        user: username,
+                    };
+                    server.forward_to_links(peer_sid, &msg.to_line());
+                }
+                if user.account != account {
+                    server.remote_account(&uid, account.as_deref());
+                    let msg = LinkMessage::Saccount {
+                        uid,
+                        account: account.unwrap_or_else(|| "*".to_owned()),
+                    };
+                    server.forward_to_links(peer_sid, &msg.to_line());
+                }
+            }
             Ts6In::Wallops { source, text } => {
                 // Trusted network-wide like KILL (the same model as a ferrix
                 // link); the source is a display prefix, not a forgeable user.
@@ -1689,9 +1907,16 @@ where
             Ts6In::ChgHost { uid, host } => {
                 let uid = ctx.mapper.lock().to_ferrix(&uid);
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    server.remote_chghost(&uid, &host);
-                    server
-                        .forward_to_links(peer_sid, &LinkMessage::Schghost { uid, host }.to_line());
+                    server.remote_chghost(&uid, &host, None);
+                    server.forward_to_links(
+                        peer_sid,
+                        &LinkMessage::Schghost {
+                            uid,
+                            host,
+                            user: None,
+                        }
+                        .to_line(),
+                    );
                 } else {
                     warn!(%peer_sid, %uid, "rejecting CHGHOST with unauthorised origin");
                 }
@@ -1772,14 +1997,17 @@ where
     Ok(())
 }
 
-/// Resolve a TS6 actor (`source` of TMODE/KICK) to authorization plus the
-/// native state source: a server SID acting on this link maps to `*`
-/// (server-originated), a user UID stays itself.
+/// Resolve a TS6 actor (the `source` of a `TMODE`, `KICK`, …) to
+/// authorization plus the native state source: a server SID acting on this
+/// link becomes that server's name, a user UID stays itself.
 fn ts6_actor(server: &Server, peer_sid: &str, source: &str) -> (bool, String) {
     if ts6::valid_sid(source) {
         let authorized =
             source == peer_sid || server.route_owner(source).as_deref() == Some(peer_sid);
-        (authorized, "*".to_owned())
+        // By name, as our own servers attribute a server's change: `*`
+        // would mark it as burst state, to be merged instead of applied.
+        let name = server.server_name_of_sid(source);
+        (authorized, name.unwrap_or_else(|| "*".to_owned()))
     } else {
         (
             server.remote_uid_authorized(peer_sid, source),
@@ -2802,5 +3030,508 @@ mod tests {
         drop(wr);
         task.await.unwrap().unwrap();
         assert!(!server.has_links(), "link is dropped on disconnect");
+    }
+
+    /// A registered local user `nick` with client id `id`.
+    fn ts6_local(server: &Arc<Server>, id: u64, nick: &str) -> Arc<ClientEntry> {
+        let (entry, rx) = ClientEntry::new(id, "127.0.0.1".to_owned(), 256);
+        std::mem::forget(rx); // keep the mailbox open
+        {
+            let mut d = entry.data.lock();
+            d.nick = nick.to_owned();
+            d.user = "~abcdefghij".to_owned();
+            d.host = "::1".to_owned();
+            d.registered = true;
+            d.oper = true;
+        }
+        assert!(server.claim_nick(&server.fold(nick), &entry));
+        entry
+    }
+
+    /// What a TS6 peer with `caps` gets for `lines` (after the burst).
+    fn ts6_encoded(server: &Server, caps: &[&str], lines: &[LinkMessage]) -> Vec<String> {
+        let caps: HashSet<String> = caps.iter().map(|c| (*c).to_owned()).collect();
+        let mut mapper = UidMapper::default();
+        lines
+            .iter()
+            .flat_map(|msg| ts6::encode_outbound(msg, server, &mut mapper, &caps))
+            .map(|l| String::from_utf8_lossy(&l).trim_end().to_owned())
+            .collect()
+    }
+
+    /// The frames solanum refuses, ignores or drops the link over are sent
+    /// in the form it takes.
+    #[tokio::test]
+    async fn frames_for_a_ts6_peer_are_ones_solanum_accepts() {
+        let server = test_server();
+        let _alice = ts6_local(&server, 1, "alice");
+        let (channel, _) = server.get_or_create_channel("#g", "#g");
+        channel.data.lock().created_at = 5;
+        let solanum = ["EUID", "ENCAP", "TB", "EOPMOD", "EX", "IE", "CHW"];
+        let uid = "1AA1".to_owned();
+
+        // Umodes are the user's; user and host are cut to what it accepts;
+        // an empty real name (it drops the link) becomes the nick.
+        let alice = LinkMessage::Uid {
+            sid: "1AA".to_owned(),
+            uid: uid.clone(),
+            lamport: 0,
+            nick: "alice".to_owned(),
+            user: "~abcdefghij".to_owned(),
+            host: "::1".to_owned(),
+            account: "*".to_owned(),
+            realname: String::new(),
+        };
+        let intro = ts6_encoded(&server, &solanum, std::slice::from_ref(&alice));
+        let fields: Vec<&str> = intro[0].split(' ').collect();
+        assert_eq!(
+            fields[5..],
+            [
+                "+o",
+                "~abcdefghi",
+                "0::1",
+                "0",
+                "1AAAAAAAA",
+                "0::1",
+                "*",
+                ":alice"
+            ],
+            "{intro:?}"
+        );
+        assert_eq!(intro[1..], [":1AAAAAAAA ENCAP * OPER ferrixd"]);
+
+        // (a native message, what goes out)
+        let topic = |source: &str| LinkMessage::Stopic {
+            channel: "#g".to_owned(),
+            source: source.to_owned(),
+            set_by: "bob".to_owned(),
+            set_at: 7,
+            text: "hi".to_owned(),
+        };
+        let mode = |source: &str, flags: &str, args: &[&str]| LinkMessage::Smode {
+            channel: "#g".to_owned(),
+            source: source.to_owned(),
+            ts: 5,
+            flags: flags.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        };
+        let wallops = |source: &str| LinkMessage::Swallops {
+            source: source.to_owned(),
+            text: "hey".to_owned(),
+        };
+        for (msg, expected) in [
+            (topic("*"), ":1AA ETB 5 #g 7 bob :hi"),
+            (topic("irc.a"), ":1AA ETB 5 #g 7 bob :hi"),
+            (topic("1AA1"), ":1AAAAAAAA TOPIC #g :hi"),
+            // A live change overwrites, a restated one merges.
+            (mode("1AA1", "+k", &["key"]), ":1AAAAAAAA TMODE 5 #g +k key"),
+            (mode("*", "+k", &["key"]), ":1AA SJOIN 5 #g +k key :"),
+            (mode("irc.a", "-k", &[]), ":1AA TMODE 5 #g -k *"),
+            (
+                mode("1AA1", "+b", &["~a:eve"]),
+                ":1AAAAAAAA TMODE 5 #g +b $a:eve",
+            ),
+            (mode("1AA1", "+q", &[]), ""),
+            (wallops("alice!~abcdefghij@::1"), ":1AAAAAAAA WALLOPS :hey"),
+            (wallops("irc.a"), ":1AA WALLOPS :hey"),
+            (
+                LinkMessage::Saccount {
+                    uid: uid.clone(),
+                    account: "acc".to_owned(),
+                },
+                ":1AAAAAAAA ENCAP * LOGIN acc",
+            ),
+            (
+                LinkMessage::Schghost {
+                    user: None,
+                    uid: uid.clone(),
+                    host: "new.host".to_owned(),
+                },
+                ":1AA CHGHOST 1AAAAAAAA new.host",
+            ),
+            (
+                LinkMessage::Sumode {
+                    uid: uid.clone(),
+                    flags: "+oB".to_owned(),
+                },
+                ":1AAAAAAAA MODE 1AAAAAAAA :+o\n:1AAAAAAAA ENCAP * OPER ferrixd",
+            ),
+            (
+                LinkMessage::Sknock {
+                    source: uid.clone(),
+                    channel: "#g".to_owned(),
+                    mask: "m".to_owned(),
+                },
+                "",
+            ),
+            (
+                LinkMessage::Sjoin {
+                    channel: "+modeless".to_owned(),
+                    uid: uid.clone(),
+                    op: false,
+                    voice: false,
+                    ts: 5,
+                },
+                "",
+            ),
+        ] {
+            let sent = ts6_encoded(&server, &solanum, std::slice::from_ref(&msg));
+            let want: Vec<&str> = expected.lines().collect();
+            assert_eq!(sent, want, "{msg:?}");
+        }
+        // Logging out needs no services server: the user signs on again.
+        let logout = ts6_encoded(
+            &server,
+            &solanum,
+            &[
+                alice,
+                LinkMessage::Saccount {
+                    uid,
+                    account: "*".to_owned(),
+                },
+            ],
+        );
+        assert!(
+            logout
+                .last()
+                .unwrap()
+                .starts_with(":1AAAAAAAA SIGNON alice ~abcdefghi 0::1 ")
+                && logout.last().unwrap().ends_with(" 0"),
+            "{logout:?}"
+        );
+        // A server's topic, for a peer without ETB.
+        assert_eq!(
+            ts6_encoded(&server, &["EUID", "TB"], &[topic("irc.a"), topic("*")]),
+            [":1AA TOPIC #g bob 7 :hi", ":1AA TB #g 7 bob :hi"]
+        );
+    }
+
+    /// Lines from a TS6 peer as solanum writes them, after which the state
+    /// here is the peer's.
+    #[tokio::test]
+    async fn solanum_s_frames_are_applied() {
+        let server = test_server();
+        let (tx, mut to_ferrix) = mpsc::channel::<Bytes>(256);
+        server
+            .try_register_link(LinkHandle::new(
+                "3DD".to_owned(),
+                "irc.d".to_owned(),
+                "D".to_owned(),
+                tx,
+            ))
+            .unwrap();
+        let (tx, _to_solanum) = mpsc::channel::<Bytes>(256);
+        server
+            .try_register_link(
+                LinkHandle::new("42X".to_owned(), "irc.sol".to_owned(), "S".to_owned(), tx)
+                    .bridged(),
+            )
+            .unwrap();
+        let mut lines: Vec<&str> = vec![
+            ":42X EUID bob 1 5 +Zio ~bob h 0 42XAAAAAB h * :Bob",
+            ":42X EUID eve 1 5 + ~eve h 0 42XAAAAAC h eve :Eve",
+            // No `n`: the channel is new here, but not `+nt` for that.
+            ":42X SJOIN 9 #new +tzlk 5 key :@42XAAAAAB 42XAAAAAC",
+            ":42X BMASK 9 #new b :*!*@bad $a:troll $j:#x",
+            ":42X BMASK 9 #new q :*!*@quiet",
+            ":42X TB #new 10 bob!~bob@h :first",
+            // Unknown modes with arguments do not shift the known ones.
+            ":42XAAAAAB TMODE 9 #new +qjv-k *!*@mute 5:2 42XAAAAAC *",
+            // From a server: applied, not merged.
+            ":42X TMODE 9 #new +l 3",
+            ":42X SJOIN 9 #left +nt :42XAAAAAC",
+            ":42XAAAAAC JOIN 0",
+            ":42XAAAAAB AWAY :gone",
+            ":42XAAAAAB AWAY :",
+            ":42XAAAAAB MODE 42XAAAAAB :-o",
+            ":42XAAAAAC SIGNON eva ~eva h2 6 0",
+        ];
+        let seen = apply_ts6(&server, &lines).await;
+        assert!(seen.is_ok());
+        let channel = server.find_channel("#new").unwrap();
+        // eve left with JOIN 0; bob is still there.
+        {
+            let d = channel.data.lock();
+            assert_eq!(d.created_at, 9);
+            assert!(!d.modes.no_external && d.modes.topic_lock);
+            assert_eq!(d.modes.key, None);
+            assert_eq!(d.modes.limit, Some(3));
+            let bans: Vec<_> = d.bans.iter().map(|b| b.mask.clone()).collect();
+            assert_eq!(bans, ["*!*@bad", "~a:troll"]);
+            assert_eq!(d.topic.as_ref().unwrap().text, "first");
+            assert_eq!(d.remote_members.len(), 1);
+        }
+        assert!(server.find_channel("#left").is_none());
+        let bob = server.find_remote_user("bob").unwrap();
+        assert!(bob.invisible && !bob.oper && bob.away.is_none());
+        let eve = server.find_remote_user("eva").unwrap();
+        assert_eq!(eve.hostmask(), "eva!~eva@h2");
+        assert_eq!(eve.account, None);
+
+        // All of it went on to the ferrix link, in frames it knows.
+        let mut forwarded = Vec::new();
+        while let Ok(line) = to_ferrix.try_recv() {
+            forwarded.push(String::from_utf8_lossy(&line).trim_end().to_owned());
+        }
+        for expected in [
+            "SUMODE 42XAAAAAB +io",
+            "SMODE #new * 9 +tlk-n 5 key",
+            "SMODE #new * 9 +bb *!*@bad ~a:troll",
+            "SMODE #new 42XAAAAAB 9 +v-k 42XAAAAAC",
+            "SMODE #new irc.sol 9 +l 3",
+            "SCHGHOST 42XAAAAAC h2 ~eva",
+            "SACCOUNT 42XAAAAAC *",
+        ] {
+            assert!(
+                forwarded.iter().any(|l| l.replace(" :", " ") == expected),
+                "{expected:?} not in {forwarded:#?}"
+            );
+        }
+        // An unauthorised server cannot set lists.
+        lines = vec![":9ZZ BMASK 9 #new b :*!*@forged"];
+        apply_ts6(&server, &lines).await.unwrap();
+        assert_eq!(channel.data.lock().bans.len(), 2);
+    }
+
+    /// `&` channels are ours alone: a TS6 peer's frames about one that has
+    /// the same name here change nothing.
+    #[tokio::test]
+    async fn ts6_frames_about_a_local_channel_are_dropped() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let (channel, _) = server.get_or_create_channel("&here", "&here");
+        let alice = ts6_local(&server, 1, "alice");
+        channel.data.lock().members.insert(
+            alice.id,
+            crate::state::Member {
+                entry: alice.clone(),
+                prefix: MemberPrefix::default(),
+            },
+        );
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob",
+            ":42X SJOIN 1 &here +m :@42XAAAAAB",
+            ":42XAAAAAB JOIN 1 &here +",
+            ":42X BMASK 0 &here b :*!*@bad",
+            ":42X TMODE 0 &here +s",
+            ":42X TOPIC &here bob 10 :theirs",
+            ":42X TB &here 10 bob :theirs",
+            ":42X ETB 0 &here 10 bob :theirs",
+            ":42X KICK &here 1AA1 :out",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        assert!(server.find_remote_user("bob").is_some());
+        let d = channel.data.lock();
+        assert!(d.bans.is_empty() && d.topic.is_none() && d.remote_members.is_empty());
+        assert_eq!(d.modes.render(true).0, "+nt");
+        assert_eq!(d.members.len(), 1);
+    }
+
+    /// Everything a new channel sends to a link fits the room held for it,
+    /// also on a TS6 link, which is told the modes of every new channel.
+    #[tokio::test]
+    async fn a_ts6_sjoin_that_creates_a_channel_stays_within_its_room() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let (tx, mut rx) = mpsc::channel::<Bytes>(256);
+        let other = LinkHandle::new("43X".to_owned(), "irc.t".to_owned(), "T".to_owned(), tx);
+        server.try_register_link(other.bridged()).unwrap();
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob",
+            ":42X SJOIN 9 #new +nt :@42XAAAAAB",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        let mut sent = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
+        }
+        let about: Vec<_> = sent.iter().filter(|l| l.contains("#new")).collect();
+        // One member and the modes: the two lines that were reserved.
+        assert_eq!(about.len(), 2, "{sent:#?}");
+    }
+
+    /// A solanum user recreating a channel registered here: the `+nt` solanum
+    /// gives every new channel does not undo the saved `-nt`.
+    #[tokio::test]
+    async fn a_ts6_sjoin_does_not_undo_a_registration_s_modes() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let (channel, _) = server.get_or_create_channel("#reg", "#reg");
+        {
+            let mut d = channel.data.lock();
+            d.modes.no_external = false;
+            d.modes.topic_lock = false;
+            d.modes.secret = true;
+        }
+        assert!(server.register_channel("#reg", "alice"));
+        server.reap_channel("#reg");
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob",
+            ":42X SJOIN 9 #reg +nt :@42XAAAAAB",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        let channel = server.find_channel("#reg").unwrap();
+        assert_eq!(channel.data.lock().modes.render(true).0, "+s");
+    }
+
+    /// A user in more channels than a link has room for leaves them all at
+    /// once: the link gets every line and stays up.
+    #[tokio::test]
+    async fn leaving_many_channels_waits_for_room_on_a_slower_link() {
+        const CHANNELS: usize = 100;
+        for leave in ["JOIN 0", "PART"] {
+            let server = test_server();
+            assert!(server.route_authorize("42X", "42X"));
+            apply_ts6(
+                &server,
+                &[":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob"],
+            )
+            .await
+            .unwrap();
+            let names: Vec<String> = (0..CHANNELS).map(|n| format!("#{n}")).collect();
+            for name in &names {
+                server.remote_join(name, "42XAAAAAB", MemberPrefix::default(), 9);
+            }
+            // Room for the 64 lines any frame may take, but no more.
+            let (tx, mut rx) = mpsc::channel::<Bytes>(LINK_ROOM_LINES);
+            let slow = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "C".to_owned(), tx);
+            server.try_register_link(slow).unwrap();
+            let drainer = tokio::spawn(async move {
+                let mut got = 0;
+                let wait = Duration::from_millis(300);
+                while let Ok(Some(_)) = tokio::time::timeout(wait, rx.recv()).await {
+                    got += 1;
+                }
+                got
+            });
+            let line = match leave {
+                "PART" => format!(":42XAAAAAB PART {}", names.join(",")),
+                _ => format!(":42XAAAAAB {leave}"),
+            };
+            apply_ts6(&server, &[&line]).await.unwrap();
+            assert!(server.channels_of_remote("42XAAAAAB").is_empty());
+            assert_eq!(drainer.await.unwrap(), CHANNELS, "{leave}");
+        }
+    }
+
+    /// The writer encodes later than the server changes: a `SIGNON` has the
+    /// identity as of its place in the queue, not a nick taken since.
+    #[tokio::test]
+    async fn a_queued_user_name_change_does_not_run_ahead() {
+        let server = test_server();
+        let alice = ts6_local(&server, 1, "alice");
+        let uid = "1AA1".to_owned();
+        let intro = LinkMessage::Uid {
+            sid: "1AA".to_owned(),
+            uid: uid.clone(),
+            lamport: 0,
+            nick: "alice".to_owned(),
+            user: "a".to_owned(),
+            host: "h".to_owned(),
+            account: "acc".to_owned(),
+            realname: "A".to_owned(),
+        };
+        let change = LinkMessage::Schghost {
+            uid: uid.clone(),
+            host: "h2".to_owned(),
+            user: Some("b".to_owned()),
+        };
+        let nick = LinkMessage::Nick {
+            uid: uid.clone(),
+            nick: "bob".to_owned(),
+        };
+        let logout = LinkMessage::Saccount {
+            uid,
+            account: "*".to_owned(),
+        };
+        // By the time the queue is written she is bob already.
+        alice.data.lock().nick = "bob".to_owned();
+        let got = ts6_encoded(
+            &server,
+            &["EUID"],
+            &[intro, change.clone(), nick, logout, change],
+        );
+        let signons: Vec<Vec<&str>> = got
+            .iter()
+            .filter(|l| l.contains(" SIGNON "))
+            .map(|l| {
+                let w: Vec<&str> = l.split(' ').collect();
+                vec![w[2], w[3], w[4], w[6].trim_start_matches(':')]
+            })
+            .collect();
+        assert_eq!(
+            signons,
+            [
+                ["alice", "b", "h2", "acc"],
+                ["bob", "b", "h2", "0"],
+                ["bob", "b", "h2", "0"]
+            ],
+            "{got:?}"
+        );
+    }
+
+    /// A user name changed by a `SIGNON` shows in the user's channels, and
+    /// reaches a TS6 network behind another link.
+    #[tokio::test]
+    async fn a_changed_user_name_is_taken_over_everywhere() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h bob :Bob",
+            ":42X SJOIN 9 #new +nt :@42XAAAAAB",
+            ":42XAAAAAB SIGNON bob robert h2 6 bob",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        let channel = server.find_channel("#new").unwrap();
+        let mask = channel.data.lock().remote_members["42XAAAAAB"].hostmask();
+        assert_eq!(mask, "bob!robert@h2");
+
+        let uid = "42XAAAAAB".to_owned();
+        let change = |user: Option<&str>| LinkMessage::Schghost {
+            uid: uid.clone(),
+            host: "h2".to_owned(),
+            user: user.map(str::to_owned),
+        };
+        let intro = LinkMessage::Uid {
+            sid: "42X".to_owned(),
+            uid: uid.clone(),
+            lamport: 5,
+            nick: "bob".to_owned(),
+            user: "~bob".to_owned(),
+            host: "h".to_owned(),
+            account: "bob".to_owned(),
+            realname: "Bob".to_owned(),
+        };
+        let got = ts6_encoded(
+            &server,
+            &["EUID", "ENCAP"],
+            &[intro, change(Some("robert")), change(None)],
+        );
+        let words: Vec<&str> = got[got.len() - 2].split(' ').collect();
+        assert_eq!(words[1..5], ["SIGNON", "bob", "robert", "h2"], "{got:?}");
+        assert_eq!(words[6].trim_start_matches(':'), "bob", "{got:?}");
+        assert!(got.last().unwrap().contains(" CHGHOST "), "{got:?}");
+    }
+
+    /// Run the TS6 read loop of link `42X` over `lines`, to the end.
+    async fn apply_ts6(server: &Arc<Server>, lines: &[&str]) -> Result<()> {
+        let (mut peer, srv) = tokio::io::duplex(65_536);
+        for line in lines {
+            peer.write_all(format!("{line}\r\n").as_bytes()).await?;
+        }
+        drop(peer);
+        let ctx = Ts6Ctx {
+            mapper: Arc::new(Mutex::new(UidMapper::default())),
+            caps: Arc::new(HashSet::new()),
+        };
+        let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+        ts6_read_loop(
+            &mut reader,
+            "42X",
+            server,
+            &ctx,
+            &tokio::sync::Notify::new(),
+        )
+        .await
     }
 }
