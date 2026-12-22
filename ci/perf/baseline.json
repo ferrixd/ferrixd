@@ -1,0 +1,20 @@
+{
+  "about": "The CI performance benchmark (ci/perf/compare.py): what is run, which metrics are compared and how much noise each tolerates. The base of the comparison is always the base commit, built and run on the same runner in the same job; `reference` records one run on a known host for orientation only. Change a tolerance only with measurements that justify it (docs/internals/benchmarks.md#ci-regression-check).",
+  "benchmark": {
+    "traffic": ["--profile", "bench", "--drain", "5"],
+    "connect": ["--tls", "--count", "500", "--concurrency", "100", "--hold", "3"],
+    "description": "bench profile: 300 clients in one channel, 10 senders at 4 msg/s for 20 s (40 lines/s, ~12,000 deliveries/s), SQLite history on; then 500 TLS connections set up 100 at a time and held 3 s"
+  },
+  "metrics": {
+    "deliveries_per_sec": {"unit": "deliveries/s", "better": "higher", "warn": 0.03, "fail": 0.10, "floor": 50},
+    "latency_p50_ms": {"unit": "ms", "better": "lower", "warn": 0.30, "fail": 1.00, "floor": 0.3},
+    "latency_p95_ms": {"unit": "ms", "better": "lower", "warn": 0.40, "fail": 1.50, "floor": 0.5},
+    "latency_p99_ms": {"unit": "ms", "better": "lower", "warn": 0.50, "fail": 2.00, "floor": 1.0},
+    "cpu_ms_per_1k_deliveries": {"unit": "ms CPU", "better": "lower", "warn": 0.15, "fail": 0.40, "floor": 0.5},
+    "rss_peak_mib": {"unit": "MiB", "better": "lower", "warn": 0.10, "fail": 0.30, "floor": 2},
+    "tls_setup_p95_ms": {"unit": "ms", "better": "lower", "warn": 0.40, "fail": 1.50, "floor": 5},
+    "tls_cpu_ms_per_connection": {"unit": "ms CPU", "better": "lower", "warn": 0.20, "fail": 0.50, "floor": 0.1},
+    "rss_kib_per_tls_connection": {"unit": "KiB", "better": "lower", "warn": 0.15, "fail": 0.40, "floor": 2}
+  },
+  "reference": null
+}

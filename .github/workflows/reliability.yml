@@ -1,0 +1,117 @@
+name: Reliability
+
+# The long-running checks that do not fit every push: a soak run, the
+# upgrade from every release, and a larger backup/restore drill. Weekly on
+# `dev`, and on demand — for the 72-hour soak, dispatch it with
+# `soak_minutes: 4320` on a self-hosted runner (`runner: self-hosted`):
+# GitHub-hosted jobs end after 6 hours. See docs/internals/benchmarks.md.
+
+on:
+  schedule:
+    - cron: "17 3 * * 0" # Sundays 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      soak_minutes:
+        description: Soak length in minutes (GitHub-hosted runners stop at 360)
+        default: "300"
+      runner:
+        description: Runner label for the soak job
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    name: soak (${{ inputs.soak_minutes || '300' }} min)
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(inputs.soak_minutes || '300') + 45 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            loadtest
+      - name: Build
+        run: |
+          cargo build --release -p ferrixd
+          cargo build --release --manifest-path loadtest/Cargo.toml
+      - name: Soak
+        env:
+          MINUTES: ${{ inputs.soak_minutes || '300' }}
+        run: |
+          mkdir -p soak-run && cd soak-run
+          ../target/release/ferrixd -c ../ci/loadtest/ferrixd.toml --log warn &
+          SERVER=$!
+          for _ in $(seq 50); do
+            (echo > /dev/tcp/127.0.0.1/16667) 2>/dev/null && break
+            sleep 0.2
+          done
+          status=0
+          ../loadtest/target/release/loadtest traffic 127.0.0.1:16667 --profile soak \
+            --duration "$((MINUTES * 60))" --sample-every 60 \
+            --server-pid "$SERVER" --server-config ../ci/loadtest/ferrixd.toml \
+            --db loadtest-history.db --host-label "${{ inputs.runner || 'ubuntu-latest' }}" \
+            --out soak-report.json || status=$?
+          kill "$SERVER"
+          exit "$status"
+      - name: Summarise
+        run: python3 ci/soak/summarize.py soak-run/soak-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: soak-report
+          path: soak-run/soak-report.json
+
+  upgrade:
+    name: upgrade from ${{ matrix.from }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [v1.0.0, v1.1.0, v1.2.0, v1.3.1, v1.4.1, v1.5.0, v1.6.0, v1.7.1, v1.8.2, v1.9.1, v1.10.0]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p ferrixd
+      - name: Download ferrixd ${{ matrix.from }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/upgrade/fetch-release.sh "${{ matrix.from }}" old
+      - name: Upgrade a live server
+        run: python3 ci/upgrade/upgrade.py run --old old/ferrixd --new target/release/ferrixd --workdir upgrade-run
+
+  restore:
+    name: backup and restore drill (large)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p ferrixd
+      - name: Backup, restore, compare
+        run: python3 ci/restore/restore.py --binary target/release/ferrixd --workdir restore-run --messages 3000 --out restore-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: restore-report-large
+          path: restore-report.json
