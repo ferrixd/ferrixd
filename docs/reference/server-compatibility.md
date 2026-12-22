@@ -112,7 +112,7 @@ solanum publishes no releases, so a commit is pinned
 | Channels, `@`/`+` status, creation time | ✅ | ✅ | `#` channels only |
 | Channel modes `+imnpst`, `+k`, `+l` | ✅ | ✅ | keys of up to 23 characters |
 | Other channel modes | ❌ | ❌ | not enforced on the other side (solanum's `+q`, `+r`, `+z`, `+f`, `+j`, …) |
-| Ban, exception and invite lists | ✅ | ✅ | the account ban `~a:name` is `$a:name` there; other extended bans do not cross |
+| Ban, exception and invite lists | ✅ | ✅ | the account ban `~a:name` is `$a:name` there, which solanum applies only with its `extensions/extb_account` module loaded; other extended bans do not cross |
 | Topics with setter and time | ✅ | ✅ | solanum cuts them to 390 bytes |
 | `PRIVMSG`, `NOTICE`, `@#channel` | ✅ | ✅ | the far side gives them its own `msgid` and time |
 | Invitations, kicks, parts | ✅ | ✅ | |

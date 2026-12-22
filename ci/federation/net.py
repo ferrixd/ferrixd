@@ -253,6 +253,7 @@ connect "{peer.name}" {{
 """
         (self.dir / "ircd.conf").write_text(
             f"""
+loadmodule "extensions/extb_account";
 serverinfo {{
     name = "{self.name}"; sid = "{self.sid}"; description = "solanum"; network_name = "interop";
     ssl_cert = "{self.cert}"; ssl_private_key = "{self.key}";
@@ -278,7 +279,7 @@ channel {{
 }};
 serverhide {{ flatten_links = no; }};
 general {{
-    disable_auth = yes; certfp_method = sha256; throttle_count = 1000; default_umodes = "+i";
+    disable_auth = yes; certfp_method = sha256; throttle_count = 1000; default_umodes = "+w";
     anti_nick_flood = no; away_interval = 0; burst_away = yes; ts_warn_delta = 30 seconds; ts_max_delta = 5 minutes;
 }};
 {links}"""
