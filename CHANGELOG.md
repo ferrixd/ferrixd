@@ -73,6 +73,11 @@ date.
   [Installation](https://ferrixd.github.io/ferrixd/guide/installation).
 - `docker-compose.yml` sets the open-file limit to 65,536.
 
+### Fixed
+
+- **FreeBSD on 32-bit x86:** the published binary crashed on the first TLS
+  connection. The new test of the release archives found it (#140).
+
 ## [1.12.0] — 2026-12-22
 
 The interoperability release. Linked servers now agree on every channel
