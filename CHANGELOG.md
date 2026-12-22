@@ -74,6 +74,8 @@ tested and published.
   - channel flags behind a mode with a parameter were lost in a burst;
   - logouts did not cross the bridge;
   - a user name changed by a login was not taken over;
+  - a user leaving very many channels at once could overflow the queue of
+    another link and close it;
   - a TS6 server could change a local `&` channel of the same name;
   - a plugin's change of more than 10 modes at once was cut off by solanum,
     and its topic skipped when it replaced one from the same second;

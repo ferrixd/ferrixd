@@ -85,6 +85,19 @@ pub struct UidMapper {
     /// Whether the lines being encoded are our burst: what it says about a
     /// channel is merged by the peer, never taken away from it.
     pub bursting: bool,
+    /// The users the peer was told about, as of the last line encoded. Lines
+    /// wait in a queue, so what the server knows by now can be ahead of them.
+    identities: HashMap<String, Identity>,
+}
+
+/// What a `SIGNON` says about a user.
+#[derive(Debug)]
+struct Identity {
+    nick: String,
+    user: String,
+    host: String,
+    /// `0` if logged out.
+    account: String,
 }
 
 impl UidMapper {
@@ -104,6 +117,74 @@ impl UidMapper {
         self.to_ts6.insert(ferrix_uid.to_owned(), alias.clone());
         self.to_ferrix.insert(alias.clone(), ferrix_uid.to_owned());
         Some(alias)
+    }
+
+    /// Follow what `msg` tells the peer about a user.
+    fn note_identity(&mut self, msg: &LinkMessage, server: &Server) {
+        let account = |name: &str| if name == "*" { "0" } else { name }.to_owned();
+        match msg {
+            LinkMessage::Uid {
+                uid,
+                nick,
+                user,
+                host,
+                account: name,
+                ..
+            } => {
+                let identity = Identity {
+                    nick: nick.clone(),
+                    user: user.clone(),
+                    host: host.clone(),
+                    account: account(name),
+                };
+                self.identities.insert(uid.clone(), identity);
+            }
+            LinkMessage::Nick { uid, nick } => {
+                if let Some(known) = self.identities.get_mut(uid) {
+                    known.nick.clone_from(nick);
+                }
+            }
+            LinkMessage::Schghost { uid, host, user } => {
+                if let Some(known) = self.identities.get_mut(uid) {
+                    known.host.clone_from(host);
+                    if let Some(user) = user {
+                        known.user.clone_from(user);
+                    }
+                }
+            }
+            LinkMessage::Saccount { uid, account: name } => {
+                if let Some(known) = self.identities.get_mut(uid) {
+                    known.account = account(name);
+                }
+            }
+            LinkMessage::Quit { uid, .. } | LinkMessage::Kill { uid, .. } => {
+                self.identities.remove(uid);
+            }
+            // The users behind it are gone without a line of their own.
+            LinkMessage::Squit { .. } => {
+                self.identities
+                    .retain(|uid, _| server.nick_of_uid(uid).is_some());
+            }
+            _ => {}
+        }
+    }
+
+    /// `:<uid> SIGNON <nick> <user> <host> <ts> <account|0>`: all of a user's
+    /// identity at once.
+    fn signon(&mut self, uid: &str) -> Vec<Bytes> {
+        let (Some(alias), Some(known)) = (self.to_ts6(uid), self.identities.get(uid)) else {
+            return Vec::new();
+        };
+        vec![
+            Line::server(&alias)
+                .command("SIGNON")
+                .param(&known.nick)
+                .param(&ts6_user(&known.user))
+                .param(&ts6_host(&known.host))
+                .param(&now_unix().to_string())
+                .param(&known.account)
+                .build(),
+        ]
     }
 
     /// The ferrix UID behind a TS6 identifier: an allocated alias maps back,
@@ -883,6 +964,7 @@ pub fn encode_outbound(
             .find_channel(&server.fold(channel))
             .map_or_else(now_unix, |c| c.data.lock().created_at)
     };
+    mapper.note_identity(msg, server);
     match msg {
         LinkMessage::Uid {
             sid,
@@ -898,10 +980,10 @@ pub fn encode_outbound(
                 return Vec::new();
             };
             let ts = now_unix().to_string();
-            let identity = server.bridge_identity(uid);
+            let (oper, invisible) = server.oper_and_invisible(uid);
             let mut umodes = "+".to_owned();
-            umodes.extend(identity.as_ref().filter(|i| i.invisible).map(|_| 'i'));
-            umodes.extend(identity.as_ref().filter(|i| i.oper).map(|_| 'o'));
+            umodes.extend(invisible.then_some('i'));
+            umodes.extend(oper.then_some('o'));
             let (user, host) = (ts6_user(user), ts6_host(host));
             // solanum drops the link over an empty real name.
             let realname = if realname.trim().is_empty() {
@@ -1157,16 +1239,10 @@ pub fn encode_outbound(
             }
             None => Vec::new(),
         },
+        // `SU` logs out too, but only a configured services server may send
+        // it. A user's own `SIGNON` is taken from any.
+        LinkMessage::Saccount { uid, account } if account == "*" => mapper.signon(uid),
         LinkMessage::Saccount { uid, account } => match mapper.to_ts6(uid) {
-            Some(alias) if account == "*" => {
-                // `SU` logs out too, but only a configured services server
-                // may send it. A user's own `SIGNON` is taken from any.
-                let identity = server.bridge_identity(uid);
-                identity
-                    .map(|identity| signon_line(&alias, &identity, None))
-                    .into_iter()
-                    .collect()
-            }
             Some(alias) => vec![login_line(&alias, account)],
             None => Vec::new(),
         },
@@ -1219,12 +1295,7 @@ pub fn encode_outbound(
         // Only `SIGNON` changes a user name.
         LinkMessage::Schghost {
             uid, user: Some(_), ..
-        } => match (mapper.to_ts6(uid), server.bridge_identity(uid)) {
-            (Some(alias), Some(identity)) => {
-                vec![signon_line(&alias, &identity, identity.account.as_deref())]
-            }
-            _ => Vec::new(),
-        },
+        } => mapper.signon(uid),
         LinkMessage::Schghost { uid, host, .. } => match mapper.to_ts6(uid) {
             // Servers that know EUID take the bare form, and only that one
             // reaches the servers behind them.
@@ -1314,23 +1385,6 @@ pub fn encode_outbound(
         | LinkMessage::CallModerate { .. }
         | LinkMessage::CallInvite { .. } => Vec::new(),
     }
-}
-
-/// `:<uid> SIGNON <nick> <user> <host> <ts> <account|0>`: all of a user's
-/// identity at once.
-fn signon_line(
-    alias: &str,
-    identity: &crate::state::BridgeIdentity,
-    account: Option<&str>,
-) -> Bytes {
-    Line::server(alias)
-        .command("SIGNON")
-        .param(&identity.nick)
-        .param(&ts6_user(&identity.user))
-        .param(&ts6_host(&identity.host))
-        .param(&now_unix().to_string())
-        .param(account.unwrap_or("0"))
-        .build()
 }
 
 /// `:<uid> ENCAP * LOGIN <account>`, which any server may relay for its user.

@@ -29,7 +29,8 @@ use crate::codec::IrcCodec;
 use crate::config::{LinkConfig, LinkProtocol, PinMatch};
 use crate::s2s::LinkMessage;
 use crate::state::{
-    BurstOutcome, LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server, now_unix,
+    BurstOutcome, LINK_ROOM_LINES, LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server,
+    now_unix,
 };
 use crate::ts6::{self, Ts6In, UidMapper};
 use crate::wire::Line;
@@ -1296,6 +1297,36 @@ async fn ts6_link_writer<W>(
     let _ = writer.close().await;
 }
 
+/// Take `uid` out of `channels` and tell the other links, one line a channel.
+/// A TS6 user can be in any number of channels and leave them with one line,
+/// so the lines go in blocks that have room held for them.
+async fn relay_parts(
+    server: &Arc<Server>,
+    peer_sid: &str,
+    uid: &str,
+    channels: &[String],
+    reason: &str,
+) {
+    for channels in channels.chunks(LINK_ROOM_LINES) {
+        server
+            .forward_reserved(peer_sid, channels.len(), || {
+                channels
+                    .iter()
+                    .map(|channel| {
+                        server.remote_part(channel, uid, reason);
+                        LinkMessage::Spart {
+                            channel: channel.clone(),
+                            uid: uid.to_owned(),
+                            reason: reason.to_owned(),
+                        }
+                        .to_line()
+                    })
+                    .collect()
+            })
+            .await;
+    }
+}
+
 /// Apply an `SKICK` from `peer_sid` and relay it to the other links, in one
 /// ordered step (see [`Server::relay_ordered`]): it cannot reach a link
 /// ahead of the `SJOIN` that added the member it removes.
@@ -1481,8 +1512,10 @@ where
                     .filter(|(uid, _)| server.remote_uid_authorized(peer_sid, uid))
                     .count()
                     + 1
-                    // A registered channel's saved topic and modes.
-                    + if server.is_channel_registered(&server.fold(&channel)) { 2 } else { 0 };
+                    // A registered channel's saved topic and modes. A new one
+                    // may be registered while this waits.
+                    + if server.is_channel_registered(&server.fold(&channel))
+ || server.find_channel(&server.fold(&channel)).is_none() { 2 } else { 0 };
                 let mut created = None;
                 let mut settled = None;
                 let mut restored = Vec::new();
@@ -1630,31 +1663,15 @@ where
                 reason,
             } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    for channel in channels.split(',').filter(|c| !c.is_empty()) {
-                        server.remote_part(channel, &uid, &reason);
-                        server.forward_to_links(
-                            peer_sid,
-                            &LinkMessage::Spart {
-                                channel: channel.to_owned(),
-                                uid: uid.clone(),
-                                reason: reason.clone(),
-                            }
-                            .to_line(),
-                        );
-                    }
+                    let channels = channels.split(',').filter(|c| !c.is_empty());
+                    let channels: Vec<String> = channels.map(str::to_owned).collect();
+                    relay_parts(server, peer_sid, &uid, &channels, &reason).await;
                 }
             }
             Ts6In::PartAll { uid } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    for channel in server.channels_of_remote(&uid) {
-                        server.remote_part(&channel, &uid, "");
-                        let msg = LinkMessage::Spart {
-                            channel,
-                            uid: uid.clone(),
-                            reason: String::new(),
-                        };
-                        server.forward_to_links(peer_sid, &msg.to_line());
-                    }
+                    let channels = server.channels_of_remote(&uid);
+                    relay_parts(server, peer_sid, &uid, &channels, "").await;
                 }
             }
             Ts6In::Msg {
@@ -3055,20 +3072,17 @@ mod tests {
 
         // Umodes are the user's; user and host are cut to what it accepts;
         // an empty real name (it drops the link) becomes the nick.
-        let intro = ts6_encoded(
-            &server,
-            &solanum,
-            &[LinkMessage::Uid {
-                sid: "1AA".to_owned(),
-                uid: uid.clone(),
-                lamport: 0,
-                nick: "alice".to_owned(),
-                user: "~abcdefghij".to_owned(),
-                host: "::1".to_owned(),
-                account: "*".to_owned(),
-                realname: String::new(),
-            }],
-        );
+        let alice = LinkMessage::Uid {
+            sid: "1AA".to_owned(),
+            uid: uid.clone(),
+            lamport: 0,
+            nick: "alice".to_owned(),
+            user: "~abcdefghij".to_owned(),
+            host: "::1".to_owned(),
+            account: "*".to_owned(),
+            realname: String::new(),
+        };
+        let intro = ts6_encoded(&server, &solanum, std::slice::from_ref(&alice));
         let fields: Vec<&str> = intro[0].split(' ').collect();
         assert_eq!(
             fields[5..],
@@ -3169,14 +3183,20 @@ mod tests {
         let logout = ts6_encoded(
             &server,
             &solanum,
-            &[LinkMessage::Saccount {
-                uid,
-                account: "*".to_owned(),
-            }],
+            &[
+                alice,
+                LinkMessage::Saccount {
+                    uid,
+                    account: "*".to_owned(),
+                },
+            ],
         );
         assert!(
-            logout[0].starts_with(":1AAAAAAAA SIGNON alice ~abcdefghi 0::1 ")
-                && logout[0].ends_with(" 0"),
+            logout
+                .last()
+                .unwrap()
+                .starts_with(":1AAAAAAAA SIGNON alice ~abcdefghi 0::1 ")
+                && logout.last().unwrap().ends_with(" 0"),
             "{logout:?}"
         );
         // A server's topic, for a peer without ETB.
@@ -3352,6 +3372,102 @@ mod tests {
         apply_ts6(&server, &lines).await.unwrap();
         let channel = server.find_channel("#reg").unwrap();
         assert_eq!(channel.data.lock().modes.render(true).0, "+s");
+    }
+
+    /// A user in more channels than a link has room for leaves them all at
+    /// once: the link gets every line and stays up.
+    #[tokio::test]
+    async fn leaving_many_channels_waits_for_room_on_a_slower_link() {
+        const CHANNELS: usize = 100;
+        for leave in ["JOIN 0", "PART"] {
+            let server = test_server();
+            assert!(server.route_authorize("42X", "42X"));
+            apply_ts6(
+                &server,
+                &[":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob"],
+            )
+            .await
+            .unwrap();
+            let names: Vec<String> = (0..CHANNELS).map(|n| format!("#{n}")).collect();
+            for name in &names {
+                server.remote_join(name, "42XAAAAAB", MemberPrefix::default(), 9);
+            }
+            // Room for the 64 lines any frame may take, but no more.
+            let (tx, mut rx) = mpsc::channel::<Bytes>(LINK_ROOM_LINES);
+            let slow = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "C".to_owned(), tx);
+            server.try_register_link(slow).unwrap();
+            let drainer = tokio::spawn(async move {
+                let mut got = 0;
+                let wait = Duration::from_millis(300);
+                while let Ok(Some(_)) = tokio::time::timeout(wait, rx.recv()).await {
+                    got += 1;
+                }
+                got
+            });
+            let line = match leave {
+                "PART" => format!(":42XAAAAAB PART {}", names.join(",")),
+                _ => format!(":42XAAAAAB {leave}"),
+            };
+            apply_ts6(&server, &[&line]).await.unwrap();
+            assert!(server.channels_of_remote("42XAAAAAB").is_empty());
+            assert_eq!(drainer.await.unwrap(), CHANNELS, "{leave}");
+        }
+    }
+
+    /// The writer encodes later than the server changes: a `SIGNON` has the
+    /// identity as of its place in the queue, not a nick taken since.
+    #[tokio::test]
+    async fn a_queued_user_name_change_does_not_run_ahead() {
+        let server = test_server();
+        let alice = ts6_local(&server, 1, "alice");
+        let uid = "1AA1".to_owned();
+        let intro = LinkMessage::Uid {
+            sid: "1AA".to_owned(),
+            uid: uid.clone(),
+            lamport: 0,
+            nick: "alice".to_owned(),
+            user: "a".to_owned(),
+            host: "h".to_owned(),
+            account: "acc".to_owned(),
+            realname: "A".to_owned(),
+        };
+        let change = LinkMessage::Schghost {
+            uid: uid.clone(),
+            host: "h2".to_owned(),
+            user: Some("b".to_owned()),
+        };
+        let nick = LinkMessage::Nick {
+            uid: uid.clone(),
+            nick: "bob".to_owned(),
+        };
+        let logout = LinkMessage::Saccount {
+            uid,
+            account: "*".to_owned(),
+        };
+        // By the time the queue is written she is bob already.
+        alice.data.lock().nick = "bob".to_owned();
+        let got = ts6_encoded(
+            &server,
+            &["EUID"],
+            &[intro, change.clone(), nick, logout, change],
+        );
+        let signons: Vec<Vec<&str>> = got
+            .iter()
+            .filter(|l| l.contains(" SIGNON "))
+            .map(|l| {
+                let w: Vec<&str> = l.split(' ').collect();
+                vec![w[2], w[3], w[4], w[6].trim_start_matches(':')]
+            })
+            .collect();
+        assert_eq!(
+            signons,
+            [
+                ["alice", "b", "h2", "acc"],
+                ["bob", "b", "h2", "0"],
+                ["bob", "b", "h2", "0"]
+            ],
+            "{got:?}"
+        );
     }
 
     /// A user name changed by a `SIGNON` shows in the user's channels, and

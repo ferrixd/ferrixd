@@ -1595,16 +1595,6 @@ fn umode_flags(oper: bool, invisible: bool, bot: bool) -> Option<String> {
     (!flags.is_empty()).then(|| format!("+{flags}"))
 }
 
-/// See [`Server::bridge_identity`].
-pub(crate) struct BridgeIdentity {
-    pub nick: String,
-    pub user: String,
-    pub host: String,
-    pub account: Option<String>,
-    pub oper: bool,
-    pub invisible: bool,
-}
-
 /// A departed identity retained for `WHOWAS` (bounded ring buffer).
 #[derive(Debug, Clone)]
 pub struct WhowasEntry {
@@ -9149,28 +9139,16 @@ impl Server {
         self.remote_user_by_uid(uid).map(|u| u.nick)
     }
 
-    /// What a TS6 peer is told about the user `uid`, local or remote.
-    pub(crate) fn bridge_identity(&self, uid: &str) -> Option<BridgeIdentity> {
+    /// Whether the user `uid`, local or remote, is an operator, and invisible.
+    pub(crate) fn oper_and_invisible(&self, uid: &str) -> (bool, bool) {
         if let Some(id) = self.local_id_of_uid(uid) {
-            let entry = self.by_id.get(&id)?;
-            let d = entry.data.lock();
-            return Some(BridgeIdentity {
-                nick: d.nick.clone(),
-                user: d.user.clone(),
-                host: d.host.clone(),
-                account: d.account.clone(),
-                oper: d.oper,
-                invisible: d.invisible,
+            return self.by_id.get(&id).map_or((false, false), |entry| {
+                let d = entry.data.lock();
+                (d.oper, d.invisible)
             });
         }
-        self.remote_user_by_uid(uid).map(|u| BridgeIdentity {
-            nick: u.nick,
-            user: u.user,
-            host: u.host,
-            account: u.account,
-            oper: u.oper,
-            invisible: u.invisible,
-        })
+        self.remote_user_by_uid(uid)
+            .map_or((false, false), |u| (u.oper, u.invisible))
     }
 
     /// The channels the remote user `uid` is in (folded names).
@@ -9346,7 +9324,8 @@ impl Server {
             return BurstOutcome::Taken;
         };
         // A mode set while we merge would be undone by what we worked out
-        // without it, so the merge starts again if the modes have changed.
+        // without it, so the merge starts again if the modes have changed, or
+        // a `MODE +n` made a setting of what was a default.
         let conflict = loop {
             let (before, untouched, created_at, local, sids) = {
                 let d = channel.data.lock();
@@ -9374,7 +9353,14 @@ impl Server {
             let (flags, args, conflict) = merge_burst_modes(&before, untouched, flags, args);
             if flags.is_empty()
                 || self
-                    .apply_modes_to(channel_name, "*", ts, &flags, &args, Some(&before))
+                    .apply_modes_to(
+                        channel_name,
+                        "*",
+                        ts,
+                        &flags,
+                        &args,
+                        Some((&before, untouched)),
+                    )
                     .is_ok()
             {
                 break conflict;
@@ -9418,7 +9404,8 @@ impl Server {
     }
 
     /// [`Self::apply_mode_change`], but only while the channel's modes are
-    /// still `expected`, if given.
+    /// still `expected` (the modes and [`ChannelData::untouched_defaults`]),
+    /// if given.
     fn apply_modes_to(
         &self,
         channel_name: &str,
@@ -9426,7 +9413,7 @@ impl Server {
         peer_ts: u64,
         flags: &str,
         args: &[String],
-        expected: Option<&ChannelModes>,
+        expected: Option<(&ChannelModes, bool)>,
     ) -> Result<Option<AppliedModes>, ModesChanged> {
         let folded = self.fold(channel_name);
         let Some(channel) = self.find_channel(&folded) else {
@@ -9526,7 +9513,9 @@ impl Server {
         let mut wire_args: Vec<String> = Vec::new();
         let display = {
             let mut d = channel.data.lock();
-            if expected.is_some_and(|expected| *expected != d.modes) {
+            if expected.is_some_and(|(modes, untouched)| {
+                *modes != d.modes || untouched != d.untouched_defaults
+            }) {
                 return Err(ModesChanged);
             }
             for step in steps {
@@ -11547,6 +11536,19 @@ mod tests {
         server.remote_join("#general", "2BBaaa", MemberPrefix::default(), 0);
         let channel = server.find_channel("#general").expect("channel exists");
         (server, channel)
+    }
+
+    /// An operator's `MODE +n` on a new channel changes no mode, but makes a
+    /// setting of the default: a merge worked out before it must not apply.
+    #[test]
+    fn a_merge_starts_again_when_a_default_becomes_a_setting() {
+        let (server, channel) = server_with_remote_channel();
+        let before = channel.data.lock().modes.clone();
+        server.remote_mode("#general", "2BBaaa", 0, "+n", &[]);
+        assert!(channel.data.lock().modes == before);
+        let stale = server.apply_modes_to("#general", "*", 0, "-n", &[], Some((&before, true)));
+        assert!(stale.is_err());
+        assert!(channel.data.lock().modes.no_external);
     }
 
     /// The `+nt` a new channel starts with gives way to a peer's `-nt`, until
