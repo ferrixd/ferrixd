@@ -201,8 +201,8 @@ mod tests {
 
     #[tokio::test]
     async fn search_is_scoped_and_ranked() {
-        let path = std::env::temp_dir().join(format!("ferrixd-search-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search.db");
         let (_, sink) = crate::persist::open(&path.display().to_string(), 10).unwrap();
         let msg = |n: u64, src: &str, target: &str, text: &str| {
             Arc::new(StoredMessage {
@@ -290,13 +290,12 @@ mod tests {
             .map(|m| m.msgid)
             .collect();
         assert_eq!(hits, ["m4"], "the newest match wins the limit");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
     async fn an_erased_target_stays_pending_until_the_deletion_commits() {
-        let path = std::env::temp_dir().join(format!("ferrixd-erase-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("erase.db");
         let (_, sink) = crate::persist::open(&path.display().to_string(), 10).unwrap();
         let history = crate::history::History::new(10, 10);
         history.attach_persistence(sink.clone());
@@ -305,7 +304,6 @@ mod tests {
         assert!(sink.send(crate::history::PersistOp::Flush(ack)));
         done.await.unwrap();
         assert!(!history.erase_pending("#old"));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

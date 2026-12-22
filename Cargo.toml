@@ -81,6 +81,9 @@ rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 wasmi = "2"
 wat = "1"
 
+# --- tests ---
+tempfile = "3"
+
 # --- config ---
 serde = { version = "1", features = ["derive"] }
 # JSON for the ACME, object-storage and plugin-HTTP protocols.

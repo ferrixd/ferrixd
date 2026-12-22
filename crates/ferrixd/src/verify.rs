@@ -421,8 +421,8 @@ mod tests {
         if !std::path::Path::new("/bin/sh").exists() {
             return;
         }
-        let out = std::env::temp_dir().join(format!("ferrixd-verify-{}.txt", std::process::id()));
-        let _ = std::fs::remove_file(&out);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("code.txt");
         let config = RegistrationConfig {
             verification: VerificationMode::Command,
             command: vec![
@@ -452,6 +452,5 @@ mod tests {
             written,
             "al ice a@b.test ABC123 https://x.test/v?a=al%20ice&c=ABC123"
         );
-        let _ = std::fs::remove_file(&out);
     }
 }
