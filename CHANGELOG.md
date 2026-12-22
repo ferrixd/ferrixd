@@ -74,6 +74,8 @@ tested and published.
   - channel flags behind a mode with a parameter were lost in a burst;
   - logouts did not cross the bridge;
   - a user name changed by a login was not taken over;
+  - a plugin's change of more than 10 modes at once was cut off by solanum,
+    and its topic skipped when it replaced one from the same second;
   - ferrixd's operators were not shown as such in solanum's `WHOIS`.
 
 ## [1.11.0] — 2026-12-22

@@ -1102,7 +1102,7 @@ pub fn encode_outbound(
             if source == "*" {
                 return burst_modes(&src, channel, ts, steps, mapper.bursting);
             }
-            tmode(&src, channel, ts, steps).into_iter().collect()
+            tmode(&src, channel, ts, steps)
         }
         LinkMessage::Skick {
             channel,
@@ -1312,21 +1312,44 @@ fn oper_line(alias: &str) -> Bytes {
         .build()
 }
 
-/// `TMODE` for `steps`, if there are any.
-fn tmode(src: &str, channel: &str, ts: u64, steps: Vec<ModeStep>) -> Option<Bytes> {
-    let (flags, args) = join_steps(steps);
-    if flags.is_empty() {
-        return None;
+/// Most mode arguments solanum takes from one line (`MAXMODEPARAMSSERV`).
+const TMODE_ARGS: usize = 10;
+
+/// `TMODE` for `steps`, in as many lines as they need.
+fn tmode(src: &str, channel: &str, ts: u64, steps: Vec<ModeStep>) -> Vec<Bytes> {
+    let ts = ts.to_string();
+    let line = |steps: Vec<ModeStep>| {
+        let (flags, args) = join_steps(steps);
+        let mut line = Line::server(src)
+            .command("TMODE")
+            .param(&ts)
+            .param(channel)
+            .param(&flags);
+        for arg in &args {
+            line = line.param(arg);
+        }
+        line.build()
+    };
+    let head = line(Vec::new()).len();
+    let mut lines = Vec::new();
+    let mut now: Vec<ModeStep> = Vec::new();
+    let (mut bytes, mut args) = (head, 0);
+    for step in steps {
+        let takes = usize::from(step.2.is_some());
+        // Sign, letter, space and argument.
+        let size = 3 + step.2.as_ref().map_or(0, String::len);
+        if !now.is_empty() && (bytes + size > TS6_LINE_BYTES || args + takes > TMODE_ARGS) {
+            lines.push(line(std::mem::take(&mut now)));
+            (bytes, args) = (head, 0);
+        }
+        bytes += size;
+        args += takes;
+        now.push(step);
     }
-    let mut line = Line::server(src)
-        .command("TMODE")
-        .param(&ts.to_string())
-        .param(channel)
-        .param(&flags);
-    for arg in &args {
-        line = line.param(arg);
+    if !now.is_empty() {
+        lines.push(line(now));
     }
-    Some(line.build())
+    lines
 }
 
 /// The state of a channel, for a peer to *merge* with its own (a `TMODE`
@@ -1411,6 +1434,26 @@ mod tests {
 
     fn parse_line(line: &str) -> Ts6In {
         parse_ts6(&Message::parse(line.as_bytes()).unwrap())
+    }
+
+    /// A plugin can change any number of modes at once.
+    #[test]
+    fn tmode_is_split_to_what_solanum_reads() {
+        for (count, width) in [(25, 10), (12, 90)] {
+            let masks: Vec<String> = (0..count).map(|i| format!("{i:0width$}!*@*")).collect();
+            let steps = masks.iter().map(|m| (true, 'b', Some(m.clone())));
+            let mut seen = Vec::new();
+            for line in tmode("1AA", "#c", 5, steps.collect()) {
+                assert!(line.len() <= 512, "{} bytes", line.len());
+                let line = String::from_utf8(line.to_vec()).unwrap();
+                let params: Vec<&str> = line.trim_end().split(' ').skip(2).collect();
+                assert!(params.len() - 3 <= 10, "{line}");
+                assert_eq!(params[2], format!("+{}", "b".repeat(params.len() - 3)));
+                seen.extend(params[3..].iter().map(|m| (*m).to_owned()));
+            }
+            assert_eq!(seen, masks);
+        }
+        assert!(tmode("1AA", "#c", 5, Vec::new()).is_empty());
     }
 
     #[test]

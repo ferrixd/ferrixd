@@ -3495,8 +3495,14 @@ impl Server {
         let Some(entry) = self.find_channel(&self.fold(channel)) else {
             return;
         };
-        let display = entry.data.lock().name.clone();
-        let set_at = now_unix();
+        // Always newer than the topic it replaces: a TS6 peer compares the
+        // times of a server's topic change and would skip one from the same
+        // second.
+        let (display, set_at) = {
+            let d = entry.data.lock();
+            let before = d.topic.as_ref().map_or(0, |topic| topic.set_at);
+            (d.name.clone(), now_unix().max(before.saturating_add(1)))
+        };
         self.remote_topic(&display, "*", &self.info.name, set_at, text);
         self.record_channel_event(
             &self.fold(&display),
@@ -9317,27 +9323,35 @@ impl Server {
         let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
             return BurstOutcome::Taken;
         };
-        let (before, created_at, local, sids) = {
-            let d = channel.data.lock();
-            let sids: HashSet<String> = d
-                .remote_members
-                .values()
-                .map(|m| m.server_sid.clone())
-                .collect();
-            (d.modes.clone(), d.created_at, !d.members.is_empty(), sids)
+        // A mode set while we merge would be undone by what we worked out
+        // without it, so the merge starts again if the modes have changed.
+        let conflict = loop {
+            let (before, created_at, local, sids) = {
+                let d = channel.data.lock();
+                let sids: HashSet<String> = d
+                    .remote_members
+                    .values()
+                    .map(|m| m.server_sid.clone())
+                    .collect();
+                (d.modes.clone(), d.created_at, !d.members.is_empty(), sids)
+            };
+            let shared = local
+                || sids
+                    .iter()
+                    .any(|sid| self.route_for(sid).as_deref() != Some(peer_sid));
+            if !shared || (ts > 0 && ts != created_at) {
+                self.remote_mode(channel_name, "*", ts, flags, args);
+                return BurstOutcome::Taken;
+            }
+            let (flags, args, conflict) = merge_burst_modes(&before, flags, args);
+            if flags.is_empty()
+                || self
+                    .apply_modes_to(channel_name, "*", ts, &flags, &args, Some(&before))
+                    .is_ok()
+            {
+                break conflict;
+            }
         };
-        let shared = local
-            || sids
-                .iter()
-                .any(|sid| self.route_for(sid).as_deref() != Some(peer_sid));
-        if !shared || (ts > 0 && ts != created_at) {
-            self.remote_mode(channel_name, "*", ts, flags, args);
-            return BurstOutcome::Taken;
-        }
-        let (flags, args, conflict) = merge_burst_modes(&before, flags, args);
-        if !flags.is_empty() {
-            self.remote_mode(channel_name, "*", ts, &flags, &args);
-        }
         if !conflict {
             return BurstOutcome::Taken;
         }
@@ -9370,15 +9384,32 @@ impl Server {
         peer_ts: u64,
         flags: &str,
         args: &[String],
-    ) -> Option<(String, Vec<String>, Vec<String>)> {
+    ) -> Option<AppliedModes> {
+        self.apply_modes_to(channel_name, source, peer_ts, flags, args, None)
+            .unwrap_or_default()
+    }
+
+    /// [`Self::apply_mode_change`], but only while the channel's modes are
+    /// still `expected`, if given.
+    fn apply_modes_to(
+        &self,
+        channel_name: &str,
+        source: &str,
+        peer_ts: u64,
+        flags: &str,
+        args: &[String],
+        expected: Option<&ChannelModes>,
+    ) -> Result<Option<AppliedModes>, ModesChanged> {
         let folded = self.fold(channel_name);
-        let channel = self.find_channel(&folded)?;
+        let Some(channel) = self.find_channel(&folded) else {
+            return Ok(None);
+        };
         // TS resolution: modes from a *younger* view of the channel are stale —
         // that side lost the netjoin and its modes never applied. (An older
         // view wins and takes the channel's timestamp with it.)
         if peer_ts > 0 {
             if self.channel_ts_wins_over(&channel, peer_ts) {
-                return None;
+                return Ok(None);
             }
             self.reconcile_channel_ts(&channel, peer_ts);
         }
@@ -9467,6 +9498,9 @@ impl Server {
         let mut wire_args: Vec<String> = Vec::new();
         let display = {
             let mut d = channel.data.lock();
+            if expected.is_some_and(|expected| *expected != d.modes) {
+                return Err(ModesChanged);
+            }
             for step in steps {
                 match step {
                     Step::Bool(c, adding) => {
@@ -9547,7 +9581,7 @@ impl Server {
             d.name.clone()
         };
         if accum.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mask = self.remote_source_mask(source);
         for (flags, args) in mode_lines(&accum.flags, &applied_args) {
@@ -9562,7 +9596,7 @@ impl Server {
             crate::deliver::to_channel(&channel, &event, None);
         }
         self.persist_registered(&folded);
-        Some((accum.flags, applied_args, wire_args))
+        Ok(Some((accum.flags, applied_args, wire_args)))
     }
 
     /// Apply a channel mode change relayed over S2S. Mode bursts (`*` source)
@@ -11057,6 +11091,13 @@ pub enum BurstOutcome {
     Settled(crate::s2s::LinkMessage),
 }
 
+/// Flags, arguments as shown and arguments as sent to peers: see
+/// `Server::apply_mode_change`.
+type AppliedModes = (String, Vec<String>, Vec<String>);
+
+/// The modes are no longer the ones a change was worked out for.
+struct ModesChanged;
+
 /// Most bytes of mode letters and arguments in one `MODE` line of a list too
 /// long for one (the frame limit less the prefix and channel name).
 const MODE_LINE_BYTES: usize = 380;
@@ -11185,7 +11226,7 @@ fn merge_burst_modes(
 }
 
 /// Channel modes. Defaults to `+nt` (no external messages, topic-locked).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelModes {
     /// `+n`: only members may send to the channel.
     pub no_external: bool,
@@ -11504,6 +11545,48 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].0, "+nkl-tl+o");
         assert_eq!(lines[0].1, args.iter().collect::<Vec<_>>());
+    }
+
+    /// A live key change while a burst with a lesser key arrives: the burst
+    /// is merged with the key as it is by then, not as it was.
+    #[test]
+    fn a_burst_mode_never_undoes_a_live_change() {
+        let (server, channel) = server_with_remote_channel();
+        let (alice, _lines) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        channel.data.lock().members.insert(
+            alice.id,
+            Member {
+                entry: alice.clone(),
+                prefix: MemberPrefix::default(),
+            },
+        );
+        for round in 0..3000 {
+            channel.data.lock().modes.key = Some("a".to_owned());
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    server.remote_burst_mode("2BB", "#general", 0, "+k", &["m".to_owned()]);
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    server.remote_mode("#general", "2BBaaa", 0, "+k", &["z".to_owned()]);
+                });
+            });
+            let key = channel.data.lock().modes.key.clone();
+            assert_eq!(key.as_deref(), Some("z"), "round {round}");
+        }
+    }
+
+    /// TS6 peers skip a server's topic that is not newer than theirs.
+    #[test]
+    fn a_plugin_topic_is_newer_than_the_one_it_replaces() {
+        let (server, channel) = server_with_remote_channel();
+        let ahead = now_unix() + 30;
+        server.remote_topic("#general", "2BBaaa", "bob", ahead, "first");
+        server.plugin_topic("#general", "second");
+        let topic = channel.data.lock().topic.clone().unwrap();
+        assert_eq!((topic.text.as_str(), topic.set_at), ("second", ahead + 1));
     }
 
     /// A newer topic set while an older one arrives in a burst must win,
