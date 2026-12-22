@@ -26,6 +26,7 @@ git fetch --quiet --depth 1 https://github.com/progval/irctest "$commit"
 git checkout --quiet FETCH_HEAD
 python3 -m venv "$out/venv"
 "$out/venv/bin/pip" install --quiet -r requirements.txt pytest-xdist
+"$out/venv/bin/pip" install --quiet --require-hashes -r "$here/requirements.txt"
 cp "$here/ferrixd.py" irctest/controllers/ferrixd.py
 
 # ServicesLinksTestCase expects a separate services server linked as
@@ -51,7 +52,7 @@ if [ "$status" -gt 1 ]; then
   exit "$status"
 fi
 
-python3 "$here/compare.py" "$out/irctest-results.xml" \
+"$out/venv/bin/python" "$here/compare.py" "$out/irctest-results.xml" \
   --server "$("$bin" --version)" --irctest "$commit" \
   --selection "-m '$marks' -k '$tests'" --log "$out/collected.log" \
   --out "$out/irctest-results"

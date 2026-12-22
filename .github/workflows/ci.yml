@@ -52,7 +52,9 @@ jobs:
           python3 ci/soak/test_summarize.py
           python3 ci/perf/test_compare.py
           python3 ci/upgrade/test_ircclient.py
-          python3 ci/irctest/test_compare.py
+          python3 -m venv "$RUNNER_TEMP/irctest-venv"
+          "$RUNNER_TEMP/irctest-venv/bin/pip" install --quiet --require-hashes -r ci/irctest/requirements.txt
+          "$RUNNER_TEMP/irctest-venv/bin/python" ci/irctest/test_compare.py
 
   # `rust-version` in Cargo.toml is a promise; this job keeps it honest. It
   # reads the version from the manifest so the two can never disagree.

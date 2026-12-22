@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of compare.py: `python3 ci/irctest/test_compare.py`."""
+"""Tests of compare.py: `python3 ci/irctest/test_compare.py` (needs requirements.txt)."""
 
 from __future__ import annotations
 

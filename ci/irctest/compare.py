@@ -7,7 +7,7 @@
 Exit 1 when a test fails that is not listed in expected-failures.txt, or
 when no test ran. Tests listed there that now pass are reported so the list
 can shrink. `--out` writes the results as PREFIX.json and PREFIX.md; they
-are attached to every release.
+are attached to every release. Needs requirements.txt.
 """
 
 from __future__ import annotations
@@ -17,9 +17,10 @@ import json
 import os
 import re
 import sys
-import xml.etree.ElementTree as ET  # nosec B405  -- pytest's own report
 from collections import defaultdict
 from pathlib import Path
+
+import defusedxml.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 
@@ -27,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 def outcomes(report: Path) -> dict:
     """Test ids by outcome; skipped ones with the reason irctest gives."""
     out: dict = {"passed": [], "failed": [], "skipped": {}}
-    for case in ET.parse(report).getroot().iter("testcase"):  # nosec B314
+    for case in ET.parse(report).getroot().iter("testcase"):
         test_id = f"{case.get('classname')}::{case.get('name')}"
         skipped = case.find("skipped")
         if case.find("failure") is not None or case.find("error") is not None:
