@@ -259,7 +259,7 @@ flags RSS growth over 10 %, a doubled p99, and any loss.
 
 The results of a 1-hour run on this host follow in this release's PR. The
 **72-hour run** that #111 asks for needs a self-hosted runner: dispatch
-`reliability.yml` with `soak_minutes: 4320` and `runner: <label>`.
+`reliability.yml` with `soak_minutes: 4320` and `runner: self-hosted`.
 GitHub-hosted runners stop after 6 hours, so the weekly scheduled run
 soaks for 5.
 

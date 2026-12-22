@@ -38,7 +38,7 @@ import shutil
 import signal
 import socket
 import statistics
-import subprocess
+import subprocess  # nosec B404  -- runs only the binaries the operator names
 import sys
 import tempfile
 import time
@@ -66,6 +66,16 @@ path = "{db}"
 """
 
 
+
+def executable(path: str) -> str:
+    """argparse type for a binary to run: an existing executable regular
+    file, returned as its resolved absolute path."""
+    resolved = Path(path).resolve()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise argparse.ArgumentTypeError(f"not an executable file: {path}")
+    return str(resolved)
+
+
 def wait_port(port: int, timeout: float = 30) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -83,22 +93,19 @@ def run_side(binary: str, loadtest: str, bench: dict, port: int) -> dict:
     config = work / "ferrixd.toml"
     config.write_text(CONFIG.format(plain=port, tls=port + 30, db=work / "perf.db"))
     log = (work / "server.log").open("wb")
-    server = subprocess.Popen([binary, "-c", str(config), "--log", "warn"], cwd=work, stdout=log, stderr=subprocess.STDOUT)
+    cmd = [binary, "-c", str(config), "--log", "warn"]
+    server = subprocess.Popen(cmd, cwd=work, stdout=log, stderr=subprocess.STDOUT)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
     try:
         wait_port(port)
         wait_port(port + 30)
         traffic_out = work / "traffic.json"
-        subprocess.run(
-            [loadtest, "traffic", f"127.0.0.1:{port}", *bench["traffic"], "--server-pid", str(server.pid),
-             "--server-config", str(config), "--out", str(traffic_out)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        cmd = [loadtest, "traffic", f"127.0.0.1:{port}", *bench["traffic"], "--server-pid", str(server.pid),
+               "--server-config", str(config), "--out", str(traffic_out)]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
         connect_out = work / "connect.json"
-        subprocess.run(
-            [loadtest, "connect", f"127.0.0.1:{port + 30}", *bench["connect"], "--server-pid", str(server.pid),
-             "--out", str(connect_out)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        cmd = [loadtest, "connect", f"127.0.0.1:{port + 30}", *bench["connect"], "--server-pid", str(server.pid),
+               "--out", str(connect_out)]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
         traffic = json.loads(traffic_out.read_text())
         connect = json.loads(connect_out.read_text())
     finally:
@@ -164,9 +171,9 @@ def judge(name: str, spec: dict, base: list[float], head: list[float]) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base", required=True)
-    ap.add_argument("--head", required=True)
-    ap.add_argument("--loadtest", required=True)
+    ap.add_argument("--base", required=True, type=executable)
+    ap.add_argument("--head", required=True, type=executable)
+    ap.add_argument("--loadtest", required=True, type=executable)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--port", type=int, default=17667)
     ap.add_argument("--baseline", default=str(HERE / "baseline.json"))
@@ -183,7 +190,7 @@ def main() -> int:
         for side in order:
             binary = args.base if side == "base" else args.head
             print(f"perf: round {r + 1}/{args.rounds}: {side}", flush=True)
-            runs[side].append(run_side(str(Path(binary).resolve()), str(Path(args.loadtest).resolve()), bench, args.port))
+            runs[side].append(run_side(binary, args.loadtest, bench, args.port))
 
     results = [
         judge(name, spec, [x[name] for x in runs["base"]], [x[name] for x in runs["head"]])

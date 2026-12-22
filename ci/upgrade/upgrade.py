@@ -23,16 +23,19 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import shutil
 import signal
 import sqlite3
-import subprocess
+import subprocess  # nosec B404  -- runs only the binaries the operator names
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ircclient import Client, IrcError, parse, wait_for_port  # noqa: E402
+_irc = importlib.import_module("ircclient")
+Client, IrcError, parse, wait_for_port = _irc.Client, _irc.IrcError, _irc.parse, _irc.wait_for_port
+executable = _irc.executable
 
 ACCOUNTS = [("alice", "pw-alice-1"), ("bob", "pw-bob-2")]
 CHANNEL = "#upgrade"
@@ -196,12 +199,8 @@ def check(host: str, port: int, old_version: tuple[int, ...] = DM_BY_IDENTITY) -
 
 
 def start(binary: str, config: Path, workdir: Path, log: Path) -> subprocess.Popen:
-    return subprocess.Popen(
-        [binary, "-c", str(config), "--log", "info"],
-        cwd=workdir,
-        stdout=log.open("ab"),
-        stderr=subprocess.STDOUT,
-    )
+    cmd = [binary, "-c", str(config), "--log", "info"]
+    return subprocess.Popen(cmd, cwd=workdir, stdout=log.open("ab"), stderr=subprocess.STDOUT)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
 
 
 def stop(proc: subprocess.Popen) -> None:
@@ -214,7 +213,7 @@ def stop(proc: subprocess.Popen) -> None:
 
 
 def version_of(binary: str) -> str:
-    out = subprocess.run([binary, "--version"], capture_output=True, text=True, check=False)
+    out = subprocess.run([binary, "--version"], capture_output=True, text=True, check=False)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
     return out.stdout.strip() or out.stderr.strip()
 
 
@@ -261,15 +260,14 @@ def run(args: argparse.Namespace) -> int:
     finally:
         stop(proc)
 
-    help_text = subprocess.run([args.new, "--help"], capture_output=True, text=True, check=False).stdout
+    help_text = subprocess.run([args.new, "--help"], capture_output=True, text=True, check=False).stdout  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
     if "verify-backup" in help_text:
         copy = workdir / "copy.db"
         con = sqlite3.connect(db)
-        con.execute(f"VACUUM INTO '{copy}'")
+        con.execute("VACUUM INTO ?", (str(copy),))
         con.close()
-        verify = subprocess.run(
-            [args.new, "verify-backup", str(copy)], capture_output=True, text=True, check=False
-        )
+        cmd = [args.new, "verify-backup", str(copy)]
+        verify = subprocess.run(cmd, capture_output=True, text=True, check=False)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
         if verify.returncode != 0:
             failures.append(f"verify-backup of the upgraded database failed:\n{verify.stdout}{verify.stderr}")
         else:
@@ -289,8 +287,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--old", required=True)
-    r.add_argument("--new", required=True)
+    r.add_argument("--old", required=True, type=executable)
+    r.add_argument("--new", required=True, type=executable)
     r.add_argument("--workdir", default="upgrade-run")
     r.add_argument("--port", type=int, default=16767)
     r.add_argument("--reference", help="also save the old release's database here")

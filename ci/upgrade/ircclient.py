@@ -8,13 +8,25 @@ job.
 
 from __future__ import annotations
 
+import argparse
 import base64
+import os
 import socket
 import time
+from pathlib import Path
 
 
 class IrcError(RuntimeError):
     pass
+
+
+def executable(path: str) -> str:
+    """argparse type for a binary to run: an existing executable regular
+    file, returned as its resolved absolute path."""
+    resolved = Path(path).resolve()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise argparse.ArgumentTypeError(f"not an executable file: {path}")
+    return str(resolved)
 
 
 def parse(line: str) -> tuple[dict[str, str], str, str, list[str]]:

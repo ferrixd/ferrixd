@@ -3,7 +3,7 @@ name: Reliability
 # The long-running checks that do not fit every push: a soak run, the
 # upgrade from every release, and a larger backup/restore drill. Weekly on
 # `dev`, and on demand — for the 72-hour soak, dispatch it with
-# `soak_minutes: 4320` on a self-hosted runner (`runner: self-hosted`):
+# `soak_minutes: 4320` and `runner: self-hosted` (any self-hosted runner):
 # GitHub-hosted jobs end after 6 hours. See docs/internals/benchmarks.md.
 
 on:
@@ -15,7 +15,11 @@ on:
         description: Soak length in minutes, 1 to 4320 (GitHub-hosted runners stop at 360)
         default: "300"
       runner:
-        description: Runner label for the soak job
+        description: Where the soak runs (self-hosted for the 72-hour soak)
+        type: choice
+        options:
+          - ubuntu-latest
+          - self-hosted
         default: ubuntu-latest
 
 permissions:
@@ -42,7 +46,7 @@ jobs:
             echo "::error::soak_minutes must be a whole number from 1 to 4320, not '$MINUTES'"
             exit 1
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
       - name: Install stable toolchain
@@ -61,6 +65,7 @@ jobs:
       - name: Soak
         env:
           MINUTES: ${{ inputs.soak_minutes || '300' }}
+          RUNNER_LABEL: ${{ inputs.runner || 'ubuntu-latest' }}
         run: |
           mkdir -p soak-run && cd soak-run
           ../target/release/ferrixd -c ../ci/loadtest/ferrixd.toml --log warn &
@@ -73,13 +78,13 @@ jobs:
           ../loadtest/target/release/loadtest traffic 127.0.0.1:16667 --profile soak \
             --duration "$((MINUTES * 60))" --sample-every 60 \
             --server-pid "$SERVER" --server-config ../ci/loadtest/ferrixd.toml \
-            --db loadtest-history.db --host-label "${{ inputs.runner || 'ubuntu-latest' }}" \
+            --db loadtest-history.db --host-label "$RUNNER_LABEL" \
             --out soak-report.json || status=$?
           kill "$SERVER"
           exit "$status"
       - name: Summarise
         run: python3 ci/soak/summarize.py soak-run/soak-report.json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: soak-report
@@ -94,7 +99,7 @@ jobs:
       matrix:
         from: [v1.0.0, v1.1.0, v1.2.0, v1.3.1, v1.4.1, v1.5.0, v1.6.0, v1.7.1, v1.8.2, v1.9.1, v1.10.0]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
       - name: Install stable toolchain
@@ -116,7 +121,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
       - name: Install stable toolchain
@@ -128,7 +133,7 @@ jobs:
         run: cargo build --release -p ferrixd
       - name: Backup, restore, compare
         run: python3 ci/restore/restore.py --binary target/release/ferrixd --workdir restore-run --messages 3000 --out restore-report.json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: restore-report-large

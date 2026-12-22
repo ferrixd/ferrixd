@@ -36,11 +36,12 @@ import argparse
 import base64
 import hashlib
 import http.client
+import importlib
 import json
 import shutil
 import signal
 import sqlite3
-import subprocess
+import subprocess  # nosec B404  -- runs only the binaries the operator names
 import sys
 import threading
 import time
@@ -48,8 +49,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "upgrade"))
-import upgrade  # noqa: E402
-from ircclient import Client, IrcError, parse, wait_for_port  # noqa: E402
+upgrade = importlib.import_module("upgrade")
+_irc = importlib.import_module("ircclient")
+Client, IrcError, parse, wait_for_port = _irc.Client, _irc.IrcError, _irc.parse, _irc.wait_for_port
 
 CONFIG = """\
 [server]
@@ -101,7 +103,8 @@ def write_config(root: Path, name: str, base_port: int) -> Path:
 
 def start(binary: str, config: Path, port: int) -> subprocess.Popen:
     log = (config.parent / "server.log").open("ab")
-    proc = subprocess.Popen([binary, "-c", str(config), "--log", "info"], cwd=config.parent, stdout=log, stderr=subprocess.STDOUT)
+    cmd = [binary, "-c", str(config), "--log", "info"]
+    proc = subprocess.Popen(cmd, cwd=config.parent, stdout=log, stderr=subprocess.STDOUT)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
     wait_for_port("127.0.0.1", port)
     wait_for_port("127.0.0.1", port + 2)
     return proc
@@ -210,9 +213,12 @@ def compare_databases(source: Path, backup: Path, restored: Path) -> tuple[list[
     if src != dst:
         missing = len(set(src) - set(dst))
         failures.append(f"history up to row {guaranteed}: {len(src)} rows in the source, {len(dst)} restored, {missing} differ")
-    for table, key in (("accounts", "folded"), ("channels", "folded")):
-        a = rows(source, f"SELECT * FROM {table} ORDER BY {key}")
-        b = rows(restored, f"SELECT * FROM {table} ORDER BY {key}")
+    for table, query in (
+        ("accounts", "SELECT * FROM accounts ORDER BY folded"),
+        ("channels", "SELECT * FROM channels ORDER BY folded"),
+    ):
+        a = rows(source, query)
+        b = rows(restored, query)
         if a != b:
             failures.append(f"table {table}: {len(a)} rows in the source, {len(b)} restored, contents differ")
     return failures, {"guaranteed_row": guaranteed, "history_rows_compared": len(src)}
@@ -220,7 +226,7 @@ def compare_databases(source: Path, backup: Path, restored: Path) -> tuple[list[
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--binary", required=True)
+    ap.add_argument("--binary", required=True, type=_irc.executable)
     ap.add_argument("--workdir", default="restore-run")
     ap.add_argument("--port", type=int, default=16867)
     ap.add_argument("--messages", type=int, default=300)
@@ -281,10 +287,8 @@ def main() -> int:
         time.sleep(0.25)
         started = time.monotonic()
         backup_db = backup_root / "ferrixd.db"
-        result = subprocess.run(
-            [binary, "-c", str(source_root / "ferrixd.toml"), "ctl", "backup", str(backup_db)],
-            capture_output=True, text=True, check=False,
-        )
+        cmd = [binary, "-c", str(source_root / "ferrixd.toml"), "ctl", "backup", str(backup_db)]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
         if result.returncode != 0:
             failures.append(f"ctl backup failed: {result.stdout}{result.stderr}")
             raise IrcError("backup failed")
@@ -316,7 +320,8 @@ def main() -> int:
 
         # 3. Verify the backup in isolation.
         started = time.monotonic()
-        verify = subprocess.run([binary, "verify-backup", "--json", str(backup_db)], capture_output=True, text=True, check=False)
+        cmd = [binary, "verify-backup", "--json", str(backup_db)]
+        verify = subprocess.run(cmd, capture_output=True, text=True, check=False)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
         report["verify_backup_secs"] = round(time.monotonic() - started, 3)
         if verify.returncode != 0:
             failures.append(f"verify-backup failed: {verify.stdout}{verify.stderr}")

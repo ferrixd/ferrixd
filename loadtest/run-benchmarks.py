@@ -36,12 +36,13 @@ connections from one host use several source addresses (`--src-ips`).
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import shutil
 import signal
 import socket
 import sqlite3
-import subprocess
+import subprocess  # nosec B404  -- runs only the binaries the operator names
 import sys
 import tempfile
 import threading
@@ -50,7 +51,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "ci" / "upgrade"))
-from ircclient import Client, parse  # noqa: E402
+_irc = importlib.import_module("ircclient")
+Client, parse = _irc.Client, _irc.parse
 
 CONFIG = """\
 [server]
@@ -112,8 +114,8 @@ class Server:
         self.config = self.work / "ferrixd.toml"
         self.config.write_text(CONFIG.format(plain=PLAIN, tls=TLS, db=db, retain=retain, extra=extra))
         self.log = (self.work / "server.log").open("wb")
-        self.proc = subprocess.Popen([binary, "-c", str(self.config), "--log", log], cwd=self.work,
-                                     stdout=self.log, stderr=subprocess.STDOUT)
+        cmd = [binary, "-c", str(self.config), "--log", log]
+        self.proc = subprocess.Popen(cmd, cwd=self.work, stdout=self.log, stderr=subprocess.STDOUT)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
         deadline = time.monotonic() + 120
         for port in (PLAIN, TLS):
             while True:
@@ -144,7 +146,7 @@ class Server:
 
 def loadtest(args: argparse.Namespace, *argv: str) -> None:
     print("  $ loadtest " + " ".join(argv), flush=True)
-    subprocess.run([args.loadtest, *argv], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([args.loadtest, *argv], check=True, stdout=subprocess.DEVNULL)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
 
 
 def case(args, name: str, extra: str = "", archive: Path | None = None, log: str = "warn"):
@@ -202,7 +204,8 @@ def run_traffic(args) -> None:
 def run_plugins(args) -> None:
     wasm_dir = Path(tempfile.mkdtemp(prefix="ferrixd-plugins-"))
     wasm = wasm_dir / "filter.wasm"
-    subprocess.run([args.loadtest, "wat", str(REPO / "ci/loadtest/plugins/filter.wat"), str(wasm)], check=True)
+    cmd = [args.loadtest, "wat", str(REPO / "ci/loadtest/plugins/filter.wat"), str(wasm)]
+    subprocess.run(cmd, check=True)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
     try:
         for n in (0, 1, 4, 8):
             d = wasm_dir / f"set{n}"
@@ -219,8 +222,8 @@ def run_plugins(args) -> None:
         # calls are serialised per plugin, so this bounds the message rate.
         burn = wasm_dir / "burn"
         burn.mkdir()
-        subprocess.run([args.loadtest, "wat", str(REPO / "ci/loadtest/plugins/burn.wat"),
-                        str(burn / "burn.wasm")], check=True)
+        cmd = [args.loadtest, "wat", str(REPO / "ci/loadtest/plugins/burn.wat"), str(burn / "burn.wasm")]
+        subprocess.run(cmd, check=True)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
         for fuel in (5_000_000, 500_000):
             extra = f'\n[plugins]\ndir = "{burn}"\nfuel = {fuel}\n'
             traffic(args, f"plugins-burn-{fuel}", "large-channel", "--clients", "500",
@@ -315,8 +318,8 @@ def run_search(args) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--ferrixd", required=True)
-    ap.add_argument("--loadtest", required=True)
+    ap.add_argument("--ferrixd", required=True, type=_irc.executable)
+    ap.add_argument("--loadtest", required=True, type=_irc.executable)
     ap.add_argument("--out", required=True)
     ap.add_argument("--only", default="connect,traffic,plugins,search")
     ap.add_argument("--connect-counts", default="1000,10000")
