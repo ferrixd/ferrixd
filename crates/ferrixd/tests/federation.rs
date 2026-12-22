@@ -512,6 +512,31 @@ async fn three_servers_agree_through_a_partition_and_a_reconnect() {
     }
 }
 
+/// `WHOIS` and `WHO` name a remote user's server, however far away it is, and
+/// `WHO` marks a remote operator.
+#[tokio::test]
+async fn remote_users_are_shown_with_their_server_s_name() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    alice.send("OPER root operpw").await;
+    alice.expect(" 381 ").await;
+    let mut bob = net.client(1, "bob").await;
+    let mut carol = net.client(2, "carol").await;
+    net.converged().await;
+    for (conn, nick) in [(&mut bob, "bob"), (&mut carol, "carol")] {
+        let whois = conn.run("WHOIS alice").await;
+        assert!(
+            whois.contains(&format!(" 312 {nick} alice s0.test :node 0")),
+            "{whois}"
+        );
+        let who = conn.run("WHO alice").await;
+        assert!(who.contains(" s0.test alice H*"), "{who}");
+    }
+}
+
 /// Both halves change the same channel during a split: every server has to
 /// settle on the same topic, key, limit, modes and lists.
 #[tokio::test]

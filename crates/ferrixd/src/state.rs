@@ -1595,6 +1595,15 @@ fn umode_flags(oper: bool, invisible: bool, bot: bool) -> Option<String> {
     (!flags.is_empty()).then(|| format!("+{flags}"))
 }
 
+/// See [`Server::bridge_identity`].
+pub(crate) struct BridgeIdentity {
+    pub nick: String,
+    pub user: String,
+    pub host: String,
+    pub oper: bool,
+    pub invisible: bool,
+}
+
 /// A departed identity retained for `WHOWAS` (bounded ring buffer).
 #[derive(Debug, Clone)]
 pub struct WhowasEntry {
@@ -3979,6 +3988,36 @@ impl Server {
             return None;
         }
         self.server_name_owner(source)
+    }
+
+    /// The SID of the server called `name`, this one included.
+    #[must_use]
+    pub fn sid_of_server_name(&self, name: &str) -> Option<String> {
+        if name.eq_ignore_ascii_case(&self.info.name) {
+            return Some(self.info.sid.clone());
+        }
+        self.server_source_sid(name)
+    }
+
+    /// The name of the server `sid`, if it is linked.
+    #[must_use]
+    pub fn server_name_of_sid(&self, sid: &str) -> Option<String> {
+        if let Some(link) = self.links.get(sid) {
+            return Some(link.name.clone());
+        }
+        self.remote_servers.get(sid).map(|s| s.name.clone())
+    }
+
+    /// Name and description of the server `sid`, as `WHOIS` shows them.
+    #[must_use]
+    pub fn server_label(&self, sid: &str) -> (String, String) {
+        if let Some(link) = self.links.get(sid) {
+            return (link.name.clone(), link.description.clone());
+        }
+        match self.remote_servers.get(sid) {
+            Some(server) => (server.name.clone(), server.description.clone()),
+            None => (sid.to_owned(), "remote server".to_owned()),
+        }
     }
 
     /// Whether `source` names a linked server reachable through `peer_sid`.
@@ -7986,11 +8025,13 @@ impl Server {
         self.propagate_to_links(&msg.to_line());
     }
 
-    /// Tell every peer the topic and modes of a channel that was just created
-    /// here from a registration: they start it blank, and hold no
-    /// registration to restore it from. Call after the first member's
-    /// `SJOIN` went out, or the peers do not know the channel yet.
-    pub fn propagate_restored_channel(&self, channel: &ChannelEntry) {
+    /// Tell the peers what a channel that was just created here starts with,
+    /// where they do not know it: every peer when its topic and modes were
+    /// restored from a registration (each server keeps its own), and TS6
+    /// peers always (their new channels have no modes, ours have `+nt`).
+    /// `origin` is the peer that brought the channel, if one did. Call after
+    /// the first member's `SJOIN` went out, or they do not know the channel.
+    pub fn propagate_created_channel(&self, channel: &ChannelEntry, origin: Option<&str>) {
         use crate::s2s::LinkMessage;
         if self.links.is_empty() {
             return;
@@ -7999,7 +8040,9 @@ impl Server {
         if d.name.starts_with('&') {
             return;
         }
-        if let Some(topic) = &d.topic {
+        let restored = self.registered_channels.contains_key(&self.fold(&d.name));
+        let mut lines = Vec::new();
+        if let Some(topic) = d.topic.as_ref().filter(|_| restored) {
             let msg = LinkMessage::Stopic {
                 channel: d.name.clone(),
                 source: "*".to_owned(),
@@ -8007,7 +8050,7 @@ impl Server {
                 set_at: topic.set_at,
                 text: topic.text.clone(),
             };
-            self.propagate_to_links(&msg.to_line());
+            lines.push(msg.to_line());
         }
         let (mut flags, args) = d.modes.render(true);
         flags.push_str(&cleared_default_modes(&d.name, &d.modes));
@@ -8018,7 +8061,14 @@ impl Server {
             flags,
             args,
         };
-        self.propagate_to_links(&msg.to_line());
+        lines.push(msg.to_line());
+        for link in self.links.iter() {
+            if restored || (link.ts6 && origin != Some(link.sid.as_str())) {
+                for line in &lines {
+                    link.send(line.clone());
+                }
+            }
+        }
     }
 
     /// Propagate a local topic change to all peers (S2S).
@@ -8835,6 +8885,9 @@ impl Server {
     /// **older channel wins** (TS6 rules): the younger side wipes its modes and
     /// every member's status, because for the winner that channel never
     /// existed. A `0` timestamp means "unknown" and never resolves.
+    ///
+    /// Returns the channel if this join created it here: the caller then
+    /// owes the other links [`Self::propagate_created_channel`].
     pub fn remote_join(
         self: &Arc<Self>,
         channel_name: &str,
@@ -8879,11 +8932,9 @@ impl Server {
             .entry(uid.to_owned())
             .or_default()
             .insert(folded);
-        // Seeded from a registration only this server may know.
-        let restored = (created && self.registered_channels.contains_key(&self.fold(&display)))
-            .then(|| channel.clone());
+        let new_channel = created.then(|| channel.clone());
         if already {
-            return restored; // a burst re-join: membership refreshed, nothing to announce
+            return new_channel; // a burst re-join: membership refreshed, nothing to announce
         }
         // Rendered per recipient like a local JOIN, so `extended-join` clients
         // get the account/realname suffix and `server-time` clients a `@time`.
@@ -8919,7 +8970,7 @@ impl Server {
             crate::history::MessageKind::Join,
             String::new(),
         );
-        restored
+        new_channel
     }
 
     /// Whether our view of the channel is the authoritative (older) one, so a
@@ -9076,6 +9127,36 @@ impl Server {
             return self.by_id.get(&id).map(|e| e.nick());
         }
         self.remote_user_by_uid(uid).map(|u| u.nick)
+    }
+
+    /// What a TS6 peer is told about the user `uid`, local or remote.
+    pub(crate) fn bridge_identity(&self, uid: &str) -> Option<BridgeIdentity> {
+        if let Some(id) = self.local_id_of_uid(uid) {
+            let entry = self.by_id.get(&id)?;
+            let d = entry.data.lock();
+            return Some(BridgeIdentity {
+                nick: d.nick.clone(),
+                user: d.user.clone(),
+                host: d.host.clone(),
+                oper: d.oper,
+                invisible: d.invisible,
+            });
+        }
+        self.remote_user_by_uid(uid).map(|u| BridgeIdentity {
+            nick: u.nick,
+            user: u.user,
+            host: u.host,
+            oper: u.oper,
+            invisible: u.invisible,
+        })
+    }
+
+    /// The channels the remote user `uid` is in (folded names).
+    pub(crate) fn channels_of_remote(&self, uid: &str) -> Vec<String> {
+        self.remote_channels
+            .get(uid)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// The display source for an S2S event: the acting user's hostmask, our
