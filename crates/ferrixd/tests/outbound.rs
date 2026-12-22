@@ -356,6 +356,41 @@ async fn a_source_that_hangs_holds_up_nothing() {
     task.abort();
 }
 
+/// `ctl update-check` runs outside the background task, so nothing cancels it
+/// when a `REHASH` changes the settings: its result must not count any more.
+#[tokio::test]
+async fn a_result_for_settings_that_changed_meanwhile_is_dropped() {
+    let changes: [fn(&mut UpdatesConfig); 2] = [
+        |c| c.enabled = false,
+        |c| c.include_prereleases = !c.include_prereleases,
+    ];
+    for change in changes {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = server();
+        let mut config = updates(&format!("http://{}", listener.local_addr().unwrap()));
+        server.updates.set_config(config.clone());
+        let check = tokio::spawn({
+            let server = server.clone();
+            async move { update::check(&server).await }
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        change(&mut config);
+        server.updates.set_config(config);
+        let body = manifest("99.0.0");
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut request = [0; 1024];
+        assert!(stream.read(&mut request).await.unwrap() > 0);
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        drop(stream);
+        let err = check.await.unwrap().unwrap_err();
+        assert!(err.contains("settings changed"), "{err}");
+        assert!(server.updates.findings().is_none());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_update_check_times_out() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -508,6 +543,10 @@ async fn a_listing_is_sent_verified_over_irc_and_removed() {
     ));
     let request = next(&mut rx).await;
     assert!(request.starts_with("PUT /v1/listing HTTP/1.1\r\n"));
+    let listed_at: u64 = header(&request, "Ferrixd-Timestamp")
+        .unwrap()
+        .parse()
+        .unwrap();
     let body = verified(&request);
     assert_eq!(
         keys(&body),
@@ -547,6 +586,12 @@ async fn a_listing_is_sent_verified_over_irc_and_removed() {
     let request = next(&mut rx).await;
     assert!(request.starts_with("DELETE /v1/listing HTTP/1.1\r\n"));
     verified(&request);
+    // Within the same second, and still not a replay to the service.
+    let delisted_at: u64 = header(&request, "Ferrixd-Timestamp")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(delisted_at > listed_at, "{delisted_at} after {listed_at}");
 
     let reset = reporting::control(&server, &["reset-id".into()])
         .await

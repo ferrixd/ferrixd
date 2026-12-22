@@ -101,6 +101,11 @@ pub struct Config {
     pub logging: LoggingConfig,
 }
 
+/// A validated `interval_hours` setting as a duration.
+fn hours(hours: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(hours.max(1) * 3600)
+}
+
 /// The update check (`[updates]`), see [`crate::update`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,7 +146,7 @@ impl UpdatesConfig {
     /// The time between two checks.
     #[must_use]
     pub fn interval(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.interval_hours.max(1) * 3600)
+        hours(self.interval_hours)
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -262,7 +267,7 @@ impl ReportingConfig {
     /// The time between two reports.
     #[must_use]
     pub fn interval(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.interval_hours.max(1) * 3600)
+        hours(self.interval_hours)
     }
 
     fn validate(&self) -> Result<(), ConfigError> {

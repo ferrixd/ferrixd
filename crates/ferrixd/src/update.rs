@@ -356,11 +356,7 @@ impl Updates {
         if *current == config {
             return;
         }
-        // A result from another source, or under other rules, says nothing.
-        if !config.enabled
-            || current.source != config.source
-            || current.include_prereleases != config.include_prereleases
-        {
+        if !config.enabled || !same_question(&current, &config) {
             *self.state.lock() = State::default();
         }
         *current = config;
@@ -427,6 +423,12 @@ impl Updates {
     }
 }
 
+/// Whether a result obtained under `a` also answers for `b`. One from another
+/// source, or under other rules, says nothing.
+fn same_question(a: &UpdatesConfig, b: &UpdatesConfig) -> bool {
+    a.enabled == b.enabled && a.source == b.source && a.include_prereleases == b.include_prereleases
+}
+
 /// Fetch and evaluate the manifest once (the task, and `ctl update-check`).
 ///
 /// # Errors
@@ -459,11 +461,13 @@ pub async fn check(server: &Arc<Server>) -> Result<Findings, String> {
     }
     .await;
 
-    // Settings changed while the request ran: its result is not for them.
-    if updates.config().source != config.source {
-        return Err("the settings changed during the check".to_owned());
-    }
     let announce = {
+        // Held until the result is stored, so that no `REHASH` comes between.
+        // (`set_config` takes the two locks in the same order.)
+        let current = updates.config.read();
+        if !same_question(&current, &config) {
+            return Err("the settings changed during the check".to_owned());
+        }
         let mut state = updates.state.lock();
         match &result {
             Ok(findings) => {
