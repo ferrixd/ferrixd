@@ -8,13 +8,15 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpSocket;
 use tokio_rustls::TlsConnector;
 
@@ -23,12 +25,54 @@ pub type Reader = BufReader<Box<dyn AsyncRead + Unpin + Send>>;
 /// The writing side of a load connection.
 pub type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
-/// Write `bytes` and flush them: a TLS stream can keep encrypted bytes
-/// buffered after `write_all` returns, until the next write or a flush.
-pub async fn send<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    writer.write_all(bytes).await?;
-    writer.flush().await
+/// How long a protocol write may take where the caller sets no deadline.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a cut-off write's shutdown may take (TLS sends close_notify,
+/// which a peer that does not read can hold up).
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// [`send_by`] with a deadline [`SEND_TIMEOUT`] from now.
+pub async fn send(writer: &mut Writer, bytes: &[u8]) -> io::Result<()> {
+    send_by(writer, bytes, tokio::time::Instant::now() + SEND_TIMEOUT).await
+}
+
+/// Write `bytes` and flush them by `deadline` (a TLS stream can keep
+/// encrypted bytes buffered after `write_all` returns, until the next write
+/// or a flush). A write cut off may leave a partial line, so the connection
+/// is then shut down (within [`SHUTDOWN_GRACE`]) and the writer replaced by
+/// one that always fails: nothing can follow the fragment. The error is
+/// `TimedOut`.
+pub async fn send_by(
+    writer: &mut Writer,
+    bytes: &[u8],
+    deadline: tokio::time::Instant,
+) -> io::Result<()> {
+    let write = async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    };
+    if let Ok(result) = tokio::time::timeout_at(deadline, write).await {
+        return result;
+    }
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, writer.shutdown()).await;
+    *writer = Box::new(Severed);
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+/// The writing side of a connection a cut-off write left unusable.
+struct Severed;
+
+impl AsyncWrite for Severed {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// How long the steps of one connection took.
@@ -86,7 +130,11 @@ impl Dialer {
     ) -> io::Result<(Reader, Writer, Timing)> {
         let started = Instant::now();
         let socket = TcpSocket::new_v4()?;
-        socket.bind(SocketAddr::new(IpAddr::V4(src), 0))?;
+        // A loopback source cannot reach another host: there the system
+        // picks the address.
+        if addr.ip().is_loopback() {
+            socket.bind(SocketAddr::new(IpAddr::V4(src), 0))?;
+        }
         let stream = socket.connect(addr).await?;
         stream.set_nodelay(true).ok();
         let tcp = started.elapsed();
@@ -114,7 +162,8 @@ impl Dialer {
     }
 }
 
-/// The source address for client `id` spread over `src_ips` loopback addresses.
+/// The source address for client `id` spread over `src_ips` loopback
+/// addresses (used only when the target is a loopback address).
 pub fn source(id: usize, src_ips: usize) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 0, (1 + (id % src_ips.max(1))) as u8)
 }

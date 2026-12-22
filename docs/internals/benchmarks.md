@@ -261,8 +261,33 @@ server RSS, CPU, database size and the window's delivery latency.
 compares the start of the run (after a 10 % warm-up) with its end, and
 flags RSS growth over 10 %, a doubled p99, and any loss.
 
-The results of a 1-hour run on this host follow in this release's PR. The
-**72-hour run** that #111 asks for needs a self-hosted runner: dispatch
+A **1-hour run** on this host (`soak.json`, 11 reconnect storms):
+
+| | After warm-up | End |
+| --- | ---: | ---: |
+| Delivery p50 / p99 (per window) | 0.38 / 0.68 ms | 0.45 / 0.68 ms |
+| Server CPU | 0.03 cores | 0.03 cores |
+| Server RSS | 31.1 MiB | 39.4 MiB |
+
+Nothing was lost: all 1,296,000 deliveries and all 2,200 replays (110,000
+lines) arrived. The database grew to 25.7 MB and stopped there after about
+52 minutes, when retention began to prune.
+
+**The run was flagged for its RSS growth**, 27 % after the warm-up. The
+growth slowed but had not clearly stopped when the hour ended. Two shorter
+runs with 59 storms each looked for a leak per reconnect:
+
+| Run | RSS |
+| --- | --- |
+| 10 minutes, no SQLite (`soak-churn-no-sqlite.json`) | 36 MiB after 15 storms, then 36–39 MiB, 37.6 MiB at the end |
+| 20 minutes, with SQLite (`soak-churn.json`) | 42 MiB after 10 storms, level until storm 33, then up to 47.7 MiB while the database grew to 16 MB |
+
+So reconnecting does not appear to leak: without SQLite, the last 40-odd
+storms added no steady growth. The rest appears only with SQLite, while
+the database grows. SQLite's page caches would explain it, but that was
+not confirmed, and no run was long enough to show where RSS settles. The
+**72-hour run** that #111 asks for has to answer that. It needs a
+self-hosted runner: dispatch
 `reliability.yml` with `soak_minutes: 4320` and `runner: self-hosted`.
 GitHub-hosted runners stop after 6 hours, so the weekly scheduled run
 soaks for 5.
@@ -368,9 +393,12 @@ generator over loopback addresses).
 `run-benchmarks.py` measures on one host only: it starts each case's
 server itself and connects to `127.0.0.1`, and `--host-label` only labels
 the reports. For a two-host setup, start `ferrixd` on the server host
-(with `ci/loadtest/ferrixd.toml`, its binds changed to a reachable
-address) and run `loadtest` directly on the generator host, for example
-`loadtest connect <server>:6697 --tls --count 10000` or
-`loadtest traffic <server>:6667 --profile large-channel`. Without
+with `ci/loadtest/ferrixd.toml`, its binds changed to a reachable
+address and `allow_plain_nonlocal = true` under `[server]` (or no
+`plain_bind`, and `--tls` for every run). Then run `loadtest` directly on
+the generator host, for example
+`loadtest connect <server>:16697 --tls --count 10000` or
+`loadtest traffic <server>:16667 --profile large-channel` (`--src-ips`
+applies to loopback targets only). Without
 `--server-pid` the reports then hold no server memory or CPU: read those
 on the server host.

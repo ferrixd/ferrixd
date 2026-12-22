@@ -42,7 +42,7 @@ jobs:
         run: |
           # A whole number from 15 to 4320 (72 hours), read as decimal
           # (bash would read a leading zero as octal). The summary needs at
-          # least 10 one-minute samples after the warm-up; anything longer
+          # least 10 one-minute samples in total; anything longer
           # than 72 hours would run into the job's timeout.
           if ! [[ "$MINUTES" =~ ^[0-9]{1,5}$ ]] || (( 10#$MINUTES < 15 || 10#$MINUTES > 4320 )); then
             echo "::error::soak_minutes must be a whole number from 15 to 4320, not '$MINUTES'"

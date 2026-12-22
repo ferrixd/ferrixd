@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use ferrixd::history::{MessageKind, PersistOp, StoredMessage};
+use ferrixd::history::{MessageKind, PersistOp, PersistSink, StoredMessage};
 use ferrixd::search::{Query, SearchIndex};
 use serde_json::{Value, json};
 
@@ -261,7 +261,7 @@ fn main() {
             );
             written += 1;
         }
-        drain(&progress);
+        drain(&sink);
         let secs = started.elapsed().as_secs_f64();
         // Saved now: the mixed phase below writes more rows.
         let bulk_rows = written - first;
@@ -445,7 +445,7 @@ fn mixed_phase(
     // writes committed while they finish, count with the time they took.
     let searched_secs = started.elapsed().as_secs_f64();
     let drained = Instant::now();
-    drain(&progress);
+    drain(sink);
     let total_secs = started.elapsed().as_secs_f64();
     let committed = progress.committed.load(Ordering::SeqCst) - committed_before;
     lags.sort_unstable();
@@ -465,13 +465,17 @@ fn mixed_phase(
     })
 }
 
-/// Wait until the writer has settled every queued operation, and stop the
-/// run if any failed: a rejected write is not a measured one.
-fn drain(progress: &ferrixd::history::PersistProgress) {
-    while progress.pending() > 0 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let failed = progress.failed.load(Ordering::SeqCst);
+/// Wait until the writer has settled every queued operation and pruned after
+/// it (the barrier is released only then), and stop the run if any failed:
+/// a rejected write is not a measured one.
+fn drain(sink: &PersistSink) {
+    let (ack, done) = tokio::sync::oneshot::channel();
+    assert!(
+        sink.send(PersistOp::Flush(ack)),
+        "the history writer stopped"
+    );
+    done.blocking_recv().expect("the history writer stopped");
+    let failed = sink.progress().failed.load(Ordering::SeqCst);
     assert!(
         failed == 0,
         "{failed} history writes failed; the measurement is invalid"

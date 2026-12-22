@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncBufReadExt;
 
 use crate::net::{Dialer, Reader, Writer};
 use tokio::sync::{Notify, Semaphore};
@@ -678,15 +678,23 @@ pub async fn run(args: &[String]) -> i32 {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     shared.stopping.store(true, Ordering::SeqCst);
-    for task in tasks {
-        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    for mut task in tasks {
+        if tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+        {
+            // Still busy (a replay, say): end it, so that its connection
+            // is closed before the after-run sample.
+            task.abort();
+            let _ = task.await;
+        }
     }
     // The senders' write halves: with the readers gone, dropping them
     // closes the last connections before the after-run sample below.
     drop(writers);
     {
         // A replay still unfinished now failed: it must not vanish from
-        // the report (a detached task records nothing after this).
+        // the report.
         let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
         let unfinished = replay.started.saturating_sub(replay.finished());
         replay.failed += unfinished;
@@ -890,7 +898,16 @@ async fn receive(
             group.received.fetch_add(1, Ordering::SeqCst);
         }
         if role == Role::Slow {
-            tokio::time::sleep(slow_delay).await;
+            // In short naps, so that a long delay still ends with the run
+            // (and its samples are merged below).
+            let wake = Instant::now() + slow_delay;
+            while !shared.stopping.load(Ordering::SeqCst) {
+                let left = wake.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(left.min(Duration::from_millis(200))).await;
+            }
         }
     }
     group
@@ -1111,42 +1128,10 @@ enum Wrote {
     TimedOut,
 }
 
-/// The writing side of a connection a cut-off write left unusable: every
-/// write fails, so no line can follow the fragment.
-struct Severed;
-
-impl tokio::io::AsyncWrite for Severed {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-        _: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-    }
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-    }
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-}
-
-/// How long a cut-off write's shutdown may take (TLS sends close_notify,
-/// which a peer that does not read can hold up).
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
-
-/// Write one line by `deadline`, flushed (TLS may buffer encrypted bytes
-/// after `write_all` returns). Waiting for the writer and writing are
-/// bounded separately: a write cut off may leave a partial line, so while
-/// the guard is still held the connection is shut down (within
-/// [`SHUTDOWN_GRACE`]) and its writer replaced by one that always fails,
-/// and no other task can append a line to the fragment.
+/// Write one line by `deadline`. Waiting for the writer and writing are
+/// bounded separately: a write cut off disables the writer while the guard
+/// is still held (see [`crate::net::send_by`]), so no other task can append
+/// a line to the fragment.
 async fn write_line(
     writer: &tokio::sync::Mutex<Writer>,
     line: &[u8],
@@ -1156,18 +1141,10 @@ async fn write_line(
         // Nothing written: the connection is still whole.
         return Wrote::TimedOut;
     };
-    let write = async {
-        wr.write_all(line).await?;
-        wr.flush().await
-    };
-    match tokio::time::timeout_at(deadline, write).await {
-        Ok(Ok(())) => Wrote::Done,
-        Ok(Err(_)) => Wrote::Failed,
-        Err(_) => {
-            let _ = tokio::time::timeout(SHUTDOWN_GRACE, wr.shutdown()).await;
-            *wr = Box::new(Severed);
-            Wrote::TimedOut
-        }
+    match crate::net::send_by(&mut wr, line, deadline).await {
+        Ok(()) => Wrote::Done,
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Wrote::TimedOut,
+        Err(_) => Wrote::Failed,
     }
 }
 
