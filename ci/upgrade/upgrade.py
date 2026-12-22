@@ -90,33 +90,6 @@ def seed(host: str, port: int) -> None:
 HISTORY_CAPS = ["batch", "draft/chathistory", "server-time", "message-tags"]
 
 
-def replay(client: Client, target: str) -> list[str]:
-    """The PRIVMSG texts of `target`'s whole history, oldest first: pages of
-    `CHATHISTORY LATEST`, then `BEFORE msgid=…`, until one comes back short."""
-    texts: list[str] = []
-    before = None
-    while True:
-        selector = f"BEFORE {target} msgid={before}" if before else f"LATEST {target} *"
-        client.send(f"CHATHISTORY {selector} 100")
-        page: list[tuple[str, str]] = []
-        batch = None
-        deadline = time.monotonic() + 15
-        while True:
-            tags, _, command, params = parse(client.recv_line(deadline))
-            if command == "BATCH" and params[0].startswith("+") and params[1:2] == ["chathistory"]:
-                batch = params[0][1:]
-            elif command == "BATCH" and batch and params[0] == "-" + batch:
-                break
-            elif command == "PRIVMSG" and batch and tags.get("batch") == batch:
-                page.append((tags.get("msgid", ""), params[-1]))
-            elif command == "FAIL":
-                raise IrcError(f"CHATHISTORY {target}: {params}")
-        texts = [t for _, t in page] + texts
-        if len(page) < 100 or not page[0][0]:
-            return texts
-        before = page[0][0]
-
-
 # Direct-message history is filed by identity (account, else nick) since
 # 1.4.0; DMs that 1.0–1.3 filed under nicks are deliberately not shown to
 # an account afterwards (CHANGELOG 1.4.0), so a nick-taker never reads them.
@@ -132,11 +105,10 @@ def parse_version(text: str) -> tuple[int, ...]:
         return ()
 
 
-def check(host: str, port: int, old_version: tuple[int, ...] = DM_BY_IDENTITY) -> list[str]:
-    """Run every check; return the failures (empty = all passed).
-    `old_version` is the release that wrote the data."""
-    failures: list[str] = []
-    clients = {}
+def log_in(host: str, port: int) -> tuple[dict[str, Client], list[str]]:
+    """Log in to every seeded account: the clients by account, and what
+    failed."""
+    clients, failures = {}, []
     for name, password in ACCOUNTS:
         c = Client(host, port, name + "_")
         try:
@@ -144,55 +116,65 @@ def check(host: str, port: int, old_version: tuple[int, ...] = DM_BY_IDENTITY) -
             clients[name] = c
         except IrcError as exc:
             failures.append(f"account {name} cannot log in: {exc}")
-    if "alice" not in clients:
-        return failures
-    alice = clients["alice"]
+    return clients, failures
 
-    # The registered channel's topic is restored on the first join.
+
+def check_channel(alice: Client) -> list[str]:
+    """The registered channel's topic (restored on the first join) and
+    history."""
+    failures = []
     alice.send(f"JOIN {CHANNEL}")
-    lines = alice.wait_numeric("366")
-    topics = [parse(line)[3][-1] for line in lines if parse(line)[2] == "332"]
+    replies = [parse(line) for line in alice.wait_numeric("366")]
+    topics = [params[-1] for _, _, command, params in replies if command == "332"]
     if topics != [TOPIC]:
         failures.append(f"{CHANNEL} topic after the upgrade: {topics!r}, expected {[TOPIC]!r}")
-
-    got = replay(alice, CHANNEL)
+    got = [text for _, text in alice.history(CHANNEL)]
     want = [text for _, text in MESSAGES]
     if [t for t in got if t.startswith("seed message")] != want:
         failures.append(f"{CHANNEL} history: {len(got)} lines, expected the {len(want)} seeded in order: {got!r}")
+    return failures
 
-    if "bob" in clients:
-        got = replay(clients["bob"], "alice")
-        if old_version >= DM_BY_IDENTITY and DIRECT not in got:
-            failures.append(f"the direct message is not in bob's history with alice: {got!r}")
-        if old_version < DM_BY_IDENTITY and DIRECT in got:
-            failures.append(
-                "a direct message filed by nick before 1.4.0 is shown to an account; "
-                "it must stay hidden (CHANGELOG 1.4.0)"
-            )
 
-    # SEARCH, where the new server offers it.
+def check_direct(bob: Client, old_version: tuple[int, ...]) -> list[str]:
+    """Bob's direct messages with alice."""
+    got = [text for _, text in bob.history("alice")]
+    if old_version >= DM_BY_IDENTITY and DIRECT not in got:
+        return [f"the direct message is not in bob's history with alice: {got!r}"]
+    if old_version < DM_BY_IDENTITY and DIRECT in got:
+        return [
+            "a direct message filed by nick before 1.4.0 is shown to an account; "
+            "it must stay hidden (CHANGELOG 1.4.0)"
+        ]
+    return []
+
+
+def check_search(alice: Client) -> list[str]:
+    """SEARCH, where the new server offers it."""
     alice.send("CAP LS 302")
     caps = " ".join(alice.wait(lambda t, s, c, p: c == "CAP" and p[1] == "LS" and p[-2:-1] != ["*"], "CAP LS"))
-    if "soju.im/search" in caps:
-        alice.send("CAP REQ soju.im/search")
-        alice.wait(lambda t, s, c, p: c == "CAP" and p[1] in ("ACK", "NAK"), "CAP ACK")
-        alice.send(f"SEARCH in={CHANNEL};text=seed;limit=100")
-        found = 0
-        batch = None
-        deadline = time.monotonic() + 15
-        while True:
-            tags, _, command, params = parse(alice.recv_line(deadline))
-            if command == "BATCH" and params[0].startswith("+"):
-                batch = params[0][1:]
-            elif command == "BATCH" and batch and params[0] == "-" + batch:
-                break
-            elif command == "PRIVMSG" and tags.get("batch") == batch:
-                found += 1
-            elif command == "FAIL":
-                failures.append(f"SEARCH failed: {params}")
-                break
-        if found != len(MESSAGES):
-            failures.append(f"SEARCH found {found} seeded messages, expected {len(MESSAGES)}")
+    if "soju.im/search" not in caps:
+        return []
+    alice.send("CAP REQ soju.im/search")
+    alice.wait(lambda t, s, c, p: c == "CAP" and p[1] in ("ACK", "NAK"), "CAP ACK")
+    alice.send(f"SEARCH in={CHANNEL};text=seed;limit=100")
+    try:
+        found = len(alice.read_batch("SEARCH"))
+    except IrcError as exc:
+        return [f"SEARCH failed: {exc}"]
+    if found != len(MESSAGES):
+        return [f"SEARCH found {found} seeded messages, expected {len(MESSAGES)}"]
+    return []
+
+
+def check(host: str, port: int, old_version: tuple[int, ...] = DM_BY_IDENTITY) -> list[str]:
+    """Run every check; return the failures (empty = all passed).
+    `old_version` is the release that wrote the data."""
+    clients, failures = log_in(host, port)
+    if "alice" in clients:
+        failures += check_channel(clients["alice"])
+        if "bob" in clients:
+            failures += check_direct(clients["bob"], old_version)
+        failures += check_search(clients["alice"])
     for c in clients.values():
         c.quit()
     return failures

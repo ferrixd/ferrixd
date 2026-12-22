@@ -101,6 +101,39 @@ class Client:
     def wait_numeric(self, *numerics: str, timeout: float | None = None) -> list[str]:
         return self.wait(lambda t, s, c, p: c in numerics, "/".join(numerics), timeout)
 
+    # -- history ---------------------------------------------------------
+    def read_batch(self, what: str, kind: str | None = None) -> list[tuple[str, str]]:
+        """Read one batch reply (of type `kind`, if given) to its end; return
+        the (msgid, text) of every PRIVMSG in it."""
+        page: list[tuple[str, str]] = []
+        batch = None
+        deadline = time.monotonic() + self.timeout
+        while True:
+            tags, _, command, params = parse(self.recv_line(deadline))
+            if command == "FAIL":
+                raise IrcError(f"{what}: {params}")
+            if command == "BATCH":
+                if params[0].startswith("+") and kind in (None, *params[1:2]):
+                    batch = params[0][1:]
+                elif batch and params[0] == "-" + batch:
+                    return page
+            elif command == "PRIVMSG" and batch and tags.get("batch") == batch:
+                page.append((tags.get("msgid", ""), params[-1]))
+
+    def history(self, target: str) -> list[tuple[str, str]]:
+        """The (msgid, text) of `target`'s whole history, oldest first: pages
+        of `CHATHISTORY LATEST`, then `BEFORE msgid=…`, until one comes back
+        short."""
+        out: list[tuple[str, str]] = []
+        selector = f"LATEST {target} *"
+        while True:
+            self.send(f"CHATHISTORY {selector} 100")
+            page = self.read_batch(f"CHATHISTORY {target}", "chathistory")
+            out = page + out
+            if len(page) < 100 or not page[0][0]:
+                return out
+            selector = f"BEFORE {target} msgid={page[0][0]}"
+
     # -- registration ----------------------------------------------------
     def register(
         self,
