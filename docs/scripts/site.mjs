@@ -17,6 +17,13 @@ export function parseTag(tag) {
   return m && { tag, version: tag.slice(1), major: +m[1], minor: +m[2], patch: +m[3], pre: Boolean(m[4]), line: `${m[1]}.${m[2]}` };
 }
 
+/** The release tags among `tags` that `list` (one per line) names; all of
+ * them without a list. */
+export function readyTags(tags, list) {
+  const ready = list === undefined ? null : new Set(list.split('\n').map((line) => line.trim()));
+  return tags.filter((tag) => parseTag(tag) && (!ready || ready.has(tag)));
+}
+
 const order = (a, b) => a.major - b.major || a.minor - b.minor || a.patch - b.patch;
 
 /** The date and the security flag of `version`'s changelog section. */

@@ -11,6 +11,7 @@ function loadWorker(windows: Array<{ url: string; focused?: boolean; visibilityS
   const openWindow = vi.fn(async () => undefined);
   const worker = {
     location: { origin },
+    skipWaiting: vi.fn(async () => undefined),
     addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener),
     clients: { matchAll: vi.fn(async () => windows), openWindow, claim: vi.fn(async () => undefined) },
     registration: { showNotification },
@@ -116,6 +117,25 @@ describe('service worker file navigation', () => {
 });
 
 describe('service worker caches', () => {
+  it('moves the cache of a build that returns (a rollback) to the end', async () => {
+    const mine = 'ferrix-shell-__FERRIX_BUILD__';
+    const names = new Set([mine, 'ferrix-shell-bbb']);
+    vi.stubGlobal('caches', {
+      delete: async (key: string) => names.delete(key),
+      open: async (key: string) => {
+        names.add(key);
+        return { addAll: async () => undefined };
+      },
+    });
+    try {
+      const worker = loadWorker([]);
+      await worker.dispatch('install', {});
+      expect([...names]).toEqual(['ferrix-shell-bbb', mine]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps the previous build for tabs that still run it, and drops older ones', async () => {
     const deleted: string[] = [];
     vi.stubGlobal('caches', {

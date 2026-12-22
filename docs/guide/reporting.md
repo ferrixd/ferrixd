@@ -110,7 +110,9 @@ affected.
    ferrixd ctl reporting reset-id
    ```
 
-   Do this after `delist`: the service accepts a removal only from the ID
+   This forgets the IDs of both reports, so a heartbeat that stays on is
+   counted as a new server. `reset-id listing` or `reset-id heartbeat`
+   forgets only that one. Do this after `delist`: the service accepts a removal only from the ID
    that made the listing.
 
 Back up `state_file` if you want to keep the listing's identity when moving

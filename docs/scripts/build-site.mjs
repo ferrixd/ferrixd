@@ -6,7 +6,11 @@
  *   /ferrixd/vX.Y/       older minor lines, each at its last patch release
  *   /ferrixd/releases.json   the release manifest for `[updates]`
  *
- *   node scripts/build-site.mjs [--out DIR] [--dev REF] [--main REF]
+ *   node scripts/build-site.mjs [--out DIR] [--dev REF] [--main REF] [--ready FILE]
+ *
+ * FILE lists the tags whose release has its downloads, one per line. Others
+ * are left out: a release still being built must not be announced. Without
+ * it, every tag counts.
  *
  * Every version is built from its own content and sidebar with this
  * checkout's VitePress and theme, so the selector and the banners also reach
@@ -19,7 +23,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-import { changelogEntry, manifest, parseTag, siteVersions } from './site.mjs';
+import { changelogEntry, manifest, parseTag, readyTags, siteVersions } from './site.mjs';
 
 const docs = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repo = resolve(docs, '..');
@@ -28,6 +32,7 @@ const { values: args } = parseArgs({
     out: { type: 'string', default: join(docs, '.vitepress/dist') },
     dev: { type: 'string', default: 'HEAD' },
     main: { type: 'string', default: 'HEAD' },
+    ready: { type: 'string' },
   },
 });
 
@@ -35,7 +40,7 @@ const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8'
 const show = (ref, path) => git('show', `${ref}:${path}`);
 const cargoVersion = (ref) => /^version = "([^"]+)"/m.exec(show(ref, 'Cargo.toml'))[1];
 
-const tags = git('tag', '--list', 'v*').split('\n').filter(parseTag);
+const tags = readyTags(git('tag', '--list', 'v*').split('\n'), args.ready && readFileSync(args.ready, 'utf8'));
 const releases = tags.map((tag) => {
   const { version } = parseTag(tag);
   // The changelog at the tag itself: a maintenance release of an older line

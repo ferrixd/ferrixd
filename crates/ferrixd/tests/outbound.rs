@@ -391,6 +391,96 @@ async fn a_result_for_settings_that_changed_meanwhile_is_dropped() {
     }
 }
 
+/// Turning only the notices off during a check keeps its result, but the
+/// operators online are left alone.
+#[tokio::test]
+async fn notices_turned_off_during_a_check_are_not_sent() {
+    for notify in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = server();
+        let hash = AccountStore::hash_password("pw", "admin").unwrap();
+        server.opers.upsert_password("admin", hash);
+        let (client, end) = tokio::io::duplex(64 * 1024);
+        let peer = "127.0.0.1:4242".parse().unwrap();
+        tokio::spawn(ferrixd::connection::serve(
+            end,
+            peer,
+            context(&server),
+            None,
+            false,
+            None,
+        ));
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        write
+            .write_all(b"NICK root\r\nUSER root 0 * :r\r\nOPER admin pw\r\n")
+            .await
+            .unwrap();
+        while !lines.next_line().await.unwrap().unwrap().contains(" 381 ") {}
+
+        let mut config = updates(&format!("http://{}", listener.local_addr().unwrap()));
+        server.updates.set_config(config.clone());
+        let check = tokio::spawn({
+            let server = server.clone();
+            async move { update::check(&server).await }
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        config.notify_operators = notify;
+        server.updates.set_config(config);
+        let body = manifest("99.0.0");
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut request = [0; 1024];
+        assert!(stream.read(&mut request).await.unwrap() > 0);
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        drop(stream);
+        assert!(check.await.unwrap().unwrap().available);
+
+        write.write_all(b"PING :end\r\n").await.unwrap();
+        let mut told = false;
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            told |= line.contains("99.0.0 is available");
+            if line.contains("PONG") {
+                break;
+            }
+        }
+        assert_eq!(told, notify);
+    }
+}
+
+/// The counters hold everything a client could read: also the last line of
+/// a connection, and the only one of a refused connection.
+#[tokio::test]
+async fn closing_lines_are_counted() {
+    for allowed in [100, 0] {
+        let server = server();
+        let (mut client, end) = tokio::io::duplex(64 * 1024);
+        let mut context = context(&server);
+        context.max_clients_per_ip = allowed;
+        let peer = "127.0.0.1:4242".parse().unwrap();
+        let task = tokio::spawn(ferrixd::connection::serve(
+            end, peer, context, None, false, None,
+        ));
+        client
+            .write_all(b"NICK a\r\nUSER a 0 * :a\r\nQUIT :bye\r\n")
+            .await
+            .unwrap();
+        let mut seen = String::new();
+        client.read_to_string(&mut seen).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(seen.contains(" 001 "), allowed > 0, "{seen}");
+        assert!(seen.lines().last().unwrap().contains("ERROR"), "{seen}");
+        let metrics = ferrixd::metrics::render(&server);
+        for (name, value) in [("lines", seen.lines().count()), ("bytes", seen.len())] {
+            let expected = format!("ferrixd_{name}_sent_total {value}\n");
+            assert!(metrics.contains(&expected), "{expected}{metrics}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_update_check_times_out() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

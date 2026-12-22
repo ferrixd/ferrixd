@@ -35,7 +35,8 @@ date.
   tabs. From then on the client offers it.
 - **Rolling back** to 1.12, 1.11, 1.10 or 1.9 needs no conversion (tested).
   Remove `[updates]` and `[reporting]` first: older versions refuse to start
-  with sections they do not know.
+  with sections they do not know. For 1.10 and 1.9, also remove
+  `[persistence] retain_messages` if you set it (new in 1.11).
 
 ### Added
 

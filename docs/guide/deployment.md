@@ -143,7 +143,8 @@ Restart=on-failure
 RestartSec=2
 # One descriptor per client; the default of 1,024 ends at about 1,000 users.
 LimitNOFILE=65536
-# Stopping writes everything still queued to the database.
+# Stopping waits up to 2 seconds for queued messages to reach the database,
+# whatever is set here. `ferrixd ctl drain --wait` waits for all of them.
 TimeoutStopSec=60
 # Creates /run/ferrixd (owned by ferrixd) for the [control] socket.
 RuntimeDirectory=ferrixd

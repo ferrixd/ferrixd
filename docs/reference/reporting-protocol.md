@@ -34,7 +34,8 @@ ferrixd-report-v1
 <SHA-256 of the body, lowercase hex>
 ```
 
-Any `2xx` answer means accepted; the body is ignored. Everything else counts
+Any `2xx` answer means accepted; the body is ignored, but it has to be
+complete and at most 16 KiB. An empty `204` is best. Everything else counts
 as a failure, and the server retries after about 1, 2, 4… minutes up to its
 interval. Redirects are not followed.
 
@@ -84,7 +85,8 @@ The ranges of `users`, `channels` and `uptime` are listed in the
 
 1. `Ferrixd-Timestamp` is within 5 minutes of its own clock, and newer than
    the last one accepted from this key (no replays).
-2. The signature verifies, and `instance` matches the key.
+2. The signature verifies, and `instance` in the body matches the key. A
+   `DELETE` has no body: `Ferrixd-Key` alone says whose listing it is.
 3. The body is at most 16 KiB and its fields keep the documented limits
    ([listing limits](/reference/config#reporting-listing)). All text is
    untrusted: escape it, and do not turn `contact` into a link unchecked.

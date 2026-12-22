@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { changelogEntry, documentedTags, manifest, siteVersions } from './site.mjs';
+import { changelogEntry, documentedTags, manifest, readyTags, siteVersions } from './site.mjs';
 
 const CHANGELOG = `# Changelog
 
@@ -46,6 +46,12 @@ test('support ends 90 days after the successor, as the policy says', () => {
 });
 
 const TAGS = ['v1.0.0', 'v1.8.2', 'v1.9.0', 'v1.9.1', 'v1.10.0', 'v1.11.0', 'v1.12.0-rc.1', 'nightly'];
+
+test('a release without its downloads is left out', () => {
+  assert.deepEqual(readyTags(['v1.0.0', 'v1.1.0', 'nightly', ''], 'v1.0.0\nnightly\n'), ['v1.0.0']);
+  assert.deepEqual(readyTags(['v1.0.0', 'v1.1.0', 'nightly', ''], undefined), ['v1.0.0', 'v1.1.0']);
+  assert.deepEqual(readyTags(['v1.0.0'], ''), []);
+});
 
 test('one documentation per minor line, without pre-releases', () => {
   assert.deepEqual(documentedTags(TAGS).map((t) => t.tag), ['v1.11.0', 'v1.10.0', 'v1.9.1']);

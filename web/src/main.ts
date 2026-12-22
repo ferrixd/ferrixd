@@ -33,10 +33,11 @@ const updates = new UpdateWatcher(buildOf(document.head.innerHTML));
 /** The chat on screen, for what a reload would interrupt. */
 let session: { chat: Chat; calls: CallManager } | null = null;
 
-/** Whether an offer to reload would come at a bad time. */
+/** Whether an offer to reload would come at a bad time. Sent messages may
+ * still wait in the client's paced queue. */
 function busyNow(): boolean {
   const { chat, calls } = session ?? {};
-  return Boolean(calls && (calls.call.peek() || calls.ringing.peek().length)) || Boolean(chat && hasUnsent(chat.buffers.peek())) || pageBusy();
+  return Boolean(calls && (calls.call.peek() || calls.ringing.peek().length)) || Boolean(chat && (chat.client.queued > 0 || hasUnsent(chat.buffers.peek()))) || pageBusy();
 }
 
 function show(build: (scope: Scope) => HTMLElement): void {

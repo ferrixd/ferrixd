@@ -5,6 +5,7 @@ name: docs
 # whole and deployed from main:
 #   - a push to main builds and deploys it;
 #   - a push to dev and a published release (release.yml) start a run on main;
+#   - once a week, so that support windows end without another change;
 #   - a pull request only builds its own documentation.
 
 on:
@@ -19,6 +20,8 @@ on:
       - "docs/**"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 1"
 
 permissions:
   contents: read
@@ -75,11 +78,16 @@ jobs:
 
       - name: Build all versions
         working-directory: docs
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           npm test
+          # SHA256SUMS is attached with the downloads (release.yml).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(any(.assets[]; .name == "SHA256SUMS" and .state == "uploaded")) | .tag_name' > "$RUNNER_TEMP/ready"
           dev=HEAD
           if git rev-parse --verify --quiet origin/dev >/dev/null; then dev=origin/dev; fi
-          npm run build:site -- --main HEAD --dev "$dev"
+          npm run build:site -- --main HEAD --dev "$dev" --ready "$RUNNER_TEMP/ready"
 
       - uses: actions/upload-pages-artifact@v5
         with:

@@ -49,8 +49,8 @@ gh release create vX.Y.Z --title "ferrixd vX.Y.Z" --generate-notes
 #   what starts release.yml. (You can also do it from the GitHub UI.)
 ```
 
-A `workflow_dispatch` run of the release workflow builds and smoke-tests every target **without
-publishing** — use it to smoke-test a change to the build matrix before releasing.
+A `workflow_dispatch` run of the release workflow builds every target and smoke-tests those
+[marked as tested](/guide/installation) **without publishing** — use it to smoke-test a change to the build matrix before releasing.
 
 ## What the workflow produces
 
@@ -91,7 +91,7 @@ be copied or tagged by hand.
 | `/ferrixd/` | the latest release: `main` while its version is the released one (so corrections appear without a release), otherwise the newest tag |
 | `/ferrixd/dev/` | the `dev` branch, marked as development version |
 | `/ferrixd/vX.Y/` | older minor lines since 1.9, each from its last tag, marked as outdated with the end of support |
-| `/ferrixd/releases.json` | the manifest for the [update check](/guide/updates), made from the tags: date and `### Security` heading from each tag's `CHANGELOG.md`, the plugin ABI, and the support windows of the [policy](/internals/release-policy#supported-versions) |
+| `/ferrixd/releases.json` | the manifest for the [update check](/guide/updates), made from the tags whose release has its downloads: date and `### Security` heading from each tag's `CHANGELOG.md`, the plugin ABI, and the support windows of the [policy](/internals/release-policy#supported-versions) |
 
 A `### Security` section in the changelog therefore makes servers announce
 the release as a security release: use it for fixes of vulnerabilities, and

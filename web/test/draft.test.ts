@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { appView } from '../src/ui/app';
 import { Scope } from '../src/ui/dom';
+import { hasUnsent } from '../src/ui/messages';
 import { fakeCalls } from './helpers';
 
 describe('composer draft', () => {
@@ -18,10 +19,13 @@ describe('composer draft', () => {
     const first = show();
     first.input.value = 'half a thought';
     first.scope.dispose();
+    expect(hasUnsent(chat.buffers.peek())).toBe(true);
 
     const second = show();
     expect(second.input.value).toBe('half a thought');
     second.input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    // Nor does it hold up the offer to reload for an update.
+    expect(hasUnsent(chat.buffers.peek())).toBe(false);
     second.scope.dispose();
 
     expect(show().input.value).toBe('');

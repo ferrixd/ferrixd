@@ -13,7 +13,15 @@ const CACHE = 'ferrix-shell-__FERRIX_BUILD__';
 const SHELL = ['/', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // A cache left from before a rollback is made anew: 'activate' relies on
+  // the order in which they were created.
+  event.waitUntil(
+    caches
+      .delete(CACHE)
+      .then(() => caches.open(CACHE))
+      .then((c) => c.addAll(SHELL))
+      .then(() => self.skipWaiting()),
+  );
 });
 
 self.addEventListener('activate', (event) => {

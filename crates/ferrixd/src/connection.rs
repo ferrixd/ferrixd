@@ -161,7 +161,7 @@ pub async fn serve<S>(
     let started = Instant::now();
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = FramedRead::new(read_half, IrcCodec::new(ctx.max_line));
-    let mut writer = FramedWrite::new(write_half, IrcCodec::new(ctx.max_line));
+    let writer = FramedWrite::new(write_half, IrcCodec::new(ctx.max_line));
 
     // Draining for a rolling restart: no new arrivals.
     if ctx.server.is_draining() {
@@ -169,8 +169,7 @@ pub async fn serve<S>(
             .command("ERROR")
             .trailing("Closing Link: this server is restarting, please try another")
             .build();
-        let _ = writer.send(bytes).await;
-        let _ = writer.close().await;
+        turn_away(writer, bytes, &ctx.server).await;
         return;
     }
 
@@ -181,8 +180,7 @@ pub async fn serve<S>(
             .command("ERROR")
             .trailing(&format!("Closing Link: D-Lined: {reason}"))
             .build();
-        let _ = writer.send(bytes).await;
-        let _ = writer.close().await;
+        turn_away(writer, bytes, &ctx.server).await;
         return;
     }
 
@@ -196,8 +194,7 @@ pub async fn serve<S>(
             .command("ERROR")
             .trailing("Too many connections from your IP")
             .build();
-        let _ = writer.send(bytes).await;
-        let _ = writer.close().await;
+        turn_away(writer, bytes, &ctx.server).await;
         return;
     }
 
@@ -222,8 +219,7 @@ pub async fn serve<S>(
                 .command("ERROR")
                 .trailing(&format!("Closing Link: {reason}"))
                 .build();
-            let _ = writer.send(bytes).await;
-            let _ = writer.close().await;
+            turn_away(writer, bytes, &ctx.server).await;
             return;
         }
     };
@@ -516,6 +512,21 @@ pub async fn serve<S>(
     info!(event = "connection.closed", %peer, elapsed = ?started.elapsed(), %reason, "connection finished");
 }
 
+/// Tell a connection that is refused why, and close it.
+async fn turn_away<W>(
+    mut writer: FramedWrite<W, IrcCodec>,
+    bytes: bytes::Bytes,
+    server: &crate::state::Server,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let len = bytes.len() as u64;
+    if writer.send(bytes).await.is_ok() {
+        server.metrics.note_line_sent(len);
+    }
+    let _ = writer.close().await;
+}
+
 /// Drain the mailbox to the socket until it closes or a `Close` is processed.
 async fn writer_loop<W>(
     mut writer: FramedWrite<W, IrcCodec>,
@@ -536,7 +547,10 @@ async fn writer_loop<W>(
                 server.metrics.note_line_sent(len);
             }
             Outbound::Close(bytes) => {
-                let _ = writer.send(bytes).await;
+                let len = bytes.len() as u64;
+                if writer.send(bytes).await.is_ok() {
+                    server.metrics.note_line_sent(len);
+                }
                 break;
             }
         }

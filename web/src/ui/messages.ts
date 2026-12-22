@@ -430,6 +430,8 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
   scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
   input.value = drafts.get(buffer) ?? '';
+  // This composer holds it from now on.
+  drafts.delete(buffer);
   let closed = false;
   // A message that did not go out (the connection closed while it waited):
   // its text back into this buffer's composer, unless something new is there.

@@ -89,15 +89,22 @@ impl Version {
                 && (part == "0" || !part.starts_with('0'));
             plain.then(|| part.parse().ok()).flatten()
         };
+        let pre = match pre {
+            Some(pre) => identifiers(pre)?,
+            None => Vec::new(),
+        };
+        if pre
+            .iter()
+            .any(|id| numeric(id) && id.len() > 1 && id.starts_with('0'))
+        {
+            return None;
+        }
         let mut numbers = core.split('.');
         let version = Self {
             major: number(numbers.next()?)?,
             minor: number(numbers.next()?)?,
             patch: number(numbers.next()?)?,
-            pre: match pre {
-                Some(pre) => identifiers(pre)?,
-                None => Vec::new(),
-            },
+            pre,
         };
         numbers.next().is_none().then_some(version)
     }
@@ -126,6 +133,11 @@ impl Version {
     }
 }
 
+/// Whether a pre-release identifier is a number.
+fn numeric(id: &str) -> bool {
+    id.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
@@ -146,11 +158,12 @@ impl Ord for Version {
                 (false, true) => Ordering::Less,
                 (false, false) => {
                     for (a, b) in self.pre.iter().zip(&other.pre) {
-                        let order = match (a.parse::<u64>(), b.parse::<u64>()) {
-                            (Ok(a), Ok(b)) => a.cmp(&b),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            (Err(_), Err(_)) => a.cmp(b),
+                        let order = match (numeric(a), numeric(b)) {
+                            // Without leading zeros, the longer one is larger.
+                            (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+                            (true, false) => Ordering::Less,
+                            (false, true) => Ordering::Greater,
+                            (false, false) => a.cmp(b),
                         };
                         if order != Ordering::Equal {
                             return order;
@@ -209,7 +222,7 @@ pub struct Findings {
     pub attention: Vec<String>,
     /// The last day the running line gets security fixes, once superseded.
     pub support_ends: Option<String>,
-    /// The running line no longer appears among the supported ones.
+    /// The running line is not among the supported ones, or no longer.
     pub unsupported: bool,
 }
 
@@ -222,7 +235,8 @@ fn plausible_date(text: &str) -> bool {
         })
 }
 
-/// Read a manifest and compare it with `running`.
+/// Read a manifest and compare it with `running`. `today` is `YYYY-MM-DD`,
+/// in UTC: a manifest may be older than the end of a support window in it.
 ///
 /// # Errors
 ///
@@ -232,6 +246,7 @@ pub fn evaluate(
     running: &Version,
     running_abi: u32,
     include_prereleases: bool,
+    today: &str,
 ) -> Result<Findings, String> {
     let manifest: Manifest =
         serde_json::from_slice(body).map_err(|e| format!("malformed release manifest: {e}"))?;
@@ -273,6 +288,11 @@ pub fn evaluate(
     }
     let line = running.line();
     let support = manifest.support.get(&line);
+    let support_ends = support
+        .cloned()
+        .flatten()
+        .filter(|date| plausible_date(date));
+    let ended = support_ends.as_deref().is_some_and(|date| date < today);
     Ok(Findings {
         available,
         line_latest: newer()
@@ -282,11 +302,8 @@ pub fn evaluate(
             .filter(|v| *v != latest),
         security: newer().any(|(_, security, _)| *security),
         attention,
-        support_ends: support
-            .cloned()
-            .flatten()
-            .filter(|date| plausible_date(date)),
-        unsupported: available && !manifest.support.is_empty() && support.is_none(),
+        support_ends,
+        unsupported: available && !manifest.support.is_empty() && (support.is_none() || ended),
         latest,
     })
 }
@@ -457,11 +474,12 @@ pub async fn check(server: &Arc<Server>) -> Result<Findings, String> {
             &Version::running(),
             crate::plugin::ABI_VERSION,
             config.include_prereleases,
+            &crate::state::format_datetime(now_unix())[..10],
         )
     }
     .await;
 
-    let announce = {
+    let (announce, notify) = {
         // Held until the result is stored, so that no `REHASH` comes between.
         // (`set_config` takes the two locks in the same order.)
         let current = updates.config.read();
@@ -469,7 +487,7 @@ pub async fn check(server: &Arc<Server>) -> Result<Findings, String> {
             return Err("the settings changed during the check".to_owned());
         }
         let mut state = updates.state.lock();
-        match &result {
+        let text = match &result {
             Ok(findings) => {
                 state.findings = Some(findings.clone());
                 state.last_success = Some(now_unix());
@@ -487,7 +505,8 @@ pub async fn check(server: &Arc<Server>) -> Result<Findings, String> {
                 state.failures = state.failures.saturating_add(1);
                 None
             }
-        }
+        };
+        (text, current.notify_operators)
     };
     if let (Some(text), Ok(findings)) = (announce, &result) {
         if findings.security {
@@ -495,7 +514,7 @@ pub async fn check(server: &Arc<Server>) -> Result<Findings, String> {
         } else {
             info!(event = "update.available", latest = %findings.latest, security = false, "{text}");
         }
-        if config.notify_operators {
+        if notify {
             server.notice_opers(&text);
         }
     }
@@ -548,6 +567,16 @@ pub async fn run_with(server: Arc<Server>, first: (Duration, Duration)) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// On a day when every line of `MANIFEST` has support.
+    fn evaluate(
+        body: &[u8],
+        running: &Version,
+        abi: u32,
+        prereleases: bool,
+    ) -> Result<Findings, String> {
+        super::evaluate(body, running, abi, prereleases, "2026-12-22")
+    }
 
     fn v(text: &str) -> Version {
         Version::parse(text).unwrap()
@@ -632,6 +661,26 @@ mod tests {
 
         let found = evaluate(MANIFEST.as_bytes(), &v("1.8.2"), 4, false).unwrap();
         assert!(found.unsupported);
+    }
+
+    #[test]
+    fn support_ends_after_its_last_day_even_in_an_old_manifest() {
+        let on =
+            |today| super::evaluate(MANIFEST.as_bytes(), &v("1.12.0"), 4, false, today).unwrap();
+        assert!(!on("2027-03-22").unsupported);
+        let after = on("2027-03-23");
+        assert!(after.unsupported);
+        let text = after.summary(&v("1.12.0")).unwrap();
+        assert!(text.contains("1.12 is no longer supported"), "{text}");
+    }
+
+    #[test]
+    fn numeric_identifiers_have_no_leading_zeros_and_no_upper_limit() {
+        assert_eq!(Version::parse("1.14.0-rc.01"), None);
+        assert!(Version::parse("1.14.0-rc.0").is_some());
+        assert!(Version::parse("1.14.0-rc.0a").is_some());
+        assert!(Version::parse("1.14.0+001").is_some());
+        assert!(v("1.14.0-99999999999999999999") < v("1.14.0-100000000000000000000"));
     }
 
     #[test]

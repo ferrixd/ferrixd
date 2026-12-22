@@ -35,8 +35,9 @@ apply to every finding: acknowledged within 72 hours, assessed within 7 days.
 
 - it is the release meant for production use, and its line gets fixes for at
   least 90 days after 1.14;
-- its binaries carry build provenance, so the assessed source and what users
-  run can be connected (`gh attestation verify`).
+- its release archives carry build provenance, so the assessed source and
+  what users download can be connected: run `gh attestation verify` on the
+  `.tar.gz` or `.zip`, not on the binary inside.
 
 If the assessment starts later than that window, take the release that is
 current then. The version is fixed when the work starts, does not move while
@@ -97,9 +98,14 @@ A server to attack, with every listener on loopback, from the release tag:
 
 ```sh
 cargo build --release -p ferrixd
-./target/release/ferrixd run --dev
 cargo test --workspace --all-features     # must be green before you start
-cargo +nightly fuzz run parse_message     # needs cargo-fuzz
+./target/release/ferrixd run --dev        # stays in the foreground
+```
+
+The parser has a fuzz target (needs `cargo-fuzz`):
+
+```sh
+cargo +nightly fuzz run parse_message
 ```
 
 Gaps we know of: only the parser is fuzzed (not server links, HTTP or
