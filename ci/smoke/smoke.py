@@ -13,11 +13,12 @@ and still has the messages after a restart. Standard library only.
 import argparse
 import base64
 import os
+import secrets
 import shutil
 import signal
 import socket
 import ssl
-import subprocess
+import subprocess  # nosec B404  -- runs only the binary the operator names
 import sys
 import tempfile
 import time
@@ -26,8 +27,8 @@ from pathlib import Path
 WINDOWS = os.name == "nt"
 # Emulated CPUs are slow: generous, and only waited for on failure.
 TIMEOUT = 60
-TOKEN = "smoke-test-token"
-PASSWORD = "smoke password"
+TOKEN = secrets.token_urlsafe(16)
+PASSWORD = secrets.token_urlsafe(16)
 
 
 def free_port():
@@ -92,9 +93,8 @@ class Server:
         self.tls, self.plain, self.control = free_port(), free_port(), free_port()
         self.config = scratch / "ferrixd.toml"
         database = (scratch / "ferrixd.db").as_posix()
-        password_hash = subprocess.run(
-            [binary, "hash-password"], input=PASSWORD + "\n", capture_output=True, text=True, timeout=TIMEOUT, check=True
-        ).stdout.strip()
+        cmd = [binary, "hash-password"]
+        password_hash = subprocess.run(cmd, input=PASSWORD + "\n", capture_output=True, text=True, timeout=TIMEOUT, check=True).stdout.strip()  # nosec B603  # nosemgrep  -- argument list, no shell; runs the binary under test
         self.config.write_text(
             f"""
 [server]
@@ -120,9 +120,8 @@ password_hash = "{password_hash}"
 
     def run(self, *args):
         """Run a subcommand to its end; its output."""
-        result = subprocess.run(
-            [self.binary, *args], env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT
-        )
+        cmd = [self.binary, *args]
+        result = subprocess.run(cmd, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT, check=False)  # nosec B603  # nosemgrep  -- argument list, no shell; runs the binary under test
         if result.returncode != 0:
             raise AssertionError(f"ferrixd {' '.join(args)}: exit {result.returncode}\n{result.stdout}{result.stderr}")
         return result.stdout
@@ -131,8 +130,9 @@ password_hash = "{password_hash}"
         return self.run("-c", str(self.config), "ctl", "--addr", f"127.0.0.1:{self.control}", "--json", *args)
 
     def start(self):
-        self.log = open(self.scratch / "server.log", "ab")
-        self.process = subprocess.Popen([self.binary, "-c", str(self.config)], env=self.env, stdout=self.log, stderr=self.log)
+        cmd = [self.binary, "-c", str(self.config)]
+        with (self.scratch / "server.log").open("ab") as log:
+            self.process = subprocess.Popen(cmd, env=self.env, stdout=log, stderr=log)  # nosec B603  # nosemgrep  -- argument list, no shell; runs the binary under test
         deadline = time.monotonic() + TIMEOUT
         while True:
             if self.process.poll() is not None:
@@ -152,7 +152,6 @@ password_hash = "{password_hash}"
         else:
             self.ctl("drain")
         status = self.process.wait(timeout=TIMEOUT)
-        self.log.close()
         if status != 0:
             raise AssertionError(f"the server ended with status {status}")
 
