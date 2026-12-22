@@ -255,18 +255,18 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let (folded, msg) = message(written, args.channels, &mut rng, base_ms);
-            sink.send(PersistOp::Store(folded, Arc::new(msg)));
+            assert!(
+                sink.send(PersistOp::Store(folded, Arc::new(msg))),
+                "the history writer stopped"
+            );
             written += 1;
         }
-        while progress.pending() > 0 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        drain(&progress);
         let secs = started.elapsed().as_secs_f64();
-        let bulk_rate = (written - first) as f64 / secs.max(0.001);
-        eprintln!(
-            "archive: {} rows in {secs:.1}s ({bulk_rate:.0}/s)",
-            written - first
-        );
+        // Saved now: the mixed phase below writes more rows.
+        let bulk_rows = written - first;
+        let bulk_rate = bulk_rows as f64 / secs.max(0.001);
+        eprintln!("archive: {bulk_rows} rows in {secs:.1}s ({bulk_rate:.0}/s)");
 
         // 2. Disk: as the server leaves it (WAL included), then checkpointed.
         let bytes_wal = db_bytes(&db);
@@ -277,6 +277,10 @@ fn main() {
             })
             .unwrap();
         let bytes = db_bytes(&db);
+        // The rows these bytes hold (with retention, fewer than written).
+        let stored: i64 = check
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap();
         let page_size: i64 = check
             .query_row("PRAGMA page_size", [], |r| r.get(0))
             .unwrap();
@@ -330,11 +334,12 @@ fn main() {
 
         stages.push(json!({
             "messages": written,
-            "bulk_write": {"rows": target - first, "secs": secs, "rows_per_sec": bulk_rate},
+            "bulk_write": {"rows": bulk_rows, "secs": secs, "rows_per_sec": bulk_rate},
             "disk": {
                 "bytes_with_wal": bytes_wal,
                 "bytes_checkpointed": bytes,
-                "bytes_per_message": bytes as f64 / written.max(1) as f64,
+                "rows_stored": stored,
+                "bytes_per_message": bytes as f64 / stored.max(1) as f64,
                 "page_size": page_size,
                 "breakdown_bytes": breakdown,
             },
@@ -415,7 +420,10 @@ fn mixed_phase(
     let mut offered = 0u64;
     while started.elapsed() < args.concurrent {
         let (folded, msg) = message(*written, args.channels, rng, base_ms);
-        sink.send(PersistOp::Store(folded, Arc::new(msg)));
+        assert!(
+            sink.send(PersistOp::Store(folded, Arc::new(msg))),
+            "the history writer stopped"
+        );
         *written += 1;
         offered += 1;
         next += period;
@@ -433,26 +441,41 @@ fn mixed_phase(
         .into_iter()
         .flat_map(|t| t.join().unwrap())
         .collect();
-    let drain = Instant::now();
-    while progress.pending() > 0 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // Rates over the whole phase: searches still running at the stop, and
+    // writes committed while they finish, count with the time they took.
+    let searched_secs = started.elapsed().as_secs_f64();
+    let drained = Instant::now();
+    drain(&progress);
+    let total_secs = started.elapsed().as_secs_f64();
     let committed = progress.committed.load(Ordering::SeqCst) - committed_before;
     lags.sort_unstable();
     json!({
         "offered_rows": offered,
         "offered_rows_per_sec": offered as f64 / offered_secs,
-        "committed_rows_per_sec": committed as f64 / (offered_secs + drain.elapsed().as_secs_f64()),
+        "committed_rows_per_sec": committed as f64 / total_secs,
         "queue_lag_rows": {
             "p50": lags.get(lags.len() / 2).copied(),
             "max": lags.last().copied(),
         },
-        "drain_after_secs": drain.elapsed().as_secs_f64(),
+        "drain_after_secs": drained.elapsed().as_secs_f64(),
         "searches": searches.load(Ordering::SeqCst),
-        "searches_per_sec": searches.load(Ordering::SeqCst) as f64 / offered_secs,
+        "searches_per_sec": searches.load(Ordering::SeqCst) as f64 / searched_secs,
         "search_latency": percentiles(&mut samples),
         "note": "searches serialise on the index's one connection, as in the server",
     })
+}
+
+/// Wait until the writer has settled every queued operation, and stop the
+/// run if any failed: a rejected write is not a measured one.
+fn drain(progress: &ferrixd::history::PersistProgress) {
+    while progress.pending() > 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let failed = progress.failed.load(Ordering::SeqCst);
+    assert!(
+        failed == 0,
+        "{failed} history writes failed; the measurement is invalid"
+    );
 }
 
 /// Copy the archive and time `persist::open` with the default retention:

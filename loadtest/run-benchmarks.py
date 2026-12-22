@@ -102,6 +102,13 @@ def register_channels(db: Path) -> None:
             [(c, c, int(time.time())) for c in channels])
 
 
+def tag_escape(value: str) -> str:
+    """A SEARCH attribute value, escaped as a message-tag value: the
+    attributes are one IRC parameter, so a space would end them."""
+    return (value.replace("\\", "\\\\").replace(";", "\\:").replace(" ", "\\s")
+            .replace("\r", "\\r").replace("\n", "\\n"))
+
+
 class Server:
     def __init__(self, binary: str, extra: str = "", archive: Path | None = None, log: str = "warn"):
         self.work = Path(tempfile.mkdtemp(prefix="ferrixd-bench-"))
@@ -117,15 +124,22 @@ class Server:
         cmd = [binary, "-c", str(self.config), "--log", log]
         self.proc = subprocess.Popen(cmd, cwd=self.work, stdout=self.log, stderr=subprocess.STDOUT)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
         deadline = time.monotonic() + 120
-        for port in (PLAIN, TLS):
-            while True:
-                try:
-                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
-                    break
-                except OSError:
-                    if time.monotonic() > deadline:
-                        raise RuntimeError("server did not start; see " + str(self.work / "server.log"))
-                    time.sleep(0.2)
+        try:
+            for port in (PLAIN, TLS):
+                while True:
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                        break
+                    except OSError:
+                        if time.monotonic() > deadline:
+                            raise RuntimeError("server did not start; see " + str(self.work / "server.log"))
+                        time.sleep(0.2)
+        except BaseException:
+            # Not serving: stop it, or it holds the benchmark ports.
+            self.proc.kill()
+            self.proc.wait()
+            self.log.close()
+            raise
 
     @property
     def pid(self) -> int:
@@ -266,7 +280,7 @@ def search_load(clients: int, words: list[str], channels: list[str]):
                 n += 1
                 started = time.monotonic()
                 try:
-                    c.send(f"SEARCH {scope}text={word};limit=50")
+                    c.send(f"SEARCH {scope}text={tag_escape(word)};limit=50")
                     batch = None
                     deadline = time.monotonic() + 60
                     while True:

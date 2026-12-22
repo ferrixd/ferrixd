@@ -370,6 +370,8 @@ struct Pruner {
     deleted_since_merge: u64,
     /// Merge steps left in the current round (0: no merge in progress).
     merge_steps: u64,
+    /// The current round's first step has run.
+    merge_started: bool,
 }
 
 impl Pruner {
@@ -382,6 +384,7 @@ impl Pruner {
             catching_up: true,
             deleted_since_merge: 0,
             merge_steps: 0,
+            merge_started: false,
         }
     }
 
@@ -396,15 +399,26 @@ impl Pruner {
             .query_row("SELECT COUNT(*) FROM history_fts_data", [], |r| r.get(0))
             .unwrap_or(0);
         self.merge_steps = u64::try_from(pages / MERGE_PAGES).unwrap_or(0) + 1;
+        self.merge_started = false;
     }
 
     /// One step of a due index merge. A step that changes nothing beyond
-    /// the command itself means the index is merged.
+    /// the command itself means the index is merged. The first step of a
+    /// round passes a negative budget, which starts a merge of the
+    /// segments there are; the later ones a positive budget, which
+    /// continues it (a negative one would start over with the segments
+    /// the batches in between added).
     fn merge_step(&mut self, connection: &Connection) {
         let before = connection.total_changes();
+        let budget = if self.merge_started {
+            MERGE_PAGES
+        } else {
+            -MERGE_PAGES
+        };
+        self.merge_started = true;
         match connection.execute(
             "INSERT INTO history_fts(history_fts, rank) VALUES('merge', ?1)",
-            params![-MERGE_PAGES],
+            params![budget],
         ) {
             Ok(_) if connection.total_changes().saturating_sub(before) <= 1 => {
                 self.merge_steps = 0;
@@ -430,7 +444,15 @@ impl Pruner {
         if self.merge_steps > 0 {
             self.merge_step(connection);
         }
-        let cutoff = last_row.saturating_sub(self.retain);
+        // The window ends at the newest row stored, as at startup: a batch
+        // can store rows and then erase them, which leaves the high-water
+        // mark above it. (One index lookup.)
+        let newest = connection
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM history", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_or(last_row, |id| u64::try_from(id).unwrap_or(0));
+        let cutoff = newest.saturating_sub(self.retain);
         if cutoff == 0
             || (!self.catching_up && cutoff < self.pruned_through.saturating_add(self.slack()))
         {
@@ -1055,6 +1077,42 @@ mod tests {
         let _ = open(&path.display().to_string(), 10).unwrap();
         assert_eq!(needles(&path), 3, "the next start indexes all of them");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_window_ends_at_the_newest_stored_row_not_the_high_water_mark() {
+        // Rows 1-100 are stored; rows up to 200 were written and erased
+        // again (the high-water mark is 200). A window of 100 keeps all of
+        // 1-100, as the startup prune would.
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+                 INSERT INTO history (id, body) SELECT i, 'x' FROM n;",
+            )
+            .unwrap();
+        let mut pruner = Pruner::new(100);
+        pruner.step(&connection, 200);
+        let left: i64 = connection
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 100);
+        // The window is one of ids: the next row stored (id 201, ids are
+        // never reused) ends it at 201, so 1-101 fall out of it.
+        connection
+            .execute("INSERT INTO history (id, body) VALUES (201, 'y')", [])
+            .unwrap();
+        pruner.step(&connection, 201);
+        let ids: Vec<i64> = connection
+            .prepare("SELECT id FROM history")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, vec![201]);
     }
 
     #[test]

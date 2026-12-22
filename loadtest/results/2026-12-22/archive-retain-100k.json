@@ -27,7 +27,7 @@
           "search_index": 5214208
         },
         "bytes_checkpointed": 28573696,
-        "bytes_per_message": 28.01342745098039,
+        "bytes_per_message": null,
         "bytes_with_wal": 35886728,
         "page_size": 4096
       },
@@ -112,5 +112,8 @@
     }
   ],
   "tool": "ferrixd archive_bench",
-  "version": "1.10.0"
+  "version": "1.10.0",
+  "corrections": [
+    "bytes_per_message removed: the run divided by rows written, most of which retention had deleted, and the rows stored at the snapshot were not recorded"
+  ]
 }

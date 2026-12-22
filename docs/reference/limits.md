@@ -91,7 +91,7 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | Messages per target (RAM) | 500 | `history_len` | ring buffer |
 | Distinct targets (RAM) | 50,000 | `history_max_targets` | LRU batch eviction |
 | Messages per CHATHISTORY request | 100 max, 50 default | fixed | `CHATHISTORY=100` |
-| Rows on disk | 100,000 | `[persistence] retain_messages` (`0` = keep all) | an ID window; pruned at startup and while running, in steps of 2,000 once it is a tenth of the window (at most 10,000 rows) past it |
+| Rows on disk | 100,000 | `[persistence] retain_messages` (`0` = keep all) | an ID window; pruned at startup in one statement (all of it at once), and while running in steps of 2,000 once it is a tenth of the window (at most 10,000 rows) past it |
 | Startup load | 5,000 rows | `load_limit` | `[persistence]` |
 | Write batching | 256 inserts/txn | fixed | write-behind thread |
 | Shutdown flush grace | 2 s | fixed | then the writer is aborted |

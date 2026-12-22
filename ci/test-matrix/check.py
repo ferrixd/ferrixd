@@ -19,6 +19,14 @@ DOC = REPO / "docs/internals/test-matrix.md"
 CRATE = REPO / "crates/ferrixd"
 
 
+
+def without_comments(source: str) -> str:
+    """Rust source with its comments removed, so a commented-out test does
+    not count. String literals are kept whole (a "//" inside one is not a
+    comment)."""
+    pattern = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
+    return pattern.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", source)
+
 def source_of(first: str) -> Path:
     tests = CRATE / "tests" / f"{first}.rs"
     return tests if tests.exists() else CRATE / "src" / f"{first}.rs"
@@ -42,7 +50,7 @@ def main() -> int:
         if not path.exists():
             missing.append(f"{ref}: no file {path.relative_to(REPO)}")
             continue
-        body = path.read_text()
+        body = without_comments(path.read_text())
         if not re.search(rf"\bfn {re.escape(name)}\b", body):
             missing.append(f"{ref}: no fn {name} in {path.relative_to(REPO)}")
         for module in middle:

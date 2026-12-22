@@ -26,14 +26,15 @@
           "search_index": 4460544
         },
         "bytes_checkpointed": 23371776,
-        "bytes_per_message": 194.7648,
+        "bytes_per_message": 233.71776,
         "bytes_with_wal": 28303448,
-        "page_size": 4096
+        "page_size": 4096,
+        "rows_stored": 100000
       },
       "messages": 120000,
       "mixed": {
         "committed_rows_per_sec": 1999.9850597116072,
-        "drain_after_secs": 5.913e-6,
+        "drain_after_secs": 5.913e-06,
         "note": "searches serialise on the index's one connection, as in the server",
         "offered_rows": 20000,
         "offered_rows_per_sec": 1999.9859348989144,
@@ -123,14 +124,15 @@
           "search_index": 44384256
         },
         "bytes_checkpointed": 228900864,
-        "bytes_per_message": 224.41261176470587,
+        "bytes_per_message": 228.900864,
         "bytes_with_wal": 963547488,
-        "page_size": 4096
+        "page_size": 4096,
+        "rows_stored": 1000000
       },
       "messages": 1020000,
       "mixed": {
         "committed_rows_per_sec": 1999.9825501522498,
-        "drain_after_secs": 8.592e-6,
+        "drain_after_secs": 8.592e-06,
         "note": "searches serialise on the index's one connection, as in the server",
         "offered_rows": 20000,
         "offered_rows_per_sec": 1999.9839603286366,
@@ -208,5 +210,8 @@
     }
   ],
   "tool": "ferrixd archive_bench",
-  "version": "1.10.0"
+  "version": "1.10.0",
+  "corrections": [
+    "bytes_per_message recomputed from bytes_checkpointed and the rows stored at the disk snapshot (the stage target); the run's own value divided by rows the mixed phase wrote later"
+  ]
 }

@@ -105,17 +105,28 @@ def start(binary: str, config: Path, port: int) -> subprocess.Popen:
     log = (config.parent / "server.log").open("ab")
     cmd = [binary, "-c", str(config), "--log", "info"]
     proc = subprocess.Popen(cmd, cwd=config.parent, stdout=log, stderr=subprocess.STDOUT)  # nosec B603  # nosemgrep  -- argument list, no shell; the binary is validated by executable()
-    wait_for_port("127.0.0.1", port)
-    wait_for_port("127.0.0.1", port + 2)
+    try:
+        wait_for_port("127.0.0.1", port)
+        wait_for_port("127.0.0.1", port + 2)
+    except BaseException:
+        # Not serving: don't leave it running on the drill's ports.
+        proc.kill()
+        proc.wait()
+        raise
     return proc
 
 
-def stop(proc: subprocess.Popen) -> None:
+def stop(proc: subprocess.Popen) -> str | None:
+    """SIGTERM, then SIGKILL after 30 s. A server that had to be killed is
+    a failure of the drill; the message is returned."""
     proc.send_signal(signal.SIGTERM)
     try:
         proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.wait()
+        return f"the server (pid {proc.pid}) did not stop within 30 s of SIGTERM"
+    return None
 
 
 def upload(web_port: int, account: str, password: str, name: str, kind: str, data: bytes) -> str:
@@ -388,9 +399,9 @@ def main() -> int:
     except IrcError as exc:
         failures.append(str(exc))
     finally:
-        if restored:
-            stop(restored)
-        stop(source)
+        for proc in (restored, source):
+            if proc and (problem := stop(proc)):
+                failures.append(problem)
 
     report["ok"] = not failures
     report["failures"] = failures

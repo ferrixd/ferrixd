@@ -310,16 +310,20 @@ python3 ci/restore/restore.py --binary /usr/local/bin/ferrixd --messages 3000 --
 1. It starts a scratch server with persistence and local uploads. It seeds
    accounts, a registered channel, history, a DM and two uploads (one
    plain, one encrypted), with their links posted in the channel.
-2. While a client keeps writing, it backs up the running server:
-   `ctl backup`, an online backup of the uploads `index.db`, and the
-   upload files.
+2. It backs up the running server (`ctl backup`, an online backup of the
+   uploads `index.db`, and the upload files) while a client writes,
+   from before the backup starts until after it ends. The restore must
+   hold the messages written during that time as a gap-free prefix. (At
+   this size the backup itself takes about 10 ms, so a write rarely lands
+   inside it; the report counts those that do as `writes_during_backup`.)
 3. It runs `verify-backup` on the copy.
 4. It restores everything into a fresh directory and starts an isolated
    instance on other ports.
 5. It compares the two:
-   - over IRC: logins, topic, `CHATHISTORY` (every message up to the
-     backup's recovery point, in order, same msgids), `SEARCH`, and that a
-     line sent after the backup is absent;
+   - over IRC: logins, topic, `CHATHISTORY` (the newest 500-entry window
+     both instances serve: the same messages in the same order with the
+     same msgids, the restored window starting at most 10 entries later),
+     `SEARCH`, and that a line sent after the backup is absent;
    - over HTTP: every upload's bytes, by SHA-256;
    - row by row: history up to `guaranteed_through.row`, plus accounts and
      channels.

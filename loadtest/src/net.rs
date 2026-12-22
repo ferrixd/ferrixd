@@ -23,6 +23,14 @@ pub type Reader = BufReader<Box<dyn AsyncRead + Unpin + Send>>;
 /// The writing side of a load connection.
 pub type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
+/// Write `bytes` and flush them: a TLS stream can keep encrypted bytes
+/// buffered after `write_all` returns, until the next write or a flush.
+pub async fn send<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    writer.write_all(bytes).await?;
+    writer.flush().await
+}
+
 /// How long the steps of one connection took.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timing {

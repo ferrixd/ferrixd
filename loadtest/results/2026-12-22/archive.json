@@ -26,14 +26,15 @@
           "search_index": 4460544
         },
         "bytes_checkpointed": 23371776,
-        "bytes_per_message": 194.7648,
+        "bytes_per_message": 233.71776,
         "bytes_with_wal": 28307568,
-        "page_size": 4096
+        "page_size": 4096,
+        "rows_stored": 100000
       },
       "messages": 120000,
       "mixed": {
         "committed_rows_per_sec": 1999.9714982061819,
-        "drain_after_secs": 5.038e-6,
+        "drain_after_secs": 5.038e-06,
         "note": "searches serialise on the index's one connection, as in the server",
         "offered_rows": 20000,
         "offered_rows_per_sec": 1999.9723079834291,
@@ -123,14 +124,15 @@
           "search_index": 44384256
         },
         "bytes_checkpointed": 227786752,
-        "bytes_per_message": 223.3203450980392,
+        "bytes_per_message": 227.786752,
         "bytes_with_wal": 384260384,
-        "page_size": 4096
+        "page_size": 4096,
+        "rows_stored": 1000000
       },
       "messages": 1020000,
       "mixed": {
         "committed_rows_per_sec": 1999.9792072161724,
-        "drain_after_secs": 3.789e-6,
+        "drain_after_secs": 3.789e-06,
         "note": "searches serialise on the index's one connection, as in the server",
         "offered_rows": 20000,
         "offered_rows_per_sec": 1999.9797990040422,
@@ -220,14 +222,15 @@
           "search_index": 449744896
         },
         "bytes_checkpointed": 2306195456,
-        "bytes_per_message": 230.15922714570857,
+        "bytes_per_message": 230.6195456,
         "bytes_with_wal": 2926638888,
-        "page_size": 4096
+        "page_size": 4096,
+        "rows_stored": 10000000
       },
       "messages": 10020000,
       "mixed": {
         "committed_rows_per_sec": 1999.9652132050712,
-        "drain_after_secs": 4.223e-6,
+        "drain_after_secs": 4.223e-06,
         "note": "searches serialise on the index's one connection, as in the server",
         "offered_rows": 20000,
         "offered_rows_per_sec": 1999.965859782787,
@@ -305,5 +308,8 @@
     }
   ],
   "tool": "ferrixd archive_bench",
-  "version": "1.10.0"
+  "version": "1.10.0",
+  "corrections": [
+    "bytes_per_message recomputed from bytes_checkpointed and the rows stored at the disk snapshot (the stage target); the run's own value divided by rows the mixed phase wrote later"
+  ]
 }

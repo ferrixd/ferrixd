@@ -681,6 +681,9 @@ pub async fn run(args: &[String]) -> i32 {
     for task in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
+    // The senders' write halves: with the readers gone, dropping them
+    // closes the last connections before the after-run sample below.
+    drop(writers);
     {
         // A replay still unfinished now failed: it must not vanish from
         // the report (a detached task records nothing after this).
@@ -750,8 +753,11 @@ async fn join(
         ""
     };
     let end = if replay { "CAP END\r\n" } else { "" };
-    wr.write_all(format!("{caps}NICK {nick}\r\nUSER {nick} 0 * :load\r\n{end}").as_bytes())
-        .await?;
+    crate::net::send(
+        &mut wr,
+        format!("{caps}NICK {nick}\r\nUSER {nick} 0 * :load\r\n{end}").as_bytes(),
+    )
+    .await?;
     let channel = params.channel_of(id);
     let mut line = String::new();
     let mut joined = false;
@@ -766,7 +772,7 @@ async fn join(
             return Err(std::io::Error::other("closed during setup"));
         }
         if let Some(token) = line.strip_prefix("PING ") {
-            wr.write_all(format!("PONG {token}").as_bytes()).await?;
+            crate::net::send(&mut wr, format!("PONG {token}").as_bytes()).await?;
         } else if word(&line, 1) == Some("004") {
             let mut version = shared
                 .server_version
@@ -777,8 +783,7 @@ async fn join(
             }
         } else if word(&line, 1) == Some("001") && !joined {
             joined = true;
-            wr.write_all(format!("JOIN #lt{channel}\r\n").as_bytes())
-                .await?;
+            crate::net::send(&mut wr, format!("JOIN #lt{channel}\r\n").as_bytes()).await?;
         } else if word(&line, 1) == Some("366") {
             return Ok((reader, wr));
         } else if matches!(
@@ -873,7 +878,9 @@ async fn receive(
             let latency = shared.micros().saturating_sub(sent);
             let latency = u32::try_from(latency).unwrap_or(u32::MAX);
             samples.record(latency);
-            if shared.windowed {
+            // The time series reports normal receivers only; a slow
+            // receiver's window would never be drained.
+            if shared.windowed && role == Role::Normal {
                 group
                     .window
                     .lock()
@@ -954,7 +961,8 @@ async fn replay_once(
     let outcome = async {
         let nick = format!("r{}x{id}s{storm}", shared.run);
         let (mut reader, mut wr) = join(params, shared, id, &nick, true).await?;
-        wr.write_all(
+        crate::net::send(
+            &mut wr,
             format!(
                 "CHATHISTORY LATEST #lt{} * {}\r\n",
                 params.channel_of(id),
@@ -1031,7 +1039,7 @@ async fn idle(
         let result = match until.as_mut() {
             Some(signal) => tokio::select! {
                 () = signal.as_mut() => {
-                    let _ = writer.lock().await.write_all(b"QUIT :reconnect storm\r\n").await;
+                    let _ = crate::net::send(&mut *writer.lock().await, b"QUIT :reconnect storm\r\n").await;
                     return;
                 }
                 r = read => r,
@@ -1103,10 +1111,42 @@ enum Wrote {
     TimedOut,
 }
 
-/// Write one line by `deadline`. Waiting for the writer and writing are
-/// bounded separately: a write cut off may leave a partial line, so the
-/// connection is shut down while the guard is still held, and no other task
-/// can append a line to the fragment.
+/// The writing side of a connection a cut-off write left unusable: every
+/// write fails, so no line can follow the fragment.
+struct Severed;
+
+impl tokio::io::AsyncWrite for Severed {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// How long a cut-off write's shutdown may take (TLS sends close_notify,
+/// which a peer that does not read can hold up).
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// Write one line by `deadline`, flushed (TLS may buffer encrypted bytes
+/// after `write_all` returns). Waiting for the writer and writing are
+/// bounded separately: a write cut off may leave a partial line, so while
+/// the guard is still held the connection is shut down (within
+/// [`SHUTDOWN_GRACE`]) and its writer replaced by one that always fails,
+/// and no other task can append a line to the fragment.
 async fn write_line(
     writer: &tokio::sync::Mutex<Writer>,
     line: &[u8],
@@ -1116,12 +1156,16 @@ async fn write_line(
         // Nothing written: the connection is still whole.
         return Wrote::TimedOut;
     };
-    match tokio::time::timeout_at(deadline, wr.write_all(line)).await {
+    let write = async {
+        wr.write_all(line).await?;
+        wr.flush().await
+    };
+    match tokio::time::timeout_at(deadline, write).await {
         Ok(Ok(())) => Wrote::Done,
         Ok(Err(_)) => Wrote::Failed,
         Err(_) => {
-            // Shutting a TCP write half down does not wait for the peer.
-            let _ = wr.shutdown().await;
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE, wr.shutdown()).await;
+            *wr = Box::new(Severed);
             Wrote::TimedOut
         }
     }
@@ -1150,10 +1194,7 @@ async fn prefill(params: &Params, writers: &HashMap<usize, Arc<tokio::sync::Mute
         jobs.push(tokio::spawn(async move {
             for seq in 0..per_sender {
                 let line = format!("PRIVMSG #lt{channel} :history {id} {seq}\r\n");
-                if writer
-                    .lock()
-                    .await
-                    .write_all(line.as_bytes())
+                if crate::net::send(&mut *writer.lock().await, line.as_bytes())
                     .await
                     .is_err()
                 {

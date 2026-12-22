@@ -52,6 +52,7 @@ holds them for `--hold` seconds and closes them. `--tls` connects with TLS
 | --- | --- |
 | `setup_ms.{tcp_connect,tls_handshake,registration,total}` | p50/p95/p99/max per step, measured at the client while up to `--concurrency` connections set up at once |
 | `established`, `failed`, `ramp_secs`, `setup_rate_per_sec` | how many connections came up, and how fast |
+| `closed_during_ramp`, `closed_during_hold`, `alive_at_rss_sample` | connections the server closed (each is read, and its PINGs answered, from the moment it is set up), and how many were still open when the RSS was sampled: `rss_per_connection_kib` divides by that |
 | `server_resources` | with `--server-pid`: RSS before, with all connections established and peak; `rss_per_connection_kib`; CPU seconds during the ramp, `cpu_ms_per_connection_setup`; average cores used while the connections are held idle |
 
 Run it once plaintext and once TLS, each against a fresh server, to compare
@@ -150,7 +151,7 @@ Printed as a summary and, with `--out`, written as JSON:
 | `host` | OS, kernel, CPU model and count, memory, `--host-label` |
 | `transport`, `server_config` | plaintext or TLS (`--tls`) and, from `--server-config`, history persistence, `history_len`, search, `sendq_lines` |
 | `before_after` | server RSS and database size (`--db`) before the clients connect and 3 s after the run stops |
-| `storms` | `soak`/`reconnect-replay`: each reconnect storm's start, clients, failures and replay p95 |
+| `storms` | `soak`/`reconnect-replay`: how many reconnect storms ran (the time series counts them as they happen) |
 | `timeseries` | with `--sample-every`: per sample the server's RSS and cores used, database size, lines sent and delivered, latency p50/p99 of that window, replays and storms so far. [`ci/soak/summarize.py`](../ci/soak/summarize.py) compares the start and the end of a soak run |
 | `load` | every load parameter of the run |
 

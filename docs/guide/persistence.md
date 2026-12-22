@@ -167,7 +167,7 @@ know your own window, alert on `ferrixd_persist_pending` and
 | `[persistence] load_limit` | `5000` | how many of the most recent rows are loaded back into the in-memory rings at startup — older rows stay on disk but are not served by `CHATHISTORY` |
 | `[persistence] search` | `true` | offers `SEARCH` to clients. The FTS5 index and its triggers are created and maintained either way, so `false` does not remove the write cost |
 | `[limits] history_len` / `history_max_targets` | `500` / `50000` | the in-memory rings that serve requests; independent of what is on disk |
-| `[persistence] retain_messages` | `100000` | rows with an id at or below the newest id minus this are deleted, at startup and while running (in steps of 2,000, once the window has moved a tenth of its size, at most 10,000 rows, past the last prune) — after redactions and erasures fewer rows remain. `0` keeps everything. See [Benchmarks](/internals/benchmarks#sqlite-archive) for sizing |
+| `[persistence] retain_messages` | `100000` | rows with an id at or below the newest id minus this are deleted: at startup in one statement, before history loads (lowering the setting makes that first start delete everything outside the new window at once), and while running in steps of 2,000, once the window has moved a tenth of its size (at most 10,000 rows) past the last prune — after redactions and erasures fewer rows remain. `0` keeps everything. See [Benchmarks](/internals/benchmarks#sqlite-archive) for sizing |
 
 The batch size (256), the lock timeout (5 s), the retry schedule and the
 2 s shutdown grace are compiled in and not configurable.

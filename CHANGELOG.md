@@ -9,8 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [1.11.0] — 2026-12-22
 
 The performance and reliability release. Its numbers are measured and
-published, and the regressions it found are fixed. Upgrades from every
-earlier release and restores from backups are now tested on every build.
+published, and the regressions it found are fixed. Upgrades and restores
+from backups are now tested on every build (from selected releases; from
+every earlier release weekly).
 The one change operators may notice: the history archive on disk is now
 kept within its retention window **while the server runs**, not only at
 startup.
@@ -18,7 +19,8 @@ startup.
 ### Upgrading from 1.10
 
 - **No configuration changes required.** The binary opens every database
-  written by 1.0.0 to 1.10.0 (tested on every build; see below), and the
+  written by 1.0.0 to 1.10.0 (selected releases on every build, all of
+  them weekly; see below), and the
   defaults keep the earlier behaviour: 100,000 history rows on disk.
 - **The archive no longer grows between restarts.** 1.10 and earlier
   pruned the history table only at startup, so a long uptime grew it

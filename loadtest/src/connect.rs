@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncBufReadExt;
 use tokio::sync::Semaphore;
 
 use crate::net::{Dialer, Reader, Writer};
@@ -128,7 +128,12 @@ pub async fn run(args: &[String]) -> i32 {
     let cpu_before = params.server_pid.and_then(cpu_secs);
     let gate = Arc::new(Semaphore::new(params.concurrency));
     let ramp_started = Instant::now();
-    let mut handles = Vec::with_capacity(params.count);
+    // Each connection is held (read, PINGs answered) from the moment it is
+    // set up, so the first ones stay alive however long the ramp takes.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed = Arc::new(AtomicU64::new(0));
+    let (set_up, mut setups) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let mut holders = Vec::with_capacity(params.count);
     for id in 0..params.count {
         let (gate, dialer, params, samples, failed) = (
             gate.clone(),
@@ -137,10 +142,14 @@ pub async fn run(args: &[String]) -> i32 {
             samples.clone(),
             failed.clone(),
         );
+        let (stop, closed, set_up) = (stop.clone(), closed.clone(), set_up.clone());
         let nick = format!("c{run_tag}x{id}");
-        handles.push(tokio::spawn(async move {
-            let permit = gate.acquire_owned().await.ok()?;
-            match setup(&dialer, &params, id, &nick).await {
+        holders.push(tokio::spawn(async move {
+            let Ok(permit) = gate.acquire_owned().await else {
+                let _ = set_up.send(false);
+                return;
+            };
+            let conn = match setup(&dialer, &params, id, &nick).await {
                 Ok((reader, writer, step)) => {
                     drop(permit);
                     let mut s = samples.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,37 +169,41 @@ pub async fn run(args: &[String]) -> i32 {
                     }
                     None
                 }
+            };
+            let _ = set_up.send(conn.is_some());
+            if let Some((reader, writer)) = conn {
+                hold(reader, writer, stop, closed).await;
             }
         }));
     }
-    let mut conns = Vec::with_capacity(params.count);
-    for handle in handles {
-        if let Ok(Some(conn)) = handle.await {
-            conns.push(conn);
+    drop(set_up);
+    let mut established = 0usize;
+    for _ in 0..params.count {
+        match setups.recv().await {
+            Some(true) => established += 1,
+            Some(false) => {}
+            // A task that panicked sends nothing; the rest still count.
+            None => break,
         }
     }
     let ramp = ramp_started.elapsed();
     let cpu_ramp_end = params.server_pid.and_then(cpu_secs);
-    let established = conns.len();
+    let closed_during_ramp = closed.load(Ordering::SeqCst);
     eprintln!(
         "connect: {established} established, {} failed, in {:.1}s",
         failed.load(Ordering::SeqCst),
         ramp.as_secs_f64()
     );
 
-    // Hold: keep reading (answer PINGs) so nothing backs up; sample RSS.
+    // Hold: the connections keep reading (answering PINGs); sample RSS.
     let hold_started = Instant::now();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let closed = Arc::new(AtomicU64::new(0));
-    let mut holders = Vec::with_capacity(established);
-    for (reader, writer) in conns {
-        let (stop, closed) = (stop.clone(), closed.clone());
-        holders.push(tokio::spawn(hold(reader, writer, stop, closed)));
-    }
     let mut rss_peak = 0u64;
     // The RSS once everything is up, measured after a short settle.
     tokio::time::sleep(Duration::from_secs(2).min(params.hold)).await;
     let rss_established = params.server_pid.and_then(rss_kib);
+    // Divide by the connections the server still held at that sample.
+    let alive = established
+        .saturating_sub(usize::try_from(closed.load(Ordering::SeqCst)).unwrap_or(usize::MAX));
     while hold_started.elapsed() < params.hold {
         if let Some(rss) = params.server_pid.and_then(rss_kib) {
             rss_peak = rss_peak.max(rss);
@@ -206,9 +219,7 @@ pub async fn run(args: &[String]) -> i32 {
 
     let mut s = std::mem::take(&mut *samples.lock().unwrap_or_else(|e| e.into_inner()));
     let per_conn_kib = match (rss_before, rss_established) {
-        (Some(a), Some(b)) if established > 0 => {
-            Some((b.saturating_sub(a)) as f64 / established as f64)
-        }
+        (Some(a), Some(b)) if alive > 0 => Some((b.saturating_sub(a)) as f64 / alive as f64),
         _ => None,
     };
     let ramp_cpu = match (cpu_before, cpu_ramp_end) {
@@ -235,7 +246,9 @@ pub async fn run(args: &[String]) -> i32 {
         "established": established,
         "failed": failed.load(Ordering::SeqCst),
         "errors": s.errors,
-        "closed_during_hold": closed.load(Ordering::SeqCst),
+        "closed_during_ramp": closed_during_ramp,
+        "closed_during_hold": closed.load(Ordering::SeqCst).saturating_sub(closed_during_ramp),
+        "alive_at_rss_sample": alive,
         "ramp_secs": ramp.as_secs_f64(),
         "setup_rate_per_sec": established as f64 / ramp.as_secs_f64().max(0.001),
         "setup_ms": {
@@ -287,9 +300,11 @@ async fn setup(
     .await
     .map_err(|_| std::io::Error::other("connect timed out"))??;
     let registering = Instant::now();
-    writer
-        .write_all(format!("NICK {nick}\r\nUSER {nick} 0 * :load\r\n").as_bytes())
-        .await?;
+    crate::net::send(
+        &mut writer,
+        format!("NICK {nick}\r\nUSER {nick} 0 * :load\r\n").as_bytes(),
+    )
+    .await?;
     let mut line = String::new();
     let mut registered = None;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -304,13 +319,12 @@ async fn setup(
         }
         let command = crate::traffic::word(&line, 1);
         if let Some(token) = line.strip_prefix("PING ") {
-            writer.write_all(format!("PONG {token}").as_bytes()).await?;
+            crate::net::send(&mut writer, format!("PONG {token}").as_bytes()).await?;
         } else if command == Some("001") && registered.is_none() {
             registered = Some(registering.elapsed());
             match id.checked_div(params.chan_bucket) {
                 Some(bucket) => {
-                    writer
-                        .write_all(format!("JOIN #cn{bucket}\r\n").as_bytes())
+                    crate::net::send(&mut writer, format!("JOIN #cn{bucket}\r\n").as_bytes())
                         .await?;
                 }
                 None => break,
@@ -349,13 +363,13 @@ async fn hold(
             }
             Ok(Ok(_)) => {
                 if let Some(token) = line.strip_prefix("PING ") {
-                    let _ = writer.write_all(format!("PONG {token}").as_bytes()).await;
+                    let _ = crate::net::send(&mut writer, format!("PONG {token}").as_bytes()).await;
                 }
             }
             Err(_) => {}
         }
     }
-    let _ = writer.write_all(b"QUIT :done\r\n").await;
+    let _ = crate::net::send(&mut writer, b"QUIT :done\r\n").await;
 }
 
 fn print_summary(report: &Value) {

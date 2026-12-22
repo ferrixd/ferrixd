@@ -118,11 +118,11 @@ common words (in about half the messages), mid-frequency words (1 in 40)
 and rare ones (1 in 15,000)
 ([#113](https://github.com/ferrixd/ferrixd/issues/113)).
 
-| | 120k messages | 1M messages | 10M messages |
+| | 100k messages | 1M messages | 10M messages |
 | --- | ---: | ---: | ---: |
 | Bulk write | 31.6k/s | 30.6k/s | 25.1k/s |
 | Disk (checkpointed) | 23 MB | 228 MB | 2.31 GB |
-| — per message | 195 B | 223 B | 230 B |
+| — per message | 234 B | 228 B | 231 B |
 | — split: messages / their indexes / search index | 15 / 4 / 4 MB | 146 / 37 / 44 MB | 1.48 GB / 375 MB / 450 MB |
 | `SEARCH` p50, common word, one channel | 4.1 ms | 28.9 ms | 284 ms |
 | — mid-frequency word, one channel | 3.4 ms | 11.8 ms | 85 ms |
@@ -133,7 +133,7 @@ and rare ones (1 in 15,000)
 | — writes committed | 2,000/s | 2,000/s | 2,000/s |
 | — search p50 / p99 | 5.5 / 314 ms | 43 / 502 ms | 266 / 2,516 ms |
 | — searches/s | 213 | 48 | 7.9 |
-| Restart with the default retention, from an archive this size | 0.1 s | 4.2 s | **56 s** |
+| Restart with the default retention, from an archive this size (after the mixed phase: 20,000 rows more) | 0.1 s | 4.2 s | **56 s** |
 
 **What 1.11 changed because of this benchmark:**
 
@@ -172,6 +172,10 @@ was the same as on an empty database: p50 1.6 ms, p99 2.9 ms. Four clients
 searching continuously, 8 searches/s each (searches p50 38 ms, p99 83 ms),
 raised the delivery p95 to 17 ms and p99 to 34 ms, and server CPU from
 0.14 to 0.54 cores. Nothing was lost (`search-none.json`, `search-4.json`).
+(One in five of those searches was meant to be the two-word `release
+build` with a limit of 50; the harness did not escape the space, so the
+server searched `release` alone, with its default limit. The harness
+escapes it now; the run was not repeated.)
 A `SEARCH` runs on the event-loop thread that handles that client's
 commands, and searches share the index's single connection. A heavy search
 load therefore shows up as tail latency for the clients on the same thread.
@@ -269,9 +273,9 @@ The [restore drill](/guide/deployment#the-restore-drill) at its weekly
 size ([#136](https://github.com/ferrixd/ferrixd/issues/136),
 [`restore.json`](https://github.com/ferrixd/ferrixd/blob/main/loadtest/results/2026-12-22/restore.json)):
 a running server with two accounts, two registered channels, 3,033
-messages and two uploads (one plain, one encrypted) was backed up while a
-client kept writing. The backup was verified, restored into an isolated
-instance, and compared.
+messages and two uploads (one plain, one encrypted) was backed up with a
+client writing from before the backup until after it. The backup was
+verified, restored into an isolated instance, and compared.
 
 | Step | Duration | Size |
 | --- | ---: | ---: |
@@ -338,6 +342,7 @@ Build both tools, raise the open-file limit, and run the set; each case
 starts its own server:
 
 ```sh
+cargo build --release -p ferrixd
 cargo build --release -p ferrixd --example archive_bench
 cargo build --release --manifest-path loadtest/Cargo.toml
 ulimit -n 20000
@@ -358,6 +363,14 @@ python3 ci/upgrade/upgrade.py run --old /path/to/ferrixd-1.9.1 --new target/rele
 
 `--connect-counts 1000,10000,50000` adds 50,000 connections on a host
 that allows it (raise `ulimit -n` past 100,000, and `--src-ips` spreads the
-generator over loopback addresses). On a two-host setup, run the server on
-one host and the generator on the other, and pass `--host-label` so the
-reports say so.
+generator over loopback addresses).
+
+`run-benchmarks.py` measures on one host only: it starts each case's
+server itself and connects to `127.0.0.1`, and `--host-label` only labels
+the reports. For a two-host setup, start `ferrixd` on the server host
+(with `ci/loadtest/ferrixd.toml`, its binds changed to a reachable
+address) and run `loadtest` directly on the generator host, for example
+`loadtest connect <server>:6697 --tls --count 10000` or
+`loadtest traffic <server>:6667 --profile large-channel`. Without
+`--server-pid` the reports then hold no server memory or CPU: read those
+on the server host.
