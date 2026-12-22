@@ -30,7 +30,8 @@ self.addEventListener('activate', (event) => {
       .keys()
       // The previous build's cache stays: tabs that still run it may load
       // parts of it that the server no longer has. (Keys come oldest first.)
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).slice(0, -1).map((k) => caches.delete(k))))
+      // Caches of anything else on this origin are not ours.
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('ferrix-shell-') && k !== CACHE).slice(0, -1).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });

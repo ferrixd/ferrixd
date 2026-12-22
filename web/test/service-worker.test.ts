@@ -139,7 +139,7 @@ describe('service worker caches', () => {
   it('keeps the previous build for tabs that still run it, and drops older ones', async () => {
     const deleted: string[] = [];
     vi.stubGlobal('caches', {
-      keys: async () => ['ferrix-shell-v2', 'ferrix-shell-bbb', 'ferrix-shell-__FERRIX_BUILD__'],
+      keys: async () => ['another-app', 'ferrix-shell-v2', 'ferrix-shell-bbb', 'ferrix-shell-__FERRIX_BUILD__', 'newer-app'],
       delete: async (key: string) => deleted.push(key),
     });
     try {

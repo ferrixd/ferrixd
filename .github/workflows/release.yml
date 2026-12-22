@@ -404,7 +404,10 @@ jobs:
         id: upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+        run: |
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/ferrixd-*
+          # Last: docs.yml takes it as the sign that the downloads are complete.
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/SHA256SUMS
 
       # Provenance for the distributable archives (after upload, so a hiccup here
       # never blocks the release assets themselves).
