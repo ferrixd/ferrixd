@@ -135,6 +135,84 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # A build that succeeds is not yet a program that works: every archive is
+  # unpacked and used on its platform (ci/smoke/smoke.py) before anything is
+  # attached or pushed. What is tested how is in docs/guide/installation.md.
+  smoke:
+    name: smoke test ${{ matrix.target }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: i686-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          # 32-bit ARM runs in emulation (static binaries, so nothing else is needed).
+          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, qemu: arm }
+          - { target: arm-unknown-linux-musleabihf, os: ubuntu-latest, qemu: arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: i686-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.qemu
+        with:
+          platforms: ${{ matrix.qemu }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: ferrixd-${{ matrix.target }}
+          path: artifact
+      - name: Unpack and test
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          cd artifact
+          if [ -f "ferrixd-${{ matrix.target }}.zip" ]; then
+            python -m zipfile -e "ferrixd-${{ matrix.target }}.zip" .
+            binary=./ferrixd.exe
+          else
+            tar -xzf "ferrixd-${{ matrix.target }}.tar.gz"
+            binary=./ferrixd
+          fi
+          python ../ci/smoke/smoke.py "$binary" --expect-version "$version"
+
+  # FreeBSD has no runner of its own; both binaries run in one amd64 virtual
+  # machine (which also runs i386 programs). Not a gate: the virtual machine
+  # comes from a third party, and its failure must not hold up a release.
+  smoke-freebsd:
+    name: smoke test FreeBSD (not a gate)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ferrixd-*-unknown-freebsd
+          path: artifact
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y python3
+          run: |
+            set -e
+            version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+            for target in x86_64-unknown-freebsd i686-unknown-freebsd; do
+              echo "== $target"
+              tar -xzf "artifact/ferrixd-$target/ferrixd-$target.tar.gz" -C "artifact/ferrixd-$target"
+              python3 ci/smoke/smoke.py "artifact/ferrixd-$target/ferrixd" --expect-version "$version"
+            done
+
   # The conformance results of this release, attached to it as
   # irctest-results.{md,json,xml} (docs/reference/conformance.md). A job of
   # its own: failures are published like passes, and hold up no binaries.
@@ -207,7 +285,7 @@ jobs:
 
   docker:
     name: container image (ghcr.io)
-    needs: [build, web]
+    needs: [build, smoke, web]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -286,7 +364,7 @@ jobs:
   # it rather than create it.
   release:
     name: attach assets to the release
-    needs: [build, web]
+    needs: [build, smoke, web]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
@@ -321,3 +399,17 @@ jobs:
           subject-path: |
             dist/ferrixd-*.tar.gz
             dist/ferrixd-*.zip
+
+  # Publish the documentation of this version, and announce the release to
+  # servers with `[updates]` (releases.json), once its files are there. Pages
+  # may only be deployed from main, hence a run of docs.yml there.
+  docs:
+    name: publish the documentation
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref main
