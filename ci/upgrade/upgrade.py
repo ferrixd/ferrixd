@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import shutil
 import signal
 import sqlite3
 import subprocess  # nosec B404  -- runs only the binaries the operator names
@@ -209,10 +208,8 @@ def save_reference(db: Path, out: Path) -> None:
 def run(args: argparse.Namespace) -> int:
     args.old = str(Path(args.old).resolve())
     args.new = str(Path(args.new).resolve())
-    workdir = Path(args.workdir).resolve()
-    if workdir.exists():
-        shutil.rmtree(workdir)
-    workdir.mkdir(parents=True)
+    workdir = args.workdir
+    workdir.mkdir(parents=True, exist_ok=True)
     db = workdir / "ferrixd.db"
     config = workdir / "ferrixd.toml"
     config.write_text(CONFIG.format(tls=args.port + 30, plain=args.port, db=db))
@@ -268,7 +265,7 @@ def main() -> int:
     r = sub.add_parser("run")
     r.add_argument("--old", required=True, type=executable)
     r.add_argument("--new", required=True, type=executable)
-    r.add_argument("--workdir", default="upgrade-run")
+    r.add_argument("--workdir", default="upgrade-run", type=_irc.new_dir, help="a new or empty directory")
     r.add_argument("--port", type=int, default=16767)
     r.add_argument("--reference", help="also save the old release's database here")
     for name in ("seed", "check"):

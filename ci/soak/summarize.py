@@ -10,7 +10,7 @@ p50/p99, and the database's growth per hour. It flags
 * **RSS growth** past `--max-rss-growth` (relative, after warm-up) — memory
   that keeps growing under a steady load is a leak suspect;
 * **latency drift**: end-of-run p99 more than twice the start's;
-* **losses**: missing deliveries, disconnects, failed or short replays.
+* **losses**: missing deliveries, disconnects, missing, failed or short replays.
 
 and exits 1 when any is flagged. The full time series stays in the report.
 """
@@ -27,6 +27,13 @@ import sys
 def mean(values):
     values = [v for v in values if v is not None]
     return statistics.fmean(values) if values else None
+
+
+def replays_expected(r: dict) -> int:
+    """The replays the storms ask for: in each, every client that is not a
+    stable one reconnects once."""
+    load = r["load"]
+    return r["storms"] * (load["clients"] - load["channels"] * load["stable_per_channel"])
 
 
 def main() -> int:
@@ -69,6 +76,9 @@ def main() -> int:
     # Unexpected closes only: the storms' own reconnects are not counted.
     if any(r["disconnects"].get(k) for k in ("normal", "slow", "reconnecting", "setup_failed")):
         flags.append(f"disconnects: {r['disconnects']}")
+    attempts, due = replay.get("clients", 0), replays_expected(r)
+    if attempts < due:
+        flags.append(f"only {attempts} of {due} replays were attempted")
     if replay.get("failed"):
         flags.append(f"{replay['failed']} of {replay['clients']} replays failed")
     if replay.get("short"):

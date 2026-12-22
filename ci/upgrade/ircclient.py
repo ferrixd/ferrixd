@@ -29,6 +29,15 @@ def executable(path: str) -> str:
     return str(resolved)
 
 
+def new_dir(path: str) -> Path:
+    """argparse type for a directory to fill: a new or empty one, so that a
+    mistyped path never costs anyone their files."""
+    resolved = Path(path).resolve()
+    if resolved.exists() and (not resolved.is_dir() or any(resolved.iterdir())):
+        raise argparse.ArgumentTypeError(f"not a new or empty directory (remove it first, or name another): {path}")
+    return resolved
+
+
 def parse(line: str) -> tuple[dict[str, str], str, str, list[str]]:
     """Split a line into (tags, source, command, params)."""
     tags: dict[str, str] = {}

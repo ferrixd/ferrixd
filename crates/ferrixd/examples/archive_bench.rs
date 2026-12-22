@@ -59,7 +59,15 @@ struct Args {
     retain: Option<u64>,
 }
 
-fn parse() -> Args {
+/// One flag's value, or what is wrong with it.
+fn number<T: std::str::FromStr + PartialOrd>(flag: &str, value: &str, min: T) -> Result<T, String> {
+    match value.trim().parse() {
+        Ok(n) if n >= min => Ok(n),
+        _ => Err(format!("{flag}: invalid value {value:?}")),
+    }
+}
+
+fn parse(mut flags: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         dir: PathBuf::new(),
         stages: vec![100_000, 1_000_000],
@@ -72,31 +80,46 @@ fn parse() -> Args {
         out: None,
         retain: None,
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        let v = args.get(i + 1).cloned().unwrap_or_default();
-        match args[i].as_str() {
+    while let Some(flag) = flags.next() {
+        let f = flag.as_str();
+        let v = flags
+            .next()
+            .ok_or_else(|| format!("{f}: unknown flag or missing value"))?;
+        match f {
             "--dir" => a.dir = PathBuf::from(v),
-            "--stages" => a.stages = v.split(',').map(|s| s.trim().parse().unwrap()).collect(),
-            "--channels" => a.channels = v.parse().unwrap(),
-            "--queries" => a.queries = v.parse().unwrap(),
-            "--concurrent-secs" => a.concurrent = Duration::from_secs_f64(v.parse().unwrap()),
-            "--search-threads" => a.search_threads = v.parse().unwrap(),
-            "--write-rate" => a.write_rate = v.parse().unwrap(),
-            "--startup" => a.startup = v.parse().unwrap(),
+            "--stages" => {
+                a.stages = v
+                    .split(',')
+                    .map(|s| number(f, s, 1))
+                    .collect::<Result<_, _>>()?;
+            }
+            "--channels" => a.channels = number(f, &v, 1)?,
+            "--queries" => a.queries = number(f, &v, 1)?,
+            "--concurrent-secs" => {
+                a.concurrent = Duration::try_from_secs_f64(number(f, &v, 0.0)?)
+                    .map_err(|e| format!("{f}: {e}"))?;
+            }
+            "--search-threads" => a.search_threads = number(f, &v, 0)?,
+            "--write-rate" => a.write_rate = number(f, &v, 1)?,
+            "--startup" => a.startup = number(f, &v, false)?,
             "--out" => a.out = Some(PathBuf::from(v)),
-            "--retain" => a.retain = Some(v.parse().unwrap()),
-            other => panic!("unknown flag {other}"),
+            "--retain" => a.retain = Some(number(f, &v, 1)?),
+            _ => return Err(format!("unknown flag {f}")),
         }
-        i += 2;
     }
-    assert!(
-        !a.dir.as_os_str().is_empty(),
-        "--dir <new directory> is required"
-    );
+    // Never clear a directory given on the command line: it must be new, or
+    // empty.
+    if a.dir.as_os_str().is_empty() {
+        return Err("--dir <new directory> is required".to_owned());
+    }
+    if a.dir.exists() && !std::fs::read_dir(&a.dir).is_ok_and(|mut d| d.next().is_none()) {
+        return Err(format!(
+            "--dir {}: not an empty directory; remove it first or name a new one",
+            a.dir.display()
+        ));
+    }
     a.stages.sort_unstable();
-    a
+    Ok(a)
 }
 
 /// A small deterministic generator (xorshift), so every run writes the
@@ -231,18 +254,11 @@ const KINDS: &[&str] = &[
 ];
 
 fn main() {
-    let args = parse();
-    // Never clear a directory given on the command line: it must be new, or
-    // empty.
+    let args = parse(std::env::args().skip(1)).unwrap_or_else(|e| {
+        eprintln!("archive_bench: {e}");
+        std::process::exit(64)
+    });
     std::fs::create_dir_all(&args.dir).expect("creating --dir");
-    assert!(
-        std::fs::read_dir(&args.dir)
-            .expect("reading --dir")
-            .next()
-            .is_none(),
-        "--dir {} is not empty; remove it first or name a new one",
-        args.dir.display()
-    );
     let db = args.dir.join("archive.db");
     let base_ms = 1_700_000_000_000u64;
 

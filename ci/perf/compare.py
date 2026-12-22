@@ -132,7 +132,20 @@ def run_side(binary: str, loadtest: str, bench: dict, port: int) -> dict:
         "tls_cpu_ms_per_connection": connect["server_resources"]["cpu_ms_per_connection_setup"],
         "rss_kib_per_tls_connection": connect["server_resources"]["rss_per_connection_kib"],
         "connect_failed": connect["failed"],
+        "connect_closed": connect["closed_during_ramp"] + connect["closed_during_hold"],
     }
+
+
+def correctness_failures(runs: dict[str, list[dict]]) -> list[str]:
+    """What went wrong in the rounds, whatever they measured: lost messages,
+    and TLS connections that failed or that the server closed early."""
+    return [
+        f"{side} round {i}: {x['missing']} lost deliveries / setup failures, {x['connect_failed']} failed "
+        f"and {x['connect_closed']} closed TLS connections"
+        for side in ("base", "head")
+        for i, x in enumerate(runs[side], 1)
+        if x["missing"] or x["connect_failed"] or x["connect_closed"]
+    ]
 
 
 def judge(name: str, spec: dict, base: list[float], head: list[float]) -> dict:
@@ -196,11 +209,7 @@ def main() -> int:
         judge(name, spec, [x[name] for x in runs["base"]], [x[name] for x in runs["head"]])
         for name, spec in baseline["metrics"].items()
     ]
-    correctness = []
-    for side in ("base", "head"):
-        for i, x in enumerate(runs[side]):
-            if x["missing"] or x["connect_failed"]:
-                correctness.append(f"{side} round {i + 1}: {x['missing']} lost deliveries / setup failures, {x['connect_failed']} failed TLS connections")
+    correctness = correctness_failures(runs)
     report = {
         "tool": "ci/perf/compare.py",
         "rounds": args.rounds,

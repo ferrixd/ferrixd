@@ -434,14 +434,12 @@ def run(drill: Drill) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", required=True, type=_irc.executable)
-    ap.add_argument("--workdir", default="restore-run")
+    ap.add_argument("--workdir", default="restore-run", type=_irc.new_dir, help="a new or empty directory")
     ap.add_argument("--port", type=int, default=16867)
     ap.add_argument("--messages", type=int, default=300)
     ap.add_argument("--out")
     args = ap.parse_args()
-    drill = Drill(str(Path(args.binary).resolve()), Path(args.workdir).resolve(), args.port, args.messages)
-    if drill.work.exists():
-        shutil.rmtree(drill.work)
+    drill = Drill(str(Path(args.binary).resolve()), args.workdir, args.port, args.messages)
     drill.backup.mkdir(parents=True)
     drill.report = {"tool": "ci/restore/restore.py", "version": upgrade.version_of(drill.binary)}
     run(drill)

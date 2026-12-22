@@ -17,7 +17,7 @@ import summarize
 def report(**disconnects):
     """A soak report without a finding, but for the given disconnects."""
     return {
-        "load": {"duration_secs": 3600, "clients": 100},
+        "load": {"duration_secs": 3600, "clients": 10, "channels": 1, "stable_per_channel": 5},
         "storms": 2,
         "timeseries": [
             {
@@ -61,6 +61,13 @@ class Summarize(unittest.TestCase):
                 code, text = run(report(**{group: 1}))
                 self.assertEqual(code, 1, text)
                 self.assertIn("disconnects:", text)
+
+    def test_missing_replay_attempts_fail_the_run(self):
+        content = report()
+        content["replay"]["clients"] = 9
+        code, text = run(content)
+        self.assertEqual(code, 1, text)
+        self.assertIn("only 9 of 10 replays", text)
 
 
 if __name__ == "__main__":

@@ -382,7 +382,8 @@ python3 loadtest/run-benchmarks.py --ferrixd target/release/ferrixd \
     --stages 100000,1000000,10000000 --out archive.json
 ./target/release/examples/archive_bench --dir /tmp/archive-ret \
     --stages 1000000 --retain 100000 --out archive-retain-100k.json
-# Soak (see above), restore drill, upgrade from an old release:
+# Soak (see above), restore drill, upgrade from an old release (these two
+# want a new or empty --workdir; by default ./restore-run and ./upgrade-run):
 python3 ci/restore/restore.py --binary target/release/ferrixd --messages 3000 --out restore.json
 python3 ci/upgrade/upgrade.py run --old /path/to/ferrixd-1.9.1 --new target/release/ferrixd
 ```

@@ -268,12 +268,12 @@ fn writer_loop(
     // Erasures whose batch failed for good, retried until they commit.
     let mut deferred: Vec<DeferredErase> = Vec::new();
     let mut next_retry = std::time::Instant::now();
-    loop {
+    'writer: loop {
         // Pruning and index merging run in steps between batches. With no
         // batch waiting they go on by themselves: a server that falls
         // silent must not keep expired rows until its next message.
         let mut next = None;
-        if let Some(pruner) = pruner.as_mut().filter(|p| p.unfinished()) {
+        if let Some(pruner) = pruner.as_mut().filter(|p| p.step_due()) {
             match rx.try_recv() {
                 Ok(item) => next = Some(item),
                 Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -283,18 +283,23 @@ fn writer_loop(
                 }
             }
         }
-        // While erasures wait, the writer wakes now and then to retry them
-        // (an idle queue would otherwise never bring them back).
+        // While erasures or a failed prune wait, the writer wakes now and
+        // then to retry them (an idle queue would otherwise never bring them
+        // back).
+        let prune_waits = pruner.as_ref().is_some_and(|p| p.retry_at.is_some());
         let first = if next.is_some() {
             next
-        } else if deferred.is_empty() {
+        } else if deferred.is_empty() && !prune_waits {
             rx.blocking_recv()
         } else {
             loop {
-                if std::time::Instant::now() >= next_retry {
+                if pruner.as_ref().is_some_and(Pruner::step_due) {
+                    continue 'writer;
+                }
+                if !deferred.is_empty() && std::time::Instant::now() >= next_retry {
                     retry_deferred(&connection, &mut deferred, &mut stuck, &mut unmoved);
                     next_retry = std::time::Instant::now() + ERASE_RETRY;
-                    if deferred.is_empty() {
+                    if deferred.is_empty() && !prune_waits {
                         break rx.blocking_recv();
                     }
                 }
@@ -384,9 +389,14 @@ struct Pruner {
     /// next step prunes whatever the slack.
     catching_up: bool,
     /// The last step deleted a full [`PRUNE_STEP`], so another should follow
-    /// without waiting for a batch. Not set after a failed step, which is
-    /// retried only behind the next batch.
+    /// without waiting for a batch.
     more: bool,
+    /// The last step failed (the database was locked, say): when to try
+    /// again if no batch does so before.
+    retry_at: Option<std::time::Instant>,
+    /// How long the next failure waits: doubles from [`PRUNE_RETRY`] to
+    /// [`ERASE_RETRY`], and starts over after a step that worked.
+    retry_in: Duration,
     /// Rows deleted since the last index merge was started.
     deleted_since_merge: u64,
     /// Merge steps left in the current round (0: no merge in progress).
@@ -404,6 +414,8 @@ impl Pruner {
             // left nothing to do).
             catching_up: true,
             more: false,
+            retry_at: None,
+            retry_in: PRUNE_RETRY,
             deleted_since_merge: 0,
             merge_steps: 0,
             merge_started: false,
@@ -411,8 +423,11 @@ impl Pruner {
     }
 
     /// Whether a step is due even without a new batch.
-    fn unfinished(&self) -> bool {
-        self.more || self.merge_steps > 0
+    fn step_due(&self) -> bool {
+        match self.retry_at {
+            Some(at) => std::time::Instant::now() >= at,
+            None => self.more || self.merge_steps > 0,
+        }
     }
 
     /// Rows pruned between two index merges: a quarter of the window.
@@ -464,15 +479,16 @@ impl Pruner {
     }
 
     /// After a committed batch, and between batches while
-    /// [`Self::unfinished`]: once the window has moved `PRUNE_SLACK`
+    /// [`Self::step_due`]: once the window has moved `PRUNE_SLACK`
     /// rows past what was pruned (or a previous step was full), delete one
-    /// step of the oldest rows. A failure is logged and retried at the next
-    /// batch; the startup prune covers it anyway.
+    /// step of the oldest rows. A failure is logged and retried behind the
+    /// next batch, or after a while without one.
     fn step(&mut self, connection: &Connection, last_row: u64) {
         if self.merge_steps > 0 {
             self.merge_step(connection);
         }
         self.more = false;
+        self.retry_at = None;
         // The window ends at the newest row stored, as at startup: a batch
         // can store rows and then erase them, which leaves the high-water
         // mark above it. (One index lookup.)
@@ -494,6 +510,7 @@ impl Pruner {
             params![cutoff_i, PRUNE_STEP],
         );
         if let Ok(n) = deleted {
+            self.retry_in = PRUNE_RETRY;
             self.deleted_since_merge = self.deleted_since_merge.saturating_add(n as u64);
             if self.merge_steps == 0 && self.deleted_since_merge >= self.merge_after() {
                 self.deleted_since_merge = 0;
@@ -511,11 +528,16 @@ impl Pruner {
             }
             Err(err) => {
                 self.catching_up = true;
-                warn!(%err, "pruning old history rows failed; retrying after the next batch");
+                self.retry_at = Some(std::time::Instant::now() + self.retry_in);
+                warn!(%err, retry_secs = self.retry_in.as_secs(), "pruning old history rows failed; retrying");
+                self.retry_in = (self.retry_in * 2).min(ERASE_RETRY);
             }
         }
     }
 }
+
+/// How long after a failed prune the first retry comes.
+const PRUNE_RETRY: Duration = Duration::from_secs(1);
 
 /// How often an erasure whose batch failed is tried again.
 const ERASE_RETRY: Duration = Duration::from_secs(30);
@@ -1275,6 +1297,54 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(count(), 1, "only the newest message is in the window");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_failed_prune_is_retried_without_further_messages() {
+        let (_dir, path) = scratch();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(100)).unwrap();
+        let send = |range: std::ops::Range<u64>| {
+            for n in range {
+                let m = Arc::new(StoredMessage {
+                    msgid: format!("r{n}"),
+                    time_ms: n,
+                    source: "a!u@h".to_owned(),
+                    account: None,
+                    kind: MessageKind::PrivMsg,
+                    target: "#a".to_owned(),
+                    text: format!("line {n}"),
+                });
+                assert!(sink.send(PersistOp::Store("#a".to_owned(), m)));
+            }
+            let (ack, done) = tokio::sync::oneshot::channel();
+            assert!(sink.send(PersistOp::Flush(ack)));
+            rt.block_on(done).unwrap();
+        };
+        send(0..50);
+        let c = Connection::open(&path).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER no_prune BEFORE DELETE ON history
+             BEGIN SELECT RAISE(ABORT, 'locked, say'); END;",
+        )
+        .unwrap();
+        send(50..300);
+        let count = || -> i64 {
+            c.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(), 300, "the prune failed");
+        // What was in the way goes; no message follows.
+        c.execute_batch("DROP TRIGGER no_prune").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while count() > 100 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(count(), 100);
     }
 
     #[test]
