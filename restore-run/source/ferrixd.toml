@@ -1,0 +1,27 @@
+[server]
+name = "source.ferrixd.local"
+network = "restore"
+tls_bind = "127.0.0.1:16868"
+plain_bind = "127.0.0.1:16867"
+
+[tls]
+self_signed_dev = true
+
+[persistence]
+path = "/home/user/ferrixd/restore-run/source/ferrixd.db"
+
+[control]
+socket = "/home/user/ferrixd/restore-run/source/ctl.sock"
+
+[web]
+bind = "127.0.0.1:16869"
+tls = false
+
+[filehost]
+enabled = true
+encryption = "optional"
+uploads_per_hour = 1000
+
+[filehost.storage]
+kind = "local"
+path = "/home/user/ferrixd/restore-run/source/uploads"

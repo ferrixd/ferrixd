@@ -76,6 +76,7 @@ wat.workspace = true
 ring.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

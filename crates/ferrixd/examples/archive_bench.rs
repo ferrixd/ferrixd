@@ -61,7 +61,7 @@ struct Args {
 
 fn parse() -> Args {
     let mut a = Args {
-        dir: std::env::temp_dir().join("ferrixd-archive-bench"),
+        dir: PathBuf::new(),
         stages: vec![100_000, 1_000_000],
         channels: 50,
         queries: 50,
@@ -91,6 +91,10 @@ fn parse() -> Args {
         }
         i += 2;
     }
+    assert!(
+        !a.dir.as_os_str().is_empty(),
+        "--dir <new directory> is required"
+    );
     a.stages.sort_unstable();
     a
 }
@@ -228,8 +232,17 @@ const KINDS: &[&str] = &[
 
 fn main() {
     let args = parse();
-    let _ = std::fs::remove_dir_all(&args.dir);
-    std::fs::create_dir_all(&args.dir).unwrap();
+    // Never clear a directory given on the command line: it must be new, or
+    // empty.
+    std::fs::create_dir_all(&args.dir).expect("creating --dir");
+    assert!(
+        std::fs::read_dir(&args.dir)
+            .expect("reading --dir")
+            .next()
+            .is_none(),
+        "--dir {} is not empty; remove it first or name a new one",
+        args.dir.display()
+    );
     let db = args.dir.join("archive.db");
     let base_ms = 1_700_000_000_000u64;
 
@@ -269,6 +282,7 @@ fn main() {
         eprintln!("archive: {bulk_rows} rows in {secs:.1}s ({bulk_rate:.0}/s)");
 
         // 2. Disk: as the server leaves it (WAL included), then checkpointed.
+        settle(&db);
         let bytes_wal = db_bytes(&db);
         let check = rusqlite::Connection::open(&db).unwrap();
         let _: (i64, i64, i64) = check
@@ -480,6 +494,24 @@ fn drain(sink: &PersistSink) {
         failed == 0,
         "{failed} history writes failed; the measurement is invalid"
     );
+}
+
+/// Wait until nothing was committed for a second: behind the last batch the
+/// writer goes on pruning and merging the index until it has caught up.
+fn settle(db: &Path) {
+    let c = rusqlite::Connection::open(db).unwrap();
+    let version = || -> i64 {
+        c.query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    let (mut last, mut since) = (version(), Instant::now());
+    while since.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(50));
+        let now = version();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
 }
 
 /// Copy the archive and time `persist::open` with the default retention:

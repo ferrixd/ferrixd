@@ -47,6 +47,9 @@ jobs:
       - name: Test matrix references
         run: python3 ci/test-matrix/check.py
 
+      - name: Soak summary tests
+        run: python3 ci/soak/test_summarize.py
+
   # `rust-version` in Cargo.toml is a promise; this job keeps it honest. It
   # reads the version from the manifest so the two can never disagree.
   msrv:

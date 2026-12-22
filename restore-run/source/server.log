@@ -1,0 +1,35 @@
+
+  ferrixd 1.11.0  · Ferrous IRC Daemon
+  ────────────────────────────────────────────────────
+  server     source.ferrixd.local  network restore · SID 42F
+  tls        127.0.0.1:16868  self-signed [localhost]
+  plain      127.0.0.1:16867
+  web        http://source.ferrixd.local:16869 · uploads → /home/user/ferrixd/restore-run/source/uploads (encryption optional)
+  history    /home/user/ferrixd/restore-run/source/ferrixd.db (persistent)
+  auth       0 accounts · 0 operators · 0 bans
+  log        info (full)
+  ────────────────────────────────────────────────────
+
+2026-12-22T10:35:52.480083Z  INFO seeded auth data accounts=0 operators=0 bans=0
+2026-12-22T10:35:52.485586Z  INFO history persistence enabled path=/home/user/ferrixd/restore-run/source/ferrixd.db loaded=0
+2026-12-22T10:35:52.485709Z  INFO message search enabled path=/home/user/ferrixd/restore-run/source/ferrixd.db
+2026-12-22T10:35:52.490467Z  INFO channel registration enabled path=/home/user/ferrixd/restore-run/source/ferrixd.db registered=0
+2026-12-22T10:35:52.490506Z  INFO account registration enabled path=/home/user/ferrixd/restore-run/source/ferrixd.db restored=0
+2026-12-22T10:35:52.490749Z  INFO control socket listening socket=/home/user/ferrixd/restore-run/source/ctl.sock
+2026-12-22T10:35:52.493157Z  INFO web endpoint listening addr=127.0.0.1:16869 tls=false
+2026-12-22T10:35:52.494596Z  INFO ferrixd is running; press Ctrl-C to stop
+2026-12-22T10:35:52.495029Z  INFO TLS listener accepting addr=127.0.0.1:16868
+2026-12-22T10:35:52.495063Z  WARN PLAINTEXT listener accepting — traffic on this port is unencrypted addr=127.0.0.1:16867
+2026-12-22T10:35:52.677973Z  INFO conn{peer=127.0.0.1:42938}: connection finished event="connection.closed" peer=127.0.0.1:42938 elapsed=316.155µs reason=Connection closed
+2026-12-22T10:35:52.709425Z  INFO conn{peer=127.0.0.1:42948}: account registered event="account.registered" peer=127.0.0.1:42948 account=alice verified=true
+2026-12-22T10:35:52.744043Z  INFO conn{peer=127.0.0.1:42952}: account registered event="account.registered" peer=127.0.0.1:42952 account=bob verified=true
+2026-12-22T10:35:55.168497Z  INFO conn{peer=127.0.0.1:42948}: connection finished event="connection.closed" peer=127.0.0.1:42948 elapsed=2.490764558s reason=Quit: done
+2026-12-22T10:35:55.168759Z  INFO conn{peer=127.0.0.1:42952}: connection finished event="connection.closed" peer=127.0.0.1:42952 elapsed=2.456737083s reason=Quit: done
+2026-12-22T10:35:55.231815Z  INFO file uploaded event="filehost.upload" id=a9d9fad15f97cdfdfa93a6307a9d345d account=alice mime=text/plain size=4000
+2026-12-22T10:35:55.276944Z  INFO file uploaded event="filehost.upload" id=2ba15b9d851616dde12630ad4bf099fa account=alice mime=application/vnd.ferrix.encrypted size=262176
+2026-12-22T10:36:00.013437Z  INFO conn{peer=127.0.0.1:60160}: connection finished event="connection.closed" peer=127.0.0.1:60160 elapsed=24.040082ms reason=Quit: done
+2026-12-22T10:36:00.267110Z  INFO control command event="control.command" cmd=backup args=/home/user/ferrixd/restore-run/backup/ferrixd.db
+2026-12-22T10:36:00.275452Z  INFO online backup taken event="backup.taken" file="/home/user/ferrixd/restore-run/backup/ferrixd.db" guaranteed_row=75
+2026-12-22T10:36:00.291714Z  INFO conn{peer=127.0.0.1:42966}: connection finished event="connection.closed" peer=127.0.0.1:42966 elapsed=5.014165066s reason=Input error: Connection reset by peer (os error 104)
+2026-12-22T10:36:00.633029Z  INFO received SIGTERM; shutting down event="server.shutdown" cause="sigterm"
+2026-12-22T10:36:00.633273Z  INFO history persistence queue drained

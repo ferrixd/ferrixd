@@ -66,7 +66,8 @@ def main() -> int:
         flags.append(f"p99 latency drifted {a['p99_ms']:.2f} → {b['p99_ms']:.2f} ms")
     if normal["missing"]:
         flags.append(f"{normal['missing']} of {normal['expected']} deliveries missing")
-    if r["disconnects"]["normal"] or r["disconnects"]["setup_failed"]:
+    # Unexpected closes only: the storms' own reconnects are not counted.
+    if any(r["disconnects"].get(k) for k in ("normal", "slow", "reconnecting", "setup_failed")):
         flags.append(f"disconnects: {r['disconnects']}")
     if replay.get("failed"):
         flags.append(f"{replay['failed']} of {replay['clients']} replays failed")

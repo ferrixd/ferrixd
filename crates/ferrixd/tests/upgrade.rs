@@ -29,17 +29,12 @@ fn fixture(version: &str) -> PathBuf {
 }
 
 /// A private copy of a fixture (the checked-in file is never opened for
-/// writing).
-fn copy_of(version: &str, tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ferrixd-upgrade-{version}-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("ferrixd.db");
+/// writing), in a directory that is removed with the returned guard.
+fn copy_of(version: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ferrixd.db");
     std::fs::copy(fixture(version), &db).unwrap();
-    db
+    (dir, db)
 }
 
 fn server() -> Arc<Server> {
@@ -80,7 +75,7 @@ fn open(db: &Path) -> Arc<Server> {
 }
 
 fn check_upgrade(version: &str) {
-    let db = copy_of(version, "open");
+    let (_dir, db) = copy_of(version);
     let server = open(&db);
 
     // Accounts: both restored, and each logs in with its password.
@@ -155,7 +150,7 @@ fn check_upgrade(version: &str) {
 
 /// Opening twice changes nothing more: the migrations are idempotent.
 fn check_reopen(version: &str) {
-    let db = copy_of(version, "reopen");
+    let (_dir, db) = copy_of(version);
     let first = open(&db);
     let schema = |db: &Path| -> Vec<String> {
         let c = rusqlite::Connection::open(db).unwrap();
@@ -235,7 +230,7 @@ fn direct_messages_follow_the_identity_rule() {
         ("1.6.0", true),
         ("1.9.1", true),
     ] {
-        let db = copy_of(version, "dm");
+        let (_dir, db) = copy_of(version);
         let server = open(&db);
         let key = ferrixd::history::pair_key("a:alice", "a:bob");
         let found = server
@@ -252,7 +247,7 @@ fn direct_messages_follow_the_identity_rule() {
 /// next start: search finds the old messages again.
 #[test]
 fn an_interrupted_search_index_migration_is_completed() {
-    let db = copy_of("1.3.1", "interrupted");
+    let (_dir, db) = copy_of("1.3.1");
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch(

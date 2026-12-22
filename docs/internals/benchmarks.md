@@ -371,7 +371,8 @@ cargo build --release -p ferrixd
 cargo build --release -p ferrixd --example archive_bench
 cargo build --release --manifest-path loadtest/Cargo.toml
 ulimit -n 20000
-# Connections, traffic, plugins, and delivery on a 1M-message archive:
+# Connections, traffic, plugins, and delivery on a 1M-message archive
+# (archive_bench wants a new or empty --dir):
 ./target/release/examples/archive_bench --dir /tmp/archive-1m --stages 1000000 --out archive-1m.json
 python3 loadtest/run-benchmarks.py --ferrixd target/release/ferrixd \
     --loadtest loadtest/target/release/loadtest --out results/ \

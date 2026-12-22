@@ -309,9 +309,8 @@ mod tests {
         // Most matches of the word are in another channel, between and after
         // the scope's own: the search must still return the scope's newest
         // matches (it walks the index newest-first and filters).
-        let path =
-            std::env::temp_dir().join(format!("ferrixd-search-order-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
         let (_, sink) = crate::persist::open(&path.display().to_string(), 10).unwrap();
         let mut quiet = Vec::new();
         for n in 0..600u64 {
@@ -354,7 +353,6 @@ mod tests {
             quiet[quiet.len() - 3..],
             "the newest three, oldest first"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

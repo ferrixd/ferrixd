@@ -269,9 +269,25 @@ fn writer_loop(
     let mut deferred: Vec<DeferredErase> = Vec::new();
     let mut next_retry = std::time::Instant::now();
     loop {
+        // Pruning and index merging run in steps between batches. With no
+        // batch waiting they go on by themselves: a server that falls
+        // silent must not keep expired rows until its next message.
+        let mut next = None;
+        if let Some(pruner) = pruner.as_mut().filter(|p| p.unfinished()) {
+            match rx.try_recv() {
+                Ok(item) => next = Some(item),
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    pruner.step(&connection, progress.last_row.load(Ordering::SeqCst));
+                    continue;
+                }
+            }
+        }
         // While erasures wait, the writer wakes now and then to retry them
         // (an idle queue would otherwise never bring them back).
-        let first = if deferred.is_empty() {
+        let first = if next.is_some() {
+            next
+        } else if deferred.is_empty() {
             rx.blocking_recv()
         } else {
             loop {
@@ -364,8 +380,13 @@ struct Pruner {
     retain: u64,
     /// Rows at or below this id are known to be gone.
     pruned_through: u64,
-    /// The last step was a full one: rows below the cutoff may remain.
+    /// Rows below the cutoff may remain (or were not looked for yet): the
+    /// next step prunes whatever the slack.
     catching_up: bool,
+    /// The last step deleted a full [`PRUNE_STEP`], so another should follow
+    /// without waiting for a batch. Not set after a failed step, which is
+    /// retried only behind the next batch.
+    more: bool,
     /// Rows deleted since the last index merge was started.
     deleted_since_merge: u64,
     /// Merge steps left in the current round (0: no merge in progress).
@@ -382,10 +403,16 @@ impl Pruner {
             // Check once after the first batch (the startup prune normally
             // left nothing to do).
             catching_up: true,
+            more: false,
             deleted_since_merge: 0,
             merge_steps: 0,
             merge_started: false,
         }
+    }
+
+    /// Whether a step is due even without a new batch.
+    fn unfinished(&self) -> bool {
+        self.more || self.merge_steps > 0
     }
 
     /// Rows pruned between two index merges: a quarter of the window.
@@ -436,7 +463,8 @@ impl Pruner {
         (self.retain / 10).clamp(1, PRUNE_SLACK)
     }
 
-    /// After a committed batch: once the window has moved `PRUNE_SLACK`
+    /// After a committed batch, and between batches while
+    /// [`Self::unfinished`]: once the window has moved `PRUNE_SLACK`
     /// rows past what was pruned (or a previous step was full), delete one
     /// step of the oldest rows. A failure is logged and retried at the next
     /// batch; the startup prune covers it anyway.
@@ -444,6 +472,7 @@ impl Pruner {
         if self.merge_steps > 0 {
             self.merge_step(connection);
         }
+        self.more = false;
         // The window ends at the newest row stored, as at startup: a batch
         // can store rows and then erase them, which leaves the high-water
         // mark above it. (One index lookup.)
@@ -472,7 +501,10 @@ impl Pruner {
             }
         }
         match deleted {
-            Ok(n) if i64::try_from(n).unwrap_or(i64::MAX) >= PRUNE_STEP => self.catching_up = true,
+            Ok(n) if i64::try_from(n).unwrap_or(i64::MAX) >= PRUNE_STEP => {
+                self.catching_up = true;
+                self.more = true;
+            }
             Ok(_) => {
                 self.catching_up = false;
                 self.pruned_through = cutoff;
@@ -987,11 +1019,19 @@ mod tests {
         }
     }
 
+    /// A path for a test's database in a directory of its own, which is
+    /// removed when the guard is dropped.
+    #[allow(clippy::unwrap_used)]
+    fn scratch() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        (dir, path)
+    }
+
     /// A pre-1.4 database (no search index) with three messages.
     #[allow(clippy::unwrap_used)]
-    fn pre_search_database(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("ferrixd-{name}-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+    fn pre_search_database() -> (tempfile::TempDir, std::path::PathBuf) {
+        let (dir, path) = scratch();
         let connection = Connection::open(&path).unwrap();
         connection
             .execute_batch(
@@ -1004,7 +1044,7 @@ mod tests {
                    ('#a', 'm3', 3, 'x!u@h', 0, '#a', 'needle three');",
             )
             .unwrap();
-        path
+        (dir, path)
     }
 
     #[allow(clippy::unwrap_used)]
@@ -1024,10 +1064,9 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn an_old_database_is_indexed_on_first_open() {
-        let path = pre_search_database("fts-first");
+        let (_dir, path) = pre_search_database();
         let _ = open(&path.display().to_string(), 10).unwrap();
         assert_eq!(needles(&path), 2);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1035,7 +1074,7 @@ mod tests {
     fn an_index_an_interrupted_migration_left_empty_is_rebuilt() {
         // An earlier release created the index table, then stopped before
         // the rebuild: the table exists, but indexes nothing.
-        let path = pre_search_database("fts-interrupted");
+        let (_dir, path) = pre_search_database();
         Connection::open(&path)
             .unwrap()
             .execute_batch(
@@ -1050,7 +1089,6 @@ mod tests {
         // A complete index is not rebuilt again (and stays correct).
         let _ = open(&path.display().to_string(), 10).unwrap();
         assert_eq!(needles(&path), 2);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1059,7 +1097,7 @@ mod tests {
         // As above, but that release then started again: it found the
         // table, skipped the rebuild, and its trigger indexed each new
         // message. The older ones stayed unindexed.
-        let path = pre_search_database("fts-partial");
+        let (_dir, path) = pre_search_database();
         Connection::open(&path)
             .unwrap()
             .execute_batch(
@@ -1076,7 +1114,6 @@ mod tests {
         assert_eq!(needles(&path), 1, "only the later message is found");
         let _ = open(&path.display().to_string(), 10).unwrap();
         assert_eq!(needles(&path), 3, "the next start indexes all of them");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1121,9 +1158,7 @@ mod tests {
         // The migration is one transaction: a failure inside it (here, the
         // rebuild fails because `history` lacks a column the index reads)
         // rolls back the index table and its triggers.
-        let path =
-            std::env::temp_dir().join(format!("ferrixd-fts-atomic-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let (_dir, path) = scratch();
         let connection = Connection::open(&path).unwrap();
         connection
             .execute_batch(
@@ -1143,15 +1178,12 @@ mod tests {
             left, 0,
             "nothing of the index survives the failed migration"
         );
-        drop(connection);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_writer_keeps_the_archive_within_the_retention_window() {
-        let path = std::env::temp_dir().join(format!("ferrixd-prune-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let (_dir, path) = scratch();
         let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(100)).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1190,9 +1222,59 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM history_fts_docsize", [], |r| r.get(0))
             .unwrap();
         assert_eq!(indexed, count);
-        drop(c);
-        drop(sink);
-        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn expired_rows_are_pruned_without_further_messages() {
+        let (_dir, path) = scratch();
+        let message = |n: u64| {
+            Arc::new(StoredMessage {
+                msgid: format!("g{n}"),
+                time_ms: n,
+                source: "a!u@h".to_owned(),
+                account: None,
+                kind: MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: format!("line {n}"),
+            })
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // The window is large enough that no index merge becomes due, which
+        // would keep the writer stepping as well.
+        let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(40_000)).unwrap();
+        for n in 0..5000 {
+            assert!(sink.send(PersistOp::Store("#a".to_owned(), message(n))));
+        }
+        let flush = || {
+            let (ack, done) = tokio::sync::oneshot::channel();
+            assert!(sink.send(PersistOp::Flush(ack)));
+            rt.block_on(done).unwrap();
+        };
+        flush();
+        // The ids jump (rows written and erased again use them up), so one
+        // more message expires all 5,000 rows: more than two pruning steps.
+        let c = Connection::open(&path).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute(
+            "UPDATE sqlite_sequence SET seq = 1000000 WHERE name = 'history'",
+            [],
+        )
+        .unwrap();
+        assert!(sink.send(PersistOp::Store("#a".to_owned(), message(5000))));
+        flush();
+        // Then silence.
+        let count = || -> i64 {
+            c.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+                .unwrap()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while count() > 1 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(count(), 1, "only the newest message is in the window");
     }
 
     #[test]
@@ -1202,8 +1284,7 @@ mod tests {
         // own merging never folds into the old ones; the writer merges the
         // index once a quarter of the window was pruned. Without that, this
         // index grows to several times the blocks of a fresh one.
-        let path = std::env::temp_dir().join(format!("ferrixd-merge-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let (_dir, path) = scratch();
         let (_, sink) = open_with_retention(&path.display().to_string(), 10, Some(1000)).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1242,8 +1323,6 @@ mod tests {
             kept <= fresh * 2,
             "{kept} index blocks, {fresh} when rebuilt"
         );
-        drop(c);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
