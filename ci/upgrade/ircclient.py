@@ -69,7 +69,7 @@ class Client:
             self.sock.settimeout(left)
             try:
                 chunk = self.sock.recv(65536)
-            except socket.timeout as exc:
+            except TimeoutError as exc:
                 raise IrcError(f"{self.nick}: timed out; last lines: {self.log[-8:]}") from exc
             if not chunk:
                 raise IrcError(f"{self.nick}: connection closed; last lines: {self.log[-8:]}")

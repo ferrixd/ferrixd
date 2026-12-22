@@ -141,10 +141,7 @@ def check_direct(bob: Client, old_version: tuple[int, ...]) -> list[str]:
     if old_version >= DM_BY_IDENTITY and DIRECT not in got:
         return [f"the direct message is not in bob's history with alice: {got!r}"]
     if old_version < DM_BY_IDENTITY and DIRECT in got:
-        return [
-            "a direct message filed by nick before 1.4.0 is shown to an account; "
-            "it must stay hidden (CHANGELOG 1.4.0)"
-        ]
+        return ["a direct message filed by nick before 1.4.0 is shown to an account; it must stay hidden (CHANGELOG 1.4.0)"]
     return []
 
 
