@@ -7,9 +7,9 @@ isolated instance, and compare.
 
 1. Start a *source* instance with persistence, local uploads and a control
    socket, and fill it over IRC and HTTP: two accounts, a registered channel
-   with a topic, channel history (`--messages` lines, plus the upgrade
-   seed), a direct message, and two uploaded files whose links are posted
-   to the channel.
+   with a topic and the upgrade seed, a direct message, two uploaded files
+   whose links are posted to that channel, and a second registered channel
+   with `--messages` lines of history.
 2. While it keeps running and receiving messages, take the backup the
    documented way: `ferrixd ctl backup` for the database, SQLite's online
    backup for the uploads index, then a copy of the upload files.
@@ -19,7 +19,9 @@ isolated instance, and compare.
 5. Compare the restored instance with what the source held at the backup:
    both accounts log in, the channel's topic and founder are back, every
    line CHATHISTORY served on the source before the backup was requested is
-   served by the restore, in order, every uploaded file downloads with the
+   served by the restore, in order (CHATHISTORY serves the newest
+   `history_len`, 500, lines per target: past that, the lines both windows
+   cover), every uploaded file downloads with the
    same SHA-256 — and, row by row in the databases, every message up to
    the backup's guaranteed recovery point, every account and every channel
    registration is identical.
@@ -33,6 +35,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import shutil
 import signal
@@ -40,7 +43,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -113,25 +115,41 @@ def stop(proc: subprocess.Popen) -> None:
 
 
 def upload(web_port: int, account: str, password: str, name: str, kind: str, data: bytes) -> str:
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{web_port}/upload",
-        data=data,
-        method="POST",
-        headers={
+    conn = http.client.HTTPConnection("127.0.0.1", web_port, timeout=15)
+    try:
+        conn.request("POST", "/upload", body=data, headers={
             "Authorization": "Basic " + base64.b64encode(f"{account}:{password}".encode()).decode(),
             "Content-Type": kind,
             "Content-Disposition": f'attachment; filename="{name}"',
-        },
-    )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        location = response.headers.get("Location") or response.read().decode().strip()
-    return location
+        })
+        response = conn.getresponse()
+        body = response.read()
+        if response.status >= 400:
+            raise IrcError(f"upload {name}: HTTP {response.status} {body[:200]!r}")
+        return response.getheader("Location") or body.decode().strip()
+    finally:
+        conn.close()
 
 
 def download(web_port: int, url: str) -> bytes:
     path = url.split("/files/", 1)[1]
-    with urllib.request.urlopen(f"http://127.0.0.1:{web_port}/files/{path}", timeout=15) as response:
-        return response.read()
+    conn = http.client.HTTPConnection("127.0.0.1", web_port, timeout=15)
+    try:
+        conn.request("GET", f"/files/{path}")
+        response = conn.getresponse()
+        body = response.read()
+        if response.status != 200:
+            raise OSError(f"HTTP {response.status}")
+        return body
+    finally:
+        conn.close()
+
+
+# The channel the bulk lines go to (registered, so the restored server
+# serves its history: an unregistered channel created afresh starts empty).
+BULK = "#bulk"
+# CHATHISTORY serves the newest `[limits] history_len` lines per target.
+WINDOW = 500
 
 
 def history(port: int, account: str, password: str, target: str) -> list[tuple[str, str]]:
@@ -227,19 +245,23 @@ def main() -> int:
         writer.register(sasl=("bob", dict(upgrade.ACCOUNTS)["bob"]))
         writer.send(f"JOIN {upgrade.CHANNEL}")
         writer.wait_numeric("366")
+        writer.send(f"JOIN {BULK}")
+        writer.wait_numeric("366")
+        writer.send(f"REGISTER {BULK}")
+        writer.wait(lambda t, s, cmd, p: cmd == "REGISTER" and p[0] == "SUCCESS", f"REGISTER {BULK}")
         for name, url in urls.items():
             writer.send(f"PRIVMSG {upgrade.CHANNEL} :file {name}: {url}")
             time.sleep(0.12)
         for i in range(args.messages):
-            writer.send(f"PRIVMSG {upgrade.CHANNEL} :bulk line {i}")
+            writer.send(f"PRIVMSG {BULK} :bulk line {i}")
             time.sleep(0.11)  # below the flood limit
 
-        # What the source holds right before the backup is requested: the
+        # What the source serves right before the backup is requested: the
         # backup must contain all of it (its recovery point is later).
-        before_backup = history(src_port, "alice", alice_pw, upgrade.CHANNEL)
+        before_backup = history(src_port, "alice", alice_pw, BULK)
 
         # 2. Backup while the source keeps receiving messages.
-        writer.send(f"PRIVMSG {upgrade.CHANNEL} :written while the backup runs")
+        writer.send(f"PRIVMSG {BULK} :written while the backup runs")
         started = time.monotonic()
         backup_db = backup_root / "ferrixd.db"
         result = subprocess.run(
@@ -262,7 +284,7 @@ def main() -> int:
                 shutil.copy2(f, uploads_dst / f.name)
                 copied += 1
         report["backup_secs"] = round(time.monotonic() - started, 3)
-        writer.send(f"PRIVMSG {upgrade.CHANNEL} :written after the backup")
+        writer.send(f"PRIVMSG {BULK} :written after the backup")
         writer.quit()
         report["backup_bytes"] = {
             "database": backup_db.stat().st_size,
@@ -291,13 +313,24 @@ def main() -> int:
         # 5. Compare.
         problems = upgrade.check("127.0.0.1", dst_port)
         failures.extend(f"restored instance: {p}" for p in problems)
-        after = history(dst_port, "alice", alice_pw, upgrade.CHANNEL)
+        after = history(dst_port, "alice", alice_pw, BULK)
         restored_ids = {m for m, _ in after}
-        missing = [(m, t) for m, t in before_backup if m not in restored_ids]
+        # The restored window ends at the backup, later than the snapshot,
+        # so once a window is full it starts later too: compare from the
+        # first snapshot line it holds. A window that is not full must hold
+        # every line.
+        first = next((i for i, (m, _) in enumerate(before_backup) if m in restored_ids), None)
+        if first is None and before_backup:
+            failures.append(f"none of the {len(before_backup)} lines the source served before the backup is restored")
+            first = len(before_backup)
+        elif first and len(after) < WINDOW:
+            failures.append(f"the restored history starts {first} line(s) late with room to spare: {before_backup[:3]}")
+        compared = before_backup[first or 0:]
+        missing = [(m, t) for m, t in compared if m not in restored_ids]
         if missing:
             failures.append(f"{len(missing)} message(s) the source had before the backup are not restored: {missing[:3]}")
-        order = [m for m, _ in after if m in {x for x, _ in before_backup}]
-        if order != [m for m, _ in before_backup]:
+        order = [m for m, _ in after if m in {x for x, _ in compared}]
+        if order != [m for m, _ in compared]:
             failures.append("the restored history is not in the source's order")
         if any(t == "written after the backup" for _, t in after):
             failures.append("a message written after the backup appeared in the restore")
@@ -313,8 +346,9 @@ def main() -> int:
         failures.extend(db_failures)
         report["compared"] = {
             **db_report,
-            "messages_before_backup": len(before_backup),
-            "messages_restored": len(after),
+            "chathistory_before_backup": len(before_backup),
+            "chathistory_restored": len(after),
+            "chathistory_compared": len(compared),
             "uploads": len(urls),
             "accounts": len(upgrade.ACCOUNTS),
         }

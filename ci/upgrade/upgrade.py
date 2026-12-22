@@ -149,7 +149,7 @@ def check(host: str, port: int, old_version: tuple[int, ...] = DM_BY_IDENTITY) -
     # The registered channel's topic is restored on the first join.
     alice.send(f"JOIN {CHANNEL}")
     lines = alice.wait_numeric("366")
-    topics = [parse(l)[3][-1] for l in lines if parse(l)[2] == "332"]
+    topics = [parse(line)[3][-1] for line in lines if parse(line)[2] == "332"]
     if topics != [TOPIC]:
         failures.append(f"{CHANNEL} topic after the upgrade: {topics!r}, expected {[TOPIC]!r}")
 

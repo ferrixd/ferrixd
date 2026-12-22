@@ -1,20 +1,112 @@
 {
-  "about": "The CI performance benchmark (ci/perf/compare.py): what is run, which metrics are compared and how much noise each tolerates. The base of the comparison is always the base commit, built and run on the same runner in the same job; `reference` records one run on a known host for orientation only. Change a tolerance only with measurements that justify it (docs/internals/benchmarks.md#ci-regression-check).",
+  "about": "The CI performance benchmark (ci/perf/compare.py): what is run, which metrics are compared and how much noise each tolerates. The base of the comparison is always the base commit, built and run on the same runner in the same job; `reference` records one run on a known host for orientation only. Change a tolerance only with measurements that justify it (docs/internals/benchmarks.md#regression-checks-in-ci).",
   "benchmark": {
-    "traffic": ["--profile", "bench", "--drain", "5"],
-    "connect": ["--tls", "--count", "500", "--concurrency", "100", "--hold", "3"],
+    "traffic": [
+      "--profile",
+      "bench",
+      "--drain",
+      "5"
+    ],
+    "connect": [
+      "--tls",
+      "--count",
+      "500",
+      "--concurrency",
+      "100",
+      "--hold",
+      "3"
+    ],
     "description": "bench profile: 300 clients in one channel, 10 senders at 4 msg/s for 20 s (40 lines/s, ~12,000 deliveries/s), SQLite history on; then 500 TLS connections set up 100 at a time and held 3 s"
   },
   "metrics": {
-    "deliveries_per_sec": {"unit": "deliveries/s", "better": "higher", "warn": 0.03, "fail": 0.10, "floor": 50},
-    "latency_p50_ms": {"unit": "ms", "better": "lower", "warn": 0.30, "fail": 1.00, "floor": 0.3},
-    "latency_p95_ms": {"unit": "ms", "better": "lower", "warn": 0.40, "fail": 1.50, "floor": 0.5},
-    "latency_p99_ms": {"unit": "ms", "better": "lower", "warn": 0.50, "fail": 2.00, "floor": 1.0},
-    "cpu_ms_per_1k_deliveries": {"unit": "ms CPU", "better": "lower", "warn": 0.15, "fail": 0.40, "floor": 0.5},
-    "rss_peak_mib": {"unit": "MiB", "better": "lower", "warn": 0.10, "fail": 0.30, "floor": 2},
-    "tls_setup_p95_ms": {"unit": "ms", "better": "lower", "warn": 0.40, "fail": 1.50, "floor": 5},
-    "tls_cpu_ms_per_connection": {"unit": "ms CPU", "better": "lower", "warn": 0.20, "fail": 0.50, "floor": 0.1},
-    "rss_kib_per_tls_connection": {"unit": "KiB", "better": "lower", "warn": 0.15, "fail": 0.40, "floor": 2}
+    "deliveries_per_sec": {
+      "unit": "deliveries/s",
+      "better": "higher",
+      "warn": 0.03,
+      "fail": 0.1,
+      "floor": 50
+    },
+    "latency_p50_ms": {
+      "unit": "ms",
+      "better": "lower",
+      "warn": 0.3,
+      "fail": 1.0,
+      "floor": 0.3
+    },
+    "latency_p95_ms": {
+      "unit": "ms",
+      "better": "lower",
+      "warn": 0.4,
+      "fail": 1.5,
+      "floor": 0.5
+    },
+    "latency_p99_ms": {
+      "unit": "ms",
+      "better": "lower",
+      "warn": 0.5,
+      "fail": 2.0,
+      "floor": 1.0
+    },
+    "cpu_ms_per_1k_deliveries": {
+      "unit": "ms CPU",
+      "better": "lower",
+      "warn": 0.15,
+      "fail": 0.4,
+      "floor": 0.5
+    },
+    "rss_peak_mib": {
+      "unit": "MiB",
+      "better": "lower",
+      "warn": 0.1,
+      "fail": 0.3,
+      "floor": 2
+    },
+    "tls_setup_p95_ms": {
+      "unit": "ms",
+      "better": "lower",
+      "warn": 0.4,
+      "fail": 1.5,
+      "floor": 5
+    },
+    "tls_cpu_ms_per_connection": {
+      "unit": "ms CPU",
+      "better": "lower",
+      "warn": 0.2,
+      "fail": 0.5,
+      "floor": 0.1
+    },
+    "rss_kib_per_tls_connection": {
+      "unit": "KiB",
+      "better": "lower",
+      "warn": 0.15,
+      "fail": 0.4,
+      "floor": 2
+    }
   },
-  "reference": null
+  "reference": {
+    "about": "One run of this benchmark (ferrixd 1.10.0 as base, 1.11.0 as head, both glibc release builds of this toolchain) on a 4-vCPU cloud container with the generator on the same host, for orientation only: CI compares against the base measured on its own runner, never against these numbers. Report: loadtest/results/2026-12-22/perf-1.10.0-vs-1.11.0.json.",
+    "date": "2026-12-22",
+    "head_medians": {
+      "deliveries_per_sec": 11959.0279,
+      "latency_p50_ms": 1.125,
+      "latency_p95_ms": 1.812,
+      "latency_p99_ms": 2.106,
+      "cpu_ms_per_1k_deliveries": 7.9431,
+      "rss_peak_mib": 21.3398,
+      "tls_setup_p95_ms": 115.765,
+      "tls_cpu_ms_per_connection": 1.42,
+      "rss_kib_per_tls_connection": 15.952
+    },
+    "spread_pct": {
+      "deliveries_per_sec": 0.0,
+      "latency_p50_ms": 15.3,
+      "latency_p95_ms": 25.9,
+      "latency_p99_ms": 33.2,
+      "cpu_ms_per_1k_deliveries": 16.0,
+      "rss_peak_mib": 0.8,
+      "tls_setup_p95_ms": 20.0,
+      "tls_cpu_ms_per_connection": 26.8,
+      "rss_kib_per_tls_connection": 14.8
+    }
+  }
 }

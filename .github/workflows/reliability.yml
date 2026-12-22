@@ -28,7 +28,9 @@ jobs:
   soak:
     name: soak (${{ inputs.soak_minutes || '300' }} min)
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
-    timeout-minutes: ${{ fromJSON(inputs.soak_minutes || '300') + 45 }}
+    # Expressions have no arithmetic: GitHub-hosted jobs stop at 360 minutes
+    # anyway; a self-hosted runner gets room for the 72-hour soak.
+    timeout-minutes: ${{ (inputs.runner || 'ubuntu-latest') == 'ubuntu-latest' && 360 || 4380 }}
     steps:
       - uses: actions/checkout@v7
         with:
