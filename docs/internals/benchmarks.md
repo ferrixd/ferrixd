@@ -6,6 +6,8 @@ number on this page comes from a report in
 [`loadtest/results/2026-12-22/`](https://github.com/ferrixd/ferrixd/tree/main/loadtest/results/2026-12-22),
 and every report records the commit, the host and the parameters it was
 made with. The [last section](#reproducing) shows how to rerun them.
+What a host needs for a given number of users is in
+[Capacity Planning](/guide/capacity-planning), with runs of its own.
 
 ::: warning Read these numbers as a lower bound for a real server
 All runs used **one 4-vCPU cloud container** (shared Intel Xeon @ 2.1 GHz,
