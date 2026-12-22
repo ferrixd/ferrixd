@@ -5,10 +5,10 @@ for which versions, and with which limits — so that "audited" is never
 read as more than it was.
 
 ::: warning No independent external audit yet
-As of 1.12.0, **no independent third party has audited ferrixd**. All
+As of 1.13.0, **no independent third party has audited ferrixd**. All
 reviews listed here were done by the project itself, with AI-assisted
-tooling, or by automated services. Preparing an external assessment is
-tracked in [#128](https://github.com/ferrixd/ferrixd/issues/128).
+tooling, or by automated services. An external assessment is
+[prepared](/internals/security-assessment), but not commissioned.
 :::
 
 ## Kinds of review
@@ -18,7 +18,7 @@ tracked in [#128](https://github.com/ferrixd/ferrixd/issues/128).
 | **Automated checks in CI** | compiler and lints, tests, fuzzing, dependency audit, conformance suite (below) | no — they check what the project chose to check | every push and pull request |
 | **Internal review, AI-assisted** | the maintainer directing Claude Code sessions to audit the code base, then reviewing and merging the fixes | no | per release, when scheduled |
 | **Automated AI code review** | CodeRabbit (and Codacy) comments on pull requests, triaged by the maintainer | partly — a third-party tool, but no human auditor and no audit scope | on pull requests |
-| **External independent audit** | a security firm or independent researchers with a defined scope and a report | yes | none so far ([#128](https://github.com/ferrixd/ferrixd/issues/128)) |
+| **External independent audit** | a security firm or independent researchers with a defined scope and a report | yes | none so far ([prepared](/internals/security-assessment)) |
 | **Vulnerability reports** | anyone, through [private reporting](https://github.com/ferrixd/ferrixd/security/advisories/new) | yes | open at all times — see [SECURITY.md](https://github.com/ferrixd/ferrixd/blob/main/SECURITY.md) |
 
 ## Review log
@@ -78,7 +78,7 @@ Anyone relying on these reviews should know their limits:
 
 | Item | Status |
 | --- | --- |
-| Independent external security assessment | planned — [#128](https://github.com/ferrixd/ferrixd/issues/128) (milestone v1.13) |
+| Independent external security assessment | [prepared](/internals/security-assessment): scope, documents, candidates, publication; not commissioned |
 | Longer and broader fuzzing (S2S, HTTP, WebSocket) | not yet planned |
 | Review of the call E2EE and upload encryption design by a cryptographer | not yet planned |
 
