@@ -315,7 +315,10 @@ python3 ci/restore/restore.py --binary /usr/local/bin/ferrixd --messages 3000 --
    from before the backup starts until after it ends. The restore must
    hold the messages written during that time as a gap-free prefix. (At
    this size the backup itself takes about 10 ms, so a write rarely lands
-   inside it; the report counts those that do as `writes_during_backup`.)
+   inside it. The report's `writes_during_backup` counts the messages the
+   client sent between the start of the database backup and the end of the
+   uploads copy; it does not show that any was stored while the database
+   was copied.)
 3. It runs `verify-backup` on the copy.
 4. It restores everything into a fresh directory and starts an isolated
    instance on other ports.

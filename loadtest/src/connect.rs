@@ -293,12 +293,9 @@ async fn setup(
     nick: &str,
 ) -> std::io::Result<(Reader, Writer, [u32; 3])> {
     let micros = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
-    let (mut reader, mut writer, timing) = tokio::time::timeout(
-        Duration::from_secs(60),
-        dialer.connect(params.addr, crate::net::source(id, params.src_ips)),
-    )
-    .await
-    .map_err(|_| std::io::Error::other("connect timed out"))??;
+    let (mut reader, mut writer, timing) = dialer
+        .connect(params.addr, crate::net::source(id, params.src_ips))
+        .await?;
     let registering = Instant::now();
     crate::net::send(
         &mut writer,
@@ -351,10 +348,12 @@ async fn hold(
     stop: Arc<std::sync::atomic::AtomicBool>,
     closed: Arc<AtomicU64>,
 ) {
-    let mut line = String::new();
+    // Kept across timeouts: what a cut-off `read_until` has read stays in the
+    // buffer (a cut-off `read_line` would lose it).
+    let mut partial = Vec::new();
     while !stop.load(Ordering::SeqCst) {
-        line.clear();
-        match tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut line)).await {
+        let read = reader.read_until(b'\n', &mut partial);
+        match tokio::time::timeout(Duration::from_millis(500), read).await {
             Ok(Ok(0) | Err(_)) => {
                 if !stop.load(Ordering::SeqCst) {
                     closed.fetch_add(1, Ordering::SeqCst);
@@ -362,9 +361,11 @@ async fn hold(
                 return;
             }
             Ok(Ok(_)) => {
-                if let Some(token) = line.strip_prefix("PING ") {
-                    let _ = crate::net::send(&mut writer, format!("PONG {token}").as_bytes()).await;
+                if let Some(token) = partial.strip_prefix(b"PING ") {
+                    let pong = [b"PONG ", token].concat();
+                    let _ = crate::net::send(&mut writer, &pong).await;
                 }
+                partial.clear();
             }
             Err(_) => {}
         }
@@ -413,5 +414,38 @@ fn print_summary(report: &Value) {
             ms(&r["cpu_ms_per_connection_setup"]),
             ms(&r["cpu_hold_cores_avg"])
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_ping_split_across_a_read_timeout_is_answered() {
+        let (client, server) = tokio::io::duplex(1024);
+        let (rd, wr) = tokio::io::split(client);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = tokio::spawn(hold(
+            tokio::io::BufReader::new(Box::new(rd)),
+            Box::new(wr),
+            stop.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let (rd, mut wr) = tokio::io::split(server);
+        let mut answers = tokio::io::BufReader::new(rd).lines();
+        wr.write_all(b"PI").await.unwrap();
+        // Longer than the 500 ms one read may take.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        wr.write_all(b"NG :token\r\n").await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), answers.next_line())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.as_deref(), Some("PONG :token"));
+        stop.store(true, Ordering::SeqCst);
+        held.await.unwrap();
     }
 }

@@ -23,7 +23,7 @@ CRATE = REPO / "crates/ferrixd"
 # quote in a comment is not a string.
 NOT_CODE = re.compile(
     r'//[^\n]*|/\*.*?\*/'               # comments
-    r'|\br(#*)".*?"\1'                  # raw strings
+    r'|\b(?:br|cr|r)(#*)".*?"\1'        # raw (byte, C) strings
     r'|"(?:\\.|[^"\\])*"'               # strings
     r"|'(?:\\[^']+|\\'|[^\\'])'",     # characters (not lifetimes)
     re.DOTALL,

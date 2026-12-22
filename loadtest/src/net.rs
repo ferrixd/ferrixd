@@ -28,6 +28,9 @@ pub type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 /// How long a protocol write may take where the caller sets no deadline.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a connection may take, TLS handshake included.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How long a cut-off write's shutdown may take (TLS sends close_notify,
 /// which a peer that does not read can hold up).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
@@ -122,12 +125,29 @@ impl Dialer {
         }
     }
 
-    /// Connect to `addr` from `127.0.0.<src>`.
+    /// Connect to `addr` from `127.0.0.<src>`, within [`CONNECT_TIMEOUT`].
     pub async fn connect(
         &self,
         addr: SocketAddr,
         src: Ipv4Addr,
     ) -> io::Result<(Reader, Writer, Timing)> {
+        self.connect_within(addr, src, CONNECT_TIMEOUT).await
+    }
+
+    /// Neither a TCP connect nor a TLS handshake ends by itself when the
+    /// peer accepts the connection and then says nothing.
+    async fn connect_within(
+        &self,
+        addr: SocketAddr,
+        src: Ipv4Addr,
+        limit: Duration,
+    ) -> io::Result<(Reader, Writer, Timing)> {
+        tokio::time::timeout(limit, self.open(addr, src))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?
+    }
+
+    async fn open(&self, addr: SocketAddr, src: Ipv4Addr) -> io::Result<(Reader, Writer, Timing)> {
         let started = Instant::now();
         let socket = TcpSocket::new_v4()?;
         // A loopback source cannot reach another host: there the system
@@ -214,5 +234,25 @@ impl ServerCertVerifier for AnyCert {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_silent_tls_peer_does_not_hold_up_the_connect() {
+        // The listener's backlog completes the TCP connect; nothing answers
+        // the handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dialer = Dialer::new(true);
+        let connect = dialer.connect_within(addr, source(0, 1), Duration::from_millis(200));
+        let result = tokio::time::timeout(Duration::from_secs(10), connect)
+            .await
+            .unwrap();
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
     }
 }

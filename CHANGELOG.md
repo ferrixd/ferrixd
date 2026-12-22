@@ -27,7 +27,9 @@ startup.
   without bound and the next start spent the time deleting it: 56 s at
   10 million messages in the [benchmark](https://ferrixd.github.io/ferrixd/internals/benchmarks#sqlite-archive).
   The writer now deletes rows that leave the window in small steps between
-  its batches, and goes on until it has caught up when no messages arrive. It also merges the search index once a quarter of the window
+  its batches. To keep that cheap it lets the archive run over the window by
+  up to a tenth (at most 10,000 rows) before it prunes again. A larger
+  backlog is worked off even when no messages arrive. It also merges the search index once a quarter of the window
   has been pruned: deleting rows from an FTS5 index leaves delete markers
   that its own merging never folds in, and a continuously pruned index
   searched 5–10 times slower than a fresh one. On a server that has been up a long time, the first start of
