@@ -75,8 +75,16 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   [Federation → Bridging to TS6](/guide/federation#bridging-to-ts6-ircds)
 - **Mixed versions and consistency** are designed for (frames extend only
   backwards-compatibly) but not covered by automated tests across versions
-  ([#120](https://github.com/ferrixd/ferrixd/issues/120)) or by dedicated
-  consistency tests ([#119](https://github.com/ferrixd/ferrixd/issues/119)).
+  ([#120](https://github.com/ferrixd/ferrixd/issues/120)).
+- **Crossing changes on a healthy link.** A burst settles conflicts; live
+  changes do not carry enough to do so. If two operators on two servers set
+  different topics, keys or limits for the same channel within the time a
+  frame needs to cross, each server keeps the other's until the next change
+  or relink.
+- **Merged channels can bring a removed ban back.** After a split, a ban or
+  mode removed on one side returns if the other side still had it
+  ([Federation → Nick collisions](/guide/federation#nick-collisions)). Lists
+  merged past their size limit keep only what fits on each server.
 
 ## Clients and compatibility
 

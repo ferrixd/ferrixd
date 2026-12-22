@@ -23,6 +23,7 @@ row claiming coverage it no longer has.
 Test references are `<file>::<test>`:
 
 - `integration::…` is `crates/ferrixd/tests/integration.rs`.
+- `federation::…` is `crates/ferrixd/tests/federation.rs`.
 - `upgrade::…` is `crates/ferrixd/tests/upgrade.rs`.
 - `webpush_persistence::…` is `crates/ferrixd/tests/webpush_persistence.rs`.
 - `state::…`, `persist::…`, `search::…` and the like are the unit tests in `crates/ferrixd/src/<file>.rs`.
@@ -44,11 +45,12 @@ Test references are `<file>::<test>`:
 | 10 | Search | Message history | Visibility (membership, DMs) | P1 | covered | `integration::search_and_chathistory_share_one_visibility_rule`, `integration::search_finds_visible_messages_only`, `search::a_text_search_returns_the_newest_matches_of_its_scope` |
 | 11 | Multi-device | Federation | Direct messages | P2 | covered | `integration::a_dm_to_another_server_reaches_the_sender_s_other_devices`, `integration::direct_calls_to_another_server_bind_to_one_device` |
 | 12 | Persistence | Retention | Search index | P2 | covered | `persist::the_writer_keeps_the_archive_within_the_retention_window`, `persist::a_pruned_search_index_is_merged_as_it_goes`, `persist::an_index_an_interrupted_migration_left_empty_is_rebuilt`, `persist::an_index_holding_only_later_messages_is_rebuilt`, `persist::a_migration_stopped_part_way_leaves_no_half_index` |
+| 13 | Federation | Netsplit and reconnect | Channel and user state | P1 | covered | `federation::three_servers_agree_through_a_partition_and_a_reconnect`, `federation::conflicting_changes_during_a_split_converge`, `federation::the_older_channel_wins_everywhere`, `federation::nick_collisions_leave_one_holder_everywhere`, `federation::random_partitions_converge_seed_1` (and three more seeds, on four servers) |
+| 14 | Federation | Channel registration | Netjoin | P2 | covered | `federation::a_registered_channel_s_saved_state_reaches_the_others`, `federation::a_cleared_default_mode_survives_the_burst` |
 
 Rows 1–8 are the initial matrix from
-[#148](https://github.com/ferrixd/ferrixd/issues/148). Rows 9–12 cover
-combinations that have broken before (see below) or that this release
-changed.
+[#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover
+combinations that have broken before (see below) or that a release changed.
 
 ## Regression tests for fixed integration bugs
 
@@ -62,6 +64,10 @@ it came back.
 | 1.9.1 | A redaction under a channel's old name missed a batch collected across a rename | `state::a_redaction_under_the_old_name_cancels_a_batch_collected_across_a_rename` |
 | 1.9.1 | A plugin's rewrite could make a line longer than 512 bytes, live, in multiline and on replay | `integration::a_plugin_rewrite_is_cut_to_fit_the_line` |
 | 1.11.0 | An interrupted search-index migration left an incomplete index for good | `persist::an_index_an_interrupted_migration_left_empty_is_rebuilt`, `persist::an_index_holding_only_later_messages_is_rebuilt`, `upgrade::an_interrupted_search_index_migration_is_completed` |
+| 1.12.0 | After a netsplit, two halves that had set different topics, keys or limits swapped them instead of agreeing on one | `federation::conflicting_changes_during_a_split_converge` |
+| 1.12.0 | The losing side of a channel conflict kept its bans, the winning side did not have them | `federation::the_older_channel_wins_everywhere` |
+| 1.12.0 | A channel that had `+n` or `+t` switched off had it on again on servers that linked later | `federation::a_cleared_default_mode_survives_the_burst` |
+| 1.12.0 | A registered channel's saved topic and modes stayed on the server that held the registration | `federation::a_registered_channel_s_saved_state_reaches_the_others` |
 | 1.11.0 | A text search on a large archive sorted every match before applying its limit | `search::a_text_search_returns_the_newest_matches_of_its_scope` (result order). The speed is measured in [Benchmarks](/internals/benchmarks#sqlite-archive) |
 
 ## Keeping it current

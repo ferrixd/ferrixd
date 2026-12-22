@@ -173,8 +173,10 @@ network:
 3. every remote user it routes for **other** links (excluding the peer's
    own users, avoiding echo);
 4. per channel: memberships with prefixes (`SJOIN`, carrying the channel's
-   timestamp), the topic (`STOPIC`), non-default modes (`SMODE` with source
-   `*`), the ban/exception/invite lists chunked six masks per `SMODE`, and
+   timestamp), the topic (`STOPIC` with source `*`), the modes (`SMODE` with
+   source `*`; since 1.12 it also names the default modes that are switched
+   off, such as `-n`, because the peer creates the channel with them on),
+   the ban/exception/invite lists chunked six masks per `SMODE`, and
    any outstanding invitations (`SINVITE` with source `*`);
 5. a closing `PING` as the **end-of-burst** marker, so the peer can tell
    when it has the complete picture.
@@ -186,11 +188,36 @@ wins** (the TS6 rule). `SJOIN`/`SMODE` therefore carry the sender's
 channel-creation timestamp:
 
 - the peer's channel is **older** → we adopt its timestamp and wipe our
-  modes and every member's status (for the winner, our channel never
+  modes, every member's status and (since 1.12) our ban, exception and
+  invite lists and pending invitations (for the winner, our channel never
   existed); local members see the resulting `MODE` deltas;
 - the peer's channel is **younger** → we keep ours; the joining members
   arrive with no status and the peer's burst modes are ignored;
 - equal (or `0`, i.e. unknown — a legacy peer) → the views are merged.
+
+The equal case is the normal one after a netsplit: both halves kept the
+channel, and its timestamp, and may have changed it since. Both sides apply
+the same rules to what the other bursts, so they arrive at the same state
+whichever burst is processed first (since 1.12; before, each half took the
+other's value, and the two swapped topics, keys and limits):
+
+| State | Rule |
+| --- | --- |
+| Members and their status | both halves' |
+| Mode flags | a flag set on either half is set |
+| Key (`+k`) | the greater one, compared byte by byte |
+| Limit (`+l`) | the larger one |
+| Ban, exception and invite lists | both halves' entries |
+| Topic | the one set last; for the same second, the greater text, then the greater setter |
+
+When a server settles on a value that is not the one the peer sent,
+it restates it (`STOPIC`/`SMODE` with source `*`) to that peer and to its
+other links, so a peer from before 1.12, which takes whatever it is sent,
+ends up with it too.
+
+A server that recreates a channel from a registration it holds (registered
+channels are kept per server) restates the saved topic and modes the same
+way right after the first `SJOIN`.
 
 ## Routing & security invariants
 

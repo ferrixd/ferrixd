@@ -3470,6 +3470,13 @@ impl Session {
                 voice: false,
             },
         );
+        if created
+            && self
+                .server
+                .is_channel_registered(&self.server.fold(&display))
+        {
+            self.server.propagate_restored_channel(&channel);
+        }
     }
 
     fn cmd_part(&mut self, params: &[&str]) {

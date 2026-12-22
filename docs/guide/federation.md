@@ -393,8 +393,15 @@ Nick uniqueness is enforced without synchronized clocks:
   same answer independently — no timestamp negotiation, no desync.
 
 Channels carry their creation timestamp; when a split heals, the **older**
-channel wins and the younger side loses its modes and member status (as in
-TS6). These timestamps, and `server-time` tags, come from each server's
+channel wins and the younger side loses its modes, member status and ban
+lists (as in TS6). A channel that existed before the split has the same age
+on both sides, so what the halves changed meanwhile is **merged**: everyone
+keeps their status, a mode set on either side is set, ban lists are joined,
+the topic set last wins, and of two different keys or limits the greater
+one stays. A mode or ban *removed* on one side during the split therefore
+comes back when the other side still has it. The full rules are in the
+[S2S protocol](/reference/s2s-protocol#channel-timestamps-netjoin-conflicts).
+These timestamps, and `server-time` tags, come from each server's
 wall clock, so run NTP on every server: skew never makes two servers
 disagree about the result, but a server with a clock far in the past can
 win channel conflicts it should lose. The protocol also defines a Lamport
@@ -412,7 +419,11 @@ When a link drops — `SQUIT`, crash, network partition — each side:
    `*.net *.split`.
 
 When the link returns (auto-reconnect), a fresh burst restores the shared
-state. Channel history is per-server, so `CHATHISTORY` can backfill what a
+state. `crates/ferrixd/tests/federation.rs` checks this on every change: it
+runs three and four linked servers, cuts and restores links at random while
+users join, part, change nicks, modes, bans and topics, and compares the
+complete user and channel state of all servers afterwards. Channel history
+is per-server, so `CHATHISTORY` can backfill what a
 split hid from you if your server hosted the channel members that kept
 talking.
 

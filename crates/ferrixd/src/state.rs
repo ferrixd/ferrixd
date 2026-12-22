@@ -4869,7 +4869,10 @@ impl Server {
                     .to_line(),
                 );
             }
-            let (flags, args) = d.modes.render(true);
+            let (mut flags, args) = d.modes.render(true);
+            // A new channel starts `+nt` on the peer too, so a default that
+            // was switched off here has to be named.
+            flags.push_str(&cleared_default_modes(&d.name, &d.modes));
             if flags.len() > 1 {
                 link.send(
                     LinkMessage::Smode {
@@ -7983,6 +7986,41 @@ impl Server {
         self.propagate_to_links(&msg.to_line());
     }
 
+    /// Tell every peer the topic and modes of a channel that was just created
+    /// here from a registration: they start it blank, and hold no
+    /// registration to restore it from. Call after the first member's
+    /// `SJOIN` went out, or the peers do not know the channel yet.
+    pub fn propagate_restored_channel(&self, channel: &ChannelEntry) {
+        use crate::s2s::LinkMessage;
+        if self.links.is_empty() {
+            return;
+        }
+        let d = channel.data.lock();
+        if d.name.starts_with('&') {
+            return;
+        }
+        if let Some(topic) = &d.topic {
+            let msg = LinkMessage::Stopic {
+                channel: d.name.clone(),
+                source: "*".to_owned(),
+                set_by: topic.set_by.clone(),
+                set_at: topic.set_at,
+                text: topic.text.clone(),
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+        let (mut flags, args) = d.modes.render(true);
+        flags.push_str(&cleared_default_modes(&d.name, &d.modes));
+        let msg = LinkMessage::Smode {
+            channel: d.name.clone(),
+            source: "*".to_owned(),
+            ts: d.created_at,
+            flags,
+            args,
+        };
+        self.propagate_to_links(&msg.to_line());
+    }
+
     /// Propagate a local topic change to all peers (S2S).
     pub fn propagate_topic(
         &self,
@@ -8803,10 +8841,8 @@ impl Server {
         uid: &str,
         prefix: MemberPrefix,
         peer_ts: u64,
-    ) {
-        let Some(user) = self.remote_user_by_uid(uid) else {
-            return;
-        };
+    ) -> Option<Arc<ChannelEntry>> {
+        let user = self.remote_user_by_uid(uid)?;
         let folded = self.fold(channel_name);
         // The same guard local JOINs use: while it is alive the channel cannot
         // be reaped out from under this insertion.
@@ -8843,8 +8879,11 @@ impl Server {
             .entry(uid.to_owned())
             .or_default()
             .insert(folded);
+        // Seeded from a registration only this server may know.
+        let restored = (created && self.registered_channels.contains_key(&self.fold(&display)))
+            .then(|| channel.clone());
         if already {
-            return; // a burst re-join: membership refreshed, nothing to announce
+            return restored; // a burst re-join: membership refreshed, nothing to announce
         }
         // Rendered per recipient like a local JOIN, so `extended-join` clients
         // get the account/realname suffix and `server-time` clients a `@time`.
@@ -8880,6 +8919,7 @@ impl Server {
             crate::history::MessageKind::Join,
             String::new(),
         );
+        restored
     }
 
     /// Whether our view of the channel is the authoritative (older) one, so a
@@ -8898,7 +8938,7 @@ impl Server {
         if peer_ts == 0 {
             return;
         }
-        let (display, flags, args) = {
+        let (display, changes) = {
             let mut d = channel.data.lock();
             if peer_ts >= d.created_at {
                 return; // we are the older (or equal) side: nothing to give up
@@ -8907,62 +8947,83 @@ impl Server {
 
             // Build the deltas that take our view down to a blank channel, so
             // local clients see exactly what they lost.
-            let mut accum = ModeAccum::default();
-            let mut args: Vec<String> = Vec::new();
+            let mut changes: Vec<(char, Option<String>)> = Vec::new();
             for bm in BOOL_MODES {
                 if (bm.get)(&d.modes) {
                     (bm.set)(&mut d.modes, false);
-                    accum.push(false, bm.letter);
+                    changes.push((bm.letter, None));
                 }
             }
             if d.modes.key.take().is_some() {
-                accum.push(false, 'k');
-                args.push("*".to_owned());
+                changes.push(('k', Some("*".to_owned())));
             }
             if d.modes.limit.take().is_some() {
-                accum.push(false, 'l');
+                changes.push(('l', None));
             }
-            for member in d.members.values_mut() {
-                let prefix = std::mem::take(&mut member.prefix);
+            let mut lost_status = |prefix: MemberPrefix, nick: String| {
                 if prefix.op {
-                    accum.push(false, 'o');
-                    args.push(member.entry.nick());
+                    changes.push(('o', Some(nick.clone())));
                 }
                 if prefix.voice {
-                    accum.push(false, 'v');
-                    args.push(member.entry.nick());
+                    changes.push(('v', Some(nick)));
+                }
+            };
+            for member in d.members.values_mut() {
+                let prefix = std::mem::take(&mut member.prefix);
+                if prefix.op || prefix.voice {
+                    lost_status(prefix, member.entry.nick());
                 }
             }
             for member in d.remote_members.values_mut() {
                 let prefix = std::mem::take(&mut member.prefix);
-                if prefix.op {
-                    accum.push(false, 'o');
-                    args.push(member.nick.clone());
-                }
-                if prefix.voice {
-                    accum.push(false, 'v');
-                    args.push(member.nick.clone());
-                }
+                lost_status(prefix, member.nick.clone());
             }
-            (d.name.clone(), accum.flags, args)
+            // The winner ignores our lists, so keeping them would leave a
+            // ban in force on this side of the network only. The same goes
+            // for invitations.
+            for (letter, list) in [
+                ('b', std::mem::take(&mut d.bans)),
+                ('e', std::mem::take(&mut d.exceptions)),
+                ('I', std::mem::take(&mut d.invex)),
+            ] {
+                changes.extend(list.into_iter().map(|ban| (letter, Some(ban.mask))));
+            }
+            d.invited.clear();
+            (d.name.clone(), changes)
         };
-        if flags.is_empty() {
+        if changes.is_empty() {
             return;
         }
         let channel_name: &str = &display;
         tracing::info!(
             channel = channel_name,
             peer_ts,
-            "channel timestamp conflict: older peer channel wins, dropping local modes and status"
+            "channel timestamp conflict: older peer channel wins, dropping local modes, lists and status"
         );
-        let mut line = Line::server(&self.info.name)
-            .command("MODE")
-            .param(&display)
-            .param(&flags);
-        for arg in &args {
-            line = line.param(arg);
+        // Full lists do not fit in one line.
+        let mut rest = changes.as_slice();
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let take = rest
+                .iter()
+                .take_while(|(_, arg)| {
+                    bytes += 2 + arg.as_ref().map_or(0, String::len);
+                    bytes <= MODE_LINE_BYTES
+                })
+                .count()
+                .max(1);
+            let (now, later) = rest.split_at(take);
+            rest = later;
+            let flags: String = now.iter().map(|(letter, _)| *letter).collect();
+            let mut line = Line::server(&self.info.name)
+                .command("MODE")
+                .param(&display)
+                .param(&format!("-{flags}"));
+            for arg in now.iter().filter_map(|(_, arg)| arg.as_ref()) {
+                line = line.param(arg);
+            }
+            channel.broadcast(&line.build(), None);
         }
-        channel.broadcast(&line.build(), None);
     }
 
     /// A remote user left `channel_name`.
@@ -9089,6 +9150,113 @@ impl Server {
             );
         }
         self.persist_registered(&folded);
+    }
+
+    /// Apply the topic of a peer's burst. Both sides burst theirs, so taking
+    /// whatever arrives would swap two different topics rather than settle on
+    /// one: the one set last wins, and of two set in the same second the
+    /// greater text (then setter), which every server works out alike.
+    pub fn remote_burst_topic(
+        &self,
+        peer_sid: &str,
+        channel_name: &str,
+        set_by: &str,
+        set_at: u64,
+        text: &str,
+    ) -> BurstOutcome {
+        let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
+            return BurstOutcome::Taken;
+        };
+        let restate = |topic: &Topic, name: &str| {
+            BurstOutcome::Settled(crate::s2s::LinkMessage::Stopic {
+                channel: name.to_owned(),
+                source: "*".to_owned(),
+                set_by: topic.set_by.clone(),
+                set_at: topic.set_at,
+                text: topic.text.clone(),
+            })
+        };
+        let theirs = Topic {
+            text: text.to_owned(),
+            set_by: set_by.to_owned(),
+            set_at,
+        };
+        // Whether the peer compares topics by age alone (TS6): it keeps its
+        // own on a tie, so ours has to be newer to win there.
+        let by_age = self.links.get(peer_sid).is_some_and(|link| link.ts6);
+        let (conflict, name) = {
+            let mut d = channel.data.lock();
+            let name = d.name.clone();
+            match &mut d.topic {
+                Some(ours) if *ours == theirs => return BurstOutcome::Same,
+                Some(ours) if ours.rank() > theirs.rank() => {
+                    if by_age && ours.set_at == theirs.set_at {
+                        ours.set_at += 1;
+                    }
+                    return restate(ours, &name);
+                }
+                Some(_) => (true, name),
+                None => (false, name),
+            }
+        };
+        self.remote_topic(channel_name, "*", set_by, set_at, text);
+        // The peer took our topic from our burst if it is older than 1.12.
+        if conflict {
+            restate(&theirs, &name)
+        } else {
+            BurstOutcome::Taken
+        }
+    }
+
+    /// Apply the modes of a peer's burst. On a channel only that peer brings,
+    /// they are the channel's modes. On one we share already (with the same
+    /// timestamp: the older channel has been settled by the `SJOIN`s before),
+    /// both sides' modes merge as in TS6: a flag set on either side is set,
+    /// the greater key and the higher limit win, and the lists are joined.
+    pub fn remote_burst_mode(
+        &self,
+        peer_sid: &str,
+        channel_name: &str,
+        ts: u64,
+        flags: &str,
+        args: &[String],
+    ) -> BurstOutcome {
+        let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
+            return BurstOutcome::Taken;
+        };
+        let (before, created_at, local, sids) = {
+            let d = channel.data.lock();
+            let sids: HashSet<String> = d
+                .remote_members
+                .values()
+                .map(|m| m.server_sid.clone())
+                .collect();
+            (d.modes.clone(), d.created_at, !d.members.is_empty(), sids)
+        };
+        let shared = local
+            || sids
+                .iter()
+                .any(|sid| self.route_for(sid).as_deref() != Some(peer_sid));
+        if !shared || (ts > 0 && ts != created_at) {
+            self.remote_mode(channel_name, "*", ts, flags, args);
+            return BurstOutcome::Taken;
+        }
+        let (flags, args, conflict) = merge_burst_modes(&before, flags, args);
+        if !flags.is_empty() {
+            self.remote_mode(channel_name, "*", ts, &flags, &args);
+        }
+        if !conflict {
+            return BurstOutcome::Taken;
+        }
+        let d = channel.data.lock();
+        let (flags, args) = d.modes.render(true);
+        BurstOutcome::Settled(crate::s2s::LinkMessage::Smode {
+            channel: d.name.clone(),
+            source: "*".to_owned(),
+            ts: d.created_at,
+            flags,
+            args,
+        })
     }
 
     /// Apply a channel mode change and announce it to local members. `o`/`v`
@@ -10765,7 +10933,7 @@ impl MemberPrefix {
 }
 
 /// A channel topic and who set it when.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Topic {
     /// The topic text.
     pub text: String,
@@ -10773,6 +10941,111 @@ pub struct Topic {
     pub set_by: String,
     /// When it was set (Unix seconds).
     pub set_at: u64,
+}
+
+impl Topic {
+    /// The order in which a netjoin prefers topics (the greatest wins).
+    fn rank(&self) -> (u64, &str, &str) {
+        (self.set_at, &self.text, &self.set_by)
+    }
+}
+
+/// What became of a topic or mode line from a peer's burst.
+#[derive(Debug)]
+pub enum BurstOutcome {
+    /// Applied as it is: pass it on.
+    Taken,
+    /// Known already: there is nothing to pass on.
+    Same,
+    /// It conflicted with ours. This is what both came to; every neighbour,
+    /// the peer included, needs it instead of the line that arrived.
+    Settled(crate::s2s::LinkMessage),
+}
+
+/// Most bytes of mode letters and arguments in one `MODE` line of a list too
+/// long for one (the frame limit less the prefix and channel name).
+const MODE_LINE_BYTES: usize = 380;
+
+/// `-n`/`-t`, whichever of the modes a new channel starts with are off here.
+fn cleared_default_modes(channel: &str, modes: &ChannelModes) -> String {
+    let off: String = BOOL_MODES
+        .iter()
+        .filter(|m| (m.get)(&ChannelModes::default()) && !(m.get)(modes))
+        .filter(|m| bool_mode_allowed(channel, m.letter))
+        .map(|m| m.letter)
+        .collect();
+    if off.is_empty() {
+        off
+    } else {
+        format!("-{off}")
+    }
+}
+
+/// Reduce a burst's modes to what changes a channel that has `ours` already:
+/// see [`Server::remote_burst_mode`]. The last value says whether the peer,
+/// having had our burst, may have ended up with something else.
+fn merge_burst_modes(
+    ours: &ChannelModes,
+    flags: &str,
+    args: &[String],
+) -> (String, Vec<String>, bool) {
+    let mut out = ModeAccum::default();
+    let mut out_args = Vec::new();
+    let mut conflict = false;
+    let mut rest = args.iter();
+    let mut adding = true;
+    let defaults = ChannelModes::default();
+    for c in flags.chars() {
+        match c {
+            '+' => adding = true,
+            '-' => adding = false,
+            'k' if adding => {
+                let Some(theirs) = rest.next() else { continue };
+                if let Some(ours) = &ours.key {
+                    conflict |= ours != theirs;
+                    if ours >= theirs {
+                        continue;
+                    }
+                }
+                out.push(true, c);
+                out_args.push(theirs.clone());
+            }
+            'l' if adding => {
+                let Some(arg) = rest.next() else { continue };
+                let Ok(theirs) = arg.parse::<usize>() else {
+                    continue;
+                };
+                if let Some(ours) = ours.limit {
+                    conflict |= ours != theirs;
+                    if ours >= theirs {
+                        continue;
+                    }
+                }
+                out.push(true, c);
+                out_args.push(arg.clone());
+            }
+            'o' | 'v' | 'b' | 'e' | 'I' => {
+                if let Some(arg) = rest.next() {
+                    out.push(adding, c);
+                    out_args.push(arg.clone());
+                }
+            }
+            _ => {
+                let mode = BOOL_MODES.iter().find(|m| m.letter == c);
+                if let Some(mode) = mode.filter(|m| (m.get)(&defaults)) {
+                    // One side has a default mode, the other cleared it: the
+                    // mode stays, whichever side hears of it first.
+                    let differs = (mode.get)(ours) != adding;
+                    conflict |= differs;
+                    if !adding || !differs {
+                        continue;
+                    }
+                }
+                out.push(adding, c);
+            }
+        }
+    }
+    (out.flags, out_args, conflict)
 }
 
 /// Channel modes. Defaults to `+nt` (no external messages, topic-locked).

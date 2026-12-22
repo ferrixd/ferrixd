@@ -28,7 +28,9 @@ use tracing::{debug, info, warn};
 use crate::codec::IrcCodec;
 use crate::config::{LinkConfig, LinkProtocol, PinMatch};
 use crate::s2s::LinkMessage;
-use crate::state::{LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server, now_unix};
+use crate::state::{
+    BurstOutcome, LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server, now_unix,
+};
 use crate::ts6::{self, Ts6In, UidMapper};
 use crate::wire::Line;
 
@@ -702,8 +704,12 @@ where
                 ts,
             } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    server.remote_join(&channel, &uid, MemberPrefix { op, voice }, ts);
+                    let restored =
+                        server.remote_join(&channel, &uid, MemberPrefix { op, voice }, ts);
                     server.forward_to_links(peer_sid, &raw);
+                    if let Some(channel) = restored {
+                        server.propagate_restored_channel(&channel);
+                    }
                 } else {
                     warn!(%peer_sid, %uid, "rejecting SJOIN with unauthorised origin");
                 }
@@ -756,7 +762,11 @@ where
                 set_at,
                 text,
             } => {
-                if link_source_authorized(server, peer_sid, &source) {
+                if source == "*" {
+                    let outcome =
+                        server.remote_burst_topic(peer_sid, &channel, &set_by, set_at, &text);
+                    relay_burst(server, peer_sid, outcome, &raw);
+                } else if link_source_authorized(server, peer_sid, &source) {
                     server.remote_topic(&channel, &source, &set_by, set_at, &text);
                     server.forward_to_links(peer_sid, &raw);
                 } else {
@@ -770,7 +780,10 @@ where
                 flags,
                 args,
             } => {
-                if link_source_authorized(server, peer_sid, &source) {
+                if source == "*" {
+                    let outcome = server.remote_burst_mode(peer_sid, &channel, ts, &flags, &args);
+                    relay_burst(server, peer_sid, outcome, &raw);
+                } else if link_source_authorized(server, peer_sid, &source) {
                     server.remote_mode(&channel, &source, ts, &flags, &args);
                     server.forward_to_links(peer_sid, &raw);
                 } else {
@@ -963,6 +976,21 @@ where
         }
     }
     Ok(())
+}
+
+/// Pass a topic or mode line of a peer's burst (`raw`) on to the other links:
+/// or, where it conflicted with ours, what both settled on, which the peer
+/// gets too (one older than 1.12 has just taken our side of the conflict).
+fn relay_burst(server: &Server, peer_sid: &str, outcome: BurstOutcome, raw: &Bytes) {
+    match outcome {
+        BurstOutcome::Taken => server.forward_to_links(peer_sid, raw),
+        BurstOutcome::Same => {}
+        BurstOutcome::Settled(settled) => {
+            let line = settled.to_line();
+            server.send_to_link(peer_sid, line.clone());
+            server.forward_to_links(peer_sid, &line);
+        }
+    }
 }
 
 /// Whether `source` is a legitimate origin for state arriving on the link from
