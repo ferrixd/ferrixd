@@ -434,6 +434,52 @@ accounts. Omit for in-memory-only operation. See
 
 Catalogue: [Metrics reference](/reference/metrics).
 
+## `[updates]` — optional {#updates-optional}
+
+The [update check](/guide/updates#update-check). Without this section no
+request is made; `ferrixd gen-config` writes it with `enabled = true`.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | ask the release source for newer versions |
+| `interval_hours` | integer | `24` | hours between checks (1–720), each moved by up to 10 % |
+| `source` | URL | `https://ferrixd.github.io/ferrixd/releases.json` | the release manifest, or [your mirror](/guide/updates#use-a-mirror) of it |
+| `include_prereleases` | bool | `false` | announce release candidates too |
+| `notify_operators` | bool | `true` | tell IRC operators: once when a release is found, and after `OPER` |
+
+## `[reporting]` — optional {#reporting-optional}
+
+[Opt-in reports to a directory service](/guide/reporting). Both switches are
+off by default and there is no default service.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | URL | — | base URL of the service; `https://` only (`http://` to a loopback address) |
+| `state_file` | path | — | where the random instance keys are kept (mode `0600`); required with either report |
+| `interval_hours` | integer | `6` | hours between reports (1–168), each moved by up to 10 % |
+| `token_env` | string | — | environment variable with a registration token, if the service wants one |
+
+### `[reporting.heartbeat]`
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | send the anonymous "I am alive" signal |
+
+### `[reporting.listing]`
+
+Everything here is **published as written**.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | advertise this server |
+| `name` | string | **required** | name in the list (1–64 characters) |
+| `description` | string | `""` | up to 300 characters |
+| `address` | `host:port` | **required** | the public client address; the service connects to it to verify the listing |
+| `tls` | bool | `true` | whether that port speaks TLS |
+| `website` | URL | — | `https://…` |
+| `contact` | string | — | public contact |
+| `tags` | strings | `[]` | up to 8 (lowercase letters, digits, `-`) |
+
 ## `[plugins]` — optional {#plugins-optional}
 
 WASM plugin host. See [WASM Plugins](/guide/plugins).

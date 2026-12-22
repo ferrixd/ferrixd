@@ -96,6 +96,17 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | Write batching | 256 inserts/txn | fixed | write-behind thread |
 | Shutdown flush grace | 2 s | fixed | then the writer is aborted |
 
+## Outbound requests of the server itself
+
+Neither is made unless configured; see [Updates](/guide/updates) and
+[Reporting](/guide/reporting).
+
+| Limit | Value | Adjustable |
+| --- | --- | --- |
+| Update check | every 24 h; 10 s timeout, 256 KiB answer | `[updates] interval_hours` (1–720) |
+| Reports | every 6 h; 10 s timeout, 16 KiB answer | `[reporting] interval_hours` (1–168) |
+| Retry after a failure | from 1 h (update check) or 1 min (reports), doubling up to the interval | fixed |
+
 ## Plugins & links
 
 | Limit | Default | Adjustable | Notes |

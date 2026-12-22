@@ -20,6 +20,7 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 | `PING <token>` / `PONG` | ○ | keepalive (client `PONG` answers the server's idle ping) |
 | `QUIT [:<reason>]` | ○ | disconnect gracefully |
 | `SERVICE <name> * <distribution> <type> * :<info>` | ○ | register as an RFC 2812 **service** instead of `NICK`/`USER`; needs a matching [`[[services]]`](/reference/config#services-optional-repeatable) entry and its password sent with `PASS` first (464 + disconnect otherwise). Replies 383/002/004. See [Services](#services) |
+| `LISTING CHALLENGE <nonce>` | ○ | only with [`[reporting.listing]`](/guide/reporting#listing) enabled, otherwise unknown: a directory service verifies that this server owns its listed address; the answer is `LISTING PROOF <instance> <key> <signature>` |
 
 ## Messaging
 
@@ -141,6 +142,7 @@ specification requires standard replies (`BATCH`, `CHATHISTORY`,
 | `BATCH` | `INVALID_REFTAG`, `UNKNOWN_TYPE`, `TIMEOUT` (client-batch: the batch's lines are dropped); `MULTILINE_INVALID_TARGET`, `MULTILINE_INVALID`, `MULTILINE_MAX_LINES`, `MULTILINE_MAX_BYTES` |
 | `CHATHISTORY` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `INVALID_PARAMS` |
 | `SETNAME` | `INVALID_REALNAME`, `CANNOT_CHANGE_REALNAME` |
+| `LISTING` | `INVALID_CHALLENGE` |
 | `JOIN` | `JOIN_BLOCKED` (plugin veto) |
 | `PRIVMSG`/`NOTICE` | `MSG_BLOCKED` (plugin veto) |
 | `TOPIC` | `TOPIC_BLOCKED` (plugin veto) |

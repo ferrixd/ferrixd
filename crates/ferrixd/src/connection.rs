@@ -239,7 +239,7 @@ pub async fn serve<S>(
         d.tls_kx = kx;
         d.dnsbl_mark = dnsbl_mark;
     }
-    let mut writer_task = tokio::spawn(writer_loop(writer, rx));
+    let mut writer_task = tokio::spawn(writer_loop(writer, rx, ctx.server.clone()));
 
     let mut session = Session::new(ctx.server.clone(), entry.clone(), peer, cert_fp);
 
@@ -517,16 +517,23 @@ pub async fn serve<S>(
 }
 
 /// Drain the mailbox to the socket until it closes or a `Close` is processed.
-async fn writer_loop<W>(mut writer: FramedWrite<W, IrcCodec>, mut rx: MailboxRx)
-where
+async fn writer_loop<W>(
+    mut writer: FramedWrite<W, IrcCodec>,
+    mut rx: MailboxRx,
+    server: std::sync::Arc<crate::state::Server>,
+) where
     W: AsyncWrite + Unpin,
 {
     while let Some(message) = rx.recv().await {
         match message {
             Outbound::Line(bytes) => {
+                let len = bytes.len() as u64;
                 if writer.send(bytes).await.is_err() {
                     break;
                 }
+                // Counted once written, so a queue nobody reads is not
+                // mistaken for throughput.
+                server.metrics.note_line_sent(len);
             }
             Outbound::Close(bytes) => {
                 let _ = writer.send(bytes).await;

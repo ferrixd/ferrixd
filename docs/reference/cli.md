@@ -167,6 +167,11 @@ ferrixd ctl drain --wait --timeout 120
 | `bans purge <set-by>` | remove every K/G-Line set by one source, e.g. `plugin:netguard` (G-Line removals propagate) |
 | `plugins` | loaded plugins with their live grants and call/block/trap counters |
 | `plugin revoke <plugin> <capability>` | revoke a grant from a running plugin until the next `REHASH` |
+| `update-status` / `update-check` | what the last [update check](/guide/updates#update-check) found / check now (also with `[updates]` off: you asked for this request) |
+| `reporting status` | which [reports](/guide/reporting) are on, last success, last error |
+| `reporting preview` | the exact payloads, without sending anything (works before anything is enabled) |
+| `reporting delist` | ask the directory service to remove this server's listing |
+| `reporting reset-id [heartbeat\|listing]` | forget the random instance ID(s) |
 | `backup <file>` | consistent online copy of the SQLite database (refuses to overwrite); waits for the persistence backlog first and reports the recovery point (`guaranteed_through`, `high_water`, uploads status) |
 | `drain` | refuse new connections, ask clients to move, flush persistence, then shut down |
 | `drain --wait [--timeout <secs>]` | drain and wait for the verdict (client-side; default timeout 300 s): exit `0` done, `3` timed out (stderr names the open step), `4` persistence writes were lost |

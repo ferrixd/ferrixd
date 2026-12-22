@@ -597,6 +597,13 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         });
     }
 
+    // The update check and the reports: idle unless enabled, now or by a
+    // later REHASH.
+    tokio::spawn(crate::update::run(server.clone()));
+    for kind in crate::reporting::Kind::ALL {
+        tokio::spawn(crate::reporting::run(server.clone(), kind));
+    }
+
     let params = ConnContext {
         server,
         limits: config.limits.parser_limits(),
@@ -1563,6 +1570,32 @@ fn print_summary(config: &Config, style: &Style) {
 
     if let Some(plugins) = &config.plugins {
         banner_row(style, "plugins", &plugins.dir.display().to_string());
+    }
+
+    // Every connection the server opens on its own account is named here.
+    if config.updates.enabled {
+        banner_row(
+            style,
+            "updates",
+            &format!(
+                "checks {} every {} h",
+                config.updates.source, config.updates.interval_hours
+            ),
+        );
+    }
+    let reports: Vec<&str> = [
+        (config.reporting.heartbeat.enabled, "heartbeat"),
+        (config.reporting.listing.enabled, "public listing"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    if !reports.is_empty() {
+        banner_row(
+            style,
+            "reporting",
+            &format!("{} → {}", reports.join(" + "), config.reporting.url),
+        );
     }
 
     banner_row(

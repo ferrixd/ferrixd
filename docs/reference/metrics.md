@@ -1,8 +1,8 @@
 # Metrics
 
 The Prometheus catalogue served at `[metrics].bind` (`/metrics`, text
-exposition format `0.0.4`). Setup and alerting ideas:
-[Observability guide](/guide/observability).
+exposition format `0.0.4`). Setup, a ready-made Grafana dashboard and alert
+rules: [Monitoring with Prometheus & Grafana](/guide/monitoring).
 
 ## Gauges
 
@@ -14,6 +14,10 @@ Read live at scrape time.
 | `ferrixd_channels` | Currently existing channels |
 | `ferrixd_draining` | 1 while a drain refuses new connections |
 | `ferrixd_persist_pending` | Operations accepted for persistence but not yet committed (only with `[persistence]`) |
+| `ferrixd_database_bytes` | Size of the SQLite database file (only with `[persistence]`; since 1.13) |
+| `ferrixd_database_wal_bytes` | Size of its write-ahead log (only with `[persistence]`; since 1.13) |
+| `ferrixd_start_time_seconds` | When the server started, Unix time (since 1.13) |
+| `ferrixd_build_info{version}` | Always 1; the label names the running version (since 1.13) |
 
 ## Counters
 
@@ -23,7 +27,9 @@ Monotonic since process start.
 | --- | --- | --- |
 | `ferrixd_connections_total` | Connections accepted | a connection reaches the session loop — i.e. past the D-line check, the per-IP throttle, and (on the TLS listener) the handshake, but before registration |
 | `ferrixd_commands_total` | Commands dispatched | any client command is dispatched |
-| `ferrixd_messages_total` | Messages relayed | a PRIVMSG/NOTICE is delivered |
+| `ferrixd_messages_total` | Messages relayed | a local client sends a PRIVMSG/NOTICE with a text |
+| `ferrixd_lines_sent_total` | Lines written to local clients | a line was written to a client's socket: every recipient of a message counts, and so do replies (since 1.13) |
+| `ferrixd_bytes_sent_total` | Bytes of those lines | as above; before TLS and WebSocket framing (since 1.13) |
 | `ferrixd_sendq_drops_total` | SendQ-overflow disconnects | a client is dropped with `SendQ exceeded` |
 | `ferrixd_flood_disconnects_total` | Excess-flood disconnects | the token bucket kills a client (`Excess Flood`) |
 | `ferrixd_registration_timeouts_total` | Registration-timeout disconnects | an unregistered connection exceeds `registration_timeout_secs` |
@@ -73,6 +79,29 @@ server applied for a plugin (`kline`, `gline`, `connect`, `squit`, `http`,
 
 Label cardinality is bounded by the number of `.wasm` files in `[plugins].dir`.
 
+## Federation
+
+Since 1.13.
+
+| Metric | Type | Help |
+| --- | --- | --- |
+| `ferrixd_link_up{peer}` | gauge | 1 while the configured link is established, 0 while it is not; one series per `[[links]]` entry |
+| `ferrixd_links` | gauge | Directly linked servers |
+| `ferrixd_remote_servers` | gauge | Servers reachable behind the direct links |
+| `ferrixd_remote_users` | gauge | Users on linked servers |
+
+## Process
+
+Since 1.13, on Linux and Android only (read from `/proc`). The names are the
+ones Prometheus client libraries use, so generic process dashboards work.
+
+| Metric | Type | Help |
+| --- | --- | --- |
+| `process_cpu_seconds_total` | counter | User and system CPU time spent |
+| `process_resident_memory_bytes` | gauge | Resident memory |
+| `process_open_fds` | gauge | Open file descriptors (one per connection, plus a few) |
+| `process_max_fds` | gauge | The descriptor limit (`LimitNOFILE`, `ulimit -n`) |
+
 ## TLS
 
 | Metric | Type | Help |
@@ -110,8 +139,9 @@ then admitted unchecked for that list.
 # connect rate (attacks show up here first)
 rate(ferrixd_connections_total[1m])
 
-# messages per second, network-visible activity
+# messages per second, and the lines they turn into
 rate(ferrixd_messages_total[5m])
+rate(ferrixd_lines_sent_total[5m])
 
 # who is absorbing abuse: flood-kills vs sendq drops vs registration stalls
 rate(ferrixd_flood_disconnects_total[5m])

@@ -338,6 +338,41 @@ recv_rate = 10
 # [metrics]
 # bind = "127.0.0.1:9090"         # scrape at http://127.0.0.1:9090/metrics
 
+# --- Update check ---
+# Tells operators (log, metric, `ferrixd ctl status`, a notice after OPER)
+# when a newer release exists. It never downloads or installs anything, and
+# the request says nothing about this server. Set `enabled = false`, or
+# remove the section, and no request is made.
+[updates]
+enabled = true
+# interval_hours = 24             # 1-720
+# source = "https://ferrixd.github.io/ferrixd/releases.json"   # or your mirror
+# include_prereleases = false
+# notify_operators = true         # tell IRC operators, not only the log
+
+# --- Reports to a directory service (optional, off) ---
+# Two separate switches, and no default service: nothing is sent unless you
+# name a service here and enable a report. `ferrixd ctl reporting preview`
+# prints exactly what would be sent, without sending it.
+# [reporting]
+# url = "https://directory.example"
+# state_file = "/var/lib/ferrixd/reporting.json"  # random instance keys
+# interval_hours = 6              # 1-168
+# token_env = "FERRIXD_REPORTING_TOKEN"  # only if the service wants a token
+#
+# [reporting.heartbeat]           # anonymous "I am alive", coarse ranges only
+# enabled = false
+#
+# [reporting.listing]             # advertise this server in a public list
+# enabled = false
+# name = "ExampleNet"
+# description = "A friendly server about examples."
+# address = "irc.example.org:6697"  # public host:port; the service checks it
+# tls = true
+# website = "https://example.org"
+# contact = "admin@example.org"   # published as written
+# tags = ["community", "english"]
+
 # --- WASM plugin host (optional) ---
 # Loads every *.wasm file in `dir` at startup. Plugins are sandboxed and run
 # under a per-call fuel (instruction) budget; a plugin's on_message hook may

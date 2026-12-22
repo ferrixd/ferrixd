@@ -16,6 +16,8 @@ shaped the way it is — and what it would cost to change it.
 | [0004](/adr/0004-wasmi-plugin-runtime) | `wasmi` as the WebAssembly plugin runtime | Accepted |
 | [0005](/adr/0005-federation-model) | Federation: a spanning tree of pinned mutual-TLS links, with logical clocks and channel timestamps | Accepted |
 | [0006](/adr/0006-no-lts-line-yet) | No long-term-support line for 1.x yet | Accepted |
+| [0007](/adr/0007-update-check) | Update check against a static manifest | Accepted |
+| [0008](/adr/0008-reporting-protocol) | Opt-in reporting with signed, separate identities | Accepted |
 
 ADRs 0002–0005 record decisions taken before the ADR process existed
 (1.0–1.9). They were written retroactively in December 2026 from the code,
