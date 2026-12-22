@@ -91,6 +91,7 @@ class Run:
         self.channels = ["#shared", "#keyed"]
         self.nicks = ["user0", "user1", "user2"]
         self.realname = ""
+        self.seen: dict[str, str] = {}
 
     def link(self) -> None:
         """Every server gets a user, a channel of its own and members in the
@@ -317,13 +318,13 @@ class Run:
         u[0].send("PRIVMSG #shared :together again")
         expect(u[2], "a message after the reconnect", says("PRIVMSG", "#shared", "together again"))
 
-    def features(self) -> dict[str, str]:
-        """Uses what only some servers support; returns who saw it."""
+    def features(self) -> None:
+        """Uses what only some servers support; `seen` has who saw it."""
         n, u = self.n, self.users
         native = [i for i in range(3) if n.servers[i].kind == "ferrixd"]
         sender = max(native, key=lambda i: (n.servers[i].version, -i))
         others = [i for i in native if i != sender]
-        seen: dict[str, str] = {}
+        seen = self.seen
         u[sender].send("PRIVMSG #shared :to be redacted")
         line = expect(u[sender], "the echo", says("PRIVMSG", "#shared", "to be redacted"))[-1]
         msgid = parse(line)[0]["msgid"]
@@ -379,7 +380,6 @@ class Run:
                 expect(u[i], "the quit", lambda t, s, cmd, p: cmd == "QUIT" and s.startswith("multi!"))
         # After all that the servers still agree, over links that held.
         n.converge(["#shared", "#keyed", "#own1", "#own2"], self.nicks)
-        return seen
 
 
 def run_chain(servers: list, dialled_by: list[int]) -> dict:
@@ -391,13 +391,12 @@ def run_chain(servers: list, dialled_by: list[int]) -> dict:
             try:
                 if name == "link":
                     network.start()
-                check: Callable[[], dict | None] = getattr(run, name)
-                detail = check()
+                getattr(run, name)()
                 dead = [s.name for s in servers if not s.alive()]
                 require(not dead, f"servers exited: {dead}")
                 out["checks"][name] = "passed"
-                if detail:
-                    out["features"] = detail
+                if run.seen:
+                    out["features"] = run.seen
             except (IrcError, OSError) as exc:
                 out["checks"][name] = f"failed: {exc}"
                 out["ok"] = False

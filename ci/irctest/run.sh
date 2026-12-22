@@ -39,10 +39,17 @@ set -- --controller irctest.controllers.ferrixd -m "$marks" -k "$tests" -p no:ca
 # With -n, pytest does not say how many tests the selection leaves out.
 "$out/venv/bin/python" -m pytest --controller irctest.controllers.ferrixd \
   -m "$marks" -k "$tests" -p no:cacheprovider --collect-only -q > "$out/collected.log" 2>&1 || true
+# 1 means that tests failed, which compare.py judges. Anything else (an
+# interrupted run, an error in pytest) leaves an incomplete report.
+status=0
 FERRIXD_BIN="$bin" "$out/venv/bin/python" -m pytest \
   --junitxml="$out/irctest-results.xml" -q "$@" \
-  > "$out/pytest.log" 2>&1 || true
+  > "$out/pytest.log" 2>&1 || status=$?
 tail -n 5 "$out/pytest.log"
+if [ "$status" -gt 1 ]; then
+  echo "pytest did not finish (exit status $status)" >&2
+  exit "$status"
+fi
 
 python3 "$here/compare.py" "$out/irctest-results.xml" \
   --server "$("$bin" --version)" --irctest "$commit" \
