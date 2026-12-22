@@ -1,67 +1,123 @@
 #!/usr/bin/env python3
 """Compare an irctest JUnit report with the expected-failures baseline.
 
-Exit 1 when a test fails that is not listed in expected-failures.txt. Tests
-listed there that now pass are reported so the list can shrink. While the
-baseline file contains the line `# baseline: pending`, nothing fails: the
-run only records the current failures (written to failures.txt) so they can
-be reviewed and committed as the baseline.
+    compare.py irctest-results.xml [--out PREFIX] [--server VERSION]
+               [--irctest COMMIT] [--selection OPTIONS] [--log COLLECTED.log]
+
+Exit 1 when a test fails that is not listed in expected-failures.txt, or
+when no test ran. Tests listed there that now pass are reported so the list
+can shrink. `--out` writes the results as PREFIX.json and PREFIX.md; they
+are attached to every release.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
-import pathlib
+import re
 import sys
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET  # nosec B405  -- pytest's own report
+from collections import defaultdict
+from pathlib import Path
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent
 
 
-def outcomes(report: pathlib.Path) -> tuple[set[str], set[str]]:
-    failed: set[str] = set()
-    passed: set[str] = set()
-    for case in ET.parse(report).getroot().iter("testcase"):
+def outcomes(report: Path) -> dict:
+    """Test ids by outcome; skipped ones with the reason irctest gives."""
+    out: dict = {"passed": [], "failed": [], "skipped": {}}
+    for case in ET.parse(report).getroot().iter("testcase"):  # nosec B314
         test_id = f"{case.get('classname')}::{case.get('name')}"
+        skipped = case.find("skipped")
         if case.find("failure") is not None or case.find("error") is not None:
-            failed.add(test_id)
-        elif case.find("skipped") is None:
-            passed.add(test_id)
-    return failed, passed
+            out["failed"].append(test_id)
+        elif skipped is not None:
+            out["skipped"][test_id] = skipped.get("message") or "no reason given"
+        else:
+            out["passed"].append(test_id)
+    # A test whose teardown fails is reported twice.
+    failed = set(out["failed"])
+    out["passed"] = sorted(set(out["passed"]) - failed)
+    out["failed"] = sorted(failed)
+    return out
+
+
+def deselected(log: str) -> int | None:
+    """How many tests the selection left out, from the last line of
+    `pytest --collect-only -q`."""
+    found = re.findall(r"(\d+) deselected", log)
+    return int(found[-1]) if found else None
+
+
+def baseline(text: str) -> set[str]:
+    return {line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")}
+
+
+def markdown(result: dict) -> str:
+    lines = ["## irctest", ""]
+    if result["server"]:
+        lines += [f"- Server: `{result['server']}`"]
+    if result["irctest"]:
+        commit = result["irctest"]
+        lines += [f"- irctest: [`{commit[:12]}`](https://github.com/progval/irctest/tree/{commit})"]
+    if result["selection"]:
+        lines += [f"- Selection: `{result['selection']}`"]
+    lines += [
+        "",
+        "| Passed | Failed | Skipped | Not selected |",
+        "| --- | --- | --- | --- |",
+        f"| {len(result['passed'])} | {len(result['failed'])} | {len(result['skipped'])} "
+        f"| {'?' if result['deselected'] is None else result['deselected']} |",
+        "",
+    ]
+    for title, tests in (
+        ("Failed", result["failed"]),
+        ("New failures", result["new_failures"]),
+        ("Now passing (remove from expected-failures.txt)", result["fixed"]),
+    ):
+        if tests:
+            lines += [f"### {title}", "", *[f"- `{t}`" for t in tests], ""]
+    if result["skipped"]:
+        reasons = defaultdict(list)
+        for test, reason in result["skipped"].items():
+            reasons[reason].append(test)
+        lines += ["### Skipped", ""]
+        for reason, tests in sorted(reasons.items()):
+            lines += [f"- {reason} ({len(tests)}):", *[f"  - `{t}`" for t in sorted(tests)]]
+        lines += [""]
+    return "\n".join(lines)
 
 
 def main() -> int:
-    report = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "irctest.xml")
-    baseline_file = HERE / "expected-failures.txt"
-    lines = baseline_file.read_text().splitlines()
-    pending = any(line.strip() == "# baseline: pending" for line in lines)
-    expected = {line.strip() for line in lines if line.strip() and not line.startswith("#")}
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("report", type=Path)
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--server", default="")
+    ap.add_argument("--irctest", default="")
+    ap.add_argument("--selection", default="")
+    ap.add_argument("--log", type=Path)
+    args = ap.parse_args()
 
-    failed, passed = outcomes(report)
-    new = sorted(failed - expected)
-    fixed = sorted(expected & passed)
-    pathlib.Path("failures.txt").write_text("".join(f"{t}\n" for t in sorted(failed)))
+    expected = baseline((HERE / "expected-failures.txt").read_text())
+    result = {"server": args.server, "irctest": args.irctest, "selection": args.selection}
+    result["deselected"] = deselected(args.log.read_text(errors="replace")) if args.log else None
+    result |= outcomes(args.report)
+    result["new_failures"] = sorted(set(result["failed"]) - expected)
+    result["fixed"] = sorted(expected & set(result["passed"]))
 
-    summary = [
-        "## irctest",
-        "",
-        f"**{len(passed)} passed, {len(failed)} failed** "
-        f"({len(expected)} expected failures{' — baseline pending' if pending else ''})",
-        "",
-    ]
-    if new:
-        summary += ["### New failures", "", *[f"- `{t}`" for t in new], ""]
-    if fixed:
-        summary += ["### Now passing (remove from expected-failures.txt)", "", *[f"- `{t}`" for t in fixed], ""]
-    text = "\n".join(summary)
+    text = markdown(result)
     print(text)
+    if args.out:
+        args.out.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
+        args.out.with_suffix(".md").write_text(text)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a", encoding="utf-8") as out:
             out.write(text + "\n")
-    if pending:
-        print("baseline pending: not failing; commit failures.txt as expected-failures.txt after review")
-        return 0
-    return 1 if new else 0
+    if not result["passed"]:
+        print("no test passed: did irctest run at all?", file=sys.stderr)
+        return 1
+    return 1 if result["new_failures"] else 0
 
 
 if __name__ == "__main__":

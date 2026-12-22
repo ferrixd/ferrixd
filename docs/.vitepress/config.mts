@@ -107,6 +107,8 @@ export default defineConfig({
             { text: 'Plugin ABI', link: '/reference/plugin-abi' },
             { text: 'S2S Protocol', link: '/reference/s2s-protocol' },
             { text: 'Server Compatibility', link: '/reference/server-compatibility' },
+            { text: 'Client Compatibility', link: '/reference/client-compatibility' },
+            { text: 'IRC Conformance', link: '/reference/conformance' },
             { text: 'Metrics', link: '/reference/metrics' },
             { text: 'Limits & Defaults', link: '/reference/limits' },
           ],

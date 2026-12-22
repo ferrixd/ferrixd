@@ -93,10 +93,9 @@ wrong count in this page or the README fails CI.
   `draft/multiline-concat`, `draft/isupport`, `draft/ICON`, …) are tracked
   in `ci/ircv3-drafts.toml` alongside the capabilities they belong to.
 - Conformance is tested with [irctest](https://github.com/progval/irctest)
-  in CI; the expected failures are listed in
-  [`ci/irctest/`](https://github.com/ferrixd/ferrixd/tree/main/ci/irctest).
+  in CI, and the results are published [per release](/reference/conformance).
   A passing capability negotiation does not mean every client renders the
-  feature; see [Known Limitations](/guide/known-limitations#clients-and-compatibility).
+  feature; see [Client Compatibility](/reference/client-compatibility).
 
 ## Server features that are not capabilities
 

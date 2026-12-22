@@ -16,23 +16,20 @@ The `irctest` job in `.github/workflows/ci.yml` runs the
 - `expected-failures.txt` — the accepted failures (none); any failure fails
   CI. `ServicesLinksTestCase` is deselected: it expects a separate services
   server linked as `My.Little.Services`, and ferrixd's services are built in.
-- `compare.py` — compares the JUnit report with that list and writes the
-  job summary.
+- `run.sh` — gets irctest at the pinned commit, runs the selection above and
+  writes `irctest-results.{xml,json,md}`. CI runs it on every push, and
+  `release.yml` attaches its results to every release
+  ([docs](https://ferrixd.github.io/ferrixd/reference/conformance)).
+- `compare.py` — compares the JUnit report with the expected failures, and
+  writes the results and the job summary; `test_compare.py` tests it.
 
 Install `faketime` (libfaketime) so the time-dependent tests run fast; without
-it they wait in real time. Unset `HTTP(S)_PROXY` when running locally behind a
-proxy: the WebSocket tests' client would otherwise send its connections there.
-
-Run it locally:
+it they wait in real time. Run it locally:
 
 ```sh
 cargo build --release -p ferrixd
-git clone https://github.com/progval/irctest && cd irctest
-pip install -r requirements.txt
-cp ../ferrixd/ci/irctest/ferrixd.py irctest/controllers/ferrixd.py
-FERRIXD_BIN=../ferrixd/target/release/ferrixd \
-  pytest --controller irctest.controllers.ferrixd \
-  -m 'not implementation-specific and not deprecated' \
-  -k 'not ServicesLinksTestCase' --junitxml=irctest.xml
-python3 ../ferrixd/ci/irctest/compare.py irctest.xml
+ci/irctest/run.sh target/release/ferrixd irctest-run -n 4
 ```
+
+To move to a newer irctest, change `commit` in `run.sh`, run it, and update
+the counts and the skipped tests in `docs/reference/conformance.md`.

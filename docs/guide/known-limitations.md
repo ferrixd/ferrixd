@@ -104,12 +104,13 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   [File Uploads](/guide/uploads#end-to-end-encryption)
 - **`CAP REQ` is all-or-nothing**, as the spec requires: one unknown token
   rejects the whole request.
-- **No client compatibility matrix yet** — which IRC clients have been
-  tried against ferrixd, with which features, is not documented
-  ([#125](https://github.com/ferrixd/ferrixd/issues/125)). The irctest
-  conformance suite runs in CI with no expected failures, but with the
-  services-link tests deselected (ferrixd's services are built in), and its
-  results are not yet published ([#124](https://github.com/ferrixd/ferrixd/issues/124)).
+- **Clients differ in what they show.** Which features WeeChat, Irssi,
+  HexChat, Halloy and The Lounge support against ferrixd is listed in
+  [Client Compatibility](/reference/client-compatibility).
+- **Metadata follows the previous draft.** ferrixd implements
+  `draft/metadata-2`; the current draft is `draft/metadata-3`, so clients
+  that only know the new name see no metadata, and irctest skips its
+  metadata tests. [IRC Conformance](/reference/conformance)
 
 ## Web client, media and browsers
 

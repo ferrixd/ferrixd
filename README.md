@@ -14,6 +14,7 @@ TLS-first, with extensive IRCv3 support and federation over mutual TLS.
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
 ![IRCv3](https://img.shields.io/badge/IRCv3-34_capabilities-d4581e)
+[![irctest](https://img.shields.io/badge/irctest-results_per_release-d4581e)](https://ferrixd.github.io/ferrixd/reference/conformance)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
 **[📖 Documentation](https://ferrixd.github.io/ferrixd/)** ·
@@ -96,7 +97,8 @@ allowed. SASL <code>PLAIN</code>, <code>EXTERNAL</code>,
 <b>📡 Extensive IRCv3 support</b><br>
 34 negotiable capabilities — 19 ratified, 12 drafts or proposals, and
 vendor extensions — from <code>server-time</code> to
-<code>draft/chathistory</code>, checked with irctest in CI.
+<code>draft/chathistory</code>, checked with irctest in CI
+(<a href="https://ferrixd.github.io/ferrixd/reference/conformance">results per release</a>).
 (<a href="https://ferrixd.github.io/ferrixd/reference/capabilities#capability-matrix">capability matrix</a>)
 </td>
 </tr>
