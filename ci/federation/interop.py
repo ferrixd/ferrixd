@@ -30,6 +30,7 @@ import os
 import sys
 import tempfile
 import traceback
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
@@ -338,7 +339,9 @@ class Run:
             "realname change (SETNAME)": ("SETNAME :A New Name", says("SETNAME", "A New Name")),
             "channel rename (RENAME)": ("RENAME #own0 #renamed :why", says("RENAME", "#own0", "#renamed")),
         }
-        for name, (line, arrived) in probes.items():
+        for name, probe in probes.items():
+            line: str = probe[0]
+            arrived: Callable[..., bool] = probe[1]
             if name.startswith("channel rename") and sender != 0:
                 continue  # user0 founded it
             u[sender].send(line)
@@ -388,7 +391,8 @@ def run_chain(servers: list, dialled_by: list[int]) -> dict:
             try:
                 if name == "link":
                     network.start()
-                detail = getattr(run, name)()
+                check: Callable[[], dict | None] = getattr(run, name)
+                detail = check()
                 dead = [s.name for s in servers if not s.alive()]
                 require(not dead, f"servers exited: {dead}")
                 out["checks"][name] = "passed"
