@@ -75,6 +75,12 @@ def sync(client: Client) -> None:
     client.wait(lambda t, s, c, p: c == "PONG" and p[-1] == "sync", "PONG")
 
 
+def require(ok: object, found: object) -> None:
+    """Fail the check, showing what was `found`. Unlike assert, also with -O."""
+    if not ok:
+        raise IrcError(str(found))
+
+
 class Run:
     """The checks on one network, sharing its users."""
 
@@ -135,7 +141,7 @@ class Run:
             for attempt, numeric in (("wrong", "475"), (key, "366")):
                 c.send(f"JOIN {channel} {attempt}")
                 got = parse(c.wait_numeric("366", "475", "471", "473", "474")[-1])[2]
-                assert got == numeric, f"JOIN {channel} {attempt} on {self.n.servers[i].name}: {got}"
+                require(got == numeric, f"JOIN {channel} {attempt} on {self.n.servers[i].name}: {got}")
             self.n.leave(c)
 
     def burst(self) -> None:
@@ -151,24 +157,24 @@ class Run:
         sync(self.users[0])
         view = n.converge(self.channels, self.nicks)
         self.realname = view["user0"]["mask"][3]
-        assert view["user2"].get("away") == "before the link", view["user2"]
-        assert view["user0"].get("oper"), view["user0"]
+        require(view["user2"].get("away") == "before the link", view["user2"])
+        require(view["user0"].get("oper"), view["user0"])
         for i in (i for i in range(3) if n.servers[i].kind == "ferrixd"):
-            assert view[f"user{i}"].get("account") == net.ACCOUNT[0], view[f"user{i}"]
+            require(view[f"user{i}"].get("account") == net.ACCOUNT[0], view[f"user{i}"])
         for i in range(3):
             own = view[f"#own{i}"]
-            assert own["topic"] == f"topic of {i}", own
-            assert own["modes"] == {"n", "t", "m", "s", f"l=4{i}"}, own
-            assert own["367"] == {f"*!*@own{i}.example"}, own
-            assert own["members"] == {f"@user{i}"}, own
+            require(own["topic"] == f"topic of {i}", own)
+            require(own["modes"] == {"n", "t", "m", "s", f"l=4{i}"}, own)
+            require(own["367"] == {f"*!*@own{i}.example"}, own)
+            require(own["members"] == {f"@user{i}"}, own)
         keyed = view["#keyed"]
-        assert keyed["modes"] == {"n", "t", "k"}, keyed
+        require(keyed["modes"] == {"n", "t", "k"}, keyed)
         self.key_is("#keyed", "sesame")
-        assert keyed["367"] == {"~a:troll!*@*", "*!*@bad.example"} or keyed["367"] == {
+        require(keyed["367"] == {"~a:troll!*@*", "*!*@bad.example"} or keyed["367"] == {
             "~a:troll",
             "*!*@bad.example",
-        }, keyed
-        assert keyed["346"] == {"*!*@trusted.example"}, keyed
+        }, keyed)
+        require(keyed["346"] == {"*!*@trusted.example"}, keyed)
 
     def live(self) -> None:
         n, u = self.n, self.users
@@ -185,8 +191,8 @@ class Run:
             sync(o)
         self.channels.append("#live")
         view = n.converge(self.channels, self.nicks)
-        assert view["#live"]["members"] == {"@user0", "user1", "user2"}, view["#live"]
-        assert view["#live"]["modes"] == {"n", "t"}, view["#live"]
+        require(view["#live"]["members"] == {"@user0", "user1", "user2"}, view["#live"])
+        require(view["#live"]["modes"] == {"n", "t"}, view["#live"])
         # Each server's user in turn holds the channel and changes it.
         for i in range(3):
             j, k = (i + 1) % 3, (i + 2) % 3
@@ -202,16 +208,16 @@ class Run:
             # end of it, not on a step in between.
             sync(u[i])
             view = n.converge(["#live"], [])["#live"]
-            assert view["topic"] == f"live topic {i}", view
-            assert view["modes"] == {"n", "i", "m", "k", f"l=2{i}"}, view
-            assert f"@user{j}" in view["members"], view
+            require(view["topic"] == f"live topic {i}", view)
+            require(view["modes"] == {"n", "i", "m", "k", f"l=2{i}"}, view)
+            require(f"@user{j}" in view["members"], view)
             u[i].send(f"MODE #live -iklm+t key{i}")
             u[i].send(f"MODE #live -vo user{k} user{i}")
             sync(u[i])
             view = n.converge(["#live"], [])["#live"]
-            assert view["modes"] == {"n", "t"}, view
-            assert view["367"] == {f"*!*@live{x}.example" for x in range(i + 1)}, view
-            assert view["members"] == {f"@user{j}", f"user{i}", f"user{k}"}, view
+            require(view["modes"] == {"n", "t"}, view)
+            require(view["367"] == {f"*!*@live{x}.example" for x in range(i + 1)}, view)
+            require(view["members"] == {f"@user{j}", f"user{i}", f"user{k}"}, view)
         # user0 holds #live again. A kick, a part, a nick change and back.
         u[0].send("KICK #live user1 :bye")
         expect(u[1], "the kick", says("KICK", "#live", "user1", "bye"))
@@ -223,8 +229,8 @@ class Run:
             sync(user)
         moved = [f"moved{i}" for i in range(3)]
         view = n.converge(self.channels, moved)
-        assert view["#live"]["members"] == {"@moved0"}, view["#live"]
-        assert [view[m].get("away") for m in moved] == ["away 0", "away 1", "away 2"], view
+        require(view["#live"]["members"] == {"@moved0"}, view["#live"])
+        require([view[m].get("away") for m in moved] == ["away 0", "away 1", "away 2"], view)
         for i, user in enumerate(u):
             user.send(f"NICK user{i}")
             user.send("AWAY")
@@ -232,7 +238,7 @@ class Run:
         u[0].send("MODE user0 -o")
         sync(u[0])
         view = n.converge(self.channels, self.nicks)
-        assert not view["user0"].get("oper") and "away" not in view["user1"], view
+        require(not view["user0"].get("oper") and "away" not in view["user1"], view)
         # An invitation crosses, and lets its target in.
         u[0].send("MODE #live +i")
         u[0].send("INVITE user2 #live")
@@ -252,10 +258,10 @@ class Run:
                 for command in ("PRIVMSG", "NOTICE"):
                     text = f"{command} from {i}"
                     got = expect(receiver, text, says(command, "#shared", text))
-                    assert parse(got[-1])[1].startswith(f"user{i}!"), got[-1]
+                    require(parse(got[-1])[1].startswith(f"user{i}!"), got[-1])
                 text = f"direct {i} to {j}"
                 got = expect(receiver, text, says("PRIVMSG", f"user{j}", text))
-                assert parse(got[-1])[1].startswith(f"user{i}!"), got[-1]
+                require(parse(got[-1])[1].startswith(f"user{i}!"), got[-1])
         # To the channel's operators only: user0 is one of #own0.
         u[0].send("MODE #own0 -m+v user1")
         sync(u[0])
@@ -264,7 +270,7 @@ class Run:
         u[1].send("PRIVMSG #own0 :everyone")
         expect(u[0], "a message to ops", says("PRIVMSG", "@#own0", "ops only"))
         got = expect(u[2], "a message to everyone", says("PRIVMSG", "#own0", "everyone"))
-        assert "ops only" not in "".join(got), got
+        require("ops only" not in "".join(got), got)
 
     def partition(self) -> None:
         """The same channel changes on both sides of a cut."""
@@ -302,11 +308,11 @@ class Run:
         n.restore([0])
         n.until("three linked servers", lambda: len(n.linked()) == 3, 45)
         view = n.converge(channels, self.nicks, 30)["#shared"]
-        assert view["members"] == {"@user0", "@user1", "@user2"}, view
-        assert view["modes"] == {"n", "t", "k", "l=30"}, view
+        require(view["members"] == {"@user0", "@user1", "@user2"}, view)
+        require(view["modes"] == {"n", "t", "k", "l=30"}, view)
         self.key_is("#shared", "omega")
-        assert view["367"] == {"*!*@side0.example", "*!*@side2.example"}, view
-        assert view["topic"] == "topic of side 2", view
+        require(view["367"] == {"*!*@side0.example", "*!*@side2.example"}, view)
+        require(view["topic"] == "topic of side 2", view)
         u[0].send("PRIVMSG #shared :together again")
         expect(u[2], "a message after the reconnect", says("PRIVMSG", "#shared", "together again"))
 
@@ -344,7 +350,7 @@ class Run:
                 works = any(arrived(*parse(x)) for x in got)
                 path = n.servers[min(i, sender) : max(i, sender) + 1]
                 wanted = all(s.kind == "ferrixd" and s.version >= FEATURES[name] for s in path)
-                assert works == wanted, f"{name} at {n.servers[i].name}: {works}, expected {wanted}"
+                require(works == wanted, f"{name} at {n.servers[i].name}: {works}, expected {wanted}")
                 seen[f"{name} {sender}→{i}"] = "works" if works else "not carried"
         # Where SETNAME was not carried the name would differ for good.
         u[sender].send(f"SETNAME :{self.realname}")
@@ -384,11 +390,11 @@ def run_chain(servers: list, dialled_by: list[int]) -> dict:
                     network.start()
                 detail = getattr(run, name)()
                 dead = [s.name for s in servers if not s.alive()]
-                assert not dead, f"servers exited: {dead}"
+                require(not dead, f"servers exited: {dead}")
                 out["checks"][name] = "passed"
                 if detail:
                     out["features"] = detail
-            except (IrcError, AssertionError, OSError) as exc:
+            except (IrcError, OSError) as exc:
                 out["checks"][name] = f"failed: {exc}"
                 out["ok"] = False
                 where = traceback.extract_tb(exc.__traceback__)

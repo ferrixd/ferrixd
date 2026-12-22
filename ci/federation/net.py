@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import random
+import secrets
 import shutil
 import signal
 import socket
@@ -27,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "upgrade"))
 _irc = importlib.import_module("ircclient")
 Client, IrcError, parse, wait_for_port = _irc.Client, _irc.IrcError, _irc.parse, _irc.wait_for_port
 
-PASSWORD = "link-secret"  # nosec B105  -- both ends run on this machine
+PASSWORD = secrets.token_hex(16)  # of the links, new in every run
 OPER = ("root", "operpw")
 ACCOUNT = ("acc", "accpw")
 HOST = "127.0.0.1"

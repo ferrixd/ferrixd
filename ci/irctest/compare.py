@@ -63,12 +63,13 @@ def markdown(result: dict) -> str:
         lines += [f"- irctest: [`{commit[:12]}`](https://github.com/progval/irctest/tree/{commit})"]
     if result["selection"]:
         lines += [f"- Selection: `{result['selection']}`"]
+    deselected = "?" if result["deselected"] is None else str(result["deselected"])
+    counts = [str(len(result[outcome])) for outcome in ("passed", "failed", "skipped")] + [deselected]
     lines += [
         "",
         "| Passed | Failed | Skipped | Not selected |",
         "| --- | --- | --- | --- |",
-        f"| {len(result['passed'])} | {len(result['failed'])} | {len(result['skipped'])} "
-        f"| {'?' if result['deselected'] is None else result['deselected']} |",
+        "| " + " | ".join(counts) + " |",
         "",
     ]
     for title, tests in (
