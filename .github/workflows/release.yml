@@ -214,7 +214,15 @@ jobs:
             for target in x86_64-unknown-freebsd i686-unknown-freebsd; do
               echo "== $target"
               tar -xzf "artifact/ferrixd-$target/ferrixd-$target.tar.gz" -C "artifact/ferrixd-$target"
-              python3 ci/smoke/smoke.py "artifact/ferrixd-$target/ferrixd" --expect-version "$version"
+              if ! python3 ci/smoke/smoke.py "artifact/ferrixd-$target/ferrixd" --expect-version "$version"; then
+                # Nobody can log in here afterwards: say where it crashed.
+                dmesg | tail -n 5
+                for core in *.core; do
+                  [ -e "$core" ] && lldb --batch -o "bt 20" -o "register read" -o 'disassemble --start-address $pc --count 6' \
+                    -c "$core" "artifact/ferrixd-$target/ferrixd" || true
+                done
+                exit 1
+              fi
             done
 
   # The conformance results of this release, attached to it as

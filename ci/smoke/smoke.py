@@ -155,6 +155,16 @@ password_hash = "{password_hash}"
         if status != 0:
             raise AssertionError(f"the server ended with status {status}")
 
+    def fate(self):
+        """How the server is doing, for the report of a failure."""
+        if not self.process:
+            return "was not started"
+        try:
+            status = self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return "is still running"
+        return f"was killed by signal {-status}" if status < 0 else f"ended with status {status}"
+
     def kill(self):
         if self.process and self.process.poll() is None:
             self.process.kill()
@@ -224,6 +234,8 @@ def main():
         smoke(server, args.expect_version)
     except Exception as err:  # noqa: BLE001 - every failure ends the same way
         print(f"FAILED: {type(err).__name__}: {err}", flush=True)
+        if server:
+            print(f"the server {server.fate()}", flush=True)
         log = scratch / "server.log"
         if log.exists():
             print("--- server log ---\n" + log.read_text("utf-8", "replace")[-8000:], flush=True)
