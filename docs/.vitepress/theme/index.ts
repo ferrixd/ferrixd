@@ -4,6 +4,7 @@ import type { Theme } from 'vitepress'
 import IrcTerminal from './components/IrcTerminal.vue'
 import FxStats from './components/FxStats.vue'
 import FxNotFound from './components/FxNotFound.vue'
+import FxVersionBanner from './components/FxVersionBanner.vue'
 import './custom.css'
 
 export default {
@@ -11,6 +12,8 @@ export default {
   Layout() {
     return h(DefaultTheme.Layout, null, {
       'not-found': () => h(FxNotFound),
+      'doc-before': () => h(FxVersionBanner),
+      'home-hero-before': () => h(FxVersionBanner),
     })
   },
   enhanceApp({ app }) {

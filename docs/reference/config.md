@@ -13,6 +13,27 @@ prevents startup instead of being silently ignored. Validate with
 Conventions below: **required** fields have no default; everything else may
 be omitted. Durations are integer seconds; sizes are bytes.
 
+## Keys by version {#keys-by-version}
+
+This page describes one version of ferrixd; choose yours in the version
+menu at the top. Because unknown keys are errors, a configuration that uses
+a newer key does not start an older server. Keys arrived in these releases:
+
+| Since | Keys |
+| --- | --- |
+| 1.13 | `[updates]`, `[reporting]` |
+| 1.11 | `[persistence] retain_messages` |
+| 1.7 | `[webpush]`, `[filehost] encryption` |
+| 1.6 | `[passkeys]`, `[tls] post_quantum` |
+| 1.5 | `[calls.sfu]`; `[calls]`: `relay_only`, `invites_per_minute`, `ring_timeout_secs`, `reconnect_grace_secs`, `screen_share`, `e2ee`, `start_level`, `moderate_level`, `max_bitrate_kbps` and the group-call keys; `[[links]] next_fingerprint`, `rotation_ends` |
+| 1.4 | `[[services]]`, `[account_registration]`, `[dnsbl]`, `[multiclient]`, `[web]`, `[admin]`, `[filehost]`, `[calls]`, `[e2ee]`, `[control]`, `[nicks]`, `[logging]`, `[tls.acme]`, `[tls] reload_interval_secs`, `[server] description`, `chantypes`, `[persistence] search`, `search_max_results`, `[plugins] on_missing_grants`, `http`, `bots` |
+| 1.3 | `[plugins] config`, `tick_secs` |
+| 1.2 | `[plugins] max_memory`, `expose_private_messages`, `state_dir`, `grants` |
+| 1.1 | `[[webirc]]`, `[server] icon`, `ws_bind`, `wss_bind` |
+
+1.8, 1.9, 1.10 and 1.12 added none. No key has been removed or renamed since
+1.0, so a configuration always works with a newer 1.x release.
+
 ## `[server]` — required {#server-required}
 
 Identity and listeners.

@@ -121,6 +121,8 @@ For every stable release (patch releases skip the items marked *minor*):
       internal `ferrix-protocol` dependency in `Cargo.toml`, `Cargo.lock`
       (`cargo check`), `web/package.json` and `web/package-lock.json`, the
       README, and the version pins in the installation and deployment guides.
+- [ ] New configuration keys listed under *Keys by version* in the
+      [configuration reference](/reference/config#keys-by-version).
 - [ ] Docs updated for every user-visible change; the capability matrix
       test passes.
 
@@ -145,6 +147,8 @@ For every stable release (patch releases skip the items marked *minor*):
 - [ ] Check the release: all 13 archives and `SHA256SUMS` are attached, the
       installer installs the new version, and `ghcr.io/ferrixd/ferrixd:X.Y.Z`
       runs.
+- [ ] The documentation shows the new version, and
+      `https://ferrixd.github.io/ferrixd/releases.json` lists it.
 - [ ] The milestone is closed.
 
 ## Maintenance releases
@@ -178,6 +182,9 @@ line:
 4. Bring the changelog entry forward: add the `1.Y.(Z+1)` section to
    `CHANGELOG.md` on `dev` through a normal pull request, so the history on
    `main` lists every release.
+5. Start `docs.yml` on `main` (`gh workflow run docs.yml --ref main`), so
+   that the documentation of the line and the update manifest include the
+   release. A branch made from 1.13 or later does this by itself.
 
 `main` changes only through release pull requests from `dev`; it never
 receives a maintenance branch.
