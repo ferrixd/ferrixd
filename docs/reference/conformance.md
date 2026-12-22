@@ -22,7 +22,7 @@ They are published whether tests fail or not. For any other commit, open
 its CI run: the job *irctest conformance* shows the table in its summary
 and keeps the files as the artifact `irctest-report`.
 
-## Result for 1.12.0
+## Result for 1.13.0
 
 | Passed | Failed | Skipped | Not selected |
 | --- | --- | --- | --- |

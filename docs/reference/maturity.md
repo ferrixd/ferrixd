@@ -5,7 +5,7 @@ the platform features arrived in December 2026. *Implemented* is not the
 same as *proven in production*. This page gives every major feature a
 maturity status, separately from whether it exists.
 
-**Last reviewed:** 1.12.0 (2026-12-22). The status is reviewed for every
+**Last reviewed:** 1.13.0 (2026-12-22). The status is reviewed for every
 minor release as part of the
 [release checklist](/internals/release-policy#release-checklist).
 
@@ -113,11 +113,14 @@ behaviour is solid, but the name and details follow upstream.
 | Prometheus metrics, tracing, JSON logs | Stable / Beta | 1.0 / 1.4 | JSON logs: Beta |
 | Control socket (`ferrixd ctl`), runtime switches, drain | Beta | 1.4–1.5 | |
 | Built-in ACME client | Beta | 1.4 | |
-| Prebuilt binaries and container images | Stable | 1.0 | platform tests of artifacts planned ([#140](https://github.com/ferrixd/ferrixd/issues/140)) |
+| [Update check](/guide/updates) | Beta | 1.13 | |
+| [Reporting to a directory service](/guide/reporting) | Experimental | 1.13 | off by default; no public service exists yet, and the [protocol](/reference/reporting-protocol) may change with the first one |
+| [Dashboard and alert rules](/guide/monitoring) | Beta | 1.13 | |
+| Prebuilt binaries and container images | Stable | 1.0 | most archives are [used on their platform](/guide/installation) before a release is published |
 
 ### Deprecated
 
-None at 1.12.0.
+None at 1.13.0.
 
 ### Planned
 
@@ -126,7 +129,6 @@ None at 1.12.0.
 | End-to-end encrypted messages in the web client | [roadmap](/internals/roadmap#horizon) |
 | Ratified IRCv3 names as drafts graduate | [capabilities](/reference/capabilities#draft-specifications-and-ratification) |
 | WASM plugin SDK | [#129](https://github.com/ferrixd/ferrixd/issues/129) |
-| Version-specific documentation | [#145](https://github.com/ferrixd/ferrixd/issues/145) |
 
 Known limitations of each area are collected in
 [Known Limitations](/guide/known-limitations).

@@ -6,6 +6,72 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.13.0] — 2026-12-22
+
+The production readiness release: what it takes to run ferrixd for other
+people is documented from choosing the host to going live, monitoring comes
+ready to import, and servers and web clients can tell when they are out of
+date.
+
+### Upgrading from 1.12
+
+- **Nothing has to change.** Replace the binary, and the web client with it,
+  and restart. There are no database changes, and no new frames between
+  servers: 1.13 links with every 1.x release (tested).
+- **Your server does not start to contact anyone.** To be told about new
+  releases, add this to the configuration; new configurations from
+  `gen-config` and the example file contain it:
+
+  ```toml
+  [updates]
+  enabled = true
+  ```
+
+- **Check the open-file limit.** systemd starts services with 1,024 unless
+  the unit says otherwise, which ends at about 1,000 clients. The unit in the
+  [production guide](https://ferrixd.github.io/ferrixd/guide/deployment#systemd)
+  now sets `LimitNOFILE=65536`; add it to yours.
+- **The first update of the web client** still needs a reload by hand in open
+  tabs. From then on the client offers it.
+- **Rolling back** to 1.12, 1.11, 1.10 or 1.9 needs no conversion (tested).
+  Remove `[updates]` and `[reporting]` first: older versions refuse to start
+  with sections they do not know.
+
+### Added
+
+- **[Update check](https://ferrixd.github.io/ferrixd/guide/updates)** (#153). With `[updates]`, the server
+  looks once a day whether a newer release exists, and says so in the log, the
+  dashboard, `ferrixd ctl status`, the metrics and to operators. It never
+  installs anything, and its request is the same from every server.
+- **The web client offers a reload** when the server has a newer version of
+  it, and waits with that while a call is running or a text is unsent (#153).
+- **[Reporting to a directory service](https://ferrixd.github.io/ferrixd/guide/reporting)** (#152,
+  experimental). An anonymous heartbeat and a public listing, separately
+  switched, both off. There is no public service yet; the
+  [protocol](https://ferrixd.github.io/ferrixd/reference/reporting-protocol) is documented.
+- **[Monitoring bundle](https://ferrixd.github.io/ferrixd/guide/monitoring)** (#139): a Grafana dashboard,
+  Prometheus alert rules, and new metrics for lines sent, links, database
+  size and the process.
+- **[Production guide](https://ferrixd.github.io/ferrixd/guide/deployment)** (#137): system requirements,
+  data directories, monitoring and logging, updating, rolling back, and a
+  commissioning checklist.
+- **[Capacity planning](https://ferrixd.github.io/ferrixd/guide/capacity-planning)** (#138): measured CPU
+  and memory for 100, 1,000 and 10,000 users, with worked examples for
+  history and uploads.
+- **Documentation per version** (#145): the site has a version selector with
+  the last release of every minor line since 1.9 and the development version.
+- **[Security assessment, prepared](https://ferrixd.github.io/ferrixd/internals/security-assessment)**
+  (#128): scope, documents, possible assessors, and how results will be
+  published. None has been commissioned.
+
+### Changed
+
+- **Release archives are used before they are published** (#140): login,
+  messages, a restart and a clean shutdown on Linux, macOS and Windows.
+  Which targets are only built is listed in
+  [Installation](https://ferrixd.github.io/ferrixd/guide/installation).
+- `docker-compose.yml` sets the open-file limit to 65,536.
+
 ## [1.12.0] — 2026-12-22
 
 The interoperability release. Linked servers now agree on every channel
@@ -1936,7 +2002,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.12.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.13.0
 [1.12.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.12.0
 [1.11.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.11.0
 [1.10.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.10.0
