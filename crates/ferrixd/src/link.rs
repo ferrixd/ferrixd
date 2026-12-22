@@ -3051,6 +3051,7 @@ mod tests {
             ],
             "{intro:?}"
         );
+        assert_eq!(intro[1..], [":1AAAAAAAA ENCAP * OPER ferrixd"]);
 
         // (a native message, what goes out)
         let topic = |source: &str| LinkMessage::Stopic {
@@ -3105,7 +3106,7 @@ mod tests {
                     uid: uid.clone(),
                     flags: "+oB".to_owned(),
                 },
-                ":1AAAAAAAA MODE 1AAAAAAAA :+o",
+                ":1AAAAAAAA MODE 1AAAAAAAA :+o\n:1AAAAAAAA ENCAP * OPER ferrixd",
             ),
             (
                 LinkMessage::Sknock {
@@ -3127,10 +3128,7 @@ mod tests {
             ),
         ] {
             let sent = ts6_encoded(&server, &solanum, std::slice::from_ref(&msg));
-            let want: Vec<&str> = (!expected.is_empty())
-                .then_some(expected)
-                .into_iter()
-                .collect();
+            let want: Vec<&str> = expected.lines().collect();
             assert_eq!(sent, want, "{msg:?}");
         }
         // Logging out needs no services server: the user signs on again.

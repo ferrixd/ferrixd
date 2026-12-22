@@ -359,7 +359,8 @@ connect "irc.ferrixd.example" {
 ```
 
 with `certfp_method = sha256` in its `general {}` block (the fingerprint
-is then the same one ferrixd prints). ferrixd performs the TS6 handshake
+is then the same one ferrixd prints). Set `burst_away = yes` there too:
+without it solanum does not say who was already away when the link came up. ferrixd performs the TS6 handshake
 (`PASS … TS 6`, `CAPAB`, `SERVER`, `SVINFO`), then translates at the edge:
 
 - users cross as `EUID` (nick, host, account, realname), channels as

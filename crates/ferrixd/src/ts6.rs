@@ -613,7 +613,7 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
         "PONG" | "SVINFO2" | "RESV" | "UNRESV" | "XLINE" | "UNXLINE" | "BAN" | "MLOCK" | "EOB"
         | "SNOTE" | "CONNECT" | "ADMIN" | "INFO" | "LINKS" | "MOTD" | "STATS" | "TIME"
         | "TRACE" | "USERS" | "VERSION" | "WHOIS" | "LOCOPS" | "REHASH" | "DLINE" | "UNDLINE"
-        | "KLINE" | "UNKLINE" | "NICKDELAY" | "KNOCK" | "CERTFP" => Ts6In::Ignore,
+        | "KLINE" | "UNKLINE" | "NICKDELAY" | "KNOCK" | "CERTFP" | "OPER" => Ts6In::Ignore,
         other => Ts6In::Unknown(other.to_owned()),
     }
 }
@@ -894,21 +894,25 @@ pub fn encode_outbound(
                     .param("0")
                     .param(&alias)
             };
+            let mut lines = Vec::new();
             if peer_caps.contains("EUID") {
-                vec![
+                lines.push(
                     introduction("EUID")
                         .param(&host)
                         .param(account)
                         .trailing(realname)
                         .build(),
-                ]
+                );
             } else {
-                let mut lines = vec![introduction("UID").trailing(realname).build()];
+                lines.push(introduction("UID").trailing(realname).build());
                 if account != "*" {
                     lines.push(login_line(&alias, account));
                 }
-                lines
             }
+            if umodes.contains('o') {
+                lines.push(oper_line(&alias));
+            }
+            lines
         }
         LinkMessage::Nick { uid, nick } => match mapper.to_ts6(uid) {
             Some(alias) => vec![
@@ -1160,13 +1164,19 @@ pub fn encode_outbound(
         // Realname changes have no TS6 equivalent; drop them at the bridge.
         LinkMessage::Ssetname { .. } => Vec::new(),
         LinkMessage::Sumode { uid, flags } => match (mapper.to_ts6(uid), shared_umodes(flags)) {
-            (Some(alias), flags) if !flags.is_empty() => vec![
-                Line::server(&alias)
-                    .command("MODE")
-                    .param(&alias)
-                    .trailing(&flags)
-                    .build(),
-            ],
+            (Some(alias), flags) if !flags.is_empty() => {
+                let mut lines = vec![
+                    Line::server(&alias)
+                        .command("MODE")
+                        .param(&alias)
+                        .trailing(&flags)
+                        .build(),
+                ];
+                if mode_steps(&flags, &[], |_, _| false).contains(&(true, 'o', None)) {
+                    lines.push(oper_line(&alias));
+                }
+                lines
+            }
             _ => Vec::new(),
         },
         // Only a peer that says it relays knocks takes one (solanum does not).
@@ -1285,6 +1295,18 @@ fn login_line(alias: &str, account: &str) -> Bytes {
         .param("*")
         .param("LOGIN")
         .param(account)
+        .build()
+}
+
+/// `:<uid> ENCAP * OPER <name>`: solanum's `WHOIS` shows a remote operator
+/// only once it has a name for them. This form carries no solanum privilege
+/// set, which our operators do not have; the name says where they are one.
+fn oper_line(alias: &str) -> Bytes {
+    Line::server(alias)
+        .command("ENCAP")
+        .param("*")
+        .param("OPER")
+        .param("ferrixd")
         .build()
 }
 

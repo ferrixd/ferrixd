@@ -106,9 +106,9 @@ solanum publishes no releases, so a commit is pinned
 | Feature | ferrixd → TS6 | TS6 → ferrixd | Notes |
 | --- | --- | --- | --- |
 | Users: nick, user, host, realname | ✅ | ✅ | user names are cut to 10 characters and hosts to 63; characters TS6 refuses are replaced |
-| User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side |
+| User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side. solanum treats an operator of another server as one without a privilege set |
 | Accounts (login and logout) | ✅ | ✅ | |
-| Away, nick changes, host changes, quits, kills | ✅ | ✅ | |
+| Away, nick changes, host changes, quits, kills | ✅ | ✅ | solanum tells who is away at link-up only with `burst_away = yes` |
 | Channels, `@`/`+` status, creation time | ✅ | ✅ | `#` channels only |
 | Channel modes `+imnpst`, `+k`, `+l` | ✅ | ✅ | keys of up to 23 characters |
 | Other channel modes | ❌ | ❌ | not enforced on the other side (solanum's `+q`, `+r`, `+z`, `+f`, `+j`, …) |

@@ -279,7 +279,7 @@ channel {{
 serverhide {{ flatten_links = no; }};
 general {{
     disable_auth = yes; certfp_method = sha256; throttle_count = 1000; default_umodes = "+i";
-    anti_nick_flood = no; away_interval = 0; ts_warn_delta = 30 seconds; ts_max_delta = 5 minutes;
+    anti_nick_flood = no; away_interval = 0; burst_away = yes; ts_warn_delta = 30 seconds; ts_max_delta = 5 minutes;
 }};
 {links}"""
         )

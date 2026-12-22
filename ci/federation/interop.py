@@ -115,10 +115,17 @@ class Run:
             self.channels.append(f"#own{i}")
         u[0].send("JOIN #keyed")
         u[0].send("MODE #keyed +kI sesame *!*@trusted.example")
-        u[0].send("MODE #keyed +bb ~a:troll *!*@bad.example")
+        account_ban = "~a:troll" if n.servers[0].kind == "ferrixd" else "$a:troll"
+        u[0].send(f"MODE #keyed +bb {account_ban} *!*@bad.example")
         sync(u[0])
         n.restore([0, 1])
         n.until("three linked servers", lambda: len(n.linked()) == 3, 45)
+
+    def sees(self, channel: str, nick: str) -> bool:
+        """Whether user0's server has `nick` in `channel`."""
+        self.users[0].send(f"NAMES {channel}")
+        lines = [parse(x) for x in self.users[0].wait_numeric("366")]
+        return any(nick in p[3].split() for _, _, c, p in lines if c == "353" and p[2] == channel)
 
     def key_is(self, channel: str, key: str) -> None:
         """`channel` has this key on every server. ferrixd shows a key to
@@ -137,8 +144,9 @@ class Run:
             for channel in self.channels:
                 observer.send(f"JOIN {channel} sesame")
             sync(observer)
-        n.converge(self.channels, self.nicks)
         # solanum shows +e and +I lists to operators only.
+        for i in range(3):
+            n.until(f"obs{i} in #keyed", lambda i=i: self.sees("#keyed", f"obs{i}"))
         self.users[0].send("MODE #keyed +ooo obs0 obs1 obs2")
         sync(self.users[0])
         view = n.converge(self.channels, self.nicks)
