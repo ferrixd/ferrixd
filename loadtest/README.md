@@ -143,7 +143,7 @@ Printed as a summary and, with `--out`, written as JSON:
 | `deliveries.{normal,slow}.expected` | per sent line, the receivers in place in that channel (sender excluded; reconnecting clients excluded) |
 | `deliveries.*.received` / `missing` | lines that arrived / `expected − received` — a receiver that was slow, disconnected or starved still counts as expected, so losses never drop out of the result |
 | `latency.{normal,slow}` | p50 / p95 / p99 / max end-to-end latency in ms, **per group** — the slow receivers never pollute the normal clients' percentiles |
-| `replay` | reconnect-replay only: clients, failures, replayed lines (vs. the minimum expected) and p50/p95/p99 time from reconnect to the end of the replay batch |
+| `replay` | `reconnect-replay`/`soak`: clients, failures, `short` (replays that returned fewer history lines than were stored and requested), replayed lines (vs. the minimum expected) and p50/p95/p99 time from reconnect to the end of the replay batch |
 | `disconnects` | setup failures (with the first errors), and connections the server closed during the run, per group |
 | `server_resources` | with `--server-pid` (Linux `/proc`): peak and final RSS, CPU seconds and average cores over the measured phase |
 | `commit`, `server_version` | `--commit`, else `$GITHUB_SHA`, else `git rev-parse HEAD`; the version from the server's `004` |

@@ -42,13 +42,14 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "upgrade"))
-from ircclient import Client, IrcError, parse, wait_for_port  # noqa: E402
 import upgrade  # noqa: E402
+from ircclient import Client, IrcError, parse, wait_for_port  # noqa: E402
 
 CONFIG = """\
 [server]
@@ -264,8 +265,20 @@ def main() -> int:
         # backup must contain all of it (its recovery point is later).
         before_backup = history(src_port, "alice", alice_pw, BULK)
 
-        # 2. Backup while the source keeps receiving messages.
-        writer.send(f"PRIVMSG {BULK} :written while the backup runs")
+        # 2. Backup while the source keeps receiving messages: a writer
+        # sends throughout, from before the backup starts until it ends.
+        stop_writing = threading.Event()
+        sent_at: list[float] = []
+
+        def keep_writing() -> None:
+            while not stop_writing.is_set():
+                writer.send(f"PRIVMSG {BULK} :concurrent {len(sent_at)}")
+                sent_at.append(time.monotonic())
+                stop_writing.wait(0.11)  # below the flood limit
+
+        background = threading.Thread(target=keep_writing, daemon=True)
+        background.start()
+        time.sleep(0.25)
         started = time.monotonic()
         backup_db = backup_root / "ferrixd.db"
         result = subprocess.run(
@@ -287,7 +300,12 @@ def main() -> int:
             if f.is_file() and not f.name.startswith("index.db"):
                 shutil.copy2(f, uploads_dst / f.name)
                 copied += 1
-        report["backup_secs"] = round(time.monotonic() - started, 3)
+        ended = time.monotonic()
+        report["backup_secs"] = round(ended - started, 3)
+        stop_writing.set()
+        background.join()
+        report["writes_during_backup"] = sum(started <= t <= ended for t in sent_at)
+        report["writes_concurrent"] = len(sent_at)
         writer.send(f"PRIVMSG {BULK} :written after the backup")
         writer.quit()
         report["backup_bytes"] = {
@@ -338,6 +356,12 @@ def main() -> int:
             failures.append("the restored history is not in the source's order")
         if any(t == "written after the backup" for _, t in after):
             failures.append("a message written after the backup appeared in the restore")
+        # The backup is one consistent moment: of the messages written while
+        # it ran, the restore holds the first k in order, with no gaps.
+        concurrent = [int(t.split()[1]) for _, t in after if t.startswith("concurrent ")]
+        if concurrent != list(range(len(concurrent))):
+            failures.append(f"the messages written during the backup are restored with gaps: {concurrent}")
+        report["concurrent_restored"] = len(concurrent)
         for name, url in urls.items():
             try:
                 data = download(dst_port + 2, url)

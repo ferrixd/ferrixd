@@ -368,7 +368,8 @@ across versions by design:
   identities ([1.4.0 changelog](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md)).
 - **A pre-1.4 database gains the full-text index** on the first start,
   which indexes the whole history table once, in one transaction. Since
-  1.11 an index that an interrupted earlier migration left empty is rebuilt.
+  1.11 an index that an interrupted earlier migration left incomplete is
+  rebuilt.
 
 **Before every upgrade:** take a backup (`ferrixd ctl backup`), verify it
 (`ferrixd verify-backup`), and keep the old binary. Then `check` the
@@ -384,6 +385,12 @@ routes work:
   in those versions with accounts, channels, history and search intact.
   1.11 adds no tables or columns. A release that does will say so in its
   changelog's *Upgrading* section.
+  **The configuration has to suit the old version too.** Releases reject
+  keys they don't know, so a setting added after the version you go back
+  to stops it from starting (`unknown field`). For 1.11 that is
+  `[persistence] retain_messages`: remove it before starting 1.10 or
+  older, which keep their built-in 100,000-row window. Run
+  `ferrixd -c <config> check` with the old binary first.
 - **To anything older, or if in doubt: restore the backup** taken before
   the upgrade (stop, put the files back, start the old binary). Messages
   and registrations made since the backup are lost. That is the price of

@@ -10,7 +10,7 @@ p50/p99, and the database's growth per hour. It flags
 * **RSS growth** past `--max-rss-growth` (relative, after warm-up) — memory
   that keeps growing under a steady load is a leak suspect;
 * **latency drift**: end-of-run p99 more than twice the start's;
-* **losses**: missing deliveries, disconnects, failed replays.
+* **losses**: missing deliveries, disconnects, failed or short replays.
 
 and exits 1 when any is flagged. The full time series stays in the report.
 """
@@ -69,6 +69,8 @@ def main() -> int:
         flags.append(f"disconnects: {r['disconnects']}")
     if replay.get("failed"):
         flags.append(f"{replay['failed']} of {replay['clients']} replays failed")
+    if replay.get("short"):
+        flags.append(f"{replay['short']} of {replay['clients']} replays returned fewer lines than stored")
 
     def f(v, unit=""):
         return "–" if v is None else f"{v:.2f}{unit}"
@@ -85,7 +87,7 @@ def main() -> int:
         f"| latency p99 | {f(a['p99_ms'], ' ms')} | {f(b['p99_ms'], ' ms')} | |",
         "",
         f"- Deliveries: {normal['received']} of {normal['expected']} ({normal['missing']} missing); "
-        f"replays: {replay.get('clients', 0)} ({replay.get('failed', 0)} failed).",
+        f"replays: {replay.get('clients', 0)} ({replay.get('failed', 0)} failed, {replay.get('short', 0)} short).",
         f"- Database: {f(db[0] / 1e6 if db else None, ' MB')} → {f(db[-1] / 1e6 if db else None, ' MB')}"
         f" ({f(db_growth / 1e6 if db_growth is not None else None, ' MB/h')}).",
         f"- Server RSS before the first client / after the last left: "

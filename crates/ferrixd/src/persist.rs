@@ -159,8 +159,10 @@ pub fn open_with_retention(
 ///
 /// The whole migration is one transaction: a process stopped part-way
 /// leaves either no index (built on the next start) or a complete one. An
-/// index left empty by an interrupted migration of an earlier release (the
-/// table created, the rebuild never run) is rebuilt too.
+/// index an interrupted migration of an earlier release left incomplete is
+/// rebuilt too: there the table was created and the rebuild never ran, so
+/// it indexes nothing, or (once that release started again and its
+/// triggers indexed new messages) only the messages stored since.
 fn ensure_search_index(connection: &Connection) -> rusqlite::Result<()> {
     let tx = connection.unchecked_transaction()?;
     let existed: bool = tx.query_row(
@@ -185,18 +187,21 @@ fn ensure_search_index(connection: &Connection) -> rusqlite::Result<()> {
          END;
          CREATE INDEX IF NOT EXISTS idx_history_time ON history(time_ms);",
     )?;
-    // Every indexed row has a `docsize` entry: none while `history` has
-    // rows means the index was created and never filled.
+    // Every indexed row has a `docsize` entry, and pruning removes a row's
+    // entry with the row: in a complete index the oldest stored message is
+    // indexed. One that never was filled lacks it, whether it indexes
+    // nothing or only what was stored since. One lookup, at any size.
     let unfilled: bool = existed
         && tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM history)
-                AND NOT EXISTS (SELECT 1 FROM history_fts_docsize)",
+                AND NOT EXISTS (SELECT 1 FROM history_fts_docsize
+                                WHERE id = (SELECT MIN(id) FROM history))",
             [],
             |row| row.get(0),
         )?;
     if unfilled {
         warn!(
-            "the message search index is empty but messages are stored (an interrupted migration?); rebuilding it"
+            "the message search index is missing stored messages (an interrupted migration?); rebuilding it"
         );
     }
     if !existed || unfilled {
@@ -1023,6 +1028,32 @@ mod tests {
         // A complete index is not rebuilt again (and stays correct).
         let _ = open(&path.display().to_string(), 10).unwrap();
         assert_eq!(needles(&path), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_index_holding_only_later_messages_is_rebuilt() {
+        // As above, but that release then started again: it found the
+        // table, skipped the rebuild, and its trigger indexed each new
+        // message. The older ones stayed unindexed.
+        let path = pre_search_database("fts-partial");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE VIRTUAL TABLE history_fts USING fts5(
+                    body, content='history', content_rowid='id',
+                    tokenize='unicode61 remove_diacritics 2');
+                 CREATE TRIGGER history_fts_insert AFTER INSERT ON history BEGIN
+                    INSERT INTO history_fts(rowid, body) VALUES (new.id, new.body);
+                 END;
+                 INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
+                    VALUES ('#a', 'm4', 4, 'x!u@h', 0, '#a', 'needle four');",
+            )
+            .unwrap();
+        assert_eq!(needles(&path), 1, "only the later message is found");
+        let _ = open(&path.display().to_string(), 10).unwrap();
+        assert_eq!(needles(&path), 3, "the next start indexes all of them");
         let _ = std::fs::remove_file(&path);
     }
 

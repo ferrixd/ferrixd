@@ -239,6 +239,7 @@ def search_load(clients: int, words: list[str], channels: list[str]):
     def run(stop: threading.Event, out: Path) -> None:
         samples: list[float] = []
         failures = [0]
+        errors: list[str] = []
         lock = threading.Lock()
 
         def one(i: int) -> None:
@@ -250,9 +251,10 @@ def search_load(clients: int, words: list[str], channels: list[str]):
                     time.sleep(1.2)
                 for _ in channels:
                     c.wait_numeric("366")
-            except Exception:
+            except (OSError, RuntimeError) as exc:  # connection or protocol (IrcError)
                 with lock:
                     failures[0] += 1
+                    errors.append(f"setup: {exc}")
                 return
             n = 0
             while not stop.is_set():
@@ -276,9 +278,10 @@ def search_load(clients: int, words: list[str], channels: list[str]):
                     with lock:
                         samples.append(elapsed * 1000)
                     time.sleep(max(0.0, SEARCH_INTERVAL - elapsed))
-                except Exception:
+                except (OSError, RuntimeError) as exc:  # connection, protocol, FAIL
                     with lock:
                         failures[0] += 1
+                        errors.append(f"search: {exc}")
                     return
             c.quit()
 
@@ -291,7 +294,7 @@ def search_load(clients: int, words: list[str], channels: list[str]):
         samples.sort()
         pick = lambda q: round(samples[min(len(samples) - 1, int(q * len(samples)))], 2) if samples else None
         out.with_suffix(".search.json").write_text(json.dumps({
-            "searchers": clients, "searches": len(samples), "failures": failures[0],
+            "searchers": clients, "searches": len(samples), "failures": failures[0], "errors": errors[:5],
             "p50_ms": pick(0.50), "p95_ms": pick(0.95), "p99_ms": pick(0.99),
             "max_ms": round(samples[-1], 2) if samples else None,
         }, indent=2))

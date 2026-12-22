@@ -332,7 +332,8 @@ struct Group {
     expected: AtomicU64,
     received: AtomicU64,
     disconnects: AtomicU64,
-    samples: Mutex<Vec<u32>>,
+    /// Every latency of the run, bucketed: a soak runs for days.
+    samples: Mutex<Histogram>,
     /// Latencies since the last time-series sample (only with sampling on).
     window: Mutex<Vec<u32>>,
 }
@@ -343,6 +344,9 @@ struct Replay {
     lines: u64,
     expected_lines: u64,
     failed: u64,
+    /// Replays that completed with fewer history lines than requested and
+    /// stored (a truncated or empty batch).
+    short: u64,
     /// Replay attempts begun (each ends in `millis` or `failed`).
     started: u64,
     /// The report is being assembled: an attempt still running then has
@@ -845,7 +849,7 @@ async fn receive(
     let Some(group) = shared.group(role) else {
         return;
     };
-    let mut samples: Vec<u32> = Vec::new();
+    let mut samples = Histogram::default();
     let mut partial = Vec::new();
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
@@ -868,7 +872,7 @@ async fn receive(
         if let Some(sent) = load_stamp(&line) {
             let latency = shared.micros().saturating_sub(sent);
             let latency = u32::try_from(latency).unwrap_or(u32::MAX);
-            samples.push(latency);
+            samples.record(latency);
             if shared.windowed {
                 group
                     .window
@@ -886,7 +890,7 @@ async fn receive(
         .samples
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .extend(samples);
+        .merge(&samples);
 }
 
 /// A reconnecting client (`reconnect-replay`, `soak`): idle-read until a
@@ -998,6 +1002,9 @@ async fn replay_once(
         Ok((lines, reader, wr)) => {
             replay.millis.push(millis);
             replay.lines += lines;
+            if lines < expected_lines {
+                replay.short += 1;
+            }
             Some((reader, Arc::new(tokio::sync::Mutex::new(wr))))
         }
         Err(_) => {
@@ -1391,10 +1398,93 @@ pub(crate) fn percentiles(samples: &mut [u32]) -> Value {
     })
 }
 
+/// Latencies in microseconds, counted in log-linear buckets: exact below
+/// 256 µs, then 128 buckets per power of two (each within 0.8 % of its
+/// values). Memory is bounded (at most 3,328 counters) however long the run;
+/// a sorted list of every sample would take ~830 MB over a 72-hour soak.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Histogram {
+    buckets: Vec<u64>,
+    count: u64,
+    max: u32,
+}
+
+impl Histogram {
+    const EXACT: u32 = 256;
+    const SUB: u32 = 128;
+
+    fn bucket(value: u32) -> usize {
+        if value < Self::EXACT {
+            return value as usize;
+        }
+        let exp = 31 - value.leading_zeros(); // >= 8
+        let sub = (value >> (exp - 7)) & (Self::SUB - 1);
+        (Self::EXACT + (exp - 8) * Self::SUB + sub) as usize
+    }
+
+    /// The middle of the values bucket `index` holds.
+    fn value_of(index: usize) -> f64 {
+        let index = index as u32;
+        if index < Self::EXACT {
+            return f64::from(index);
+        }
+        let exp = (index - Self::EXACT) / Self::SUB + 8;
+        let sub = (index - Self::EXACT) % Self::SUB;
+        let low = f64::from(Self::SUB + sub) * f64::from(1u32 << (exp - 7));
+        low + f64::from(1u32 << (exp - 7)) / 2.0
+    }
+
+    pub(crate) fn record(&mut self, value: u32) {
+        let at = Self::bucket(value);
+        if self.buckets.len() <= at {
+            self.buckets.resize(at + 1, 0);
+        }
+        self.buckets[at] += 1;
+        self.count += 1;
+        self.max = self.max.max(value);
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        if self.buckets.len() < other.buckets.len() {
+            self.buckets.resize(other.buckets.len(), 0);
+        }
+        for (mine, theirs) in self.buckets.iter_mut().zip(&other.buckets) {
+            *mine += theirs;
+        }
+        self.count += other.count;
+        self.max = self.max.max(other.max);
+    }
+
+    /// The same report as [`percentiles`] (nearest rank; `max_ms` exact).
+    pub(crate) fn report(&self) -> Value {
+        if self.count == 0 {
+            return json!({"count": 0, "p50_ms": null, "p95_ms": null, "p99_ms": null, "max_ms": null});
+        }
+        let at = |q: f64| {
+            let rank = ((q * self.count as f64).ceil() as u64).clamp(1, self.count);
+            let mut seen = 0;
+            for (index, n) in self.buckets.iter().enumerate() {
+                seen += n;
+                if seen >= rank {
+                    return Self::value_of(index).min(f64::from(self.max)) / 1000.0;
+                }
+            }
+            f64::from(self.max) / 1000.0
+        };
+        json!({
+            "count": self.count,
+            "p50_ms": at(0.50),
+            "p95_ms": at(0.95),
+            "p99_ms": at(0.99),
+            "max_ms": f64::from(self.max) / 1000.0,
+        })
+    }
+}
+
 fn group_report(group: &Group) -> (Value, Value) {
     let expected = group.expected.load(Ordering::SeqCst);
     let received = group.received.load(Ordering::SeqCst);
-    let mut samples = std::mem::take(&mut *group.samples.lock().unwrap_or_else(|e| e.into_inner()));
+    let samples = std::mem::take(&mut *group.samples.lock().unwrap_or_else(|e| e.into_inner()));
     (
         json!({
             "expected": expected,
@@ -1402,7 +1492,7 @@ fn group_report(group: &Group) -> (Value, Value) {
             "missing": expected.saturating_sub(received),
             "delivery_ratio": if expected == 0 { 1.0 } else { received as f64 / expected as f64 },
         }),
-        percentiles(&mut samples),
+        samples.report(),
     )
 }
 
@@ -1492,6 +1582,7 @@ fn report(
         let lines = r.lines;
         let expected = r.expected_lines;
         let failed = r.failed;
+        let short = r.short;
         let mut millis: Vec<u32> = std::mem::take(&mut r.millis)
             .into_iter()
             .map(|m| m.saturating_mul(1000))
@@ -1499,6 +1590,7 @@ fn report(
         json!({
             "clients": millis.len() as u64 + failed,
             "failed": failed,
+            "short": short,
             "lines_expected_min": expected,
             "lines_received": lines,
             "time_to_replay": percentiles(&mut millis),
@@ -1568,9 +1660,10 @@ fn print_summary(report: &Value) {
     if !r.is_null() {
         let t = &r["time_to_replay"];
         println!(
-            "replay: {} clients ({} failed), lines {}/{} | p50 {} ms  p95 {} ms  p99 {} ms",
+            "replay: {} clients ({} failed, {} short), lines {}/{} | p50 {} ms  p95 {} ms  p99 {} ms",
             r["clients"],
             r["failed"],
+            r["short"],
             r["lines_received"],
             r["lines_expected_min"],
             ms(&t["p50_ms"]),
@@ -1699,6 +1792,40 @@ mod tests {
         assert_eq!(p["p99_ms"], 99.0);
         assert_eq!(p["max_ms"], 100.0);
         assert_eq!(percentiles(&mut [])["count"], 0);
+    }
+
+    #[test]
+    fn the_histogram_reports_what_the_sorted_samples_do() {
+        // Exact below 256 µs, within 0.8 % above; max exact; merges add up.
+        let values: Vec<u32> = (1..=100_000).map(|i| i * 37 % 2_000_000 + 1).collect();
+        let mut sorted = values.clone();
+        let exact = percentiles(&mut sorted);
+        let (mut a, mut b) = (Histogram::default(), Histogram::default());
+        for (i, v) in values.iter().enumerate() {
+            if i % 2 == 0 {
+                a.record(*v)
+            } else {
+                b.record(*v)
+            }
+        }
+        a.merge(&b);
+        let bucketed = a.report();
+        assert_eq!(bucketed["count"], exact["count"]);
+        assert_eq!(bucketed["max_ms"], exact["max_ms"]);
+        for key in ["p50_ms", "p95_ms", "p99_ms"] {
+            let (got, want) = (
+                bucketed[key].as_f64().unwrap(),
+                exact[key].as_f64().unwrap(),
+            );
+            assert!((got - want).abs() <= want * 0.008, "{key}: {got} vs {want}");
+        }
+        let mut small = Histogram::default();
+        for v in [100, 200, 255] {
+            small.record(v);
+        }
+        assert_eq!(small.report()["p50_ms"], 0.2);
+        assert!(Histogram::bucket(u32::MAX) < 3_328);
+        assert_eq!(Histogram::default().report()["count"], 0);
     }
 
     #[test]

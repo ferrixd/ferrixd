@@ -37,7 +37,8 @@ startup.
   search and restart cost of large archives.
 - **Rolling back** to 1.10.x needs no conversion: 1.11 adds no tables or
   columns (tested: a database written by 1.11 opens in 1.10.0 and 1.9.1).
-  Back up before upgrading anyway; the
+  If you set `retain_messages`, remove it first: older releases reject
+  keys they don't know and won't start. Back up before upgrading anyway; the
   [upgrade guide](https://ferrixd.github.io/ferrixd/guide/deployment#upgrades)
   lists the prerequisites.
 
@@ -115,8 +116,9 @@ startup.
   good.** The first open of a pre-search database creates the full-text
   index and fills it. If the process stopped in between, the next start
   found the index and skipped the fill. The migration is now one
-  transaction, and an empty index next to a non-empty history is rebuilt
-  (with a warning).
+  transaction, and an index that is missing stored messages (empty, or
+  holding only those stored after the interruption) is rebuilt, with a
+  warning.
 ## [1.10.0] — 2026-12-21
 
 The stabilisation and transparency release. No changes to server
