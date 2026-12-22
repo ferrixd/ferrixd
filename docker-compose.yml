@@ -3,6 +3,9 @@ services:
     build: .
     image: ferrixd
     container_name: ferrixd
+    # One file descriptor per client.
+    ulimits:
+      nofile: 65536
     restart: unless-stopped
     ports:
       - "6697:6697" # TLS — the primary client port
