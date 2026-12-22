@@ -78,7 +78,9 @@ jobs:
           - { target: aarch64-pc-windows-msvc, os: windows-latest, cross: false }
           - { target: i686-pc-windows-msvc, os: windows-latest, cross: false }
           - { target: aarch64-apple-darwin, os: macos-latest, cross: false }
-          - { target: x86_64-apple-darwin, os: macos-latest, cross: false }
+          # On Intel, where it runs natively: the other runners are often
+          # not available, and one build cancelled for that stops a release.
+          - { target: x86_64-apple-darwin, os: macos-15-intel, cross: false }
     steps:
       - uses: actions/checkout@v7
 
