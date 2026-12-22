@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import random
 import secrets
 import shutil
 import signal
@@ -33,26 +32,39 @@ OPER = ("root", "operpw")
 ACCOUNT = ("acc", "accpw")
 HOST = "127.0.0.1"
 
-_ports: set[int] = set()
 _ports_lock = threading.Lock()
+_ports: list[int] = []
+_claim: list[socket.socket] = []
 
 
 def free_port() -> int:
     """A port nobody listens on, handed out once. Outside the range outgoing
     connections use (32768 and up on Linux): with many chains running, one of
-    those would now and then take the port before the server binds it."""
+    those would now and then take the port before the server binds it. Another
+    run on this machine would do the same, so each claims 1000 ports for
+    itself, by listening on the first of them until it ends."""
     with _ports_lock:
-        while True:
-            port = random.randrange(12000, 32000)  # nosec B311
-            if port in _ports:
-                continue
+        if not _claim:
+            for first in range(12000, 32000, 1000):
+                claim = socket.socket()
+                try:
+                    claim.bind((HOST, first))
+                    claim.listen()
+                except OSError:
+                    claim.close()
+                    continue
+                _claim.append(claim)
+                _ports.extend(range(first + 1, first + 1000))
+                break
+        while _ports:
+            port = _ports.pop(0)
             with socket.socket() as s:
                 try:
                     s.bind((HOST, port))
                 except OSError:
                     continue
-            _ports.add(port)
             return port
+    raise IrcError("no free port between 12000 and 32000")
 
 
 class Proxy:
