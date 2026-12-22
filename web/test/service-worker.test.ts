@@ -12,7 +12,7 @@ function loadWorker(windows: Array<{ url: string; focused?: boolean; visibilityS
   const worker = {
     location: { origin },
     addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener),
-    clients: { matchAll: vi.fn(async () => windows), openWindow },
+    clients: { matchAll: vi.fn(async () => windows), openWindow, claim: vi.fn(async () => undefined) },
     registration: { showNotification },
   };
   new Function('self', source)(worker);
@@ -112,5 +112,22 @@ describe('service worker file navigation', () => {
     await worker.dispatch('fetch', { request, respondWith });
 
     expect(respondWith).not.toHaveBeenCalled();
+  });
+});
+
+describe('service worker caches', () => {
+  it('keeps the previous build for tabs that still run it, and drops older ones', async () => {
+    const deleted: string[] = [];
+    vi.stubGlobal('caches', {
+      keys: async () => ['ferrix-shell-v2', 'ferrix-shell-bbb', 'ferrix-shell-__FERRIX_BUILD__'],
+      delete: async (key: string) => deleted.push(key),
+    });
+    try {
+      const worker = loadWorker([]);
+      await worker.dispatch('activate', {});
+      expect(deleted).toEqual(['ferrix-shell-v2']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -513,6 +513,12 @@ describe('admin sections', () => {
       const status = { ...(overview.peek()?.status as Record<string, unknown>), clients: 10, remote_users: 5 };
       overview.value = { ...overview.peek(), status };
       await vi.waitFor(() => expect(el.querySelector('.stats')?.textContent).toContain('Users network-wide15'));
+      // Up to date (or not checking): no word about updates.
+      expect(el.querySelector('.banners')?.textContent).not.toContain('available');
+      const update = { enabled: true, running: '1.13.0', latest: '1.14.0', available: true, security: true, supported: true, support_ends: '2027-04-01', attention: ['the plugin ABI changes from 4 to 5'] };
+      overview.value = { ...overview.peek(), status: { ...status, update } };
+      await vi.waitFor(() => expect(el.querySelector('.banners')?.textContent).toContain('ferrixd 1.14.0 is available and fixes security problems'));
+      expect(el.querySelector('.banners')?.textContent).toContain('plugin ABI changes from 4 to 5. The running minor version gets security fixes until 2027-04-01.');
     } finally {
       scope.dispose();
     }

@@ -23,9 +23,21 @@ import { previewText } from './ui/format';
 import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
 import { PushOpener, validTarget } from './pushopen';
 import { type RegisterOp, RegisterQueue } from './register';
+import { hasUnsent } from './ui/messages';
+import { UpdateWatcher, buildOf, pageBusy, updatePrompt } from './update';
 
 const root = document.getElementById('app') ?? document.body;
 let screen = new Scope();
+
+const updates = new UpdateWatcher(buildOf(document.head.innerHTML));
+/** The chat on screen, for what a reload would interrupt. */
+let session: { chat: Chat; calls: CallManager } | null = null;
+
+/** Whether an offer to reload would come at a bad time. */
+function busyNow(): boolean {
+  const { chat, calls } = session ?? {};
+  return Boolean(calls && (calls.call.peek() || calls.ringing.peek().length)) || Boolean(chat && hasUnsent(chat.buffers.peek())) || pageBusy();
+}
 
 function show(build: (scope: Scope) => HTMLElement): void {
   screen.dispose();
@@ -184,6 +196,7 @@ async function main(): Promise<void> {
     const client = new IrcClient();
     const chat = new Chat(client);
     const calls = new CallManager(client);
+    session = { chat, calls };
     let welcomed = false;
     let pendingRegister = login.register ? { ...login.register } : null;
     client.passkeyAsserter = (request) => assertPasskey(request);
@@ -517,6 +530,8 @@ async function main(): Promise<void> {
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
+        // A reconnect: the server may have been upgraded meanwhile.
+        void updates.check();
         void syncPush(client);
         requestLoginToken();
       }
@@ -664,6 +679,9 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
     event.ports[0]?.postMessage('ok');
   });
 }
+
+updates.start();
+updatePrompt(updates, busyNow);
 
 void main().catch((err: unknown) => {
   root.replaceChildren(h('p', { class: 'error' }, String(err)));

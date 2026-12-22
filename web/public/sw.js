@@ -6,7 +6,10 @@
 // It also shows Web Push notifications (draft/webpush): each push carries
 // one IRC line (a direct message or a mention), already decrypted by the
 // browser (RFC 8291).
-const CACHE = 'ferrix-shell-v2';
+//
+// The build stamps its ID here, so every release has a different sw.js (which
+// is how a browser notices it) and a cache of its own.
+const CACHE = 'ferrix-shell-__FERRIX_BUILD__';
 const SHELL = ['/', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -17,7 +20,9 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      // The previous build's cache stays: tabs that still run it may load
+      // parts of it that the server no longer has. (Keys come oldest first.)
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).slice(0, -1).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -56,7 +61,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match('/')),
+        .catch(() => caches.open(CACHE).then((c) => c.match('/'))),
     );
   }
 });

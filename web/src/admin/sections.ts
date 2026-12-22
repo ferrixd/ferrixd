@@ -256,6 +256,29 @@ function commandsTable(commands: { command: string; count: number; mean: number 
   });
 }
 
+/** What the server's update check found, as a banner; nothing when the
+ * server is up to date or does not check. */
+function updateBanner(update: Json | undefined): HTMLElement[] {
+  if (!update || update.available !== true) return [];
+  const security = update.security === true;
+  const notes = ((update.attention as unknown[] | undefined) ?? []).map((note) => `${str(note)}.`);
+  if (update.supported === false) notes.push('The running version is no longer supported.');
+  else if (update.support_ends) notes.push(`The running minor version gets security fixes until ${str(update.support_ends)}.`);
+  return [
+    h('div', { class: `banner ${security ? 'danger' : 'warn'}` }, icon(security ? 'alert' : 'upload'),
+      h('span', {}, h('strong', {}, `ferrixd ${str(update.latest)} is available`), `${security ? ' and fixes security problems' : ''} (this server runs ${str(update.running)}). `, notes.join(' '))),
+  ];
+}
+
+/** The update check in one phrase, for the Server tab. */
+function updateState(update: Json | undefined): HTMLElement | string {
+  if (!update) return '—';
+  if (update.available === true) return h('span', { class: 'level-text warn' }, `${str(update.latest)} is available`);
+  if (update.last_error) return `last check failed: ${str(update.last_error)}`;
+  if (update.last_check) return `up to date (checked ${fmtAgo(num(update.last_check))})`;
+  return update.enabled === true ? 'not checked yet' : 'the update check is off ([updates])';
+}
+
 export async function overviewSection(ctx: SectionContext): Promise<HTMLElement> {
   const stats = h('div', { class: 'stats' });
   const chartBox = h('div', {});
@@ -304,6 +327,7 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
       ...(cert.level === 'critical' || cert.level === 'warn'
         ? [h('div', { class: `banner ${cert.level === 'critical' ? 'danger' : 'warn'}` }, icon('lock'), h('span', {}, h('strong', {}, 'TLS certificate '), cert.days !== null && cert.days < 0 ? 'has expired.' : `expires in ${cert.days} day(s).`, ' Renew it, then reload it from the Server tab.'))]
         : []),
+      ...updateBanner(s.update as Json | undefined),
     );
     footer.textContent = `${str(s.name)} (${str(s.sid)}) · ${str(s.network)} · ${str(s.version)} · log filter ${str(s.log_filter)}${s.draining ? ' · DRAINING' : ''}`;
 
@@ -1152,6 +1176,7 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
           ['Network', str(status.network)],
           ['Server ID', h('code', {}, str(status.sid))],
           ['Version', str(status.version)],
+          ['Updates', updateState(status.update as Json | undefined)],
           ['Uptime', fmtDuration(num(status.uptime_secs))],
           ['Log filter', h('span', { class: 'row' }, h('code', {}, str(status.log_filter)), h('button', { type: 'button', class: 'link', onclick: () => void logLevelDialog(str(status.log_filter), ctx.refresh) }, 'Change'))],
           ['TLS certificate', cert.days === null ? 'not configured' : h('span', { class: `level-text ${cert.level}` }, `${cert.days < 0 ? 'expired' : `${fmtDaysLeft(cert.days)} left`} (until ${fmtDate(num(status.tls_cert_not_after))})`)],

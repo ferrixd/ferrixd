@@ -514,6 +514,11 @@ input[role='switch']:checked::after { transform: translateX(16px); }
 .members-list .away .presence::after { background: var(--warn); }
 .members-list .away .member { opacity: 0.6; }
 
+/* ----- "a new version is ready" ------------------------------------------- */
+.update-host { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(88px + env(safe-area-inset-bottom)); z-index: 55; width: max-content; max-width: calc(100vw - 32px); }
+.update-prompt { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; background: var(--raised); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius); padding: 8px 12px; box-shadow: var(--shadow-3); animation: toast-in var(--normal) var(--ease); }
+@media (max-width: 600px) { .update-prompt > span { flex-basis: 100%; } }
+
 /* ----- toasts ------------------------------------------------------------- */
 
 .toasts { position: fixed; right: 16px; bottom: calc(88px + env(safe-area-inset-bottom)); display: grid; gap: 8px; z-index: 60; max-width: min(380px, calc(100vw - 32px)); }
