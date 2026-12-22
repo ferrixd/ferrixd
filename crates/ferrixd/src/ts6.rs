@@ -254,10 +254,11 @@ pub enum Ts6In {
     /// `:<uid> MODE <uid> :<umodes>` — a user's own modes.
     Umode { uid: String, flags: String },
     /// `:<uid> SIGNON <nick> <user> <host> <ts> <account|0>` — a login or
-    /// logout that may change nick and host with it.
+    /// logout that may change nick, user name and host with it.
     Signon {
         uid: String,
         nick: String,
+        user: String,
         host: String,
         account: Option<String>,
     },
@@ -573,10 +574,11 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
             _ => Ts6In::Ignore,
         },
         // SIGNON <nick> <user> <host> <ts> <account|0>
-        "SIGNON" => match (s(0), s(2), s(4)) {
-            (Some(nick), Some(host), Some(account)) => Ts6In::Signon {
+        "SIGNON" => match (s(0), s(1), s(2), s(4)) {
+            (Some(nick), Some(user), Some(host), Some(account)) => Ts6In::Signon {
                 uid: src(),
                 nick,
+                user,
                 host,
                 account: (account != "0" && account != "*").then_some(account),
             },
@@ -1197,7 +1199,7 @@ pub fn encode_outbound(
         | LinkMessage::TagMessage { .. }
         | LinkMessage::MultilineStart { .. }
         | LinkMessage::MultilineEnd { .. } => Vec::new(),
-        LinkMessage::Schghost { uid, host } => match mapper.to_ts6(uid) {
+        LinkMessage::Schghost { uid, host, .. } => match mapper.to_ts6(uid) {
             // Servers that know EUID take the bare form, and only that one
             // reaches the servers behind them.
             Some(alias) => {
@@ -1698,6 +1700,7 @@ mod tests {
             Ts6In::Signon {
                 uid: "42XAAAAAB".into(),
                 nick: "bob".into(),
+                user: "~bob".into(),
                 host: "h.example".into(),
                 account: None,
             }

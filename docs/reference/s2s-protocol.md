@@ -80,7 +80,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SAWAY <uid> [:<reason>]` | away set/cleared |
 | `SACCOUNT <uid> <account\|*>` | login/logout |
 | `SSETNAME <uid> :<realname>` | realname change (`setname`) |
-| `SCHGHOST <uid> <host>` | displayed-host change (`chghost`) |
+| `SCHGHOST <uid> <host> [<user>]` | displayed-host change (`chghost`), with a new user name if one is given (since 1.12, from a TS6 `SIGNON`; older servers ignore it) |
 | `KILL <uid> :<reason>` | forced disconnect (routed toward the user's server) |
 
 ### Channels

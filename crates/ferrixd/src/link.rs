@@ -826,9 +826,9 @@ where
                     warn!(%peer_sid, %uid, "rejecting SSETNAME with unauthorised origin");
                 }
             }
-            LinkMessage::Schghost { uid, host } => {
+            LinkMessage::Schghost { uid, host, user } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    server.remote_chghost(&uid, &host);
+                    server.remote_chghost(&uid, &host, user.as_deref());
                     server.forward_to_links(peer_sid, &raw);
                 } else {
                     warn!(%peer_sid, %uid, "rejecting SCHGHOST with unauthorised origin");
@@ -1813,6 +1813,7 @@ where
             Ts6In::Signon {
                 uid,
                 nick,
+                user: username,
                 host,
                 account,
             } => {
@@ -1834,11 +1835,13 @@ where
                     };
                     server.forward_to_links(peer_sid, &msg.to_line());
                 }
-                if user.host != host {
-                    server.remote_chghost(&uid, &host);
+                if user.host != host || user.user != username {
+                    let username = (user.user != username).then_some(username);
+                    server.remote_chghost(&uid, &host, username.as_deref());
                     let msg = LinkMessage::Schghost {
                         uid: uid.clone(),
                         host,
+                        user: username,
                     };
                     server.forward_to_links(peer_sid, &msg.to_line());
                 }
@@ -1864,9 +1867,16 @@ where
             Ts6In::ChgHost { uid, host } => {
                 let uid = ctx.mapper.lock().to_ferrix(&uid);
                 if server.remote_uid_authorized(peer_sid, &uid) {
-                    server.remote_chghost(&uid, &host);
-                    server
-                        .forward_to_links(peer_sid, &LinkMessage::Schghost { uid, host }.to_line());
+                    server.remote_chghost(&uid, &host, None);
+                    server.forward_to_links(
+                        peer_sid,
+                        &LinkMessage::Schghost {
+                            uid,
+                            host,
+                            user: None,
+                        }
+                        .to_line(),
+                    );
                 } else {
                     warn!(%peer_sid, %uid, "rejecting CHGHOST with unauthorised origin");
                 }
@@ -3096,6 +3106,7 @@ mod tests {
             ),
             (
                 LinkMessage::Schghost {
+                    user: None,
                     uid: uid.clone(),
                     host: "new.host".to_owned(),
                 },
@@ -3190,7 +3201,7 @@ mod tests {
             ":42XAAAAAB AWAY :gone",
             ":42XAAAAAB AWAY :",
             ":42XAAAAAB MODE 42XAAAAAB :-o",
-            ":42XAAAAAC SIGNON eva ~eve h2 6 0",
+            ":42XAAAAAC SIGNON eva ~eva h2 6 0",
         ];
         let seen = apply_ts6(&server, &lines).await;
         assert!(seen.is_ok());
@@ -3211,7 +3222,8 @@ mod tests {
         let bob = server.find_remote_user("bob").unwrap();
         assert!(bob.invisible && !bob.oper && bob.away.is_none());
         let eve = server.find_remote_user("eva").unwrap();
-        assert_eq!((eve.host.as_str(), eve.account.as_deref()), ("h2", None));
+        assert_eq!(eve.hostmask(), "eva!~eva@h2");
+        assert_eq!(eve.account, None);
 
         // All of it went on to the ferrix link, in frames it knows.
         let mut forwarded = Vec::new();
@@ -3224,7 +3236,7 @@ mod tests {
             "SMODE #new * 9 +bb *!*@bad ~a:troll",
             "SMODE #new 42XAAAAAB 9 +v-k 42XAAAAAC",
             "SMODE #new irc.sol 9 +l 3",
-            "SCHGHOST 42XAAAAAC h2",
+            "SCHGHOST 42XAAAAAC h2 ~eva",
             "SACCOUNT 42XAAAAAC *",
         ] {
             assert!(
