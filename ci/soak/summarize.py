@@ -35,7 +35,8 @@ def main() -> int:
     ap.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
     ap.add_argument("--max-rss-growth", type=float, default=0.10)
     args = ap.parse_args()
-    r = json.load(open(args.report))
+    with open(args.report) as fh:
+        r = json.load(fh)
     series = r.get("timeseries") or []
     if len(series) < 10:
         print(f"soak: only {len(series)} samples; run longer (or sample more often) for a summary")
@@ -86,12 +87,18 @@ def main() -> int:
         f"| latency p50 | {f(a['p50_ms'], ' ms')} | {f(b['p50_ms'], ' ms')} | |",
         f"| latency p99 | {f(a['p99_ms'], ' ms')} | {f(b['p99_ms'], ' ms')} | |",
         "",
-        f"- Deliveries: {normal['received']} of {normal['expected']} ({normal['missing']} missing); "
-        f"replays: {replay.get('clients', 0)} ({replay.get('failed', 0)} failed, {replay.get('short', 0)} short).",
-        f"- Database: {f(db[0] / 1e6 if db else None, ' MB')} → {f(db[-1] / 1e6 if db else None, ' MB')}"
-        f" ({f(db_growth / 1e6 if db_growth is not None else None, ' MB/h')}).",
-        f"- Server RSS before the first client / after the last left: "
-        f"{f((ba.get('server_rss_before_kib') or 0) / 1024, ' MiB')} / {f((ba.get('server_rss_after_kib') or 0) / 1024, ' MiB')}.",
+        (
+            f"- Deliveries: {normal['received']} of {normal['expected']} ({normal['missing']} missing); "
+            f"replays: {replay.get('clients', 0)} ({replay.get('failed', 0)} failed, {replay.get('short', 0)} short)."
+        ),
+        (
+            f"- Database: {f(db[0] / 1e6 if db else None, ' MB')} → {f(db[-1] / 1e6 if db else None, ' MB')}"
+            f" ({f(db_growth / 1e6 if db_growth is not None else None, ' MB/h')})."
+        ),
+        (
+            f"- Server RSS before the first client / after the last left: "
+            f"{f((ba.get('server_rss_before_kib') or 0) / 1024, ' MiB')} / {f((ba.get('server_rss_after_kib') or 0) / 1024, ' MiB')}."
+        ),
         "",
         "**Flags:** " + ("; ".join(flags) if flags else "none"),
     ]

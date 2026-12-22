@@ -267,7 +267,7 @@ def search_load(clients: int, words: list[str], channels: list[str]):
                     batch = None
                     deadline = time.monotonic() + 60
                     while True:
-                        tags, _, cmd, params = parse(c.recv_line(deadline))
+                        _tags, _, cmd, params = parse(c.recv_line(deadline))
                         if cmd == "BATCH" and params[0].startswith("+") and "search" in " ".join(params):
                             batch = params[0][1:]
                         elif cmd == "BATCH" and batch and params[0] == "-" + batch:
