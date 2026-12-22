@@ -67,6 +67,7 @@ Keep a PR to one topic — a refactor and a fix in one branch is two reviews fig
 - [ ] No `unsafe` — `unsafe_code = "forbid"` still holds workspace-wide.
 - [ ] No `unwrap`/`expect`/`panic!`/`todo!` on the data path (outside tests).
 - [ ] Every behaviour change carries a test.
+- [ ] A new feature, or a change to how features interact, has its row in `docs/internals/test-matrix.md`; a fix for a cross-feature bug adds its regression test there.
 - [ ] Docs under `docs/` are updated in this same PR (a feature nobody can find isn't finished).
 - [ ] `CHANGELOG.md` is updated for user-visible changes.
 - [ ] The commit messages explain **why**, and this PR is scoped to a single topic.

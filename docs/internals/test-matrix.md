@@ -1,0 +1,76 @@
+# Cross-feature test matrix
+
+Most tests exercise one feature. Regressions tend to appear where features
+meet, for example a multiline message that is redacted on a linked server, or
+a plugin's rewrite that has to survive a restart. This page lists the
+combinations that matter, how critical each one is, and which tests cover it.
+CI checks that every test named here exists (`ci/test-matrix/check.py`, in
+the `fmt · clippy · test` job), so a renamed or deleted test can't leave a
+row claiming coverage it no longer has.
+
+**Priority** is the damage a regression would do:
+
+- **P1** loses or leaks data, or splits the network.
+- **P2** breaks a feature for its users.
+- **P3** is cosmetic or has a workaround.
+
+**Coverage** is one of:
+
+- **covered**: a test drives all the features of the row together.
+- **partial**: tests cover pairs of the features, not all of them at once.
+- **gap**: no test yet. The row says what is missing.
+
+Test references are `<file>::<test>`:
+
+- `integration::…` is `crates/ferrixd/tests/integration.rs`.
+- `upgrade::…` is `crates/ferrixd/tests/upgrade.rs`.
+- `webpush_persistence::…` is `crates/ferrixd/tests/webpush_persistence.rs`.
+- `state::…`, `persist::…`, `search::…` and the like are the unit tests in `crates/ferrixd/src/<file>.rs`.
+- A path is a script that CI runs.
+
+## The matrix
+
+| # | Feature A | Feature B | Feature C | Priority | Coverage | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Multiline | Message history | Full-text search | P2 | covered | `integration::search_replays_a_multiline_message_as_one`, `integration::multiline_history_replays_one_message_and_redacts_by_batch_msgid`, `integration::a_history_page_of_multiline_messages_larger_than_the_sendq_is_streamed` |
+| 2 | Multiline | Message deletion | Federation | P1 | covered | `integration::multiline_messages_span_linked_servers`, `state::redacting_a_relayed_multiline_message_names_its_lines_too`, `state::a_server_that_received_a_batch_names_its_lines_when_redacting`, `state::a_batch_redacted_while_collected_is_neither_delivered_nor_stored` |
+| 3 | Message history | Reconnect | Read markers | P2 | covered | `integration::a_reconnect_resumes_at_the_read_marker_with_the_missed_messages`, `integration::read_marker_is_monotonic_and_replies`, `integration::rejoin_restores_an_accounts_channels` |
+| 4 | Federation | Version change | Channel synchronization | P1 | **gap** | Covered so far only in pieces. Frames added since 1.4 are optional, and older peers ignore them (`s2s.rs`). Each release's S2S changes are reviewed against the PR template's compatibility checklist. Missing: a link between the previous release's binary and the current one, checking the burst, channel state and messages both ways. This is the next row to automate (`ci/upgrade/` already downloads old binaries). |
+| 5 | WASM plugins | Message processing | Persistence | P1 | covered | `integration::persistence_stores_what_the_plugins_let_through_as_they_left_it`, `integration::a_plugin_rewrite_is_cut_to_fit_the_line`, `plugin::observe_only_hooks_never_count_as_blocks` |
+| 6 | Web client | Push notifications | Multi-device use | P2 | partial | `integration::webpush_registers_and_pushes_dms_and_mentions_only`, `integration::devices_of_one_account_share_one_user`, `integration::a_batch_reaches_the_sender_s_other_devices_as_each_negotiated`, `webpush_persistence::an_endpoint_belongs_to_the_account_that_registered_it_last`. The web client's own push handling is tested in `web/` (`npm test`). No test drives a browser session together with a second device. |
+| 7 | File uploads | Message history | Message deletion | P2 | partial | `integration::filehost_uploads_over_http`, `integration::redact_deletes_from_history_and_notifies`, `ci/restore/restore.py` (uploads and the messages that link them, restored together). Redacting a message does not delete the file it links to. That is by design (the link is a capability), but no test pins it down. |
+| 8 | Backup | Database migration | Restore | P1 | covered | `upgrade::from_1_0_0::opens_with_everything_kept` (and one per reference database), `upgrade::an_interrupted_search_index_migration_is_completed`, `integration::online_backup_restores_accounts_founders_and_guaranteed_messages`, `ci/restore/restore.py`, `ci/upgrade/upgrade.py` |
+| 9 | Channel rename | Multiline | Message deletion | P2 | covered | `integration::a_multiline_batch_ends_under_its_channel_s_new_name`, `state::a_redaction_under_the_old_name_cancels_a_batch_collected_across_a_rename`, `state::a_redaction_under_the_old_name_finds_a_batch_committed_before_a_rename` |
+| 10 | Search | Message history | Visibility (membership, DMs) | P1 | covered | `integration::search_and_chathistory_share_one_visibility_rule`, `integration::search_finds_visible_messages_only`, `search::a_text_search_returns_the_newest_matches_of_its_scope` |
+| 11 | Multi-device | Federation | Direct messages | P2 | covered | `integration::a_dm_to_another_server_reaches_the_sender_s_other_devices`, `integration::direct_calls_to_another_server_bind_to_one_device` |
+| 12 | Persistence | Retention | Search index | P2 | covered | `persist::the_writer_keeps_the_archive_within_the_retention_window`, `persist::a_pruned_search_index_is_merged_as_it_goes`, `persist::an_index_an_interrupted_migration_left_empty_is_rebuilt`, `persist::a_migration_stopped_part_way_leaves_no_half_index` |
+
+Rows 1–8 are the initial matrix from
+[#148](https://github.com/ferrixd/ferrixd/issues/148). Rows 9–12 cover
+combinations that have broken before (see below) or that this release
+changed.
+
+## Regression tests for fixed integration bugs
+
+These bugs crossed feature boundaries. Each one has a test that would fail if
+it came back.
+
+| Fixed in | Bug | Test |
+| --- | --- | --- |
+| 1.4.0 | DM history filed by nick was visible to an account that took the nick | `integration::dm_history_is_filed_by_identity_not_nick`, `upgrade::direct_messages_follow_the_identity_rule` |
+| 1.9.1 | A multiline message replayed after a restart as separate lines, and could not be deleted by its batch msgid | `integration::a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_it` |
+| 1.9.1 | A redaction under a channel's old name missed a batch collected across a rename | `state::a_redaction_under_the_old_name_cancels_a_batch_collected_across_a_rename` |
+| 1.9.1 | A plugin's rewrite could make a line longer than 512 bytes, live, in multiline and on replay | `integration::a_plugin_rewrite_is_cut_to_fit_the_line` |
+| 1.11.0 | An interrupted search-index migration left an empty index for good | `persist::an_index_an_interrupted_migration_left_empty_is_rebuilt`, `upgrade::an_interrupted_search_index_migration_is_completed` |
+| 1.11.0 | A text search on a large archive sorted every match before applying its limit | `search::a_text_search_returns_the_newest_matches_of_its_scope` (result order). The speed is measured in [Benchmarks](/internals/benchmarks#sqlite-archive) |
+
+## Keeping it current
+
+- A PR that adds a feature, or changes how two features interact, adds or
+  updates a row here. The PR template asks for it.
+- A fix for a bug that crossed features adds its test to the regression
+  table.
+- `ci/test-matrix/check.py` fails CI when a test named here no longer
+  exists. Rename the reference along with the test.
+- A **gap** row stays visible until a test closes it. Don't delete a row
+  because it is uncovered.
