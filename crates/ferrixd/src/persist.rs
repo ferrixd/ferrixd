@@ -1107,6 +1107,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn a_pruned_search_index_is_merged_as_it_goes() {
         // Pruning leaves delete markers in new index segments that FTS5's
         // own merging never folds into the old ones; the writer merges the

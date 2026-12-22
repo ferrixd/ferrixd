@@ -9550,7 +9550,7 @@ fn server_time_of<'a>(lines: &'a str, needle: &str) -> &'a str {
         .split("\r\n")
         .find(|l| l.contains(needle))
         .unwrap_or_else(|| panic!("no line with {needle}: {lines}"));
-    line.split(|c| c == ';' || c == ' ' || c == '@')
+    line.split([';', ' ', '@'])
         .find_map(|t| t.strip_prefix("time="))
         .unwrap_or_else(|| panic!("no time tag: {line}"))
 }

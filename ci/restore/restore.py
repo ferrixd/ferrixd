@@ -148,8 +148,12 @@ def download(web_port: int, url: str) -> bytes:
 # The channel the bulk lines go to (registered, so the restored server
 # serves its history: an unregistered channel created afresh starts empty).
 BULK = "#bulk"
-# CHATHISTORY serves the newest `[limits] history_len` lines per target.
+# CHATHISTORY serves the newest `[limits] history_len` entries per target —
+# messages and events (the drill's own JOINs and PARTs) alike.
 WINDOW = 500
+# How much later than the snapshot's a full restored window may start: the
+# events in it, and the lines written between the snapshot and the backup.
+SLACK = 10
 
 
 def history(port: int, account: str, password: str, target: str) -> list[tuple[str, str]]:
@@ -317,14 +321,14 @@ def main() -> int:
         restored_ids = {m for m, _ in after}
         # The restored window ends at the backup, later than the snapshot,
         # so once a window is full it starts later too: compare from the
-        # first snapshot line it holds. A window that is not full must hold
-        # every line.
+        # first snapshot line it holds, which may be at most SLACK lines in.
+        # A snapshot far from a full window must be served whole.
         first = next((i for i, (m, _) in enumerate(before_backup) if m in restored_ids), None)
         if first is None and before_backup:
             failures.append(f"none of the {len(before_backup)} lines the source served before the backup is restored")
             first = len(before_backup)
-        elif first and len(after) < WINDOW:
-            failures.append(f"the restored history starts {first} line(s) late with room to spare: {before_backup[:3]}")
+        elif first and (len(before_backup) < WINDOW - SLACK or first > SLACK):
+            failures.append(f"the restored history starts {first} line(s) after the source's: {before_backup[:3]}")
         compared = before_backup[first or 0:]
         missing = [(m, t) for m, t in compared if m not in restored_ids]
         if missing:
