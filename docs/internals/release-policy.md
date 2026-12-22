@@ -33,9 +33,10 @@ production, or follow `X.Y` to receive patch releases of one minor line.
 
 | Line | Support | Until |
 | --- | --- | --- |
-| **current minor** (1.10.x) | bug fixes and security fixes | the next minor release |
-| **superseded minor lines** (1.9.x) | security fixes and fixes for data loss only | **90 days** after the release of their successor — for 1.9: 2027-03-21 |
+| **current minor** (1.12.x) | bug fixes and security fixes | the next minor release |
+| **superseded minor lines** (1.11.x, 1.10.x, 1.9.x) | security fixes and fixes for data loss only | **90 days** after the release of their successor — for 1.11 and 1.10: 2027-03-22, for 1.9: 2027-03-21 |
 | older 1.x (≤ 1.8) | none — upgrade, which is drop-in within 1.x | — |
+| < 1.0 | none | — |
 
 Every minor line keeps its full 90-day window after its *successor* is
 released, even if further minor releases follow inside that window: if
@@ -43,7 +44,6 @@ released, even if further minor releases follow inside that window: if
 above), 1.10 (90 days after 1.11) and 1.11 (90 days after 1.12) all
 receive security fixes until their windows end. At the current cadence
 that can be more than two lines at once; the windows do not shorten.
-| < 1.0 | none | — |
 
 Fixes are released as patch releases of the supported lines. "Security
 fix" means a vulnerability within the scope of
@@ -106,6 +106,12 @@ For every stable release (patch releases skip the items marked *minor*):
       if a review took place.
 - [ ] *minor:* the supported-versions tables here and in `SECURITY.md`
       updated.
+- [ ] *minor:* the previous release added to the upgrade and federation
+      jobs in `ci.yml` and `reliability.yml` and to the reference databases
+      (`tests/upgrade.rs`), and the matrices in
+      [Server Compatibility](/reference/server-compatibility) and
+      [IRC Conformance](/reference/conformance) updated from this build's
+      results.
 
 **Content**
 

@@ -61,6 +61,15 @@ release along with a `SHA256SUMS` file. The names carry no version so that
 [`scripts/install.sh`](https://github.com/ferrixd/ferrixd/blob/main/scripts/install.sh)
 downloads and verifies.
 
+A separate job runs irctest against the tagged source and attaches the
+results (`irctest-results.xml`, `.json` and `.md`; see
+[IRC Conformance](/reference/conformance)). It does not depend on the
+binaries, and a failing test does not keep the report from being attached.
+
+If a job is cancelled or fails, the assets are missing and the install
+script finds nothing for that version: re-run the failed jobs, and check the
+release page before announcing.
+
 ## Publishing to crates.io (optional)
 
 The crates carry complete metadata, but `ferrixd` depends on `ferrix-protocol`,
