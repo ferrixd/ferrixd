@@ -55,8 +55,9 @@ const DEFAULT_LOAD_LIMIT: usize = 100_000;
 pub fn attach_persistence(server: &Arc<Server>, persistence: &PersistenceConfig) -> Result<()> {
     let path = persistence.path.display().to_string();
     server.set_persistence_path(persistence.path.clone());
-    let (loaded, sink) = crate::persist::open(&path, persistence.load_limit)
-        .context("opening history persistence")?;
+    let (loaded, sink) =
+        crate::persist::open_with_retention(&path, persistence.load_limit, persistence.retention())
+            .context("opening history persistence")?;
     let count = loaded.messages.len();
     for (folded, message) in loaded.messages {
         server.history.load(&folded, message);
@@ -421,6 +422,8 @@ fn verify_restored(
             load_limit,
             search: true,
             search_max_results: 100,
+            // A restore test checks what the backup holds; it never prunes.
+            retain_messages: 0,
         },
     )?;
 

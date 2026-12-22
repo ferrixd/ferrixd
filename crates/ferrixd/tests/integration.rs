@@ -5904,6 +5904,7 @@ fn persistent_context(db: &std::path::Path) -> ConnContext {
             load_limit: 10_000,
             search: true,
             search_max_results: 100,
+            retain_messages: ferrixd::persist::DEFAULT_RETAIN_ROWS,
         },
     )
     .unwrap();
