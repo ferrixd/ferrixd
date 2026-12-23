@@ -54,6 +54,11 @@ def check_fields(entry: dict) -> list[str]:
 
 def check_entry(entry: dict, abi: dict) -> list[str]:
     """What is wrong with the values of a complete entry."""
+    return check_values(entry) + check_abi(entry, abi) + check_config(entry) + check_kind(entry)
+
+
+def check_values(entry: dict) -> list[str]:
+    """Names, texts, addresses and version numbers."""
     problems = []
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", entry["name"]):
         problems.append("`name` may hold a-z, 0-9 and `-`")
@@ -65,6 +70,14 @@ def check_entry(entry: dict, abi: dict) -> list[str]:
     for key in ("ferrixd", "tested"):
         if key in entry and not VERSION.fullmatch(entry[key]):
             problems.append(f"`{key}` has to be a version like 1.4.0")
+    if "```" in entry["config"] or re.search(r"[<>]", re.sub(r"`[^`]*`", "", entry["description"])):
+        problems.append("no code fences in `config`, no HTML in `description`")
+    return problems
+
+
+def check_abi(entry: dict, abi: dict) -> list[str]:
+    """The ABI, the ferrixd version and the capabilities have to fit together."""
+    problems = []
     if entry["abi"] not in abi["supported"]:
         problems.append(f"ABI {entry['abi']} is not one of {abi['supported']}")
     elif VERSION.fullmatch(entry["ferrixd"]) and triple(entry["ferrixd"]) < triple(
@@ -77,12 +90,16 @@ def check_entry(entry: dict, abi: dict) -> list[str]:
             problems.append(f"unknown capability {capability!r}")
         elif gated[capability] > entry["abi"]:
             problems.append(f"capability {capability!r} needs ABI {gated[capability]}")
-    if "```" in entry["config"] or re.search(r"[<>]", re.sub(r"`[^`]*`", "", entry["description"])):
-        problems.append("no code fences in `config`, no HTML in `description`")
+    return problems
+
+
+def check_config(entry: dict) -> list[str]:
+    """The example configuration has to grant and set what the entry says."""
+    problems = []
     try:
         config = tomllib.loads(entry["config"])
     except tomllib.TOMLDecodeError as exc:
-        return [*problems, f"`config` is not valid TOML: {exc}"]
+        return [f"`config` is not valid TOML: {exc}"]
     if set(config) != {"plugins"}:
         problems.append("`config` has to hold [plugins…] tables only")
     granted = {c for caps in config.get("plugins", {}).get("grants", {}).values() for c in caps}
@@ -91,6 +108,12 @@ def check_entry(entry: dict, abi: dict) -> list[str]:
     used = {key for table in config.get("plugins", {}).get("config", {}).values() for key in table}
     if unknown := used - set(entry.get("settings", {})):
         problems.append(f"`config` uses undocumented settings: {sorted(unknown)}")
+    return problems
+
+
+def check_kind(entry: dict) -> list[str]:
+    """What only official or only community plugins need."""
+    problems = []
     if entry["kind"] == "community":
         if not REVISION.fullmatch(entry.get("revision", "")):
             problems.append("a community plugin needs `revision`, a commit ID or a version tag")
