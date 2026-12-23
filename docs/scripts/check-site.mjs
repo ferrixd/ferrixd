@@ -41,6 +41,10 @@ const fail = (where, what) => {
 /* ---- the site as GitHub Pages serves it: clean URLs, gzip, 404.html ---- */
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.woff2': 'font/woff2', '.xml': 'application/xml' };
+// Fonts, then styles, then scripts, whatever the machine is busy with: what
+// moves once the scripts run does so in every run. (A font that comes after
+// the text can still change where a line breaks; that is not measured.)
+const LATE = { '.css': 100, '.js': 300 };
 const isFile = (path) => existsSync(path) && statSync(path).isFile();
 const server = createServer((request, response) => {
   const path = decodeURIComponent(new URL(request.url, 'http://site').pathname);
@@ -50,8 +54,11 @@ const server = createServer((request, response) => {
   const type = TYPES[extname(file)] ?? 'application/octet-stream';
   const zip = !file.endsWith('.woff2');
   response.writeHead(found ? 200 : 404, { 'content-type': type, ...(zip ? { 'content-encoding': 'gzip' } : {}) });
-  const body = createReadStream(file);
-  (zip ? body.pipe(createGzip()) : body).pipe(response);
+  const send = () => {
+    const body = createReadStream(file);
+    (zip ? body.pipe(createGzip()) : body).pipe(response);
+  };
+  setTimeout(send, LATE[extname(file)] ?? 0);
 });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
 const origin = `http://127.0.0.1:${server.address().port}`;
@@ -85,9 +92,6 @@ async function checkPage(page) {
       new PerformanceObserver((list) => {
         for (const entry of list.getEntries()) if (!entry.hadRecentInput) globalThis.shift += entry.value;
       }).observe({ type: 'layout-shift', buffered: true });
-      new PerformanceObserver((list) => {
-        globalThis.largest = list.getEntries().at(-1).startTime;
-      }).observe({ type: 'largest-contentful-paint', buffered: true });
     } catch {
       /* Chromium only */
     }
@@ -96,11 +100,13 @@ async function checkPage(page) {
   await tab.evaluate(() => document.fonts.ready);
   const size = await tab.evaluate(() => {
     const all = [...performance.getEntriesByType('navigation'), ...performance.getEntriesByType('resource')];
-    // What VitePress prefetches for the links in view is not part of the page.
+    // What VitePress prefetches for the links in view is not part of the page
+    // (WebKit has no rel=prefetch; there it fetches them).
     const prefetched = new Set([...document.querySelectorAll('link[rel=prefetch]')].map((l) => l.href));
-    return { bytes: all.filter((e) => !prefetched.has(e.name)).reduce((sum, e) => sum + e.encodedBodySize, 0), shift: globalThis.shift, largest: globalThis.largest };
+    const ahead = (e) => prefetched.has(e.name) || (/^(?:fetch|xmlhttprequest)$/.test(e.initiatorType) && e.name.endsWith('.js'));
+    return { bytes: all.filter((e) => !ahead(e)).reduce((sum, e) => sum + e.encodedBodySize, 0), shift: globalThis.shift };
   });
-  const result = { kilobytes: Math.round(size.bytes / 1024), requests, shift: Number((size.shift ?? 0).toFixed(3)), lcp: Math.round(size.largest ?? 0) };
+  const result = { kilobytes: Math.round(size.bytes / 1024), requests, shift: Number((size.shift ?? 0).toFixed(3)) };
   measured[page] = result;
   if (result.kilobytes > BUDGET.kilobytes) fail(page, `${result.kilobytes} KB, the budget is ${BUDGET.kilobytes}`);
   if (result.shift > BUDGET.shift) fail(page, `layout shift ${result.shift}, the budget is ${BUDGET.shift}`);
@@ -154,6 +160,9 @@ await reader('search finds the right page', {}, async (tab) => {
   await tab.goto(url('guide/quick-start'), { waitUntil: 'networkidle' });
   await tab.keyboard.press('/');
   const input = tab.locator('#localsearch-input');
+  // The first answer comes once the index is loaded.
+  await input.fill(QUERIES[0][0]);
+  await tab.waitForSelector('.VPLocalSearchBox .result');
   for (const [query, wanted] of QUERIES) {
     await input.fill(query);
     await tab.waitForFunction((q) => document.querySelector('#localsearch-input').value === q, query);
@@ -170,7 +179,7 @@ server.close();
 
 const all = Object.values(measured);
 const max = (key) => Math.max(...all.map((m) => m[key]));
-console.log(`${args.browser}: ${pages.length} pages; at most ${max('kilobytes')} KB, ${max('requests')} requests, layout shift ${max('shift')}, largest paint after ${max('lcp')} ms`);
+console.log(`${args.browser}: ${pages.length} pages; at most ${max('kilobytes')} KB, ${max('requests')} requests, layout shift ${max('shift')}`);
 if (args.report) writeFileSync(args.report, `${JSON.stringify({ browser: args.browser, pages: measured, search: ranks, failures }, null, 2)}\n`);
 if (failures.length) {
   console.error(`${failures.length} problems`);

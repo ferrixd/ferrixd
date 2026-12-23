@@ -150,8 +150,9 @@ export class Profiles {
     this.all.value = map;
   }
 
-  /** A value the server reported for `target`: kept, and confirmed if mine. */
-  private heard(target: string, key: string, value: string | undefined): void {
+  /** A value the server reported for a user: kept, and confirmed if mine. */
+  private heard(target: string | undefined, key: string | undefined, value: string | undefined): void {
+    if (!target || !key || this.client.isChannel(target)) return;
     const me = target === '*' || this.client.fold(target) === this.client.fold(this.client.nick.peek());
     if (me && isKey(key)) this.confirmed.set(key, value || undefined);
     this.store(me ? this.client.nick.peek() : target, key, value);
@@ -200,15 +201,15 @@ export class Profiles {
         break;
       case 'METADATA':
         // METADATA <target> <key> <visibility> [:<value>]
-        if (p[0] && p[1] && !this.client.isChannel(p[0])) this.heard(p[0], p[1], p[3]);
+        this.heard(p[0], p[1], p[3]);
         break;
       case '761':
         // RPL_KEYVALUE <me> <target> <key> <visibility> :<value>
-        if (p[1] && p[2] && !this.client.isChannel(p[1])) this.heard(p[1], p[2], p[4]);
+        this.heard(p[1], p[2], p[4]);
         break;
       case '766':
         // RPL_KEYNOTSET <me> <target> <key> :key not set — an empty field.
-        if (p[1] && p[2] && !this.client.isChannel(p[1])) this.heard(p[1], p[2], undefined);
+        this.heard(p[1], p[2], undefined);
         break;
       case '774':
         // ERR_METADATASYNCLATER <me> <target> <seconds> :…
@@ -217,7 +218,7 @@ export class Profiles {
       case 'FAIL':
         // FAIL METADATA KEY_NOT_SET <target> <key> :Key not set — the answer
         // to a GET for an empty field: forget any value we still hold.
-        if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET' && p[2] && p[3] && !this.client.isChannel(p[2])) this.heard(p[2], p[3], undefined);
+        if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET') this.heard(p[2], p[3], undefined);
         break;
       case 'NICK':
         if (msg.source?.name && p[0]) this.rename(msg.source.name, p[0]);

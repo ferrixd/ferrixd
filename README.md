@@ -41,7 +41,8 @@ stable since 1.0 (July 2026). 1.15 is the developer ecosystem release: a
 template for writing plugins, a tested
 [compatibility promise](https://ferrixd.github.io/ferrixd/reference/plugin-compatibility)
 for them, and a [catalog](https://ferrixd.github.io/ferrixd/reference/plugin-catalog)
-of plugins to install.
+of plugins to install. It also brings mutes, a mode against CTCP and
+`draft/metadata-3`.
 The 1.x line includes:
 
 - the IRC core with **35 negotiable IRCv3 capabilities**, server-side

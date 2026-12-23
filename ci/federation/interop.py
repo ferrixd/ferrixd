@@ -334,7 +334,7 @@ class Run:
             j, channel = (i + 1) % 3, f"#quiet{i}"
             op.send(f"JOIN {channel}")
             sync(op)
-            n.until(f"{channel} everywhere", lambda c=channel, i=i: f"@user{i}" in n.view(j, [c], [])[c]["members"])
+            n.until(f"{channel} everywhere", lambda c=channel, i=i, j=j: f"@user{i}" in n.view(j, [c], [])[c]["members"])
             u[j].send(f"JOIN {channel}")
             sync(u[j])
             n.converge([channel], [])

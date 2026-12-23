@@ -521,7 +521,8 @@ routes work:
 - **Back to the previous minor release on the same database.** This is
   tested for 1.15 → 1.14.0, 1.13.0, 1.12.0, 1.11.0, 1.10.0 and 1.9.1: a database 1.15 wrote
   opens in those versions with accounts, channels, history and search intact.
-  1.15 adds no tables, columns or settings. A release that does will say so in its
+  1.15 adds no tables, columns or settings; going back loses the channel
+  mode `+C`, and mutes (`+b ~m:`) have no effect. A release that does will say so in its
   changelog's *Upgrading* section.
   **The configuration has to suit the old version too.** Releases reject
   keys they don't know, so a setting added after the version you go back

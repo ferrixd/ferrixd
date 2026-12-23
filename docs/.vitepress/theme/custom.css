@@ -14,7 +14,7 @@ h1, h2, h3, h4 {
 }
 
 .vp-doc h1 { font-size: 32px; line-height: 40px; }
-.vp-doc h2 { margin-top: 40px; padding-top: 20px; font-size: 24px; line-height: 32px; }
+.vp-doc h2 { margin-top: 40px; padding-top: 20px; font-size: 24px; line-height: 32px; border-top: 1px solid var(--vp-c-divider); }
 .vp-doc h3 { font-size: 19px; line-height: 28px; }
 .vp-doc h4 { font-size: 16px; line-height: 24px; }
 
@@ -71,10 +71,6 @@ h1, h2, h3, h4 {
 }
 
 /* ---- content polish ---------------------------------------------------- */
-
-.vp-doc h2 {
-  border-top: 1px solid var(--vp-c-divider);
-}
 
 .vp-doc .header-anchor {
   color: var(--vp-c-brand-1);

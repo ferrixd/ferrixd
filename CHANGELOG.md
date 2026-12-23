@@ -10,20 +10,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The developer ecosystem release: writing a plugin is documented from the first
 line to publishing it, plugins have a compatibility promise that is tested, and
-there is a catalog of plugins to install.
+there is a catalog of plugins to install. For clients there are mutes, a mode
+against CTCP and the current draft for metadata, and this documentation has a
+new menu, search and design.
 
 ### Upgrading from 1.14
 
-- **Nothing has to change.** Replace the binary and restart. There are no new
-  settings, no database changes and no new frames between servers. The plugin
-  ABI is still 4, and all plugins that worked keep working.
+- **Replace the binary and restart.** There are no new settings, no new tables
+  and no new kinds of frames between servers. The plugin ABI is still 4, and
+  all plugins that worked keep working.
+- **Channel limits count the whole network.** `+l` used to count the members
+  on each server for itself, so a channel over several servers can now be full
+  earlier: check the limits of such channels. An invitation from a channel
+  operator lets one more in.
+- **`KICK` and `NAMES` take several targets**, and `TARGMAX` says how many of
+  each command. More targets than that are ignored. `NAMES #a,#b` ends with one
+  `366` that repeats the list as it was sent, not with one per channel.
+- **In a network with older servers**, mutes (`~m:`) and `+C` are passed on but
+  not enforced for the users of those servers. Update all servers before you
+  rely on them
+  ([details](https://ferrixd.github.io/ferrixd/reference/server-compatibility)).
+- **Bans that begin with `~m:`** are mutes now. Before, they matched no one.
+- **Some words get a new meaning for bots**: `CHANMODES` ends in `C`, `EXTBAN`
+  is `~,am`, and `draft/metadata-3` is offered next to `draft/metadata-2`.
 - **New warnings about plugins** are possible: `plugin.hook_ignored` names a
   function that looks like a hook but is never called, usually because of a
   typing error. The plugin was loaded, and that function ignored, before too.
 - **If you run the `llm-assistant` example**, build it again: version 0.1.1
   fixes a leak that stops it in time.
-- **Rolling back** to 1.14 or older needs no conversion. For versions before
-  1.13, see the notes on configuration there.
+- **Rolling back** to 1.14 or older needs no conversion. `+C` is lost for good,
+  and mutes stay in the ban list without an effect. For versions before 1.13,
+  see the notes on configuration there.
 
 ### Added
 
@@ -46,9 +63,30 @@ there is a catalog of plugins to install.
 - **Tests** (#129, #130): plugins compiled for every earlier ABI run in each
   build. The examples and the SDK's demo plugins in ten languages are used in a
   running server.
+- **Mutes**: `+b ~m:<mask>` lets someone stay in a channel but not speak, and
+  `+e ~m:<mask>` makes an exception (#164). Over a TS6 link it is the `+q` list
+  of the other server.
+- **Channel mode `+C`** refuses CTCP requests, except `/me` (#165).
+- **`draft/metadata-3`** (#161): setting metadata before the connection is
+  complete, notifications for members of a channel and for watched nicks, also
+  across linked servers, and metadata in `WHOIS`. `draft/metadata-2` stays for
+  older clients.
+- **`HELPOP`**, another name for `HELP` (#166).
+- **[Rules for writing documentation](https://ferrixd.github.io/ferrixd/internals/docs-style)**
+  and a [review](https://ferrixd.github.io/ferrixd/internals/docs-audit) of this
+  website (#154).
 
 ### Changed
 
+- **`+l` counts members on linked servers**, and an invitation from a channel
+  operator lifts it for one join (#163).
+- **`KICK` accepts up to 4 users and `NAMES` up to 10 channels**, and `TARGMAX`
+  lists every command that takes several targets (#162).
+- **The documentation** (#154) has one menu by task, a search that finds the
+  page about a word first, labels for how mature a feature is, and its own
+  fonts: reading it no longer contacts Google. All addresses stay the same.
+- **Conformance tests** also run with `casemapping = "rfc1459"`, and compare the
+  values a server announces (#167).
 - **A plugin that needs a function this server does not have** is refused with
   the function's name, instead of an error of the WebAssembly runtime (#130).
   `ferrixd plugin inspect` now reports this as a problem, and also a missing
@@ -58,6 +96,8 @@ there is a catalog of plugins to install.
 
 - The `llm-assistant` example took new memory for every event and never
   returned it, until its limit was reached and it stopped answering.
+- Metadata of invite-only channels was readable for outsiders. That of secret
+  and private channels was not.
 
 ## [1.14.0] — 2026-12-23
 

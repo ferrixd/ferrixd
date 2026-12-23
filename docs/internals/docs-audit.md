@@ -18,7 +18,7 @@ that have an obvious answer. The first run was on the site before the changes.
 | --- | --- | --- |
 | Pages with a WCAG or best-practice finding | 69 of 69 | 0 of 71 |
 | Pages with text too weak to read easily | 58 | 0 |
-| Largest layout shift; pages over 0.02 | 0.177; 31 | 0.017; none |
+| Largest layout shift; pages over 0.02 | 0.177; 31 | 0.002; none |
 | Requests to other sites, per page | 5 (fonts from Google) | 0 |
 | Largest page, compressed | 182 KB, and the fonts from Google | 239 KB, all of it |
 | Searches whose page is not among the first three results | 6 of 20 | 0 of 21 |
@@ -35,6 +35,7 @@ that have an obvious answer. The first run was on the site before the changes.
 | medium | The start page listed features, but did not say where to begin | entry points for four kinds of readers |
 | medium | How mature a feature is stood on four pages only | a label at the top of the pages about one feature |
 | medium | The commands for each platform stood below one another | tabs |
+| medium | The bar at the top jumped aside on every page once its scripts had arrived | corrected in VitePress's component |
 | medium | Drawings were ragged: the font has no line characters | drawings have their own font, a frame and a caption |
 | medium | Tables with headers left empty | headers |
 | medium | The animated session on the start page could not be stopped, and ignored the setting for reduced motion | a button, and no animation with that setting |
@@ -55,6 +56,10 @@ would have put every address at risk.
   reader.
 - **Older versions.** Pages of earlier releases get the new look and search,
   but keep their own menu and content. The checks run on the current pages.
+- **Fonts that arrive late.** The substitute font has the same average width,
+  but a line can still break elsewhere, which moves the text below by one line
+  (a layout shift of 0.1 at most; up to 0.1 counts as good). The check lets the
+  fonts arrive first.
 - **Load time on real networks.** The budget is a size and a layout shift, both
   of which a slow connection makes worse. Times from a CI machine would say
   little about a reader's.

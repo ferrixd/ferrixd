@@ -64,6 +64,7 @@ behaviour is solid, but the name and details follow upstream.
 | Self-registration (`REGISTER`), account self-service | Stable | 1.0 / 1.4 | |
 | E-mail verification (`VERIFY`, SMTP) | Beta | 1.4 | |
 | Passkeys (SASL `WEBAUTHN`) and login tokens | Beta | 1.6 / 1.8 | |
+| Mutes (`+b ~m:`), no CTCP (`+C`) | Beta | 1.15 | needs 1.15 on [every server](/reference/server-compatibility) of a network |
 | Account profiles (`draft/metadata-3` keys) | Beta | 1.6 | |
 | Multiclient / always-on sessions, nick protection | Beta | 1.4 | |
 | Channel registration | Stable | 1.0 | |

@@ -200,7 +200,8 @@ holding the 1.x stability promise:
   template for plugin authors, a
   [compatibility policy](/reference/plugin-compatibility) for the plugin ABI
   that is tested with plugins compiled for every earlier level, and a
-  [catalog](/reference/plugin-catalog).
+  [catalog](/reference/plugin-catalog). Mutes, `+C` and `draft/metadata-3` for
+  clients, and a [reviewed](/internals/docs-audit) documentation website.
 
 ## Horizon
 

@@ -75,14 +75,13 @@ jobs:
         with:
           name: docs-site
           path: docs/.vitepress/dist
+      - name: Install the browser
+        working-directory: docs
+        timeout-minutes: 6
+        run: npm ci && npx playwright install --with-deps ${{ matrix.browser }}
       - name: Check every page
         working-directory: docs
-        env:
-          BROWSER: ${{ matrix.browser }}
-        run: |
-          npm ci
-          npx playwright install --with-deps "$BROWSER"
-          npm run check:site -- --browser "$BROWSER"
+        run: npm run check:site -- --browser ${{ matrix.browser }}
 
   # The deployment environment accepts main only.
   forward:
