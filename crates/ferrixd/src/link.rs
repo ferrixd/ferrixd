@@ -1677,10 +1677,9 @@ where
                     .filter(|(uid, _)| server.remote_uid_authorized(peer_sid, uid))
                     .count()
                     + 1
-                    // A registered channel's saved topic and modes. A new one
-                    // may be registered while this waits.
-                    + if server.is_channel_registered(&server.fold(&channel))
- || server.find_channel(&server.fold(&channel)).is_none() { 2 } else { 0 };
+                    // A registered channel's saved topic, modes and lists. A
+                    // new one may be registered while this waits.
+                    + server.saved_lines(&server.fold(&channel));
                 let mut created = None;
                 let mut settled = None;
                 let mut restored = Vec::new();

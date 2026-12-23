@@ -826,6 +826,8 @@ async fn a_registered_channel_s_saved_state_reaches_the_others() {
     );
     alice.run("TOPIC #reg :kept").await;
     alice.run("MODE #reg +sm-nt").await;
+    alice.run("MODE #reg +b mallory!*@*").await;
+    alice.run("MODE #reg +e ~a:bob").await;
     alice.run("PART #reg").await;
     let mut carol = net.client(2, "carol").await;
     carol.run("JOIN #reg").await;
@@ -833,12 +835,19 @@ async fn a_registered_channel_s_saved_state_reaches_the_others() {
     assert!(state["#reg topic"].contains("kept"), "{state:?}");
     // `-nt` too: the `+nt` carol's server gave the channel was no choice.
     assert_eq!(state["#reg modes"], r#"("+ms", [])"#, "{state:?}");
+    let lists = r#"b=["mallory!*@*"] e=["~a:bob"] I=[]"#;
+    assert_eq!(state["#reg lists"], lists, "{state:?}");
     carol.run("PART #reg").await;
     net.converged().await;
     alice.run("JOIN #reg").await;
     let state = net.converged().await;
     assert!(state["#reg topic"].contains("kept"), "{state:?}");
     assert_eq!(state["#reg modes"], r#"("+ms", [])"#, "{state:?}");
+    assert_eq!(state["#reg lists"], lists, "{state:?}");
+    // The ban holds on every server.
+    let mut mallory = net.client(2, "mallory").await;
+    let reply = mallory.run("JOIN #reg").await;
+    assert!(reply.contains(" 474 "), "{reply}");
 }
 
 /// The same after a split: `+nt` nobody touched on one half, `-nt` set on

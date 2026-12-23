@@ -54,6 +54,9 @@ describe('moderation', () => {
     expect(await run('ban ann')).toEqual(['MODE #c +b *!*@host.example']);
     expect(await run('mute ann')).toEqual(['MODE #c +b ~m:*!*@host.example']);
     expect(await run('ban *!*@evil.example')).toEqual(['MODE #c +b *!*@evil.example']);
+    // A host or a range is no nick.
+    expect(await run('ban evil.example')).toEqual(['MODE #c +b *!*@evil.example']);
+    expect(await run('mute 192.0.2.0/24')).toEqual(['MODE #c +b ~m:*!*@192.0.2.0/24']);
     expect(await run('unban bob')).toEqual(['MODE #c -b ~a:bobacc']);
     expect(await run('unmute ann')).toEqual(['MODE #c -b ~m:ann!*@*']);
     expect(await run('op bob ann')).toEqual(['MODE #c +oo bob ann']);
@@ -65,6 +68,31 @@ describe('moderation', () => {
     expect(() => command(chat, chat.server, 'kick bob')).toThrow(/channel you are in/);
     expect(await run('unban nobody')).toEqual([]);
     expect(chat.toasts.value.at(-1)?.text).toContain('No ban for nobody');
+  });
+
+  it('lifts a ban by the mask it was set with', async () => {
+    // (The server completes the mask before it lists it.)
+    const { chat, c, sent } = inChannel('@', (msg) => (msg.command === 'MODE' && msg.params[1] === 'b' ? [':srv 367 me #c *!*@spam.example me!u@h 1700000000', ':srv 367 me #c spam*!*@* me!u@h 1700000001', ':srv 368 me #c :End'] : undefined));
+    for (const [typed, listed] of [['*@spam.example', '*!*@spam.example'], ['spam*', 'spam*!*@*'], ['spam.example', '*!*@spam.example']]) {
+      sent.length = 0;
+      command(chat, c, `unban ${typed}`);
+      await settled();
+      await settled();
+      expect(plain(sent).at(-1)).toBe(`MODE #c -b ${listed}`);
+    }
+  });
+
+  it('/mode shows the modes, and sets those of the user', () => {
+    const { chat, c, feed, sent } = inChannel();
+    command(chat, c, 'mode');
+    expect(plain(sent)).toEqual(['MODE #c']);
+    feed(':srv 324 me #c +ntl 5');
+    expect(c.lines.value.at(-1)?.text).toBe('#c +ntl 5');
+    expect(c.modes.value.get('l')).toBe('5');
+    sent.length = 0;
+    command(chat, c, 'mode me +w');
+    command(chat, chat.server, 'mode me -w');
+    expect(plain(sent)).toEqual(['MODE me +w', 'MODE me -w']);
   });
 
   it('is on the profile card for operators only', async () => {
@@ -114,6 +142,19 @@ describe('moderation', () => {
     scope.dispose();
   });
 
+  it('saves more settings than one MODE takes', async () => {
+    const { chat, c, sent } = inChannel('@', (msg) => (msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +nt'] : undefined));
+    const scope = new Scope();
+    await openChannelSettings(chat, c, scope);
+    await settled();
+    for (const mode of 'imntspC') (document.getElementById(`channel-mode-${mode}`) as HTMLInputElement).checked = !'nt'.includes(mode);
+    (document.getElementById('channel-limit') as HTMLInputElement).value = '50';
+    sent.length = 0;
+    button('Save')?.click();
+    expect(plain(sent)).toEqual(['MODE #c +imspCl 50', 'MODE #c -nt']);
+    scope.dispose();
+  });
+
   it('lets an operator delete the messages of others, while they are one', () => {
     const { chat, c, sent, feed } = inChannel('@');
     const scope = new Scope();
@@ -152,6 +193,13 @@ describe('invitations', () => {
 });
 
 describe('ignoring somebody', () => {
+  it('takes a nick to ignore, not a mask', () => {
+    const { chat, c, sent } = inChannel();
+    for (const who of ['*', '*!*@evil.example']) expect(() => command(chat, c, `ignore ${who}`)).toThrow(/nickname/);
+    expect(chat.ignored.people.value).toEqual([]);
+    expect(sent.some((l) => l.includes('SILENCE'))).toBe(false);
+  });
+
   it('hides what they say, do and ask for, now and before', () => {
     const { chat, c, feed, sent } = inChannel();
     chat.client.account.value = 'alice';

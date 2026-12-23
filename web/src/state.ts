@@ -197,7 +197,8 @@ export class Buffer {
     const fresh = lines.filter((l) => !l.msgid || !known.has(l.msgid));
     if (!fresh.length) return;
     // Not next to what is loaded, or it would push away what is being read.
-    if (!page && (this.newer.peek() || (this.reading && current.length >= MAX_LINES))) {
+    // (The server's log has no history to load the rest from.)
+    if (!page && this.kind !== 'server' && (this.newer.peek() || (this.reading && current.length >= MAX_LINES))) {
       this.wait(fresh);
       return;
     }
@@ -731,8 +732,10 @@ export class Chat {
     ['332', (_msg, [, channel = '', topic = '']) => void this.setTopic(channel, topic)],
     ['353', (msg) => this.names(msg)],
     ['366', (_msg, [, channel = '']) => this.namesEnd(this.key(channel))],
-    ['324', (_msg, [, channel = '', ...modes]) => {
+    ['324', (msg, [, channel = '', ...modes]) => {
       const buffer = this.find(channel);
+      // The answer to `/mode`.
+      if (!asked(msg.tags.label)) this.info([channel, ...modes].join(' '), 'info', buffer ?? this.server);
       if (!buffer) return;
       buffer.modes.value = new Map();
       this.applyModes(buffer, modes);
@@ -901,6 +904,7 @@ export class Chat {
     if (this.me(nick)) {
       buffer.joined.value = true;
       buffer.name.value = channel;
+      this.presence.forget(channel);
       this.inChannel(channel);
       this.requestHistory(buffer);
       if (this.active.peek() === '*' || this.pendingFocus === this.key(channel)) {
@@ -1714,13 +1718,16 @@ export class Chat {
   /** Take what ignored people wrote out of a conversation. */
   private dropIgnored(buffer: Buffer): void {
     const hidden = (nick: string) => this.ignored.has(nick);
+    const without = (l: Line): Line[] => {
+      if (isMessage(l.kind) && this.ignored.has(l.nick, l.account)) return [];
+      if (!Object.values(l.reactions).some((who) => who.some(hidden))) return [l];
+      const reactions = Object.entries(l.reactions).map(([emoji, who]) => [emoji, who.filter((n) => !hidden(n))] as const);
+      return [{ ...l, reactions: Object.fromEntries(reactions.filter(([, who]) => who.length)) }];
+    };
     batch(() => {
-      buffer.lines.value = buffer.lines.peek().flatMap((l) => {
-        if (isMessage(l.kind) && this.ignored.has(l.nick, l.account)) return [];
-        if (!Object.values(l.reactions).some((who) => who.some(hidden))) return [l];
-        const reactions = Object.entries(l.reactions).map(([emoji, who]) => [emoji, who.filter((n) => !hidden(n))] as const);
-        return [{ ...l, reactions: Object.fromEntries(reactions.filter(([, who]) => who.length)) }];
-      });
+      buffer.lines.value = buffer.lines.peek().flatMap(without);
+      const waiting = buffer.newer.peek();
+      if (waiting) buffer.newer.value = waiting.flatMap(without);
       for (const nick of buffer.typing.peek()) if (hidden(nick)) buffer.setTyping(nick, false);
       if (!this.visible(buffer) && !buffer.newer.peek()) this.recount(buffer);
     });

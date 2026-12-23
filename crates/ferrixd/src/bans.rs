@@ -663,6 +663,15 @@ mod tests {
             assert!(normalize(kind, mask).is_err(), "{mask}");
         }
         assert_eq!(normalize(Kline, "*@h").unwrap(), "*!*@h");
+        assert_eq!(normalize(Kline, "nick").unwrap(), "nick!*@*");
+        for host in ["evil.example", "192.0.2.0/24", "192.0.2.*", "2001:db8::/32"] {
+            assert_eq!(normalize(Kline, host).unwrap(), format!("*!*@{host}"));
+            assert_eq!(
+                crate::command::normalize_ban_mask(&format!("~m:{host}")),
+                format!("~m:*!*@{host}")
+            );
+        }
+        assert!(is_too_wide(Kline, &normalize(Kline, "0.0.0.0/0").unwrap()));
         assert_eq!(normalize(Dline, "2001:db8::/32").unwrap(), "2001:db8::/32");
     }
 

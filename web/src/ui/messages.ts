@@ -1107,9 +1107,11 @@ const MODERATION: Record<string, (chat: Chat, channel: Buffer, who: string[]) =>
 /** The commands about a channel: false when `verb` is none of them. */
 function channelCommand(chat: Chat, buffer: Buffer, verb: string, rest: string[]): boolean {
   const args = rest.filter(Boolean);
-  // `/mode` and `/invite` may name another channel.
+  // `/mode` and `/invite` may name another channel, `/mode` also oneself.
   const at = verb === 'mode' ? 0 : verb === 'invite' ? 1 : -1;
-  const named = args[at] && chat.client.isChannel(args[at]) ? args.splice(at, 1)[0] : undefined;
+  const { client } = chat;
+  const other = (name: string) => client.isChannel(name) || (verb === 'mode' && client.fold(name) === client.fold(client.nick.peek()));
+  const named = args[at] && other(args[at]) ? args.splice(at, 1)[0] : undefined;
   const act = Object.hasOwn(MODERATION, verb) ? MODERATION[verb] : undefined;
   if (!act && at === -1) return false;
   if (!named && buffer.kind !== 'channel') throw new Error(t('chat.channelOnly', { command: verb }));
@@ -1181,8 +1183,10 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
       break;
     case 'ignore':
     case 'unignore':
-      if (rest[0]) ignorePerson(chat, rest[0], undefined, verb.toLowerCase() === 'ignore');
-      else throw needs(verb);
+      if (!rest[0]) throw needs(verb);
+      // (The server is told `nick!*@*`: with `*` it would drop everybody's.)
+      if (verb.toLowerCase() === 'ignore' && /[!@*?,]/.test(rest[0])) throw new Error(t('login.badNick', { nick: rest[0] }));
+      ignorePerson(chat, rest[0], undefined, verb.toLowerCase() === 'ignore');
       break;
     case 'search':
       ctx.search?.(arg);

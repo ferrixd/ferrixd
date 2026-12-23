@@ -11081,6 +11081,27 @@ async fn a_registered_channel_keeps_its_lists_and_age() {
     assert!(reply(&mut bad, "JOIN #c").await.contains(" 474 "));
 }
 
+#[tokio::test]
+async fn an_empty_registered_channel_keeps_out_whom_it_bans() {
+    let ctx = test_context();
+    let mut alice = account_user(&ctx, 13126, "alice").await;
+    let mut bad = client(&ctx, 13127, "bad", "", &[]).await;
+    reply(&mut alice, "JOIN #c").await;
+    reply(&mut alice, "REGISTER #c").await;
+    reply(&mut alice, "MODE #c +b bad!*@*").await;
+    reply(&mut alice, "PART #c").await;
+    let refused = reply(&mut bad, "JOIN #c").await;
+    assert!(refused.contains(" 474 "), "{refused}");
+    // The founder is let in, whatever was set.
+    reply(&mut alice, "JOIN #c").await;
+    reply(&mut alice, "MODE #c +ik-b key bad!*@*").await;
+    reply(&mut alice, "PART #c").await;
+    let refused = reply(&mut bad, "JOIN #c key").await;
+    assert!(refused.contains(" 473 "), "{refused}");
+    let joined = reply(&mut alice, "JOIN #c").await;
+    assert!(joined.contains(" JOIN #c"), "{joined}");
+}
+
 /// The longest line of `reply` without its tags, with CRLF.
 fn longest_line(reply: &str) -> usize {
     reply

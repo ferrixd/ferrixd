@@ -57,6 +57,16 @@ async function toTheTop(chat: Chat, c: Buffer): Promise<void> {
 describe('a long history', () => {
   afterEach(() => vi.useRealTimers());
 
+  it('is not asked for the log of the server, which goes on while it is read', () => {
+    const { chat, feed } = withHistory(0);
+    const { server } = chat;
+    server.reading = true;
+    for (let i = 0; i <= MAX_LINES; i++) feed(`:srv 371 me :info ${i}`);
+    expect(server.newer.value).toBeNull();
+    expect(server.lines.value).toHaveLength(MAX_LINES);
+    expect(server.lines.value.at(-1)?.text).toBe(`info ${MAX_LINES}`);
+  });
+
   it('can be read up to its first message, and down again', async () => {
     const { chat, c } = withHistory(3000);
     await settled();
@@ -106,6 +116,18 @@ describe('a long history', () => {
     chat.loadOlder(c);
     await settled();
     expect(texts(c).length).toBe(100);
+  });
+
+  it('does not bring back what somebody wrote who is ignored since', async () => {
+    const { chat, c, feed } = withHistory(3000);
+    await settled();
+    await toTheTop(chat, c);
+    feed(`@msgid=new;time=${formatTime(START + 3000 * 1000)} :eve!e@h PRIVMSG #c :spam`);
+    expect(c.newer.value).toHaveLength(1);
+    chat.ignore('eve');
+    chat.toLatest(c);
+    await settled();
+    expect(texts(c).at(-1)).toBe('line 2999');
   });
 
   it('does not take an older page that is still coming for the newest one', async () => {

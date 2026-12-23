@@ -22,11 +22,21 @@ export interface Ban {
 }
 
 const isMask = (text: string): boolean => /[!@*?~]/.test(text);
+/** A host, an address or a range: no nick has these characters. */
+const isHost = (text: string): boolean => /[.:/]/.test(text);
+
+/** A mask as the server lists it (`normalize_ban_mask`). */
+function fullMask(mask: string): string {
+  if (mask.startsWith('~')) return mask;
+  if (mask.includes('!')) return mask.includes('@') ? mask : `${mask}@*`;
+  if (mask.includes('@')) return `*!${mask}`;
+  return isHost(mask) ? `*!*@${mask}` : `${mask}!*@*`;
+}
 
 /** The masks that stand for `nick`, the most reliable first: the account
  * (it stays theirs with another nick and address), the host, the nick. */
 async function masksOf(chat: Chat, nick: string): Promise<string[]> {
-  if (isMask(nick)) return [nick];
+  if (isMask(nick) || isHost(nick)) return [fullMask(nick)];
   const { client } = chat;
   const account = chat.accountOf(nick);
   const masks = account && client.isupport.get('EXTBAN')?.includes('a') ? [`~a:${account}`] : [];

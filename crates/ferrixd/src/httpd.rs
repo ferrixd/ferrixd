@@ -654,13 +654,15 @@ async fn connection_kx<St, S>(
         Some(secs) => response.with("Strict-Transport-Security", &format!("max-age={secs}")),
         None => response,
     };
-    let body = response.stream.take().filter(|_| !head_only);
+    // (Its length stays, for the head: `HEAD` asks for just that.)
+    let body = response.stream.take();
     if let Some(body) = &body {
         response.stream = Some(Streamed {
             len: body.len,
             source: Box::new(tokio::io::empty()),
         });
     }
+    let body = body.filter(|_| !head_only);
     let sent = tokio::time::timeout(WRITE_TIMEOUT, async {
         stream.write_all(&response.head_bytes(head_only)).await?;
         if !head_only {
@@ -1002,6 +1004,10 @@ mod tests {
         }
         fn handle(self: Arc<Self>, request: Request) -> BoxFuture {
             Box::pin(async move {
+                if request.path == "/stream" {
+                    let source = Box::new(std::io::Cursor::new(b"streamed".to_vec()));
+                    return Response::streamed(200, "text/plain", 8, source);
+                }
                 Response::text(
                     200,
                     &format!(
@@ -1053,6 +1059,13 @@ mod tests {
 
         let head = roundtrip(b"HEAD /x HTTP/1.1\r\n\r\n").await;
         assert!(head.ends_with("\r\n\r\n"), "no body for HEAD: {head}");
+
+        // The length of a streamed body, with and without the body.
+        for (method, end) in [("GET", "\r\n\r\nstreamed"), ("HEAD", "\r\n\r\n")] {
+            let got = roundtrip(format!("{method} /stream HTTP/1.1\r\n\r\n").as_bytes()).await;
+            assert!(got.contains("Content-Length: 8\r\n"), "{got}");
+            assert!(got.ends_with(end), "{got}");
+        }
 
         let junk = roundtrip(b"GARBAGE\r\n\r\n").await;
         assert!(junk.starts_with("HTTP/1.1 400"), "{junk}");

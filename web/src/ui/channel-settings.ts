@@ -28,27 +28,28 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
     const text = topic.value.replace(/\s*\n\s*/g, ' ').trim();
     if (text !== buffer.topic.peek()) client.send('TOPIC', [name, text]);
     const now = buffer.modes.peek();
-    const on: string[] = [];
-    const off: string[] = [];
-    const args: string[] = [];
-    for (const [mode, input] of switches) if (input.checked !== now.has(mode)) (input.checked ? on : off).push(mode);
+    const on: { mode: string; arg?: string }[] = [];
+    const off: { mode: string; arg?: string }[] = [];
+    for (const [mode, input] of switches) if (input.checked !== now.has(mode)) (input.checked ? on : off).push({ mode });
     const wantedLimit = limit.value.trim();
     if (wantedLimit !== (now.get('l') ?? '')) {
-      if (wantedLimit) {
-        on.push('l');
-        args.push(wantedLimit);
-      } else off.push('l');
+      if (wantedLimit) on.push({ mode: 'l', arg: wantedLimit });
+      else off.push({ mode: 'l' });
     }
     const newKey = key.value.trim();
     const oldKey = now.get('k');
     // (The old key goes first: a server may refuse a second one.)
     if (newKey !== (oldKey ?? '') && oldKey !== undefined) client.send('MODE', [name, '-k', oldKey || '*']);
-    if (newKey && newKey !== oldKey) {
-      on.push('k');
-      args.push(newKey);
+    if (newKey && newKey !== oldKey) on.push({ mode: 'k', arg: newKey });
+    // (The server ignores what is more than it takes at a time.)
+    const most = Number(client.isupport.get('MODES')) || 3;
+    const letters = (sign: string, some: typeof on) => (some.length ? sign + some.map((c) => c.mode).join('') : '');
+    const changes = [...on, ...off];
+    for (let i = 0; i < changes.length; i += most) {
+      const some = changes.slice(i, i + most);
+      const change = letters('+', some.filter((c) => on.includes(c))) + letters('-', some.filter((c) => off.includes(c)));
+      client.send('MODE', [name, change, ...some.flatMap((c) => c.arg ?? [])]);
     }
-    const change = `${on.length ? `+${on.join('')}` : ''}${off.length ? `-${off.join('')}` : ''}`;
-    if (change) client.send('MODE', [name, change, ...args]);
   };
 
   const list = h('ul', { class: 'ban-list', 'aria-label': t('channel.bans') });

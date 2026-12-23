@@ -214,6 +214,22 @@ describe('who is away', () => {
     expect(fake.sent.filter((l) => l.includes('WHO #c'))).toHaveLength(1);
   });
 
+  it('is asked for again after leaving and coming back', async () => {
+    const fake = fakeChat();
+    serve(fake, (msg) => (msg.command === 'WHO' ? [':srv 354 me 913 #c bob G bobacc', ':srv 315 me #c :End'] : undefined));
+    fake.chat.client.isupport.set('WHOX', '');
+    fake.chat.client.state.value = 'connected';
+    fake.feed(...welcome());
+    for (let i = 0; i < 2; i++) {
+      fake.feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob', ':srv 366 me #c :End');
+      fake.chat.select('#c');
+      await settled();
+      expect(fake.chat.find('#c')!.members.value.get('bob')?.away).toBe(true);
+      fake.chat.part(fake.chat.find('#c')!);
+      fake.feed(':me!u@h PART #c');
+    }
+  });
+
   it('is asked for row by row in a large channel', async () => {
     const fake = fakeChat();
     serve(fake, (msg) => (msg.command === 'USERHOST' ? [`:srv 302 me :${msg.params.map((n) => `${n}=${n === 'u3' ? '-' : '+'}u@h`).join(' ')}`] : undefined));

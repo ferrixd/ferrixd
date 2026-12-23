@@ -118,6 +118,10 @@ describe('admin helpers', () => {
     expect(banHits('kline', 'eve!*@198.51.100.9', target)).toBe(true);
     expect(banHits('kline', 'eve!*@198.51.100.9', sibling)).toBe(false);
     expect(banHits('kline', 'eve', target)).toBe(true);
+    // A bare address or range is no nick.
+    expect(banHits('kline', '198.51.100.0/24', target)).toBe(true);
+    expect(banHits('gline', '198.51.100.*', target)).toBe(true);
+    expect(banHits('kline', '192.0.2.0/24', target)).toBe(false);
     expect(banHits('kline', 'eve', sibling)).toBe(false);
     expect(banHits('dline', '198.51.100.*', target)).toBe(true);
     expect(banHits('dline', '', target)).toBe(false);

@@ -33,6 +33,13 @@ export class Presence {
     this.waiting = [];
   }
 
+  /** I joined `channel` (again): nobody told us who went away meanwhile. */
+  forget(channel: string): void {
+    this.asked.delete(this.client.fold(channel));
+    // (Nor the people of a large channel, who were asked for by nick.)
+    for (const name of this.asked) if (!this.client.isChannel(name)) this.asked.delete(name);
+  }
+
   /** `buffer` is shown: find out who of its members is away. */
   look(buffer: Buffer): void {
     const { client } = this;

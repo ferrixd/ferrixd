@@ -68,7 +68,8 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 
 **Mask forms** accepted in all three lists:
 
-- `nick!user@host` glob (`*`, `?`) — bare hosts normalize to `*!*@host`,
+- `nick!user@host` glob (`*`, `?`) — bare hosts and addresses
+  (anything with a `.`, `:` or `/`) normalize to `*!*@host`,
   bare nicks to `nick!*@*`; the host may be an address range such as
   `203.0.113.0/24`;
 - `~a:<glob>` — **account extban**: matches the sender's logged-in account

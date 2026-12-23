@@ -5053,19 +5053,8 @@ impl Server {
                     .to_line(),
                 );
             }
-            for (letter, list) in [('b', &d.bans), ('e', &d.exceptions), ('I', &d.invex)] {
-                for chunk in list.chunks(6) {
-                    link.send(
-                        LinkMessage::Smode {
-                            channel: d.name.clone(),
-                            source: "*".to_owned(),
-                            ts,
-                            flags: format!("+{}", letter.to_string().repeat(chunk.len())),
-                            args: chunk.iter().map(|b| b.mask.clone()).collect(),
-                        }
-                        .to_line(),
-                    );
-                }
+            for line in list_lines(&d, ts) {
+                link.send(line);
             }
             // Outstanding invitations, so a `+i` channel stays joinable for
             // someone invited before the link came up.
@@ -8095,6 +8084,20 @@ impl Server {
         out
     }
 
+    /// How many lines [`Self::created_channel_lines`] may take when a peer
+    /// brings the channel `folded`: none if it is here and not registered.
+    pub(crate) fn saved_lines(&self, folded: &str) -> usize {
+        let lines = |list: &[Ban]| list.len().div_ceil(LIST_LINE_ENTRIES);
+        match self.registered_channels.get(folded) {
+            Some(record) => {
+                let lists = &record.lists;
+                2 + lines(&lists.bans) + lines(&lists.exceptions) + lines(&lists.invex)
+            }
+            None if self.find_channel(folded).is_none() => 2,
+            None => 0,
+        }
+    }
+
     /// Whether a channel is registered.
     #[must_use]
     pub fn is_channel_registered(&self, folded: &str) -> bool {
@@ -8259,8 +8262,8 @@ impl Server {
     }
 
     /// Tell the peers what a channel that was just created here starts with,
-    /// where they do not know it: every peer when its topic and modes were
-    /// restored from a registration (each server keeps its own), and TS6
+    /// where they do not know it: every peer when its topic, modes and lists
+    /// were restored from a registration (each server keeps its own), and TS6
     /// peers always (their new channels have no modes, ours have `+nt`).
     /// `origin` is the peer that brought the channel, if one did. Call after
     /// the first member's `SJOIN` went out, or they do not know the channel.
@@ -8284,8 +8287,8 @@ impl Server {
         }
     }
 
-    /// The topic, if it was restored from a registration, and the modes of a
-    /// channel that was just created here, for the peers.
+    /// The modes of a channel that was just created here, for the peers, and
+    /// its topic and lists, if they were restored from a registration.
     pub(crate) fn created_channel_lines(&self, channel: &ChannelEntry) -> Vec<Bytes> {
         use crate::s2s::LinkMessage;
         let d = channel.data.lock();
@@ -8311,6 +8314,9 @@ impl Server {
             args,
         };
         lines.push(msg.to_line());
+        if restored {
+            lines.extend(list_lines(&d, d.created_at));
+        }
         lines
     }
 
@@ -11270,6 +11276,27 @@ impl ModeAccum {
         self.applied
     }
 }
+
+/// The ban, exception and invitation lists of a channel, for a peer.
+fn list_lines(d: &ChannelData, ts: u64) -> Vec<Bytes> {
+    let mut lines = Vec::new();
+    for (letter, list) in [('b', &d.bans), ('e', &d.exceptions), ('I', &d.invex)] {
+        for chunk in list.chunks(LIST_LINE_ENTRIES) {
+            let msg = crate::s2s::LinkMessage::Smode {
+                channel: d.name.clone(),
+                source: "*".to_owned(),
+                ts,
+                flags: format!("+{}", letter.to_string().repeat(chunk.len())),
+                args: chunk.iter().map(|b| b.mask.clone()).collect(),
+            };
+            lines.push(msg.to_line());
+        }
+    }
+    lines
+}
+
+/// Entries of a channel list per line to a peer.
+const LIST_LINE_ENTRIES: usize = 6;
 
 /// Per-list cap for the `+b`/`+e`/`+I` channel lists (`ISUPPORT MAXLIST`).
 pub(crate) const MAX_LIST_ENTRIES: usize = 100;

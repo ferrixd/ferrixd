@@ -1447,8 +1447,10 @@ pub(crate) fn channel_hides_members(channel: &ChannelEntry) -> bool {
     d.modes.quiet || d.modes.anonymous
 }
 
-/// Normalise a ban/K-Line mask to full `nick!user@host` glob form. Extended
-/// bans (`~a:…`) and IP masks are left untouched.
+/// Normalise a ban/K-Line mask to full `nick!user@host` glob form. A bare
+/// word is a nick, unless it has a character no nick has (`evil.example`,
+/// `192.0.2.0/24`, `2001:db8::1`): then it is a host or an address. Extended
+/// bans (`~a:…`) are left untouched.
 pub fn normalize_ban_mask(mask: &str) -> String {
     // A mute (`~m:…`) wraps any of the other forms.
     if let Some(inner) = mask.strip_prefix(state::MUTE_PREFIX)
@@ -1467,6 +1469,8 @@ pub fn normalize_ban_mask(mask: &str) -> String {
         }
     } else if mask.contains('@') {
         format!("*!{mask}")
+    } else if mask.contains(['.', ':', '/']) {
+        format!("*!*@{mask}")
     } else {
         format!("{mask}!*@*")
     }
@@ -3810,14 +3814,21 @@ impl Session {
         // inserting its member, closing the create/reap race (see `begin_join`).
         let (channel, created, _join_guard) = self.server.begin_join(&folded, name);
 
-        // Enforce join restrictions (never for the creator of a fresh channel).
-        // IRC operators bypass bans and `+i`; an invite bypasses `+i`, and one
-        // from a channel operator `+l` as well.
+        // Enforce join restrictions (never for the creator of a fresh channel;
+        // one that comes back from its registration has those saved with it,
+        // which hold for all but its operators: nobody is there to let them
+        // in). IRC operators bypass bans and `+i`; an invite bypasses `+i`,
+        // and one from a channel operator `+l` as well.
         let hostmask = self.entry.hostmask();
         let folded_nick = self.server.fold(&self.entry.nick());
         let is_oper = self.may(Privilege::Override);
         let account = self.account();
-        if !created {
+        let unrestricted = created
+            && (!self.server.is_channel_registered(&folded)
+                || account
+                    .as_deref()
+                    .is_some_and(|a| self.server.channel_access(&folded, a).op));
+        if !unrestricted {
             let data = channel.data.lock();
             let invite = data.invited.get(&folded_nick).copied();
             let rejection: Option<(u16, &str)> = if force {

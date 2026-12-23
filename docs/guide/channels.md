@@ -161,7 +161,9 @@ with `[persistence]` enabled — persists the channel's topic, modes, key, limit
 creation time and its `+b`, `+e` and `+I` lists to SQLite. From then on:
 
 - the channel's topic, modes and lists are **restored after a server
-  restart**, even if the channel was empty;
+  restart**, even if the channel was empty. They hold for the first to join an
+  empty channel too: only the founder and accounts with `OP` access get past
+  its bans, `+i`, `+k` and `+l`, and IRC operators past bans and `+i`;
 - its **history is kept** while the channel is empty and across restarts.
   An unregistered channel's history ends with the channel: it leaves
   memory when the channel empties. Its rows on disk are queued for

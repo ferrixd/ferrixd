@@ -27,7 +27,12 @@ client for moderators and long histories.
 - **A ban that matches everybody or more than half of the users is refused.**
   `KLINE -force` sets it anyway, and so does `ferrixd ctl bans add kline -force`.
 - **Address ranges in bans work.** `*!*@203.0.113.0/24` was accepted before but
-  matched no one: look through your configuration for such masks.
+  matched no one: look through your configuration for such masks. A host or an
+  address alone, such as `203.0.113.0/24`, now stands for `*!*@203.0.113.0/24`
+  instead of a nick.
+- **An empty registered channel keeps people out**: its bans, `+i`, `+k` and `+l`
+  hold for the first to join as well, except for the founder and accounts with
+  `OP` access.
 - **`SIGHUP` reloads the configuration** instead of ending the server, and
   `systemctl reload` works with the new
   [unit file](https://ferrixd.github.io/ferrixd/guide/deployment).
@@ -58,6 +63,9 @@ client for moderators and long histories.
   `casemapping = "rfc1459"`: a ban on `us[r]` did not match `us{r}`.
 - **Bans on IPv4 addresses did not match** clients that connected to a listener on
   an IPv6 address that also takes IPv4 (`[::]`).
+- **The first to join an empty registered channel** was let in whatever its bans
+  and modes said. The lists that come back with the channel now also reach the
+  linked servers.
 - **`KICK` in an anonymous channel (`+a`)** named the operator in the default
   reason, and the history named the person kicked.
 - **Removal records of end-to-end encryption devices** were kept without limit.
@@ -136,7 +144,7 @@ client for moderators and long histories.
   A registered channel keeps its age (#176).
 - **ACME** requests a new certificate when `domains` changed (#220). Verification
   mails carry the server's name and a message ID (#216). `uploads_per_hour = 0`
-  means no limit (#225).
+  means no limit (#225). `HEAD` of an upload says how long it is.
 - **Plugins**: data is written when the server stops (#226), bots come back (#227),
   and a refused `JOIN` does not use up an invitation (#229). Reading a UID of a
   TS6 server could panic on a malformed line (#248).
@@ -144,7 +152,7 @@ client for moderators and long histories.
   reactions (#232), direct conversations (#233), channels with a key (#235)
   and the nick (#236) are there after a reload; who is away (#234); invitations
   of others (#237); notifications on Android (#243); `WALLOPS` and server
-  notes (#244).
+  notes (#244). `/mode` without arguments shows the modes.
 
 ## [1.15.0] — 2026-12-23
 
