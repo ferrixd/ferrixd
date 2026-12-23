@@ -185,7 +185,8 @@ The published numbers are narrow measurements, not capacity guarantees:
   through; a broken moderation plugin does not block spam.
 - **A restart to load or update** a plugin; `REHASH` only applies changed
   grants.
-- **The SDK is GPL-3.0-or-later**, unlike ferrixd, and not on crates.io or npm.
+- **SDK 1.0.0 is GPL-3.0-or-later** and not on crates.io or npm. From 1.1.0 on
+  the SDK has ferrixd's license.
   [What that means](/guide/plugin-development#the-sdk)
 - **Catalog plugins are not audited.** Most have to be built from source, and an
   entry says only that the plugin was tried with the version it names.

@@ -59,13 +59,15 @@ ten in this version of ferrixd. The SDK's README has the build command for
 each language.
 
 - **Get it from the [releases](https://github.com/ferrixd/ferrixd-plugin-sdk/releases)**,
-  one archive per language. The Rust and AssemblyScript packages are not on
-  crates.io or npm, and cargo cannot use the repository as a `git`
-  dependency, because it does not support the repository's SHA-256 object
-  format. That is why the template has a `setup.sh`.
-- **It is GPL-3.0-or-later**, unlike ferrixd (MIT OR Apache-2.0). It becomes
-  part of your module, so a module you give to others comes under the GPL's
-  terms.
+  one archive per language. SDK 1.0.0 is not on crates.io or npm, and cargo
+  cannot use the repository as a `git` dependency, because it does not support
+  the repository's SHA-256 object format. That is why the template has a
+  `setup.sh`. Later versions can come from the registries too: the SDK's README
+  says which do.
+- **Its license is MIT OR Apache-2.0**, like ferrixd's, from version 1.1.0 on.
+  Version 1.0.0 is GPL-3.0-or-later. The SDK becomes part of your module, so a
+  module built with 1.0.0 comes under the GPL's terms when you give it to
+  others.
 
 You can do without it. The
 [word-filter](https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/word-filter)
