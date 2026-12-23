@@ -13,7 +13,7 @@ import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
 import { watchInstall } from './install';
 import { CallManager } from './calls/manager';
-import { IrcClient } from './irc/client';
+import { type Credentials, IrcClient } from './irc/client';
 import type { Message } from './irc/message';
 import { assertPasskey } from './passkey';
 import { forgetRevocations, LateRevocations, pendingRevocationTokens, rememberRevocation, retryRevocations, revokeKnownTokens, revokeLoginToken, revokeUploadTokens } from './logout';
@@ -84,6 +84,29 @@ function savedTokenFor(url: string, account: string | null | undefined): string 
   const saved = savedLogin();
   if (!saved.token || saved.url !== url || !account) return undefined;
   return saved.account?.toLowerCase() === account.toLowerCase() ? saved.token : undefined;
+}
+
+/** The login token to keep in this browser when logging in with `login`
+ * (`usingToken`: with a token rather than a password). */
+function rememberedToken(login: LoginResult, usingToken: boolean): { token?: string } {
+  if (!login.remember) return {};
+  // A password login with "Remember me" keeps the token saved for this
+  // server and account until it has a replacement (see the LOGINTOKEN
+  // note below, which revokes the old one): a mistyped password must not
+  // cost the working token.
+  const token = usingToken ? login.password : savedTokenFor(login.url, login.account);
+  if (!token) return {};
+  // Another tab may have replaced the token since this one read it (a
+  // renewal revokes the old one): the stored token wins over ours.
+  const stored = savedLogin();
+  return { token: stored.token && stored.url === login.url && stored.account === login.account ? stored.token : token };
+}
+
+/** What to log in with; nothing for a guest, or before registering. */
+function credentialsOf(login: LoginResult, usingToken: boolean): Credentials | undefined {
+  if (login.passkey) return { account: login.account ?? '', passkey: true };
+  if (!login.account || !login.password || login.register) return undefined;
+  return { account: login.account, password: login.password, ...(usingToken ? { token: true } : {}) };
 }
 
 /** Keep `--app-height` equal to the visual viewport, so the composer stays
@@ -209,18 +232,7 @@ async function main(): Promise<void> {
     // then a token we logged in with stays; a password is never written
     // (whatever it starts with: only a token we saved or received counts).
     const usingToken = Boolean(login.fromToken && login.password);
-    // A password login with "Remember me" keeps the token saved for this
-    // server and account until it has a replacement (see the LOGINTOKEN
-    // note below, which revokes the old one): a mistyped password must not
-    // cost the working token.
-    const kept = login.remember && !usingToken ? savedTokenFor(login.url, login.account) : undefined;
-    let remembered: { token?: string } = login.remember && usingToken && login.password ? { token: login.password } : kept ? { token: kept } : {};
-    // Another tab may have replaced the token since this one read it (a
-    // renewal revokes the old one): the stored token wins over ours.
-    const stored = savedLogin();
-    if (remembered.token && stored.token && stored.token !== remembered.token && stored.url === login.url && stored.account === login.account) {
-      remembered = { token: stored.token };
-    }
+    const remembered = rememberedToken(login, usingToken);
     saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey, ...(login.autoConnect && !login.account ? { autoConnect: true } : {}) });
     // Another tab that logs in with the shared token renews it and revokes
     // the old one: follow it, so this tab's next reconnect uses the token
@@ -533,6 +545,28 @@ async function main(): Promise<void> {
       saveLogin({ url: login.url, nick: answered.account, account: answered.account });
     };
     const verifying = verificationFlow(client, showApp);
+    /** The welcome: what waited for the connection goes out. */
+    const greeted = () => {
+      welcomed = true;
+      tokenRequested = tokenReceived;
+      registers.reset();
+      // Tokens an earlier logout from this account could not revoke.
+      const account = client.account.peek();
+      if (account) void retryRevocations(client, login.url, account, sessionToken);
+      if (pendingRegister && login.account && login.password) {
+        void sendRegister({ account: login.account, password: login.password, upgrade: false }, pendingRegister.email);
+      }
+    };
+    /** Registered or verified: the server logs the session in without a 900,
+     * so the account comes from the reply, before asking for a token. */
+    const accountReady = (msg: Message, text: string) => {
+      if (!login.account || !login.password) return;
+      if (msg.command === 'REGISTER') pendingRegister = null;
+      client.setCredentials({ account: login.account, password: login.password });
+      client.account.value = msg.params[1] ?? login.account;
+      requestLoginToken();
+      chat.toast(msg.params.at(-1) ?? text);
+    };
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
@@ -545,35 +579,12 @@ async function main(): Promise<void> {
       if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
         receiveLoginToken(msg.params[3], msg.params[2], msg.tags.label);
       }
-      if (msg.command === '001') {
-        welcomed = true;
-        tokenRequested = tokenReceived;
-        registers.reset();
-        // Tokens an earlier logout from this account could not revoke.
-        const account = client.account.peek();
-        if (account) void retryRevocations(client, login.url, account, sessionToken);
-        if (pendingRegister && login.account && login.password) {
-          void sendRegister({ account: login.account, password: login.password, upgrade: false }, pendingRegister.email);
-        }
-      }
+      if (msg.command === '001') greeted();
       const answered = registers.take(msg);
       if (answered && msg.command === 'REGISTER') finishRegistration(answered);
-      if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
-        pendingRegister = null;
-        client.setCredentials({ account: login.account, password: login.password });
-        client.account.value = msg.params[1] ?? login.account;
-        requestLoginToken();
-        chat.toast(msg.params.at(-1) ?? t('login.registered'));
-      }
+      if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS') accountReady(msg, t('login.registered'));
       verifying.answer(msg, login.account);
-      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
-        client.setCredentials({ account: login.account, password: login.password });
-        // The server logs the session in without a 900: take the account
-        // from the reply, as for REGISTER SUCCESS, before asking for a token.
-        client.account.value = msg.params[1] ?? login.account;
-        requestLoginToken();
-        chat.toast(msg.params.at(-1) ?? t('login.verified'));
-      }
+      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS') accountReady(msg, t('login.verified'));
     });
 
     // A failure before the first welcome (bad password, unreachable
@@ -638,11 +649,7 @@ async function main(): Promise<void> {
       };
     };
 
-    const credentials = login.passkey
-      ? { account: login.account ?? '', passkey: true }
-      : login.account && login.password && !login.register
-        ? { account: login.account, password: login.password, ...(usingToken ? { token: true } : {}) }
-        : undefined;
+    const credentials = credentialsOf(login, usingToken);
     client.connect({ url: login.url, nick: login.nick, ...(credentials ? { credentials } : {}) });
     loginError = null;
     showApp();

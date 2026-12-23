@@ -91,6 +91,9 @@ const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadat
 /** Transparent batches whose lines are handled on arrival, not at the end. */
 const MEMBERSHIP_BATCHES = new Set(['netsplit', 'netjoin']);
 
+/** A batch whose lines are still arriving. */
+type OpenBatch = Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> };
+
 type Listener<T> = (value: T) => void;
 
 /** Close codes/reasons that should not be retried automatically. */
@@ -219,7 +222,7 @@ export class IrcClient {
   private saslBuffer = '';
   /** `renames`: nick changes seen while the batch was open (folded old
    * nick to new nick), applied to the snapshot rows that arrive later. */
-  private readonly openBatches = new Map<string, Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> }>();
+  private readonly openBatches = new Map<string, OpenBatch>();
   private readonly messageListeners = new Set<Listener<Message>>();
   private readonly batchListeners = new Set<Listener<Batch>>();
   private readonly closeListeners = new Set<() => void>();
@@ -734,42 +737,19 @@ export class IrcClient {
   }
 
   private handle(msg: Message): void {
-    // Batches: collect members until the batch ends.
-    const batchRef = msg.tags.batch;
     if (msg.command === 'BATCH') {
       this.handleBatch(msg);
       return;
     }
-    const open = batchRef ? this.openBatches.get(batchRef) : undefined;
-    // A live metadata change that arrives while a metadata reply is still
-    // open is newer than that reply's snapshot of the same key.
-    if (!open && msg.command === 'METADATA' && msg.params.length >= 2) {
-      const key = `${this.metadataTarget(msg.params[0] ?? '')}\0${msg.params[1]}`;
-      for (const b of this.openBatches.values()) if (b.type === 'metadata') (b.live ??= new Set()).add(key);
-    }
-    // A nick change while metadata is buffered: the buffered values (and
-    // the live changes that outrank them) move to the new nick, so the
-    // replay neither lands on the old name nor overwrites newer values.
-    if (!open && msg.command === 'NICK' && msg.source?.name && msg.params[0]) this.retargetBufferedMetadata(msg.source.name, msg.params[0]);
+    // Batches: collect members until the batch ends.
+    const open = msg.tags.batch ? this.openBatches.get(msg.tags.batch) : undefined;
     if (open) {
-      // Netjoin/netsplit lines take effect as they arrive, in order with
-      // unbatched lines around them (a KICK inside a netjoin's span must
-      // not be undone by replaying the JOIN at the batch's end).
-      if (MEMBERSHIP_BATCHES.has(open.type) && !open.parent && !open.tags.label) {
-        const { batch: _ref, ...tags } = msg.tags;
-        this.handle({ ...msg, tags });
-        return;
-      }
-      open.messages.push(this.reconcileRow(open, msg));
+      this.handleBatched(open, msg);
       return;
     }
-    const label = msg.tags.label;
-    if (label && this.pendingLabels.has(label)) {
-      this.pendingLabels.get(label)?.([msg]);
-      this.pendingLabels.delete(label);
-    }
+    this.noteLiveMetadata(msg);
+    this.answerLabel(msg.tags.label, [msg]);
     this.learnUserHost(msg);
-
     switch (msg.command) {
       case 'PING':
         this.send('PONG', msg.params);
@@ -780,6 +760,51 @@ export class IrcClient {
       case 'AUTHENTICATE':
         void this.handleAuthenticate(msg.params[0] ?? '+');
         return;
+      case '904':
+        this.saslFailed(msg);
+        return;
+    }
+    this.handleLogin(msg);
+    this.handleSession(msg);
+    this.emit(msg);
+  }
+
+  /** A line inside the open batch `open`. */
+  private handleBatched(open: OpenBatch, msg: Message): void {
+    // Netjoin/netsplit lines take effect as they arrive, in order with
+    // unbatched lines around them (a KICK inside a netjoin's span must
+    // not be undone by replaying the JOIN at the batch's end).
+    if (MEMBERSHIP_BATCHES.has(open.type) && !open.parent && !open.tags.label) this.handle(unbatched(msg));
+    else open.messages.push(this.reconcileRow(open, msg));
+  }
+
+  /** What an unbatched line changes about metadata replies still open. */
+  private noteLiveMetadata(msg: Message): void {
+    // A live metadata change that arrives while a metadata reply is still
+    // open is newer than that reply's snapshot of the same key.
+    if (msg.command === 'METADATA' && msg.params.length >= 2) {
+      const key = `${this.metadataTarget(msg.params[0] ?? '')}\0${msg.params[1]}`;
+      for (const b of this.openBatches.values()) if (b.type === 'metadata') (b.live ??= new Set()).add(key);
+    }
+    // A nick change while metadata is buffered: the buffered values (and
+    // the live changes that outrank them) move to the new nick, so the
+    // replay neither lands on the old name nor overwrites newer values.
+    if (msg.command === 'NICK' && msg.source?.name && msg.params[0]) this.retargetBufferedMetadata(msg.source.name, msg.params[0]);
+  }
+
+  /** Hand `messages` to whoever waits for the answer to `label`; whether
+   * anyone did. */
+  private answerLabel(label: string | undefined, messages: Message[]): label is string {
+    const waiting = label ? this.pendingLabels.get(label) : undefined;
+    if (!label || !waiting) return false;
+    waiting(messages);
+    this.pendingLabels.delete(label);
+    return true;
+  }
+
+  /** The numerics around logging in and getting a nick. */
+  private handleLogin(msg: Message): void {
+    switch (msg.command) {
       case '900':
         this.account.value = msg.params[2] ?? null;
         if (this.state.value === 'connected') this.fetchUploadToken();
@@ -791,74 +816,28 @@ export class IrcClient {
       case '903':
         this.send('CAP', ['END']);
         break;
-      case '904':
-        // Accounts without stored SCRAM credentials can only use PLAIN.
-        if (this.scram && !this.triedPlain) {
-          this.triedPlain = true;
-          this.scram = null;
-          this.send('AUTHENTICATE', ['PLAIN']);
-          return;
-        }
-        // ferrixd answers a login it did not check (throttled, or too
-        // many password checks at once) with a 904 that says to try again:
-        // the secret was not rejected.
-        this.authRejected = !/try again/i.test(msg.params.at(-1) ?? '');
-        this.authRetry = false;
-        // A reconnect of a session that was logged in, or a remembered login
-        // (a token): the credential still stands, so back off and reconnect
-        // as usual, even before the first welcome.
-        if (!this.authRejected && (this.welcomedOnce || this.options?.credentials?.token)) {
-          this.authRetry = true;
-          this.lastError.value = msg.params.at(-1) ?? 'SASL authentication failed';
-          this.ws?.close();
-          return;
-        }
-        throw new FatalError(msg.params.at(-1) ?? 'SASL authentication failed');
       case '902':
       case '905':
       case '906':
         throw new FatalError(msg.params.at(-1) ?? 'SASL authentication failed');
       case '001':
-        this.nick.value = msg.params[0] ?? this.nick.value;
-        this.state.value = 'connected';
-        this.attempt = 0;
-        this.lastError.value = null;
-        this.authRejected = false;
-        this.authRetry = false;
-        this.welcomedOnce = true;
-        if (this.account.value) this.fetchUploadToken();
-        break;
-      case 'NOTE':
-        if (msg.params[0] === 'ACCOUNT' && msg.params[1] === 'TOKEN' && msg.params[3]) {
-          this.uploadToken.value = msg.params[3];
-          // Renew well before the 12-hour expiry.
-          clearTimeout(this.tokenTimer);
-          this.tokenTimer = setTimeout(() => this.fetchUploadToken(), 6 * 60 * 60 * 1000);
-        }
-        break;
-      case '005':
-        for (const token of msg.params.slice(1, -1)) {
-          const eq = token.indexOf('=');
-          if (token.startsWith('-')) this.isupport.delete(token.slice(1));
-          else if (eq === -1) this.isupport.set(token, '');
-          else this.isupport.set(token.slice(0, eq), token.slice(eq + 1));
-        }
-        break;
-      case '433':
-        if (this.state.value === 'registering') {
-          // Taken: try the nick with a `_`, then with a few random digits
-          // (a nick at the length limit cannot grow), and give up after a
-          // few tries instead of looping.
-          if (++this.nickTries > 4) throw new FatalError(t('login.nickInUse', { nick: this.options?.nick ?? '' }));
-          const base = this.options?.nick ?? msg.params[1] ?? 'web';
-          const suffix = this.nickTries === 1 ? '_' : String(Math.floor(Math.random() * 900) + 100);
-          this.send('NICK', [`${base.slice(0, Math.max(1, this.maxNickLength() - suffix.length))}${suffix}`]);
-        }
+        this.welcomed(msg.params[0]);
         break;
       case '432':
-        // An invalid nick never gets a welcome: stop here with the reason
-        // instead of waiting for the server's registration timeout.
-        if (this.state.value === 'registering') throw new FatalError(t('login.badNick', { nick: msg.params[1] ?? this.options?.nick ?? '' }));
+      case '433':
+        if (this.state.value === 'registering') this.nickRefused(msg);
+        break;
+    }
+  }
+
+  /** What else changes the state of this connection. */
+  private handleSession(msg: Message): void {
+    switch (msg.command) {
+      case 'NOTE':
+        this.receiveUploadToken(msg.params);
+        break;
+      case '005':
+        for (const token of msg.params.slice(1, -1)) this.learnIsupport(token);
         break;
       case 'NICK':
         if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {
@@ -874,7 +853,74 @@ export class IrcClient {
         }
         break;
     }
-    this.emit(msg);
+  }
+
+  /** 904: try PLAIN, try again later, or give up. */
+  private saslFailed(msg: Message): void {
+    // Accounts without stored SCRAM credentials can only use PLAIN.
+    if (this.scram && !this.triedPlain) {
+      this.triedPlain = true;
+      this.scram = null;
+      this.send('AUTHENTICATE', ['PLAIN']);
+      return;
+    }
+    const reason = msg.params.at(-1);
+    // ferrixd answers a login it did not check (throttled, or too
+    // many password checks at once) with a 904 that says to try again:
+    // the secret was not rejected.
+    this.authRejected = !/try again/i.test(reason ?? '');
+    this.authRetry = false;
+    // A reconnect of a session that was logged in, or a remembered login
+    // (a token): the credential still stands, so back off and reconnect
+    // as usual, even before the first welcome.
+    if (!this.authRejected && (this.welcomedOnce || this.options?.credentials?.token)) {
+      this.authRetry = true;
+      this.lastError.value = reason ?? 'SASL authentication failed';
+      this.ws?.close();
+      return;
+    }
+    throw new FatalError(reason ?? 'SASL authentication failed');
+  }
+
+  private welcomed(nick: string | undefined): void {
+    this.nick.value = nick ?? this.nick.value;
+    this.state.value = 'connected';
+    this.attempt = 0;
+    this.lastError.value = null;
+    this.authRejected = false;
+    this.authRetry = false;
+    this.welcomedOnce = true;
+    if (this.account.value) this.fetchUploadToken();
+  }
+
+  private receiveUploadToken(params: string[]): void {
+    if (params[0] !== 'ACCOUNT' || params[1] !== 'TOKEN' || !params[3]) return;
+    this.uploadToken.value = params[3];
+    // Renew well before the 12-hour expiry.
+    clearTimeout(this.tokenTimer);
+    this.tokenTimer = setTimeout(() => this.fetchUploadToken(), 6 * 60 * 60 * 1000);
+  }
+
+  private learnIsupport(token: string): void {
+    const eq = token.indexOf('=');
+    if (token.startsWith('-')) this.isupport.delete(token.slice(1));
+    else if (eq === -1) this.isupport.set(token, '');
+    else this.isupport.set(token.slice(0, eq), token.slice(eq + 1));
+  }
+
+  /** The server does not take our nick, before the welcome. */
+  private nickRefused(msg: Message): void {
+    const refused = msg.params[1];
+    // An invalid nick never gets a welcome: stop here with the reason
+    // instead of waiting for the server's registration timeout.
+    if (msg.command === '432') throw new FatalError(t('login.badNick', { nick: refused ?? this.options?.nick ?? '' }));
+    // Taken: try the nick with a `_`, then with a few random digits
+    // (a nick at the length limit cannot grow), and give up after a
+    // few tries instead of looping.
+    if (++this.nickTries > 4) throw new FatalError(t('login.nickInUse', { nick: this.options?.nick ?? '' }));
+    const base = this.options?.nick ?? refused ?? 'web';
+    const suffix = this.nickTries === 1 ? '_' : String(Math.floor(Math.random() * 900) + 100);
+    this.send('NICK', [`${base.slice(0, Math.max(1, this.maxNickLength() - suffix.length))}${suffix}`]);
   }
 
   /** Keep my username and host as the server shows them. */
@@ -903,67 +949,54 @@ export class IrcClient {
 
   private handleBatch(msg: Message): void {
     const ref = msg.params[0] ?? '';
+    const id = ref.slice(1);
     if (ref.startsWith('+')) {
       const parent = msg.tags.batch;
-      const batch: Batch & { parent?: string } = {
-        type: msg.params[1] ?? '',
-        params: msg.params.slice(2),
-        tags: msg.tags,
-        messages: [],
-      };
-      if (parent) batch.parent = parent;
-      this.openBatches.set(ref.slice(1), batch);
+      this.openBatches.set(id, { type: msg.params[1] ?? '', params: msg.params.slice(2), tags: msg.tags, messages: [], ...(parent ? { parent } : {}) });
       return;
     }
-    const id = ref.slice(1);
     const batch = this.openBatches.get(id);
     this.openBatches.delete(id);
     if (!batch) return;
+    const parent = batch.parent ? this.openBatches.get(batch.parent) : undefined;
     // Batches that only group lines (netsplit/netjoin, metadata replies,
     // ISUPPORT): their lines are handled one by one, as if unbatched.
-    if (TRANSPARENT_BATCHES.has(batch.type)) {
-      const label = batch.tags.label;
-      if (label && this.pendingLabels.has(label)) {
-        this.pendingLabels.get(label)?.(batch.messages);
-        this.pendingLabels.delete(label);
-      }
-      const live = (batch as { live?: Set<string> }).live;
-      // Not over a newer live value of the same key.
-      // (METADATA <target> <key> …, and the numerics 761/766 <me> <target> <key> …)
-      const stale = (m: Message): boolean => {
-        const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
-        // (`*` is oneself, whom a live update names by nick.)
-        return Boolean(live && at >= 0 && live.has(`${this.metadataTarget(m.params[at] ?? '')}\0${m.params[at + 1]}`));
-      };
-      if (batch.parent && this.openBatches.has(batch.parent)) {
-        // Filtered here: the parent does not know which keys changed live
-        // while this batch was open.
-        this.openBatches.get(batch.parent)?.messages.push(...batch.messages.filter((m) => !stale(m)));
-        return;
-      }
-      for (const m of batch.messages) {
-        if (stale(m)) continue;
-        const { batch: _ref, ...tags } = m.tags;
-        this.handle({ ...m, tags });
-      }
+    if (TRANSPARENT_BATCHES.has(batch.type)) this.replayBatch(batch, parent);
+    else this.finishBatch(batch, parent);
+  }
+
+  private replayBatch(batch: OpenBatch, parent: OpenBatch | undefined): void {
+    this.answerLabel(batch.tags.label, batch.messages);
+    const { live } = batch;
+    // Not over a newer live value of the same key.
+    // (METADATA <target> <key> …, and the numerics 761/766 <me> <target> <key> …)
+    const stale = (m: Message): boolean => {
+      const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
+      // (`*` is oneself, whom a live update names by nick.)
+      return Boolean(live && at >= 0 && live.has(`${this.metadataTarget(m.params[at] ?? '')}\0${m.params[at + 1]}`));
+    };
+    if (parent) {
+      // Filtered here: the parent does not know which keys changed live
+      // while this batch was open.
+      parent.messages.push(...batch.messages.filter((m) => !stale(m)));
       return;
     }
+    for (const m of batch.messages) if (!stale(m)) this.handle(unbatched(m));
+  }
+
+  private finishBatch(batch: OpenBatch, parent: OpenBatch | undefined): void {
     // A multiline batch is one logical message.
-    const result: Message | Batch =
-      batch.type === 'draft/multiline' ? joinMultiline(batch) : batch;
-    if (batch.parent && this.openBatches.has(batch.parent)) {
-      if ('command' in result) this.openBatches.get(batch.parent)?.messages.push(result);
+    const whole = batch.type === 'draft/multiline' ? joinMultiline(batch) : null;
+    if (parent) {
+      if (whole) parent.messages.push(whole);
       return;
     }
-    const label = batch.tags.label;
-    if (label && this.pendingLabels.has(label)) {
-      this.pendingLabels.get(label)?.('command' in result ? [result] : batch.messages);
-      this.pendingLabels.delete(label);
-      if (this.quietLabels.delete(label) || batch.type === 'labeled-response') return;
-    }
-    if ('command' in result) {
-      this.emit(result);
-    } else if (batch.type === 'labeled-response') {
+    const answer = batch.type === 'labeled-response';
+    const { label } = batch.tags;
+    if (this.answerLabel(label, whole ? [whole] : batch.messages) && (this.quietLabels.delete(label) || answer)) return;
+    if (whole) {
+      this.emit(whole);
+    } else if (answer) {
       // Each line answers the labelled command: it carries the label, too.
       for (const m of batch.messages) this.emit(label ? { ...m, tags: { ...m.tags, label } } : m);
     } else {
@@ -1043,51 +1076,59 @@ export class IrcClient {
     this.saslBuffer = '';
     const creds = this.options?.credentials;
     if (!creds) return;
-    let reply: string;
+    let reply: string | null;
     if (creds.passkey) {
-      if (this.passkeyStep++ === 0) {
-        // Name the account (or none: any passkey for this site).
-        reply = creds.account ? toBase64(creds.account) : '';
-      } else {
-        try {
-          const request = JSON.parse(new TextDecoder().decode(fromBase64(payload))) as import('../passkey').PasskeyRequest;
-          if (!this.passkeyAsserter) throw new Error(t('passkey.unsupported'));
-          reply = toBase64(await this.passkeyAsserter(request));
-        } catch (err) {
-          this.send('AUTHENTICATE', ['*']);
-          // Before the first login this ends the attempt; on a reconnect the
-          // user clicks "Reconnect" to try again.
-          if (this.welcomedOnce) this.needsGesture = true;
-          else this.wantReconnect = false;
-          this.lastError.value = (err as { name?: string }).name === 'NotAllowedError' ? t('errors.passkeyCancelled') : String((err as Error).message ?? err);
-          this.ws?.close();
-          return;
-        }
-      }
-    } else if (!this.scram) {
+      // First name the account (or none: any passkey for this site).
+      if (this.passkeyStep++ === 0) reply = creds.account ? toBase64(creds.account) : '';
+      else reply = await this.passkeyReply(payload);
+    } else if (this.scram) {
+      reply = payload === '' ? this.scram.first() : await this.scramReply(this.scram, payload);
+    } else {
       this.submittedSecret = creds.password ?? null;
       reply = plainPayload(creds.account, creds.password ?? '');
-    } else if (payload === '') {
-      reply = this.scram.first();
-    } else if (payload.startsWith('dj')) {
-      // "v=…": the server's final message.
-      if (!this.scram.verify(payload)) {
-        this.send('AUTHENTICATE', ['*']);
-        this.lastError.value = t('errors.scram');
-        return;
-      }
-      reply = '';
-    } else {
-      try {
-        reply = await this.scram.final(payload);
-      } catch (err) {
-        this.send('AUTHENTICATE', ['*']);
-        this.lastError.value = String(err);
-        return;
-      }
     }
+    if (reply === null) return;
     for (const line of chunkAuthenticate(reply)) this.send('AUTHENTICATE', [line]);
   }
+
+  /** The passkey's answer to the server's challenge, or null without one. */
+  private async passkeyReply(payload: string): Promise<string | null> {
+    try {
+      const request = JSON.parse(new TextDecoder().decode(fromBase64(payload))) as import('../passkey').PasskeyRequest;
+      if (!this.passkeyAsserter) throw new Error(t('passkey.unsupported'));
+      return toBase64(await this.passkeyAsserter(request));
+    } catch (err) {
+      this.send('AUTHENTICATE', ['*']);
+      // Before the first login this ends the attempt; on a reconnect the
+      // user clicks "Reconnect" to try again.
+      if (this.welcomedOnce) this.needsGesture = true;
+      else this.wantReconnect = false;
+      this.lastError.value = (err as { name?: string }).name === 'NotAllowedError' ? t('errors.passkeyCancelled') : String((err as Error).message ?? err);
+      this.ws?.close();
+      return null;
+    }
+  }
+
+  /** The next SCRAM message, or null when the server's was wrong. */
+  private async scramReply(scram: ScramSha256, payload: string): Promise<string | null> {
+    try {
+      // "v=…": the server's final message.
+      if (!payload.startsWith('dj')) return await scram.final(payload);
+      if (scram.verify(payload)) return '';
+      this.send('AUTHENTICATE', ['*']);
+      this.lastError.value = t('errors.scram');
+    } catch (err) {
+      this.send('AUTHENTICATE', ['*']);
+      this.lastError.value = String(err);
+    }
+    return null;
+  }
+}
+
+/** `msg` without its batch, to be handled on its own. */
+function unbatched(msg: Message): Message {
+  const { batch: _ref, ...tags } = msg.tags;
+  return { ...msg, tags };
 }
 
 /** Collapse a `draft/multiline` batch into one message. */

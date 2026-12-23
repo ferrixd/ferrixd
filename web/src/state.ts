@@ -6,7 +6,7 @@
 
 import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
 
-import { CALL_FAIL_CODES } from './calls/codes';
+import { isCallFailure } from './calls/codes';
 import { t } from './i18n';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
@@ -501,116 +501,97 @@ export class Chat {
   }
 
   private handle(msg: Message): void {
-    const p = msg.params;
     // A refused message says so itself, where it stands.
     if (msg.tags.label && this.answered(msg, msg.tags.label)) return;
-    switch (msg.command) {
-      case 'PRIVMSG':
-      case 'NOTICE': {
-        const out = this.messageLine(msg);
-        if (out) {
-          out.buffer.setTyping(out.line.nick, false);
-          this.deliver(out.buffer, out.line);
-        }
-        break;
-      }
-      case 'TAGMSG':
-        this.tagged(msg);
-        break;
-      case 'REDACT': {
-        const buffer = this.find(p[0] ?? '') ?? this.find(msg.source?.name ?? '');
-        buffer?.update(p[1] ?? '', (l) => ({ ...l, redacted: true, text: '' }));
-        break;
-      }
-      case 'JOIN':
-        this.joined(msg);
-        break;
-      case 'PART':
-      case 'KICK':
-        this.left(msg);
-        break;
-      case 'QUIT':
-        this.quit(msg);
-        break;
-      case 'NICK':
-        this.renamed(msg);
-        break;
-      case 'TOPIC': {
-        const buffer = this.find(p[0] ?? '');
-        if (buffer) {
-          buffer.topic.value = p[1] ?? '';
-          buffer.add([this.line(msg, 'topic', p[1] ?? '')], false);
-        }
-        break;
-      }
-      case '332':
-      case '331': {
-        const buffer = this.find(p[1] ?? '');
-        if (buffer) buffer.topic.value = msg.command === '332' ? (p[2] ?? '') : '';
-        break;
-      }
-      case '353':
-        this.names(msg);
-        break;
-      case '366': {
-        const channel = this.key(p[1] ?? '');
-        const pending = this.pendingNames.get(channel);
-        this.pendingNames.delete(channel);
-        const buffer = this.byKey.get(channel);
-        if (buffer && pending) buffer.members.value = pending;
-        break;
-      }
-      case 'MODE': {
-        const target = p[0] ?? '';
-        const buffer = this.find(target);
-        if (buffer?.kind === 'channel') {
-          this.applyPrefixModes(buffer, p.slice(1));
-          buffer.add([this.line(msg, 'mode', p.slice(1).join(' '))], false);
-        }
-        break;
-      }
-      case 'AWAY': {
-        const folded = this.client.fold(msg.source?.name ?? '');
-        for (const buffer of this.buffers.peek()) {
-          const member = buffer.members.peek().get(folded);
-          if (member) buffer.setMembers((m) => m.set(folded, { ...member, away: p.length > 0 }));
-        }
-        break;
-      }
-      case 'MARKREAD':
-        this.markedRead(msg);
-        break;
-      case 'RENAME':
-        this.channelRenamed(msg);
-        break;
-      case 'INVITE': {
-        const text = t('chat.invited', { nick: msg.source?.name ?? '', channel: p[1] ?? '' });
-        this.toast(text);
-        this.info(text);
-        break;
-      }
-      case 'FAIL':
-        // Call failures are reported by the call UI.
-        if (p[0] === 'CALL' || (p[0] === 'TAGMSG' && CALL_FAIL_CODES.has(p[1] ?? ''))) break;
-        // An unset profile key is an empty field, not an error: the
-        // profile store clears it (see `Profiles`).
-        if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET') break;
-        if (p[0] === 'CHATHISTORY') {
-          for (const b of this.buffers.peek()) if (b.loadingHistory.peek() && p.some((x) => this.key(x) === this.key(b.name.peek()))) b.setLoading('failed');
-        }
-        this.toast(p.at(-1) ?? t('errors.generic'), 'error');
-        this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
-        break;
-      case 'ERROR':
-        this.info(p[0] ?? t('state.disconnected'), 'error');
-        break;
-      case '001':
-        this.rejoin();
-        this.info(p.at(-1) ?? '');
-        break;
-      default:
-        if (/^[0-9]{3}$/.test(msg.command)) this.numeric(msg);
+    const handler = this.handlers.get(msg.command);
+    if (handler) handler(msg, msg.params);
+    else if (/^[0-9]{3}$/.test(msg.command)) this.numeric(msg);
+  }
+
+  /** What each command does to the chat; other numerics go to `numeric`. */
+  private readonly handlers = new Map<string, (msg: Message, params: string[]) => void>([
+    ['PRIVMSG', (msg) => this.spoken(msg)],
+    ['NOTICE', (msg) => this.spoken(msg)],
+    ['TAGMSG', (msg) => this.tagged(msg)],
+    ['REDACT', (msg, [target = '', id = '']) => {
+      const buffer = this.find(target) ?? this.find(msg.source?.name ?? '');
+      buffer?.update(id, (l) => ({ ...l, redacted: true, text: '' }));
+    }],
+    ['JOIN', (msg) => this.joined(msg)],
+    ['PART', (msg) => this.left(msg)],
+    ['KICK', (msg) => this.left(msg)],
+    ['QUIT', (msg) => this.quit(msg)],
+    ['NICK', (msg) => this.renamed(msg)],
+    ['TOPIC', (msg, [channel = '', topic = '']) => {
+      this.setTopic(channel, topic)?.add([this.line(msg, 'topic', topic)], false);
+    }],
+    ['331', (_msg, [, channel = '']) => void this.setTopic(channel, '')],
+    ['332', (_msg, [, channel = '', topic = '']) => void this.setTopic(channel, topic)],
+    ['353', (msg) => this.names(msg)],
+    ['366', (_msg, [, channel = '']) => this.namesEnd(this.key(channel))],
+    ['MODE', (msg, [target = '', ...modes]) => {
+      const buffer = this.find(target);
+      if (buffer?.kind !== 'channel') return;
+      this.applyPrefixModes(buffer, modes);
+      buffer.add([this.line(msg, 'mode', modes.join(' '))], false);
+    }],
+    ['AWAY', (msg, params) => this.setAway(msg.source?.name ?? '', params.length > 0)],
+    ['MARKREAD', (msg) => this.markedRead(msg)],
+    ['RENAME', (msg) => this.channelRenamed(msg)],
+    ['INVITE', (msg, [, channel = '']) => {
+      const text = t('chat.invited', { nick: msg.source?.name ?? '', channel });
+      this.toast(text);
+      this.info(text);
+    }],
+    ['FAIL', (_msg, params) => this.failed(params)],
+    ['ERROR', (_msg, [reason]) => this.info(reason ?? t('state.disconnected'), 'error')],
+    ['001', (_msg, params) => {
+      this.rejoin();
+      this.info(params.at(-1) ?? '');
+    }],
+  ]);
+
+  /** A message or notice. */
+  private spoken(msg: Message): void {
+    const out = this.messageLine(msg);
+    if (!out) return;
+    out.buffer.setTyping(out.line.nick, false);
+    this.deliver(out.buffer, out.line);
+  }
+
+  private setTopic(channel: string, topic: string): Buffer | undefined {
+    const buffer = this.find(channel);
+    if (buffer) buffer.topic.value = topic;
+    return buffer;
+  }
+
+  /** The list of members is complete. */
+  private namesEnd(channel: string): void {
+    const pending = this.pendingNames.get(channel);
+    this.pendingNames.delete(channel);
+    const buffer = this.byKey.get(channel);
+    if (buffer && pending) buffer.members.value = pending;
+  }
+
+  private setAway(nick: string, away: boolean): void {
+    const folded = this.client.fold(nick);
+    for (const buffer of this.buffers.peek()) {
+      const member = buffer.members.peek().get(folded);
+      if (member) buffer.setMembers((m) => m.set(folded, { ...member, away }));
     }
+  }
+
+  private failed(p: string[]): void {
+    // Call failures are reported by the call UI.
+    if (isCallFailure(p)) return;
+    // An unset profile key is an empty field, not an error: the
+    // profile store clears it (see `Profiles`).
+    if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET') return;
+    if (p[0] === 'CHATHISTORY') {
+      for (const b of this.buffers.peek()) if (b.loadingHistory.peek() && p.some((x) => this.key(x) === this.key(b.name.peek()))) b.setLoading('failed');
+    }
+    this.toast(p.at(-1) ?? t('errors.generic'), 'error');
+    this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
   }
 
   /** A typing notice or a reaction. */
@@ -821,17 +802,9 @@ export class Chat {
     // Mine: by nick, or the echo of my own waiting toggle (in an
     // anonymous channel the echo's sender is not my nick).
     const anonymousEcho = msg.source?.user === 'anonymous' && this.client.fold(nick) === 'anonymous';
-    // The oldest toggle still unechoed: this echo answers it when it
-    // matches (rapid clicks queue several).
-    const sent = this.sentReacts.get(ownKey);
-    const answers = (this.me(nick) || anonymousEcho) && sent?.[0]?.want === !!react;
-    if (answers) {
-      sent?.shift();
-      if (!sent?.length) this.sentReacts.delete(ownKey);
-      // The last one answered: nothing waits any more.
-      if (!sent?.length && this.pendingReacts.get(ownKey)?.want === !!react) this.clearPendingReact(ownKey);
-    }
-    if (this.me(nick) || (anonymousEcho && answers)) {
+    const mine = this.me(nick) || anonymousEcho;
+    const answers = mine && this.answersToggle(ownKey, !!react);
+    if (this.me(nick) || answers) {
       if (react) this.ownReacts.add(ownKey);
       else this.ownReacts.delete(ownKey);
     }
@@ -841,6 +814,21 @@ export class Chat {
     } else if (unreact) {
       buffer.update(target, (l) => withoutReaction(l, unreact, nick, (n) => this.client.fold(n)));
     }
+  }
+
+  /** Whether the echo of a reaction set (`on`) or taken back answers the
+   * oldest toggle still unechoed (rapid clicks queue several), which then
+   * waits no more. */
+  private answersToggle(ownKey: string, on: boolean): boolean {
+    const sent = this.sentReacts.get(ownKey);
+    if (!sent || sent[0]?.want !== on) return false;
+    sent.shift();
+    if (!sent.length) {
+      this.sentReacts.delete(ownKey);
+      // The last one answered: nothing waits any more.
+      if (this.pendingReacts.get(ownKey)?.want === on) this.clearPendingReact(ownKey);
+    }
+    return true;
   }
 
   private numeric(msg: Message): void {
@@ -1059,37 +1047,7 @@ export class Chat {
       return { ...lineTags, label };
     };
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
-    const lines = text.replace(/\r/g, '').split('\n');
-    const action = lines.length === 1 && text.startsWith('/me ');
-    const budget = this.client.textBudget(target);
-    if (action) {
-      // Each piece a whole CTCP ACTION: a batch would split the CTCP.
-      for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) {
-        send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], labelled(tags));
-      }
-    } else if (this.client.has('draft/multiline') && this.client.has('batch')) {
-      const limits = this.client.multilineLimits();
-      // Within the server's limits: a longer text goes out as several
-      // batches rather than one the server refuses.
-      for (const chunk of multilineChunks(multilinePieces(lines, Math.min(budget, limits.maxBytes)), limits)) {
-        // A run of one line (one too long for a batch) is a plain message:
-        // the server counts it as a full command, and so does the bucket.
-        if (chunk.length === 1) {
-          send('PRIVMSG', [target, chunk[0]!.text], labelled(tags));
-          continue;
-        }
-        const ref = `ml${Date.now().toString(36)}${(++this.nextBatchRef).toString(36)}`;
-        send('BATCH', [`+${ref}`, 'draft/multiline', target], labelled(tags));
-        for (const piece of chunk) {
-          send('PRIVMSG', [target, piece.text], piece.concat ? { batch: ref, 'draft/multiline-concat': '' } : { batch: ref });
-        }
-        send('BATCH', [`-${ref}`]);
-      }
-    } else {
-      // Each piece a message of its own, with the formatting the text
-      // had where it starts.
-      for (const piece of multilinePieces(lines, budget)) send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], labelled(tags));
-    }
+    this.sendText(target, text, send, () => labelled(tags));
     if (tracked && !lost) {
       setTimeout(() => {
         const open = [...this.sending].filter(([, s]) => s.id === id);
@@ -1098,20 +1056,59 @@ export class Chat {
       }, SEND_TIMEOUT_MS);
     }
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
-    if (!this.client.has('echo-message')) {
-      this.deliver(buffer, {
-        key: localKey(),
-        time: Date.now(),
-        kind: action ? 'action' : 'privmsg',
-        nick: this.client.nick.peek(),
-        text: action ? text.slice(4) : text,
-        self: true,
-        highlight: false,
-        reactions: {},
-        redacted: false,
-        ...(replyTo ? { replyTo } : {}),
-        ...(extraTags[VOICE_TAG] && decodeVoice(extraTags[VOICE_TAG]) ? { voice: decodeVoice(extraTags[VOICE_TAG]) as VoiceMeta } : {}),
-      });
+    if (!this.client.has('echo-message')) this.deliver(buffer, this.ownLine(text, replyTo, decodeVoice(extraTags[VOICE_TAG])));
+  }
+
+  /** `text` as the message of ours it becomes, where no echo shows it. */
+  private ownLine(text: string, replyTo: string | undefined, voice: VoiceMeta | null | undefined): Line {
+    const action = isAction(text);
+    return {
+      key: localKey(),
+      time: Date.now(),
+      kind: action ? 'action' : 'privmsg',
+      nick: this.client.nick.peek(),
+      text: action ? text.slice(4) : text,
+      self: true,
+      highlight: false,
+      reactions: {},
+      redacted: false,
+      ...(replyTo ? { replyTo } : {}),
+      ...(voice ? { voice } : {}),
+    };
+  }
+
+  /** Send `text` to `target` in as few messages as the server allows; `tags`
+   * gives each message (or batch) its own. */
+  private sendText(target: string, text: string, send: (command: string, params: string[], tags?: Record<string, string>) => void, tags: () => Record<string, string>): void {
+    const lines = text.replace(/\r/g, '').split('\n');
+    const budget = this.client.textBudget(target);
+    if (isAction(text)) {
+      // Each piece a whole CTCP ACTION: a batch would split the CTCP.
+      for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags());
+      return;
+    }
+    if (!this.client.has('draft/multiline') || !this.client.has('batch')) {
+      // Each piece a message of its own, with the formatting the text
+      // had where it starts.
+      for (const piece of multilinePieces(lines, budget)) send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], tags());
+      return;
+    }
+    const limits = this.client.multilineLimits();
+    // Within the server's limits: a longer text goes out as several
+    // batches rather than one the server refuses.
+    for (const chunk of multilineChunks(multilinePieces(lines, Math.min(budget, limits.maxBytes)), limits)) {
+      // A run of one line (one too long for a batch) is a plain message:
+      // the server counts it as a full command, and so does the bucket.
+      if (chunk.length === 1) {
+        send('PRIVMSG', [target, chunk[0]!.text], tags());
+        continue;
+      }
+      const ref = `ml${Date.now().toString(36)}${(++this.nextBatchRef).toString(36)}`;
+      send('BATCH', [`+${ref}`, 'draft/multiline', target], tags());
+      for (const piece of chunk) {
+        send('PRIVMSG', [target, piece.text], piece.concat ? { batch: ref, 'draft/multiline-concat': '' } : { batch: ref });
+      }
+      send('BATCH', [`-${ref}`]);
     }
   }
 
@@ -1320,4 +1317,9 @@ export function multilineChunks<T extends string | MultilinePiece>(lines: readon
   }
   if (chunk.length) chunks.push(chunk);
   return chunks;
+}
+
+/** Whether `text` is a `/me` action. */
+function isAction(text: string): boolean {
+  return text.startsWith('/me ') && !text.includes('\n');
 }
