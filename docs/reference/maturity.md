@@ -5,7 +5,7 @@ the platform features arrived in December 2026. *Implemented* is not the
 same as *proven in production*. This page gives every major feature a
 maturity status, separately from whether it exists.
 
-**Last reviewed:** 1.14.0 (2026-12-23). The status is reviewed for every
+**Last reviewed:** 1.15.0 (2026-12-23). The status is reviewed for every
 minor release as part of the
 [release checklist](/internals/release-policy#release-checklist).
 
@@ -121,7 +121,7 @@ behaviour is solid, but the name and details follow upstream.
 
 ### Deprecated
 
-None at 1.14.0.
+None at 1.15.0.
 
 ### Planned
 

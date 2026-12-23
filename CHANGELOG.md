@@ -6,6 +6,58 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.15.0] — 2026-12-23
+
+The developer ecosystem release: writing a plugin is documented from the first
+line to publishing it, plugins have a compatibility promise that is tested, and
+there is a catalog of plugins to install.
+
+### Upgrading from 1.14
+
+- **Nothing has to change.** Replace the binary and restart. There are no new
+  settings, no database changes and no new frames between servers. The plugin
+  ABI is still 4, and all plugins that worked keep working.
+- **New warnings about plugins** are possible: `plugin.hook_ignored` names a
+  function that looks like a hook but is never called, usually because of a
+  typing error. The plugin was loaded, and that function ignored, before too.
+- **If you run the `llm-assistant` example**, build it again: version 0.1.1
+  fixes a leak that stops it in time.
+- **Rolling back** to 1.14 or older needs no conversion. For versions before
+  1.13, see the notes on configuration there.
+
+### Added
+
+- **[Developer guide](https://ferrixd.github.io/ferrixd/guide/plugin-development)**
+  for plugins (#129): the SDK, hooks, manifests, building, testing without and
+  with a server, errors, logging and publishing.
+- **A [template](https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/template)**
+  for new plugins, and two more examples: `word-filter`, one file without
+  dependencies, and `greeter` (#129).
+- **[Compatibility policy](https://ferrixd.github.io/ferrixd/reference/plugin-compatibility)**
+  for the plugin ABI (#130): what may change, how something is deprecated, and
+  a migration guide. The ABI is also published
+  [as data](https://ferrixd.github.io/ferrixd/plugin-abi.json).
+- **[Plugin catalog](https://ferrixd.github.io/ferrixd/reference/plugin-catalog)**
+  with nine plugins, and rules for adding yours (#131).
+- **`ferrixd plugin inspect`** shows the lowest ABI a module needs, and notes
+  misspelled hooks and a manifest whose `abi` is too low (#130). `--json` has
+  `min_abi`, `server_abi` and `notes`.
+- **Tests** (#129, #130): plugins compiled for every earlier ABI run in each
+  build. The examples and the SDK's demo plugins in ten languages are used in a
+  running server.
+
+### Changed
+
+- **A plugin that needs a function this server does not have** is refused with
+  the function's name, instead of an error of the WebAssembly runtime (#130).
+  `ferrixd plugin inspect` now reports this as a problem, and also a missing
+  `memory` or `alloc`; both exit with `1`.
+
+### Fixed
+
+- The `llm-assistant` example took new memory for every event and never
+  returned it, until its limit was reached and it stopped answering.
+
 ## [1.14.0] — 2026-12-23
 
 The web client release: the chat and the calls were reviewed and reworked, and
@@ -2083,7 +2135,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.14.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.15.0...HEAD
+[1.15.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.15.0
 [1.14.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.14.0
 [1.13.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.13.0
 [1.12.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.12.0

@@ -2,7 +2,7 @@
 
 The technical limits and known gaps of ferrixd, collected in one place.
 Each entry links to the page with the details and, where work is planned,
-to the GitHub issue that tracks it. This page describes **1.14.0**; it is
+to the GitHub issue that tracks it. This page describes **1.15.0**; it is
 reviewed with every minor release.
 
 For the maturity of each feature see [Feature Maturity](/reference/maturity);
