@@ -1,4 +1,10 @@
-# Web Push <Badge type="info" text="Beta" />
+---
+maturity: beta
+since: '1.7'
+keywords: [push notifications, VAPID]
+---
+
+# Web Push
 
 With `[webpush]` enabled, ferrixd sends **Web Push notifications** for
 direct messages and mentions, so they reach a browser whose ferrix tab is
@@ -143,7 +149,7 @@ advertises the soju vendor name `soju.im/webpush` as an alias, so existing
 clients (goguma, gamja, …) work unchanged. The capability carries no
 value; the server's VAPID public key is in `ISUPPORT VAPID=<base64url>`.
 
-```
+```text
 » WEBPUSH REGISTER https://push.example/abc p256dh=BNc…;auth=tBH…
 « :irc.example.org WEBPUSH REGISTER https://push.example/abc
 » WEBPUSH UNREGISTER https://push.example/abc

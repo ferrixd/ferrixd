@@ -11,7 +11,7 @@ use bytes::Bytes;
 use smallvec::SmallVec;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::cap::{Cap, CapSet};
@@ -41,6 +41,8 @@ struct NetBatchState {
     opened: HashSet<u64>,
     /// Those connections, to close the batch on.
     connections: Vec<Arc<ClientEntry>>,
+    /// Users to tell at the end that there is metadata to synchronize.
+    to_sync: HashMap<u64, Arc<ClientEntry>>,
     closed: bool,
 }
 
@@ -101,6 +103,16 @@ impl NetBatch {
         }
     }
 
+    /// Have `entry` synchronize metadata once the batch is closed; `false` if
+    /// it is closed already.
+    pub(crate) fn sync_at_end(&self, entry: &Arc<ClientEntry>) -> bool {
+        let mut state = self.state.lock();
+        if !state.closed {
+            state.to_sync.insert(entry.id, entry.clone());
+        }
+        !state.closed
+    }
+
     /// Close the batch on every connection it was opened on; later events
     /// are delivered plain.
     pub fn close(&self) {
@@ -113,6 +125,14 @@ impl NetBatch {
             .build();
         for conn in connections {
             conn.send_direct(line.clone());
+        }
+        for user in std::mem::take(&mut state.to_sync).into_values() {
+            let later = crate::metadata::sync_later(&self.server, &user.nick(), "*ALL", 0);
+            user.for_each_connection(|conn| {
+                if conn.own_caps().metadata_sync() {
+                    conn.send_direct(later.clone());
+                }
+            });
         }
     }
 }

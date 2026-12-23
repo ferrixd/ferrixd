@@ -31,7 +31,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 | 1.2 | `[plugins] max_memory`, `expose_private_messages`, `state_dir`, `grants` |
 | 1.1 | `[[webirc]]`, `[server] icon`, `ws_bind`, `wss_bind` |
 
-1.8, 1.9, 1.10, 1.12 and 1.14 added none. No key has been removed or renamed since
+1.8, 1.9, 1.10, 1.12, 1.14 and 1.15 added none. No key has been removed or renamed since
 1.0, so a configuration always works with a newer 1.x release.
 
 ## `[server]` — required {#server-required}

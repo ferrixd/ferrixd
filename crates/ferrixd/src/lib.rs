@@ -33,6 +33,7 @@ pub mod listener;
 pub mod logctl;
 pub mod mail;
 pub mod mask;
+pub(crate) mod metadata;
 pub mod metrics;
 pub mod netclient;
 pub mod nickhold;

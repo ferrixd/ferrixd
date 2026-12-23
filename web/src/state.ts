@@ -272,7 +272,7 @@ export class Chat {
   private pendingNames = new Map<string, Map<string, Member>>();
   private toastSeq = 0;
   readonly server: Buffer;
-  /** Everyone's profiles (`draft/metadata-2`). */
+  /** Everyone's profiles (`draft/metadata-3`). */
   readonly profiles: Profiles;
 
   /** Reaction toggles sent but not answered yet, by buffer, message and

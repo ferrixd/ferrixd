@@ -83,6 +83,10 @@ pub struct Session {
     /// incarnation): a later account registered under the same name is
     /// another account, which this login does not speak for.
     pub account_created_ms: Option<u64>,
+    /// The subscribed metadata keys this connection knows the values of, or
+    /// was told to ask for. The subscriptions are the user's, so another
+    /// connection may have added some.
+    pub(crate) metadata_offered: std::collections::HashSet<String>,
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
@@ -353,6 +357,7 @@ impl Session {
             password_failures: 0,
             passkey_reg: None,
             account_created_ms: None,
+            metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
             setname_times: Vec::new(),
             quit: None,
@@ -1000,6 +1005,19 @@ impl Session {
         }
     }
 
+    /// Show `target`'s metadata to this connection without being asked (see
+    /// [`crate::metadata::push_sync`]). In a labeled command the batch is
+    /// nested in the `labeled-response` one.
+    pub(crate) fn push_metadata(&self, target: &str, read: impl Fn() -> Vec<crate::metadata::Row>) {
+        if self.caps().metadata_sync() {
+            self.open_label_batch();
+        }
+        let outer = self.label_open.borrow().clone();
+        let nick = self.nick_or_star();
+        let server = &self.server;
+        crate::metadata::push_sync(server, &self.conn, &nick, target, outer.as_deref(), read);
+    }
+
     /// The streamed reply [`Session::finish_snapshot`] left for the
     /// connection to send, waiting for room, before it reads on.
     pub fn take_stream(&self) -> Option<Vec<Bytes>> {
@@ -1184,6 +1202,11 @@ impl Session {
         self.standard_reply("FAIL", command, code, context, text);
     }
 
+    /// Send a `WARN` standard reply.
+    pub fn warn(&self, command: &str, code: &str, context: &[&str], text: &str) {
+        self.standard_reply("WARN", command, code, context, text);
+    }
+
     /// Send a `NOTE` standard reply.
     pub fn note(&self, command: &str, code: &str, context: &[&str], text: &str) {
         self.standard_reply("NOTE", command, code, context, text);
@@ -1309,6 +1332,16 @@ impl Session {
     /// names — so the new device looks exactly like the others.
     fn attach_to(&mut self, user: Arc<ClientEntry>) {
         self.server.forget_connection_identity(&self.conn);
+        // What this connection set and subscribed to before registration
+        // (draft/metadata-3) is the user's now.
+        let (metadata, subs) = {
+            let mut d = self.conn.data.lock();
+            (
+                std::mem::take(&mut d.metadata),
+                std::mem::take(&mut d.metadata_subs),
+            )
+        };
+        crate::command::adopt_metadata(&self.server, &user, metadata, subs, self.conn.id);
         let reattached = user.live_connections() == 0;
         {
             let (nick, uname, host) = {
@@ -1373,6 +1406,15 @@ impl Session {
         } else if away.is_some() {
             self.numeric(RPL_NOWAWAY, &[], Some("You have been marked as being away"));
         }
+        // The user's other connections have the metadata of everyone in these
+        // channels; this one can ask for it now.
+        let subs = user.data.lock().metadata_subs.clone();
+        self.metadata_offered.clear();
+        if self.caps().metadata_sync() && !subs.is_empty() {
+            self.metadata_offered = subs;
+            let server = self.server_name();
+            self.send_bytes(crate::metadata::sync_later(server, &nick, "*ALL", 0));
+        }
     }
 
     /// The registration burst: 001–005, LUSERS and MOTD.
@@ -1421,10 +1463,11 @@ impl Session {
             self.isupport_sent = true;
         }
         self.send_lusers();
-        // draft/metadata-2: a client that negotiated the cap gets its own
-        // metadata (profile included) in a `metadata` batch before the end
-        // of the MOTD, an empty batch when there is none.
-        if self.caps().has(Cap::Metadata) {
+        // draft/metadata: a client that negotiated the cap gets its own
+        // metadata (profile included, and what it set before registration)
+        // in a `metadata` batch before the end of the MOTD, an empty batch
+        // when there is none.
+        if self.caps().metadata() {
             let nick = self.nick_or_star();
             // The opener goes out before the snapshot is read (as for
             // METADATA SYNC): a change queued meanwhile then follows the
@@ -1445,14 +1488,14 @@ impl Session {
                 .collect();
             own.sort();
             for (key, value) in &own {
-                self.send(
-                    Line::server(self.server_name())
-                        .command("METADATA")
-                        .param(&nick)
-                        .param(key)
-                        .param("*")
-                        .trailing(value),
-                );
+                self.send_bytes(crate::metadata::line(
+                    self.server_name(),
+                    &nick,
+                    self.caps(),
+                    &nick,
+                    key,
+                    Some(value),
+                ));
             }
             self.close_reply_batch();
         }
@@ -1478,8 +1521,9 @@ impl Session {
             format!("MODES={}", crate::command::MAX_MODE_CHANGES),
             "EXCEPTS=e".to_owned(),
             "INVEX=I".to_owned(),
-            // Account extban (`~a:<account>`), honoured in +b/+e/+I matching.
-            "EXTBAN=~,a".to_owned(),
+            // `~a:<account>` matches an account (+b/+e/+I), `~m:<mask>` mutes
+            // instead of banning (+b/+e).
+            "EXTBAN=~,am".to_owned(),
             // IRCv3 account-extban: `a` is the extban that matches accounts.
             "ACCOUNTEXTBAN=a".to_owned(),
             "MAXLIST=b:100,e:100,I:100".to_owned(),
@@ -1497,7 +1541,12 @@ impl Session {
             format!("MAXCHANNELS={max_ch}"),
             "CHATHISTORY=100".to_owned(),
             "MSGREFTYPES=timestamp,msgid".to_owned(),
-            "TARGMAX=PRIVMSG:1,NOTICE:1".to_owned(),
+            // An empty limit means that the command takes as many as fit.
+            format!(
+                "TARGMAX=JOIN:,KICK:{},LIST:,NAMES:{},NOTICE:1,PART:,PRIVMSG:1,TAGMSG:1,WHOIS:",
+                crate::command::MAX_KICK_TARGETS,
+                crate::command::MAX_NAMES_TARGETS,
+            ),
             "SAFELIST".to_owned(),
             "ELIST=CMNTU".to_owned(),
             "KNOCK".to_owned(),

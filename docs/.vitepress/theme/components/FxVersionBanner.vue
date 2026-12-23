@@ -15,7 +15,7 @@ const latest = computed(() => {
 </script>
 
 <template>
-  <div v-if="kind === 'dev' || kind === 'old'" class="fx-version-banner" :class="kind" role="note">
+  <section v-if="kind === 'dev' || kind === 'old'" class="fx-version-banner" :class="kind" aria-label="Version">
     <template v-if="kind === 'dev'">
       This is the documentation of the <strong>development version</strong>. It may describe features no release has yet.
     </template>
@@ -26,7 +26,7 @@ const latest = computed(() => {
       This is the documentation of ferrixd <strong>{{ site.current.version }}</strong>, which is <strong>no longer supported</strong>.
     </template>
     <a :href="latest" target="_self">Go to {{ site.latest.version }}, the latest release</a>
-  </div>
+  </section>
 </template>
 
 <style scoped>

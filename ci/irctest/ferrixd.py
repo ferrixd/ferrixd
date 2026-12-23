@@ -2,7 +2,7 @@
 
 Copied into irctest/controllers/ by the `irctest` CI job; intended for
 upstreaming to progval/irctest. Expects the `ferrixd` binary on PATH (or in
-$FERRIXD_BIN).
+$FERRIXD_BIN). $FERRIXD_CASEMAPPING sets the case mapping (default: ascii).
 """
 
 from __future__ import annotations
@@ -16,12 +16,17 @@ import time
 from pathlib import Path
 from typing import Any, List, Optional, Set, Type
 
+from irctest import patma
 from irctest.basecontrollers import BaseServerController, DirectoryBasedController
+
+CASEMAPPING = os.environ.get("FERRIXD_CASEMAPPING") or "ascii"
+NETWORK = "ferrixtest"
 
 TEMPLATE = """
 [server]
 name = "My.Little.Server"
-network = "ferrixtest"
+network = "{network}"
+casemapping = "{casemapping}"
 description = "test server"
 sid = "42X"
 tls_bind = "{hostname}:{tls_port}"
@@ -136,6 +141,25 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
     software_name = "ferrixd"
     supported_sasl_mechanisms: Set[str] = {"PLAIN", "SCRAM-SHA-256"}
     supports_sts = False
+    extban_mute_char = "m"
+    # What clients rely on, and a change of which should be deliberate.
+    isupport = {
+        "BOT": "B",
+        "CASEMAPPING": CASEMAPPING,
+        "CHANMODES": patma.ANYSTR,
+        "CHANTYPES": "#&",
+        "EXCEPTS": "e",
+        "EXTBAN": "~,am",
+        "INVEX": "I",
+        "MONITOR": patma.ANYSTR,
+        "MSGREFTYPES": "timestamp,msgid",
+        "NETWORK": NETWORK,
+        "PREFIX": "(ov)@+",
+        "STATUSMSG": "@+",
+        "TARGMAX": patma.ANYSTR,
+        "UTF8ONLY": None,
+        "WHOX": None,
+    }
     _port_wait_interval = 0.05
     # Each connection is served by its own task, so a line one client sends
     # may be processed just after another client's synchronising PING; give
@@ -194,6 +218,8 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
             tls_port = _free_port(hostname)
             plain = f'plain_bind = "{hostname}:{port}"'
         config = TEMPLATE.format(
+            network=NETWORK,
+            casemapping=CASEMAPPING,
             hostname=hostname,
             tls_port=tls_port,
             plain=plain,

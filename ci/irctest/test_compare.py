@@ -30,6 +30,7 @@ class Compare(unittest.TestCase):
         report = self.dir / "r.xml"
         report.write_text(xml)
         cmd = [sys.executable, str(compare.HERE / "compare.py"), str(report), "--out", str(self.dir / "res")]
+        cmd += ["--setting", 'casemapping = "ascii"']
         return subprocess.run(cmd, capture_output=True, check=False, env={}).returncode  # nosec B603
 
     def test_every_outcome_is_counted_once(self):
@@ -45,6 +46,7 @@ class Compare(unittest.TestCase):
         text = (self.dir / "res.md").read_text()
         self.assertIn("| 1 | 2 | 1 | ? |", text)
         self.assertIn("a.T::bad", text)
+        self.assertIn('- Setting: `casemapping = "ascii"`', text)
 
     def test_a_clean_run_passes_and_an_empty_one_does_not(self):
         self.assertEqual(self.run_with('<testsuite><testcase classname="a" name="b"/></testsuite>'), 0)

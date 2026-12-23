@@ -7,10 +7,18 @@
     "dev": "vitepress dev",
     "build": "vitepress build",
     "build:site": "node scripts/build-site.mjs",
-    "test": "node --test scripts/site.test.mjs",
-    "preview": "vitepress preview"
+    "test": "node --test scripts/site.test.mjs scripts/style.test.mjs",
+    "preview": "vitepress preview",
+    "check:style": "node scripts/check-style.mjs",
+    "check:links": "node scripts/check-links.mjs",
+    "check:site": "node scripts/check-site.mjs",
+    "check": "npm run check:style && npm run build && npm run check:links && npm run check:site"
   },
   "devDependencies": {
+    "@fontsource-variable/space-grotesk": "^5.3.1",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "axe-core": "^4.14.1",
+    "playwright": "^1.63.0",
     "vitepress": "^1.6.4"
   },
   "overrides": {

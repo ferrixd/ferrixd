@@ -47,13 +47,20 @@ thread_local! {
     static LAST_ASK: RefCell<HashMap<String, i64>> = RefCell::new(HashMap::new());
 }
 
-/// The host writes event payloads into memory it obtains from here.
+thread_local! {
+    static PAYLOAD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The host writes event payloads into memory it obtains from here. It never
+/// frees them, and only one is in use at a time, so one buffer serves all.
 #[unsafe(no_mangle)]
 pub extern "C" fn alloc(size: i32) -> i32 {
-    let mut buf = Vec::<u8>::with_capacity(size.max(0) as usize);
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr as i32
+    PAYLOAD.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.clear();
+        buf.reserve(size.max(0) as usize);
+        buf.as_mut_ptr() as i32
+    })
 }
 
 fn payload(ptr: i32, len: i32) -> Option<Value> {

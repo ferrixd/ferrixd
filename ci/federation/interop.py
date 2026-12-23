@@ -319,8 +319,40 @@ class Run:
         u[0].send("PRIVMSG #shared :together again")
         expect(u[2], "a message after the reconnect", says("PRIVMSG", "#shared", "together again"))
 
+    def refused(self, i: int, line: str) -> bool:
+        """Whether user `i`'s own server refuses this message to a channel."""
+        self.users[i].send(line)
+        self.users[i].send("PING :said")
+        got = self.users[i].wait(lambda t, s, c, p: c == "PONG" and p[-1] == "said", "PONG", 10)
+        return any(parse(x)[2] in ("404", "492") for x in got)
+
+    def silence(self) -> None:
+        """A mute (`~m:` here, a quiet on solanum) and `+C`, set on each
+        server, hold for a user of the next one."""
+        n, u = self.n, self.users
+        for i, op in enumerate(u):
+            j, channel = (i + 1) % 3, f"#quiet{i}"
+            op.send(f"JOIN {channel}")
+            sync(op)
+            n.until(f"{channel} everywhere", lambda c=channel, i=i, j=j: f"@user{i}" in n.view(j, [c], [])[c]["members"])
+            u[j].send(f"JOIN {channel}")
+            sync(u[j])
+            n.converge([channel], [])
+            letter, prefix = ("b", "~m:") if n.servers[i].kind == "ferrixd" else ("q", "")
+            speak, ctcp = f"PRIVMSG {channel} :may I", f"PRIVMSG {channel} :\x01VERSION\x01"
+            require(not self.refused(j, speak) and not self.refused(j, ctcp), "refused without a mute")
+            op.send(f"MODE {channel} +{letter} {prefix}user{j}!*@*")
+            n.until(f"user{j} muted by user{i}", lambda j=j, x=speak: self.refused(j, x))
+            op.send(f"MODE {channel} -{letter} {prefix}user{j}!*@*")
+            n.until(f"user{j} speaking again", lambda j=j, x=speak: not self.refused(j, x))
+            op.send(f"MODE {channel} +C")
+            n.until(f"no CTCP from user{j}", lambda j=j, x=ctcp: self.refused(j, x))
+            require(not self.refused(j, speak), "+C stopped an ordinary message")
+
     def features(self) -> None:
         """Uses what only some servers support; `seen` has who saw it."""
+        if any(s.kind == "solanum" for s in self.n.servers):
+            self.silence()
         n, u = self.n, self.users
         native = [i for i in range(3) if n.servers[i].kind == "ferrixd"]
         sender = max(native, key=lambda i: (n.servers[i].version, -i))

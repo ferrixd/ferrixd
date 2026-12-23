@@ -73,7 +73,7 @@ Measured with `npm run measure`: the client of each version against the same
 server, Chromium on the same 4-core Linux machine, the median of three runs.
 "First load" is what the login screen needs.
 
-| | 1.13.0 | 1.14.0 |
+| Measured | 1.13.0 | 1.14.0 |
 | --- | --- | --- |
 | 200 messages arriving in the open channel: work on the main thread | 5,634 ms | 256 ms |
 | Opening a channel with 200 messages: work on the main thread | 124 ms | 61 ms |

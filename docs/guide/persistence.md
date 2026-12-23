@@ -1,3 +1,9 @@
+---
+maturity: stable
+since: '1.0'
+keywords: [backup, restore, database, SQLite]
+---
+
 # Persistence & Durability
 
 What ferrixd writes to disk, **when** a write is durable, and how much a
@@ -49,7 +55,7 @@ restart.
 The ordinary-message path (`PRIVMSG`/`NOTICE`; kept `TAGMSG`s and
 multiline batches differ, see step 1):
 
-```
+```text
 client ─► dispatch ─► history.record() ─► delivery to recipients (fan-out)
                            │                 ┆ independent — either may finish first
                            └─► unbounded queue ─► writer thread ─► SQLite (WAL)

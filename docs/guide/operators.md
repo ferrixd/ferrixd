@@ -1,3 +1,7 @@
+---
+keywords: [kline, gline, ban, moderation, OPER]
+---
+
 # Operators & Moderation
 
 Two tiers of authority exist in ferrixd:
@@ -22,7 +26,7 @@ password_hash = "$argon2id$…"    # ferrixd hash-password
 
 At runtime:
 
-```
+```text
 OPER admin s3cret
 ```
 
@@ -73,7 +77,7 @@ Most of these are also available without an IRC client: through
 
 ### K-lines: banning by mask
 
-```
+```text
 KLINE *!*@*.bad.example :Spam network
 ```
 
@@ -95,7 +99,7 @@ internally. You ban what's actually there, not the cloak.
 
 ### D-lines: banning by IP, before the handshake
 
-```
+```text
 DLINE 203.0.113.* :DDoS source
 ```
 
@@ -139,7 +143,7 @@ Lookups, hits and timeouts are counted per zone in
 
 ### KILL
 
-```
+```text
 KILL mallory :Ban evasion
 ```
 
@@ -170,7 +174,7 @@ and `CHGHOST` can override a displayed host manually.
 
 ## REHASH
 
-```
+```text
 REHASH
 ```
 

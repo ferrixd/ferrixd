@@ -45,7 +45,9 @@ collected in [Known Limitations](/guide/known-limitations).
 | Topic length | 390 | fixed | `TOPICLEN` — enforced (truncated) |
 | Kick-reason length | 300 | fixed | `KICKLEN` — enforced (truncated) |
 | Away-reason length | 200 | fixed | `AWAYLEN` — enforced (truncated) |
-| Targets per PRIVMSG/NOTICE | 1 | fixed | `TARGMAX=PRIVMSG:1,NOTICE:1` |
+| Targets per PRIVMSG/NOTICE/TAGMSG | 1 | fixed | `TARGMAX` |
+| Users per KICK | 4 | fixed | `TARGMAX=KICK:4` — further ones are ignored |
+| Channels per NAMES | 10 | fixed | `TARGMAX=NAMES:10` — further ones are ignored |
 | Mode changes per MODE | 6 | fixed | `MODES=6` |
 | Ban/exception/invite entries | 100 per list | fixed | `MAXLIST` |
 | Channels per client | 50 | `max_channels` | `CHANLIMIT`; opers exempt |
@@ -54,7 +56,7 @@ collected in [Known Limitations](/guide/known-limitations).
 | Metadata subscriptions | 20 keys | fixed | `FAIL METADATA TOO_MANY_SUBS` beyond |
 | Multiline batch | 100 lines / 4096 bytes | fixed | advertised as the `draft/multiline` cap value; exceeding either kills the batch with `FAIL BATCH MULTILINE_MAX_LINES`/`MULTILINE_MAX_BYTES` |
 
-## Metadata (`draft/metadata-2`)
+## Metadata (`draft/metadata-3`)
 
 | Limit | Value |
 | --- | --- |
@@ -65,7 +67,7 @@ collected in [Known Limitations](/guide/known-limitations).
 Profile keys (saved on the account) have their own, tighter value limits —
 `bio` 300, `avatar` and `homepage` 256, `status` 128, `display-name`,
 `location` and `timezone` 64, `pronouns` 32, `color` 7 characters — and
-refuse control characters (`FAIL METADATA VALUE_INVALID`); see
+refuse control characters (`FAIL METADATA INVALID_VALUE`); see
 [Profiles](/guide/accounts#profiles).
 
 ## SASL & accounts

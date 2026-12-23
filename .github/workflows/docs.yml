@@ -6,7 +6,8 @@ name: docs
 #   - a push to main builds and deploys it;
 #   - a push to dev and a published release (release.yml) start a run on main;
 #   - once a week, so that support windows end without another change;
-#   - a pull request only builds its own documentation.
+#   - a pull request builds and checks its own documentation (npm run check;
+#     docs/internals/docs-style.md).
 
 on:
   push:
@@ -42,9 +43,47 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: docs/package-lock.json
-      - name: Build (also checks the links) and test the site scripts
+      - name: Style, site scripts, build, links
         working-directory: docs
-        run: npm ci && npm test && npm run build
+        run: npm ci && npm test && npm run check:style && npm run build && npm run check:links
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docs-site
+          path: docs/.vitepress/dist
+          include-hidden-files: true
+          retention-days: 7
+
+  # Accessibility, size budgets, search and use, in the three browser engines
+  # (WebKit is Safari's; the phones are emulated).
+  browsers:
+    name: site in ${{ matrix.browser }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: docs-site
+          path: docs/.vitepress/dist
+      - name: Install the browser
+        working-directory: docs
+        timeout-minutes: 12
+        # The runner has the libraries of Chromium and Firefox. The package
+        # mirror can be very slow, so only WebKit, which needs it, asks it.
+        run: npm ci && npx playwright install ${{ matrix.browser == 'webkit' && '--with-deps' || '' }} ${{ matrix.browser }}
+      - name: Check every page
+        working-directory: docs
+        run: npm run check:site -- --browser ${{ matrix.browser }}
 
   # The deployment environment accepts main only.
   forward:

@@ -44,7 +44,7 @@ certificate; the generator offers classic X25519, not the post-quantum
 hybrid groups)
 ([#109](https://github.com/ferrixd/ferrixd/issues/109)).
 
-| | 1,000 plaintext | 1,000 TLS | 10,000 plaintext | 10,000 TLS |
+| Measured | 1,000 plaintext | 1,000 TLS | 10,000 plaintext | 10,000 TLS |
 | --- | ---: | ---: | ---: | ---: |
 | Server RSS, all established | 31.6 MiB | 41.7 MiB | 198 MiB | 294 MiB |
 | **RSS per connection** | **19.3 KiB** | **29.7 KiB** | **19.0 KiB** | **28.8 KiB** |
@@ -120,7 +120,7 @@ common words (in about half the messages), mid-frequency words (1 in 40)
 and rare ones (1 in 15,000)
 ([#113](https://github.com/ferrixd/ferrixd/issues/113)).
 
-| | 100k messages | 1M messages | 10M messages |
+| Operation | 100k messages | 1M messages | 10M messages |
 | --- | ---: | ---: | ---: |
 | Bulk write | 31.6k/s | 30.6k/s | 25.1k/s |
 | Disk (checkpointed) | 23 MB | 228 MB | 2.31 GB |
@@ -265,7 +265,7 @@ flags RSS growth over 10 %, a doubled p99, and any loss.
 
 A **1-hour run** on this host (`soak.json`, 11 reconnect storms):
 
-| | After warm-up | End |
+| Measured | After warm-up | End |
 | --- | ---: | ---: |
 | Delivery p50 / p99 (per window) | 0.38 / 0.68 ms | 0.45 / 0.68 ms |
 | Server CPU | 0.03 cores | 0.03 cores |

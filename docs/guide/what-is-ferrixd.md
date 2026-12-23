@@ -21,11 +21,11 @@ A single static binary that is:
   MOTD, LUSERS, MONITOR, LIST — the full classic surface, including the RFC
   2811 channel types (`&` local, `+` modeless) and the RFC 2812 service and
   `TRACE` commands, with consistent `ascii` or `rfc1459` case mapping.
-- **An IRCv3 server.** 34 negotiable capabilities (30 always offered, plus
+- **An IRCv3 server.** 35 negotiable capabilities (31 always offered, plus
   search, calls, E2EE and Web Push when those features are on), including
   `server-time`, `message-tags`, `batch`, `echo-message`,
   `labeled-response`, `standard-replies`, `draft/chathistory`,
-  `draft/multiline`, `draft/read-marker` and `draft/metadata-2`.
+  `draft/multiline`, `draft/read-marker` and `draft/metadata-3`.
   Capabilities are implemented against the spec text, not against what
   other servers happen to do, and CI runs the
   [irctest](https://github.com/progval/irctest) conformance suite. See the

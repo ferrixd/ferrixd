@@ -245,13 +245,18 @@ jobs:
             done
 
   # The conformance results of this release, attached to it as
-  # irctest-results.{md,json,xml} (docs/reference/conformance.md). A job of
+  # irctest-results{,-rfc1459}.{md,json,xml}, one set per case mapping
+  # (docs/reference/conformance.md). A job of
   # its own: failures are published like passes, and hold up no binaries.
   irctest:
-    name: irctest results
+    name: irctest results (${{ matrix.casemapping }})
     needs: sanity
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        casemapping: [ascii, rfc1459]
     permissions:
       contents: write
     steps:
@@ -267,19 +272,21 @@ jobs:
       - name: Install faketime
         run: sudo apt-get install -y --no-install-recommends faketime
       - name: Run irctest
+        env:
+          FERRIXD_CASEMAPPING: ${{ matrix.casemapping }}
         run: ci/irctest/run.sh target/release/ferrixd irctest-run
       # Not named ferrixd-*: the release job collects every artifact that is.
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: irctest-report
-          path: irctest-run/irctest-results.*
+          name: irctest-report-${{ matrix.casemapping }}
+          path: irctest-run/irctest-results*
           if-no-files-found: error
       - name: Attach the results to the release
         if: ${{ !cancelled() && github.event_name == 'release' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber irctest-run/irctest-results.*
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber irctest-run/irctest-results*
 
   # Publish a ready-to-run multi-arch container image to the GitHub Container
   # Registry (ghcr.io → GitHub Packages). It reuses the static musl binaries

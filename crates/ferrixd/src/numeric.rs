@@ -54,7 +54,8 @@ pub const ERR_SASLALREADY: u16 = 907;
 pub const RPL_SASLMECHS: u16 = 908;
 pub const RPL_WHOISACCOUNT: u16 = 330;
 
-// --- Metadata (draft/metadata-2) ---
+// --- Metadata (draft/metadata-2, draft/metadata-3) ---
+pub const RPL_WHOISKEYVALUE: u16 = 760;
 pub const RPL_KEYVALUE: u16 = 761;
 pub const RPL_KEYNOTSET: u16 = 766;
 pub const RPL_SILELIST: u16 = 271;
@@ -72,6 +73,7 @@ pub const ERR_SILELISTFULL: u16 = 511;
 pub const RPL_METADATASUBOK: u16 = 770;
 pub const RPL_METADATAUNSUBOK: u16 = 771;
 pub const RPL_METADATASUBS: u16 = 772;
+pub const ERR_METADATASYNCLATER: u16 = 774;
 
 // --- Away ---
 pub const RPL_AWAY: u16 = 301;

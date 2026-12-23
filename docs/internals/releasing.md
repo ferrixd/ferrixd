@@ -68,7 +68,8 @@ At the end the workflow starts `docs.yml` on `main`, which publishes the
 [documentation](#documentation) of the new version.
 
 A separate job runs irctest against the tagged source and attaches the
-results (`irctest-results.xml`, `.json` and `.md`; see
+results (`irctest-results.xml`, `.json` and `.md`, and the same as
+`irctest-results-rfc1459.*` for that case mapping; see
 [IRC Conformance](/reference/conformance)). It does not depend on the
 binaries, and a failing test does not keep the report from being attached.
 

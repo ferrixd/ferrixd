@@ -1,3 +1,9 @@
+---
+maturity: stable
+since: '1.0'
+keywords: [CHATHISTORY, search, retention]
+---
+
 # Message History
 
 ferrixd keeps server-side message history for channels **and** direct
@@ -23,7 +29,7 @@ server's playback. Each message gets:
 
 Clients fetch history with `CHATHISTORY`:
 
-```
+```text
 CHATHISTORY LATEST #forge * 50
 CHATHISTORY BEFORE #forge timestamp=2026-07-13T20:00:00.000Z 100
 CHATHISTORY AFTER  #forge msgid=00000000000004cf 50
@@ -130,7 +136,7 @@ With persistence on, ferrixd also offers server-side full-text search
 through the [`soju.im/search`](https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md)
 extension — supported by soju-aware clients, and easy to drive by hand:
 
-```
+```text
 CAP REQ :soju.im/search batch
 SEARCH text=borrow checker
 SEARCH in=#rust;from=alice;after=2026-11-01T00:00:00.000Z;limit=20

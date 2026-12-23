@@ -1,0 +1,29 @@
+# Runs in your repository once the template is its root directory.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Fetch the SDK
+        run: ./setup.sh
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release --target wasm32-unknown-unknown
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugin
+          path: |
+            target/wasm32-unknown-unknown/release/*.wasm
+            *.plugin.toml

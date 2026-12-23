@@ -2,7 +2,7 @@
 
 The technical limits and known gaps of ferrixd, collected in one place.
 Each entry links to the page with the details and, where work is planned,
-to the GitHub issue that tracks it. This page describes **1.14.0**; it is
+to the GitHub issue that tracks it. This page describes **1.15.0**; it is
 reviewed with every minor release.
 
 For the maturity of each feature see [Feature Maturity](/reference/maturity);
@@ -105,10 +105,9 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **Clients differ in what they show.** Which features WeeChat, Irssi,
   HexChat, Halloy and The Lounge support against ferrixd is listed in
   [Client Compatibility](/reference/client-compatibility).
-- **Metadata follows the previous draft.** ferrixd implements
-  `draft/metadata-2`; the current draft is `draft/metadata-3`, so clients
-  that only know the new name see no metadata, and irctest skips its
-  metadata tests. [IRC Conformance](/reference/conformance)
+- **Metadata has no history.** `METADATA <target> SYNC <since>` returns every
+  subscribed key, not only those changed since, because ferrixd does not record
+  when a key changed. [Metadata](/reference/commands#metadata)
 
 ## Web client, media and browsers
 
@@ -183,9 +182,13 @@ The published numbers are narrow measurements, not capacity guarantees:
 
 - **Fail-open.** A plugin that traps or runs out of fuel lets the event
   through; a broken moderation plugin does not block spam.
-- **No SDK** and no versioning policy beyond the 1.x promise yet
-  ([#129](https://github.com/ferrixd/ferrixd/issues/129),
-  [#130](https://github.com/ferrixd/ferrixd/issues/130)).
+- **A restart to load or update** a plugin; `REHASH` only applies changed
+  grants.
+- **SDK 1.0.0 is GPL-3.0-or-later** and not on crates.io or npm. From 1.1.0 on
+  the SDK has ferrixd's license.
+  [What that means](/guide/plugin-development#the-sdk)
+- **Catalog plugins are not audited.** Most have to be built from source, and an
+  entry says only that the plugin was tried with the version it names.
 
 ## Operations and documentation
 

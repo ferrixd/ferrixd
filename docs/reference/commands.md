@@ -9,7 +9,7 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 
 ## Connection & registration
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `CAP LS 302` / `REQ` / `END` / `LIST` | ○ | capability negotiation; `REQ` is all-or-nothing — one unknown token NAKs the whole request |
 | `AUTHENTICATE <mech\|payload\|*>` | ○ | SASL (`PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`); 400-byte chunking; `*` aborts. A registered `sasl` client may re-run it to switch/add an account (SASL 3.2 reauth); a failed attempt keeps the current login |
@@ -24,7 +24,7 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 
 ## Messaging
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `PRIVMSG <target> :<text>` | | message a channel or user; single target per command (`TARGMAX=PRIVMSG:1`); recorded in history; may be vetoed by a [plugin](/guide/plugins) (`FAIL PRIVMSG MSG_BLOCKED`) |
 | `NOTICE <target> :<text>` | | as PRIVMSG, but never generates automatic replies |
@@ -39,22 +39,22 @@ Status-targeted messages are not recorded in the shared channel history.
 
 ## Channels
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `JOIN <#chan>[,<#chan>…] [key…]` | | join; enforces `+k`/`+b`/`+i`/`+l` and `max_channels`; plugin `on_join` may veto (`FAIL JOIN JOIN_BLOCKED`) |
 | `PART <#chan>[,…] [:<reason>]` | | leave |
 | `TOPIC <#chan> [:<text>]` | @ | get, or set (op-only while `+t` — the default) |
 | `MODE <#chan> [modes…]` | @ | query or change channel modes — full table in [Modes & ISUPPORT](/reference/modes); ≤ 6 changes per command |
-| `KICK <#chan> <nick> [:<reason>]` | @ | remove a member |
-| `INVITE [<nick> <#chan>]` | @ | invite (op-only when `+i`); `invite-notify` informs other ops; works cross-server; with no arguments lists your pending invitations (336/337) |
+| `KICK <#chan> <nick>[,<nick>…] [:<reason>]` | @ | remove up to 4 members (`TARGMAX=KICK:4`); also `<#chan>,<#chan> <nick>,<nick>` in pairs |
+| `INVITE [<nick> <#chan>]` | @ | invite (op-only when `+i`); lifts `+i` for the next join, and the member limit `+l` if an op invites; `invite-notify` informs other ops; works cross-server; with no arguments lists your pending invitations (336/337) |
 | `KNOCK <#chan>` | | ask the ops of an invite-only channel for an invitation (710 to ops, 711 to you) |
-| `NAMES <#chan>` | | member list with prefixes (`multi-prefix`, `userhost-in-names` honored); `@` symbol marks a secret channel |
+| `NAMES <#chan>[,<#chan>…]` | | member list of up to 10 channels, ended by one `366` that repeats the list, with prefixes (`multi-prefix`, `userhost-in-names` honored); `@` symbol marks a secret channel |
 | `LIST [filters]` | | channel directory; `+s` channels hidden from non-members; `SAFELIST`; ELIST filters: `>n`/`<n` member counts, `C<n`/`C>n` creation age, `T<n`/`T>n` topic age (minutes), name masks and `!mask` |
 | `REGISTER <#chan>` | @ | register the channel to your account (founder, persisted topic/modes, auto-op) — [details](/guide/channels#channel-registration) |
 
 ## Queries
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `WHO <mask> [%fields]` | | classic (352) or WHOX (354) with field selection; mask-based and network-wide |
 | `WHOIS <nick>` | | user details incl. account (330), idle (317), operator (313), secure connection (671, naming the TLS key exchange group, e.g. `post-quantum key exchange X25519MLKEM768`), profile fields — display name, pronouns, status, homepage, location, time zone — (320), actual host for privileged viewers (338); works cross-server |
@@ -71,14 +71,14 @@ Status-targeted messages are not recorded in the shared channel history.
 | `ISUPPORT` | | the `RPL_ISUPPORT` (005) list again; with `draft/extended-isupport` also before registration, and in a `draft/isupport` batch when `batch` is negotiated too |
 | `LINKS` | | the servers of the network with uplinks and hop counts (364/365) |
 | `STATS u\|o\|k\|d` | | uptime is public; operator/ban reports require the oper flag |
-| `HELP [topic]` | | command index, or usage for one command (704/705/706) |
+| `HELP [topic]`, `HELPOP [topic]` | | command index, or usage for one command (704/705/706) |
 | `TRACE [<server\|nick>]` | | this server's connections and links (200–209, 262). IRC operators see every connection (205 users, 203 unregistered); others see only operators (204), services (207) and links (206). A remote target answers with the next hop (200 `RPL_TRACELINK`); unknown → 402 |
 | `SERVLIST [<mask> [<type>]]` | | the services visible from here (234/235) |
 | `SQUERY <service> :<text>` | | message a service (408 if there is none) |
 
 ## History & metadata
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `SEARCH <attrs>` | | full-text search over your channels and conversations (`soju.im/search`; needs `[persistence]`) — attributes `in`, `from`, `after`, `before`, `text`, `limit`; results in a `soju.im/search` batch — [guide](/guide/history#searching-history) |
 | `CALL ICE` | | STUN/TURN servers (with short-lived TURN credentials) for calls (`ferrix.chat/calls`) — [guide](/guide/calls-e2ee#ice-servers-call-ice) |
@@ -88,14 +88,65 @@ Status-targeted messages are not recorded in the shared channel history.
 | `WEBPUSH REGISTER <endpoint> <keys>` / `WEBPUSH UNREGISTER <endpoint>` | | register or remove a Web Push subscription for the logged-in account (`draft/webpush`, `soju.im/webpush`) — [guide](/guide/web-push#protocol) |
 | `KEYS PUBLISH\|PREKEYS\|DEVICES\|FETCH\|REMOVE …` | | the E2EE prekey directory (`ferrix.chat/e2ee`) — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory) |
 | `CHATHISTORY <sub> …` | | `LATEST` / `BEFORE` / `AFTER` / `AROUND` / `BETWEEN` / `TARGETS` — full grammar in the [CHATHISTORY reference](/reference/chathistory); with `draft/event-playback`, JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events are replayed too |
-| `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS\|SYNC …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys (`FAIL METADATA LIMIT_REACHED` beyond; profile keys do not count), key ≤ 32 chars of `a-z0-9_./-`, custom values ≤ 300 bytes (profile keys such as `bio` have their own limits, in characters); channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `GET` answers each key with `761 RPL_KEYVALUE` or `766 RPL_KEYNOTSET`, `LIST` with 761s, `CLEAR` with a 766 per cleared key, all in a `metadata` batch; `SET` answers 761, or 766 when it removed the key (removing an unset key is `FAIL METADATA KEY_NOT_SET`). `SUB`/`UNSUB` (770/771) manage key subscriptions and `SUBS` lists them (772, in a `metadata-subs` batch) — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key. `SYNC` sends the subscribed keys of a user, or of a channel and its members, in a `metadata` batch. With `draft/metadata-2` the registration burst carries the client's own metadata in a `metadata` batch |
+| `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS\|SYNC …` | | key-value store on users and channels, with subscriptions (`draft/metadata-3`, `draft/metadata-2`) — [below](#metadata) |
 | `MARKREAD <target> [timestamp=…]` | | get or set your read marker (`draft/read-marker`); markers only move forward and sync to every connection of the same account |
 | `REDACT <target> <msgid> [:<reason>]` | | delete a sent message from history (`draft/message-redaction`); channel ops may redact anything, everyone else only their own (sent from the same account, or without one from the same `nick!user@host`); federated over S2S |
 | `RENAME <#old> <#new> [:<reason>]` | | rename a channel in place (`draft/channel-rename`, op-only); members, modes, topic, history, registration and read markers follow; non-supporting members get a PART/JOIN resync; the channel type (its prefix) cannot change (`CANNOT_RENAME`) |
 
+
+### Metadata
+
+`<target>` is a channel, a nick, or `*` for yourself. You can change your own
+keys and, as a channel operator, those of the channel.
+
+| Command | Answer |
+| --- | --- |
+| `METADATA <target> GET <key>…` | one line per key, in order: `761` with the value, or `766` if it is not set |
+| `METADATA <target> LIST` | a `761` per key |
+| `METADATA <target> SET <key> [:<value>]` | the new state: `761`, or `766` once removed |
+| `METADATA <target> CLEAR` | a `766` per removed key |
+| `METADATA * SUB <key>…` / `UNSUB <key>…` | `770` / `771` |
+| `METADATA * SUBS` | your subscriptions (`772`) |
+| `METADATA <target> SYNC` | your subscribed keys of a user, or of a channel and the people in it; `*ALL` is everything you see |
+
+`GET`, `LIST`, `CLEAR` and `SYNC` answer in a `metadata` batch, `SUBS` in a
+`metadata-subs` batch. You **see** the channels you are in, the people there
+and the users you `MONITOR`: when a key you subscribed to changes on one of
+them, you get its `761` or `766` unasked. In quiet (`+q`) and anonymous (`+a`)
+channels people see nothing of each other. To outsiders, a secret, private or
+invite-only channel answers `INVALID_TARGET`.
+
+With `draft/metadata-3` and `batch`, metadata also comes by itself: your own
+keys in the registration burst; what `SYNC` would answer after you join a
+channel, and with every `730` for a user you monitor. If that is too much for
+your connection's queue, and after every `SUB` that adds a key, you get
+`774 <target> <seconds>` instead: send `SYNC` for that target when it suits
+you. A device that joins a user who is online already
+([multiclient](/guide/accounts#several-devices-one-user-multiclient)) gets `774 *ALL` for the user's subscriptions,
+and so does a client once a new link has brought users with a profile into its
+channels. ferrixd accepts `METADATA *` before registration, too
+(`before-connect`); others see those keys when the registration is complete.
+
+The [limits](/reference/limits#metadata-draft-metadata-3) are 20 keys per
+target, 32 bytes per key, 300 bytes per value and 20 subscriptions; the
+[profile keys](/guide/accounts#profiles) have limits of their own.
+
+**`draft/metadata-2`** stays for clients that do not know the new version. A
+client can have only one of the two; a request for both is refused. What
+differs with the old one:
+
+- Changes and `SYNC` rows are `METADATA <target> <key> * :<value>` messages,
+  not numerics, and you hear of your own changes, too.
+- Nothing is sent before registration, there is no `774` and no `*ALL`, and
+  the automatic lines at `JOIN` and `730` are not in a batch.
+- Errors are called `KEY_INVALID`, `VALUE_INVALID` and `SUBCOMMAND_INVALID`,
+  and are `FAIL` where the new version warns (`WARN`) about one key of
+  several. Removing a key that is not set fails with `KEY_NOT_SET`.
+- `WHOIS` shows the profile as text (`320`) instead of `760`.
+
 ## Accounts
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `REGISTER <acct\|*> <email\|*> <password>` | ○ | self-register an account (`draft/account-registration`, also before registration completes); persisted when `[persistence]` is on, synced network-wide; with e-mail verification on, answers `REGISTER VERIFICATION_REQUIRED` — [details](/guide/accounts#self-registration-register) |
 | `VERIFY <account> <code>` | ○ | complete a registration (and log in) or confirm an `ACCOUNT EMAIL` change — [details](/guide/accounts#e-mail-verification-verify) |
@@ -146,7 +197,7 @@ specification requires standard replies (`BATCH`, `CHATHISTORY`,
 | `JOIN` | `JOIN_BLOCKED` (plugin veto) |
 | `PRIVMSG`/`NOTICE` | `MSG_BLOCKED` (plugin veto) |
 | `TOPIC` | `TOPIC_BLOCKED` (plugin veto) |
-| `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `KEY_NOT_SET` (`SET` removing an unset key), `KEY_INVALID`, `VALUE_INVALID`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `SUBCOMMAND_INVALID`, `TEMPORARILY_UNAVAILABLE` |
+| `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `INVALID_KEY`, `INVALID_VALUE`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `TEMPORARILY_UNAVAILABLE`; [other names](#metadata) for `draft/metadata-2` |
 | `MARKREAD` | `NEED_MORE_PARAMS`, `INVALID_PARAMS` |
 | `REDACT` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `UNKNOWN_MSGID`, `REDACT_FORBIDDEN` |
 | `RENAME` | `NEED_MORE_PARAMS`, `CANNOT_RENAME`, `CHANNEL_NAME_IN_USE` |
@@ -165,7 +216,7 @@ An RFC 2812 service is a connection that registers with `SERVICE` instead
 of `NICK`/`USER` — the clean way to attach an external helper (a
 NickServ-style bot, a stats responder) without giving it a user identity:
 
-```
+```text
 PASS <service password>
 SERVICE stats * * 0 0 :Network statistics
 ```

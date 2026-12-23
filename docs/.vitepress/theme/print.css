@@ -1,0 +1,41 @@
+/** On paper: the text, without what only works on a screen. */
+@media print {
+  :root, .dark {
+    --vp-c-bg: #fff;
+    --vp-c-bg-soft: #fff;
+    --vp-code-block-bg: #fff;
+    --vp-c-text-1: #000;
+    --vp-c-text-2: #333;
+    --vp-c-brand-1: #000;
+    --vp-code-color: #000;
+    color-scheme: light;
+  }
+
+  .VPNav, .VPLocalNav, .VPSidebar, .VPFooter, .VPDocFooter, .VPSkipLink, .VPDoc .aside, .fx-page-head nav,
+  .vp-doc .header-anchor, .vp-doc button.copy, .fx-term, .VPHero .actions {
+    display: none !important;
+  }
+
+  .VPContent, .VPDoc, .VPDoc .container, .VPDoc .content, .VPDoc .content-container {
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: none !important;
+  }
+
+  .vp-doc { font-size: 10.5pt; }
+  .vp-doc h1, .vp-doc h2, .vp-doc h3, .vp-doc h4 { break-after: avoid; }
+  .vp-doc tr, .vp-doc .custom-block, .vp-doc figure { break-inside: avoid; }
+  .vp-doc pre { overflow: visible !important; }
+  .vp-doc pre code { white-space: pre-wrap !important; overflow-wrap: anywhere; }
+  .vp-doc div[class*='language-'] { margin: 8pt 0 !important; border: 1px solid #999; border-radius: 0 !important; }
+  .dark .vp-code span { color: var(--shiki-light, inherit) !important; }
+  .vp-doc table { display: table; overflow: visible; }
+  .vp-doc thead { display: table-header-group; }
+
+  /* where a link leads, for those to other sites */
+  .vp-doc a[href^='http']::after { content: ' (' attr(href) ')'; font-size: 0.85em; overflow-wrap: anywhere; }
+
+  /* every tab of a group, one after the other */
+  .vp-code-group .tabs { display: none; }
+  .vp-code-group div[class*='language-'] { display: block !important; }
+}

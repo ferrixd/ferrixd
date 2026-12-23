@@ -30,7 +30,7 @@ use bytes::Bytes;
 use ferrix_protocol::{Command, Message};
 
 use crate::s2s::LinkMessage;
-use crate::state::{MemberPrefix, Server, now_unix};
+use crate::state::{MUTE_PREFIX, MemberPrefix, Server, now_unix};
 use crate::wire::Line;
 
 /// The CAPAB set we advertise: quit storms, ban/except/invex bursts, extended
@@ -48,7 +48,10 @@ const TS6_HOST_BYTES: usize = 63;
 const TS6_USER_BYTES: usize = 10;
 
 /// The channel flags both sides know under the same letter and meaning.
-const SHARED_FLAGS: &str = "imnpst";
+///
+/// `C` (no CTCP) is an extension module on solanum; a server without it
+/// ignores the letter.
+const SHARED_FLAGS: &str = "Cimnpst";
 
 /// Whether `s` is a well-formed TS6 SID: `[0-9][A-Z0-9][A-Z0-9]`.
 #[must_use]
@@ -271,7 +274,7 @@ pub enum Ts6In {
     },
     /// `:<uid> JOIN 0` — the user leaves every channel.
     PartAll { uid: String },
-    /// `:<sid> BMASK <ts> <chan> <b|e|I> :<masks>` — a list in a burst.
+    /// `:<sid> BMASK <ts> <chan> <b|e|I|q> :<masks>` — a list in a burst.
     Bmask {
         source: String,
         channel: String,
@@ -819,6 +822,11 @@ pub fn modes_to_ferrix(flags: &str, args: &[String], mapper: &UidMapper) -> (Str
             let arg = match letter {
                 'o' | 'v' => Some(mapper.to_ferrix(&arg?)),
                 'b' | 'e' | 'I' => Some(mask_to_ferrix(&arg?)?),
+                // Their quiet list is our mute.
+                'q' => {
+                    let mask = format!("{MUTE_PREFIX}{}", mask_to_ferrix(&arg?)?);
+                    return Some((adding, 'b', Some(mask)));
+                }
                 'k' | 'l' if adding => Some(arg?),
                 'k' | 'l' => None, // TS6 sends `-k *`, we send `-k`
                 c if SHARED_FLAGS.contains(c) => None,
@@ -837,12 +845,23 @@ fn modes_to_ts6(flags: &str, args: &[String], mapper: &mut UidMapper) -> Vec<Mod
         .filter_map(|(adding, letter, arg)| {
             let arg = match letter {
                 'o' | 'v' => Some(mapper.to_ts6(&arg?)?),
-                'b' | 'e' | 'I' => Some(mask_to_ts6(&arg?)?),
+                'b' | 'e' | 'I' => {
+                    let arg = arg?;
+                    match arg.strip_prefix(MUTE_PREFIX) {
+                        // A mute is an entry of the quiet list there. An
+                        // exception from quiets alone does not exist.
+                        Some(inner) if letter == 'b' => {
+                            return Some((adding, 'q', Some(mask_to_ts6(inner)?)));
+                        }
+                        Some(_) => return None,
+                        None => Some(mask_to_ts6(&arg)?),
+                    }
+                }
                 'k' | 'l' if adding => Some(arg?),
                 'k' => Some("*".to_owned()),
                 'l' => None,
-                // `+a` and our `+q` (quiet) mean nothing, or something else,
-                // to a TS6 server.
+                // `+a` and our `+q` (no membership events) mean nothing, or
+                // something else, to a TS6 server.
                 c if SHARED_FLAGS.contains(c) => None,
                 _ => return None,
             };
@@ -1464,7 +1483,7 @@ fn burst_modes(
     let (mut simple, mut lists, mut rest) = (Vec::new(), Vec::new(), Vec::new());
     for step in steps {
         match step {
-            (true, 'b' | 'e' | 'I', _) => lists.push(step),
+            (true, 'b' | 'e' | 'I' | 'q', _) => lists.push(step),
             (true, 'o' | 'v', _) => rest.push(step),
             (true, ..) => simple.push(step),
             // Our burst does not take anything away from the peer's side.
@@ -1487,7 +1506,7 @@ fn burst_modes(
         }
         lines.push(line.trailing("").build());
     }
-    for letter in ['b', 'e', 'I'] {
+    for letter in ['b', 'q', 'e', 'I'] {
         // An empty one, less its CRLF, is what every line costs.
         let head = bmask(src, &ts_param, channel, letter, "").len() - 2;
         let room = TS6_LINE_BYTES.saturating_sub(head);
@@ -1757,13 +1776,29 @@ mod tests {
                 &v(&["*!*@quiet", "#over", "5:3", "9", "*!*@bad", "*!*@quiet"]),
                 &mapper
             ),
-            ("+lb".to_owned(), v(&["9", "*!*@bad"]))
+            (
+                "+blb-b".to_owned(),
+                v(&["~m:*!*@quiet", "9", "*!*@bad", "~m:*!*@quiet"])
+            )
         );
         assert_eq!(modes_to_ferrix("+z", &[], &mapper), (String::new(), vec![]));
         // Our +q and +a are not theirs.
         assert_eq!(
             join_steps(modes_to_ts6("+qms", &[], &mut mapper)),
             ("+ms".to_owned(), vec![])
+        );
+        // Mutes are quiets there; `+e ~m:` has no counterpart.
+        assert_eq!(
+            join_steps(modes_to_ts6(
+                "+bbeC-b",
+                &v(&["~m:*!*@h", "~m:~a:eve", "~m:*!*@x", "~m:*!*@h"]),
+                &mut mapper
+            )),
+            ("+qqC-q".to_owned(), v(&["*!*@h", "$a:eve", "*!*@h"]))
+        );
+        assert_eq!(
+            modes_to_ferrix("+qqC", &v(&["$a:eve", "$j:#x"]), &mapper),
+            ("+bC".to_owned(), v(&["~m:~a:eve"]))
         );
     }
 
@@ -1803,10 +1838,12 @@ mod tests {
             step(true, 'b', "*!*@a"),
             step(true, 'b', "*!*@b"),
             step(true, 'e', "*!*@c"),
+            step(true, 'q', "*!*@d"),
         ];
         let merged = [
             ":1AA SJOIN 5 #c +sk key :",
             ":1AA BMASK 5 #c b :*!*@a *!*@b",
+            ":1AA BMASK 5 #c q :*!*@d",
             ":1AA BMASK 5 #c e :*!*@c",
         ];
         assert_eq!(v(burst_modes("1AA", "#c", 5, steps.clone(), true)), merged);

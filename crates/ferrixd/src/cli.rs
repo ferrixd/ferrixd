@@ -923,7 +923,8 @@ fn cmd_plugin_inspect(path: &Path, json: bool) -> Result<ExitCode> {
         let out = serde_json::json!({
             "manifest": manifest, "manifest_source": source, "sha256": report.sha256,
             "hooks": report.hooks, "imports": report.imports, "needs": report.needs,
-            "problems": report.problems,
+            "min_abi": report.min_abi, "server_abi": crate::plugin::ABI_VERSION,
+            "problems": report.problems, "notes": report.notes,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
@@ -962,6 +963,14 @@ fn cmd_plugin_inspect(path: &Path, json: bool) -> Result<ExitCode> {
                 report.needs.join(", ")
             }
         );
+        println!(
+            "  uses       plugin ABI {} (server provides {})",
+            report.min_abi,
+            crate::plugin::ABI_VERSION
+        );
+        for note in &report.notes {
+            println!("  note       {note}");
+        }
         for problem in &report.problems {
             println!("  problem    {problem}");
         }

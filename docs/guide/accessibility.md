@@ -13,7 +13,7 @@ client, and nobody has yet tested it systematically with a screen reader
 **With the keyboard.** Everything works without a pointer. `Ctrl+/` (`⌘/` on
 a Mac) lists the shortcuts.
 
-| Keys | |
+| Keys | What they do |
 | --- | --- |
 | `Ctrl+K` | go to a conversation, or join a channel |
 | `Alt+↑` / `Alt+↓` | previous or next conversation; with `Shift`, only unread ones |

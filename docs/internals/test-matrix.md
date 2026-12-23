@@ -25,6 +25,7 @@ Test references are `<file>::<test>`:
 - `integration::…` is `crates/ferrixd/tests/integration.rs`.
 - `federation::…` is `crates/ferrixd/tests/federation.rs`.
 - `upgrade::…` is `crates/ferrixd/tests/upgrade.rs`.
+- `plugin_abi::…` is `crates/ferrixd/tests/plugin_abi.rs`.
 - `outbound::…` is `crates/ferrixd/tests/outbound.rs`.
 - `webpush_persistence::…` is `crates/ferrixd/tests/webpush_persistence.rs`.
 - `state::…`, `persist::…`, `search::…` and the like are the unit tests in `crates/ferrixd/src/<file>.rs`.
@@ -37,7 +38,7 @@ Test references are `<file>::<test>`:
 | 1 | Multiline | Message history | Full-text search | P2 | covered | `integration::search_replays_a_multiline_message_as_one`, `integration::multiline_history_replays_one_message_and_redacts_by_batch_msgid`, `integration::a_history_page_of_multiline_messages_larger_than_the_sendq_is_streamed` |
 | 2 | Multiline | Message deletion | Federation | P1 | covered | `integration::multiline_messages_span_linked_servers`, `state::redacting_a_relayed_multiline_message_names_its_lines_too`, `state::a_server_that_received_a_batch_names_its_lines_when_redacting`, `state::a_batch_redacted_while_collected_is_neither_delivered_nor_stored` |
 | 3 | Message history | Reconnect | Read markers | P2 | covered | `integration::a_reconnect_resumes_at_the_read_marker_with_the_missed_messages`, `integration::read_marker_is_monotonic_and_replies`, `integration::rejoin_restores_an_accounts_channels` |
-| 4 | Federation | Version change | Channel synchronization | P1 | covered | `ci/federation/interop.py`: chains of this build and released binaries, on every push with six releases and weekly with every minor line ([results](/reference/server-compatibility#ferrixd-releases)) |
+| 4 | Federation | Version change | Channel synchronization | P1 | covered | `ci/federation/interop.py`: chains of this build and released binaries, on every push with seven releases and weekly with every minor line ([results](/reference/server-compatibility#ferrixd-releases)) |
 | 5 | WASM plugins | Message processing | Persistence | P1 | covered | `integration::persistence_stores_what_the_plugins_let_through_as_they_left_it`, `integration::a_plugin_rewrite_is_cut_to_fit_the_line`, `plugin::observe_only_hooks_never_count_as_blocks` |
 | 6 | Web client | Push notifications | Multi-device use | P2 | partial | `integration::webpush_registers_and_pushes_dms_and_mentions_only`, `integration::devices_of_one_account_share_one_user`, `integration::a_batch_reaches_the_sender_s_other_devices_as_each_negotiated`, `webpush_persistence::an_endpoint_belongs_to_the_account_that_registered_it_last`. The web client's own push handling is tested in `web/` (`npm test`). Two tabs of one account in a real browser: `web/e2e/reconnect.spec.ts`. No test delivers a push to a browser. |
 | 7 | File uploads | Message history | Message deletion | P2 | partial | `integration::filehost_uploads_over_http`, `integration::redact_deletes_from_history_and_notifies`, `ci/restore/restore.py` (uploads and the messages that link them, restored together). Redacting a message does not delete the file it links to. That is by design (the link is a capability), but no test pins it down. |
@@ -51,6 +52,8 @@ Test references are `<file>::<test>`:
 | 15 | Update check, reporting | Upgraded configuration | Privacy | P1 | covered | `outbound::upgraded_and_example_configurations_report_nothing`, `outbound::nothing_is_sent_while_the_switches_are_off`, `outbound::an_update_check_sends_nothing_about_the_server`, `outbound::a_heartbeat_holds_the_documented_fields_and_nothing_personal` |
 | 16 | Update check, reporting | Unreachable service | Client connections | P1 | covered | `outbound::a_failed_update_check_is_only_noted`, `outbound::a_source_that_hangs_holds_up_nothing`, `outbound::failed_reports_back_off_and_recover` |
 | 17 | Release archives | Every supported platform | Persistence | P1 | covered | `ci/smoke/smoke.py`, on each release ([which platforms](/guide/installation)) |
+| 18 | WASM plugins | Version change | Hooks, actions and queries | P1 | covered | `plugin_abi::plugins_of_every_level_can_veto`, `plugin_abi::actions_work_for_plugins_of_every_level`, `plugin_abi::queries_answer_plugins_of_every_level`, `plugin_abi::the_llm_assistant_of_1_4_0_works` (plugins compiled for earlier levels, never rebuilt), `ci/plugins/plugins.py` (today's examples and the SDK's ten languages in a running server) |
+| 19 | Channel modes (`+l`, `+C`, mutes) | Invitations | Federation, TS6 | P1 | covered | `federation::limits_invites_mutes_and_no_ctcp_hold_across_links`, `integration::an_operators_invite_lifts_the_limit_once`, `integration::a_mute_silences_without_keeping_out`, `integration::no_ctcp_lets_only_actions_through`, `ci/federation/interop.py` with solanum |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover

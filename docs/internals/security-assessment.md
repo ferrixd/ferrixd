@@ -48,7 +48,7 @@ the release that contains them.
 
 By priority; an assessor with less time starts at the top.
 
-| | Component | Question | Code | Lines |
+| No. | Component | Question | Code | Lines |
 | --- | --- | --- | --- | ---: |
 | 1 | Unauthenticated network input: IRC parser, registration, TLS, WebSocket, HTTP server | crash, hang, unbounded memory, request smuggling | `crates/ferrix-protocol`, `connection.rs`, `websocket.rs`, `httpd.rs`, `web.rs` | 3,800 |
 | 2 | Authentication: SASL, SCRAM, passkeys, login tokens, `OPER`, throttling | bypass, enumeration, brute force | `account.rs`, `sasl.rs`, `scram.rs`, `passkey.rs` | 5,000 |

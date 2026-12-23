@@ -1606,14 +1606,16 @@ where
                     warn!(%peer_sid, %source, "rejecting BMASK with unauthorised origin");
                     continue;
                 }
-                if !matches!(letter, 'b' | 'e' | 'I') {
-                    continue; // a quiet list: we have none
+                if !matches!(letter, 'b' | 'e' | 'I' | 'q') {
+                    continue;
                 }
                 let (_, masks) = ts6::modes_to_ferrix(
                     &letter.to_string().repeat(masks.len()),
                     &masks,
                     &ctx.mapper.lock(),
                 );
+                // A quiet list is mutes in our ban list.
+                let letter = if letter == 'q' { 'b' } else { letter };
                 let max_lines = masks.len().div_ceil(6);
                 server
                     .forward_reserved(peer_sid, max_lines, || {
@@ -3257,7 +3259,7 @@ mod tests {
             assert_eq!(d.modes.key, None);
             assert_eq!(d.modes.limit, Some(3));
             let bans: Vec<_> = d.bans.iter().map(|b| b.mask.clone()).collect();
-            assert_eq!(bans, ["*!*@bad", "~a:troll"]);
+            assert_eq!(bans, ["*!*@bad", "~a:troll", "~m:*!*@quiet", "~m:*!*@mute"]);
             assert_eq!(d.topic.as_ref().unwrap().text, "first");
             assert_eq!(d.remote_members.len(), 1);
         }
@@ -3277,7 +3279,8 @@ mod tests {
             "SUMODE 42XAAAAAB +io",
             "SMODE #new * 9 +tlk-n 5 key",
             "SMODE #new * 9 +bb *!*@bad ~a:troll",
-            "SMODE #new 42XAAAAAB 9 +v-k 42XAAAAAC",
+            "SMODE #new * 9 +b ~m:*!*@quiet",
+            "SMODE #new 42XAAAAAB 9 +bv-k ~m:*!*@mute 42XAAAAAC",
             "SMODE #new irc.sol 9 +l 3",
             "SCHGHOST 42XAAAAAC h2 ~eva",
             "SACCOUNT 42XAAAAAC *",
@@ -3290,7 +3293,7 @@ mod tests {
         // An unauthorised server cannot set lists.
         lines = vec![":9ZZ BMASK 9 #new b :*!*@forged"];
         apply_ts6(&server, &lines).await.unwrap();
-        assert_eq!(channel.data.lock().bans.len(), 2);
+        assert_eq!(channel.data.lock().bans.len(), 4);
     }
 
     /// `&` channels are ours alone: a TS6 peer's frames about one that has
