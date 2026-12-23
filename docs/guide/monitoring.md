@@ -1,3 +1,9 @@
+---
+maturity: beta
+since: '1.13'
+keywords: [alerts, dashboard]
+---
+
 # Monitoring with Prometheus & Grafana
 
 ferrixd ships a Grafana dashboard and a set of Prometheus alert rules in

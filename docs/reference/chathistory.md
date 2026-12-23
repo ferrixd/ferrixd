@@ -5,7 +5,7 @@ overview and sizing: [Message History guide](/guide/history).
 
 ## Request grammar
 
-```
+```text
 CHATHISTORY <subcommand> <target> <selector…> <limit>
 ```
 
@@ -31,7 +31,7 @@ CHATHISTORY <subcommand> <target> <selector…> <limit>
 
 Examples:
 
-```
+```text
 CHATHISTORY LATEST #forge * 50
 CHATHISTORY BEFORE #forge timestamp=2026-07-13T20:00:00.000Z 100
 CHATHISTORY AFTER  alice msgid=00000000000004cf 50
@@ -43,7 +43,7 @@ CHATHISTORY TARGETS timestamp=2026-07-13T00:00:00.000Z timestamp=2026-07-13T23:5
 
 With the `batch` capability, results arrive wrapped:
 
-```
+```text
 « :irc.example.org BATCH +ref chathistory #forge
 « @batch=ref;msgid=…;time=… :bob!bob@host PRIVMSG #forge :…
 « @batch=ref;msgid=…;time=… :eve!eve@host NOTICE #forge :…
@@ -150,7 +150,7 @@ persisted history and search index alike.
 
 **Deliberate differences** between the two interfaces:
 
-| | `CHATHISTORY` | `SEARCH` |
+| Property | `CHATHISTORY` | `SEARCH` |
 | --- | --- | --- |
 | Source | the in-memory ring (`history_len` per target, reloaded from disk at start) | the whole persisted table (`retain_messages`, default 100,000 rows) |
 | Membership events (`JOIN`, `PART`, …) | replayed to `draft/event-playback` clients | never returned |

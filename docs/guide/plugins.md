@@ -1,3 +1,9 @@
+---
+maturity: stable
+since: '1.0'
+keywords: [WebAssembly, bots, moderation]
+---
+
 # WASM Plugins
 
 ferrixd can load **WebAssembly plugins** that hook into server events:

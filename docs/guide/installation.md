@@ -1,3 +1,7 @@
+---
+keywords: [install, Docker, container, download, uninstall]
+---
+
 # Installation
 
 Every release ships prebuilt, checksum-verified binaries for:
@@ -47,17 +51,17 @@ Each release also ships:
 
 ## One-line install
 
-**Linux · macOS · FreeBSD · Android (Termux):**
+::: code-group
 
-```sh
+```sh [Linux, macOS, FreeBSD, Termux]
 curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh
 ```
 
-**Windows (PowerShell):**
-
-```powershell
+```powershell [Windows (PowerShell)]
 irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 | iex
 ```
+
+:::
 
 Where the binary lands:
 
@@ -79,13 +83,17 @@ existing binary and reports `old → new`.
 
 ## Update
 
-```sh
+::: code-group
+
+```sh [Linux, macOS, FreeBSD, Termux]
 curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- update
 ```
 
-```powershell
+```powershell [Windows (PowerShell)]
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) update
 ```
+
+:::
 
 `update` locates the installed binary (on `PATH` first, then the default
 directories) and replaces it **in place** via a staged copy and an atomic
@@ -94,26 +102,34 @@ version.
 
 ## Uninstall
 
-```sh
+::: code-group
+
+```sh [Linux, macOS, FreeBSD, Termux]
 curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- uninstall
 ```
 
-```powershell
+```powershell [Windows (PowerShell)]
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) uninstall
 ```
+
+:::
 
 Uninstall removes only the binary. Your configuration and SQLite database
 stay where they are.
 
 ## Pinning a version
 
-```sh
+::: code-group
+
+```sh [Linux, macOS, FreeBSD, Termux]
 curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.15.0
 ```
 
-```powershell
+```powershell [Windows (PowerShell)]
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) install v1.15.0
 ```
+
+:::
 
 Other installer flags: `--dry-run` prints what would happen without touching
 anything.
@@ -222,11 +238,21 @@ fuzzing, and cross-compilation notes:
 
 The binary generates its own completion scripts:
 
-```sh
+::: code-group
+
+```sh [bash]
 ferrixd completions bash > /etc/bash_completion.d/ferrixd
-ferrixd completions zsh  > "${fpath[1]}/_ferrixd"
+```
+
+```sh [zsh]
+ferrixd completions zsh > "${fpath[1]}/_ferrixd"
+```
+
+```sh [fish]
 ferrixd completions fish > ~/.config/fish/completions/ferrixd.fish
 ```
+
+:::
 
 ## Verifying a download manually
 

@@ -19,8 +19,7 @@ Scrape `http://127.0.0.1:9090/metrics` — standard text exposition format,
 no dependencies, no auth (**so bind to loopback** or a private interface
 and let your Prometheus reach it there).
 
-```yaml
-# prometheus.yml
+```yaml [prometheus.yml]
 scrape_configs:
   - job_name: ferrixd
     static_configs:

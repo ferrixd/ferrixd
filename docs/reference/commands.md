@@ -9,7 +9,7 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 
 ## Connection & registration
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `CAP LS 302` / `REQ` / `END` / `LIST` | ○ | capability negotiation; `REQ` is all-or-nothing — one unknown token NAKs the whole request |
 | `AUTHENTICATE <mech\|payload\|*>` | ○ | SASL (`PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`); 400-byte chunking; `*` aborts. A registered `sasl` client may re-run it to switch/add an account (SASL 3.2 reauth); a failed attempt keeps the current login |
@@ -24,7 +24,7 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 
 ## Messaging
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `PRIVMSG <target> :<text>` | | message a channel or user; single target per command (`TARGMAX=PRIVMSG:1`); recorded in history; may be vetoed by a [plugin](/guide/plugins) (`FAIL PRIVMSG MSG_BLOCKED`) |
 | `NOTICE <target> :<text>` | | as PRIVMSG, but never generates automatic replies |
@@ -39,7 +39,7 @@ Status-targeted messages are not recorded in the shared channel history.
 
 ## Channels
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `JOIN <#chan>[,<#chan>…] [key…]` | | join; enforces `+k`/`+b`/`+i`/`+l` and `max_channels`; plugin `on_join` may veto (`FAIL JOIN JOIN_BLOCKED`) |
 | `PART <#chan>[,…] [:<reason>]` | | leave |
@@ -54,7 +54,7 @@ Status-targeted messages are not recorded in the shared channel history.
 
 ## Queries
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `WHO <mask> [%fields]` | | classic (352) or WHOX (354) with field selection; mask-based and network-wide |
 | `WHOIS <nick>` | | user details incl. account (330), idle (317), operator (313), secure connection (671, naming the TLS key exchange group, e.g. `post-quantum key exchange X25519MLKEM768`), profile fields — display name, pronouns, status, homepage, location, time zone — (320), actual host for privileged viewers (338); works cross-server |
@@ -78,7 +78,7 @@ Status-targeted messages are not recorded in the shared channel history.
 
 ## History & metadata
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `SEARCH <attrs>` | | full-text search over your channels and conversations (`soju.im/search`; needs `[persistence]`) — attributes `in`, `from`, `after`, `before`, `text`, `limit`; results in a `soju.im/search` batch — [guide](/guide/history#searching-history) |
 | `CALL ICE` | | STUN/TURN servers (with short-lived TURN credentials) for calls (`ferrix.chat/calls`) — [guide](/guide/calls-e2ee#ice-servers-call-ice) |
@@ -143,7 +143,7 @@ differs with the old one:
 
 ## Accounts
 
-| Command | | Description |
+| Command | Who | Description |
 | --- | --- | --- |
 | `REGISTER <acct\|*> <email\|*> <password>` | ○ | self-register an account (`draft/account-registration`, also before registration completes); persisted when `[persistence]` is on, synced network-wide; with e-mail verification on, answers `REGISTER VERIFICATION_REQUIRED` — [details](/guide/accounts#self-registration-register) |
 | `VERIFY <account> <code>` | ○ | complete a registration (and log in) or confirm an `ACCOUNT EMAIL` change — [details](/guide/accounts#e-mail-verification-verify) |
@@ -213,7 +213,7 @@ An RFC 2812 service is a connection that registers with `SERVICE` instead
 of `NICK`/`USER` — the clean way to attach an external helper (a
 NickServ-style bot, a stats responder) without giving it a user identity:
 
-```
+```text
 PASS <service password>
 SERVICE stats * * 0 0 :Network statistics
 ```

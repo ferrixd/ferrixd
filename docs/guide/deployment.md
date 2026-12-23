@@ -1,3 +1,7 @@
+---
+keywords: [systemd, production, hardening, reverse proxy]
+---
+
 # Production Deployment
 
 Everything needed to run ferrixd for other people: what the host must
@@ -20,7 +24,7 @@ address.
 
 ## System requirements
 
-| | Minimum | Comfortable for 1,000 users |
+| Resource | Minimum | Comfortable for 1,000 users |
 | --- | --- | --- |
 | CPU | 1 core of any [supported architecture](/guide/installation) | 1–2 cores |
 | Memory | 128 MiB free for the server | 512 MiB |
@@ -49,18 +53,21 @@ What these are based on, larger networks, and disk for history and uploads:
 
 ## The shape of a production instance
 
+::: diagram A production instance: IRC clients, browsers and linked servers reach it from outside; metrics, admin and control listen on this machine only.
+
+```text
+                 ┌─────────────────────────────┐
+clients ── TLS ──┤ :6697  IRC       [metrics]  ├── 127.0.0.1:9090 ─ Prometheus
+browsers ─ HTTPS ┤ :8443  [web]     [admin]    ├── 127.0.0.1:8080 ─ SSH tunnel
+peers ──── mTLS ─┤ :6666  link_bind [control]  ├── ctl.sock ─────── ferrixd ctl
+                 └──────────────┬──────────────┘
+                                │
+      /var/lib/ferrixd/ferrixd.db   history, channels, accounts, keys
+      /var/lib/ferrixd/uploads/     uploads, if [filehost] is local
+      /etc/ferrixd/ferrixd.toml     configuration, certificates
 ```
-                    ┌──────────────────────────────────────┐
-   clients ── TLS ──┤ :6697  ferrixd            [metrics]  ├── 127.0.0.1:9090 ── Prometheus
-   browsers ─ HTTPS ┤ :8443  ([web], optional)  [admin]    ├── 127.0.0.1:8080 ── SSH tunnel
-                    │        (unprivileged user) [control] ├── /run/ferrixd/ctl.sock ── ferrixd ctl
-   peers ── mTLS ───┤ :6666  (link_bind, firewalled)       │
-                    └───────────────┬──────────────────────┘
-                                    │
-                        /var/lib/ferrixd/ferrixd.db   (history, channels, accounts, keys)
-                        /var/lib/ferrixd/uploads/     (uploads, if [filehost] is local)
-                        /etc/ferrixd/ferrixd.toml     (config, certs)
-```
+
+:::
 
 - One static binary, no runtime dependencies. The web client is a separate
   directory of static files (`ferrixd-web.tar.gz` from the release, or

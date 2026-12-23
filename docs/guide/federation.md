@@ -1,3 +1,9 @@
+---
+maturity: stable
+since: '1.0'
+keywords: [links, S2S, peers, netsplit]
+---
+
 # Federation (S2S)
 
 ferrixd servers link into a **federated network**: users on different servers share
@@ -32,7 +38,9 @@ documentation uses these words with these meanings:
 
 ### Supported and refused topologies
 
-```
+::: diagram Links form a tree of any shape. The link that would close a cycle is refused.
+
+```text
 Two servers            Chain (multi-hop)        Star (hub and leaves)
                                                         B
  A ──── B              A ──── B ──── C                  │
@@ -47,6 +55,8 @@ Tree (any shape)                 Cycle — refused while the tree is up
         D ──── E                                   "… already reachable …",
                                                    retried every 30 s
 ```
+
+:::
 
 All tree shapes work, with any depth. A link that would make a cycle is
 refused at the handshake — it is configured but not active.
@@ -319,7 +329,7 @@ name, and uplink), so every server knows every other server and how it is
 reached. A handshake or introduction naming a server that is already in the
 network — by SID or by name — would close a cycle and is refused:
 
-```
+```text
 ERROR :Server irc3.example.org (C03) is already reachable via B02 — link would create a loop
 ```
 
@@ -346,7 +356,7 @@ protocol = "ts6"
 
 On the solanum side this is a regular `connect {}` block:
 
-```
+```text
 connect "irc.ferrixd.example" {
     host = "192.0.2.10";
     port = 7001;

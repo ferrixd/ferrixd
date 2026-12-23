@@ -52,14 +52,14 @@ nc 127.0.0.1 6667
 
 Then type raw IRC — the protocol is line-based text:
 
-```
+```text
 NICK alice
 USER alice 0 * :Alice
 ```
 
 The server replies with the welcome burst (`001`…`005`, LUSERS, MOTD). Now:
 
-```
+```text
 JOIN #forge
 PRIVMSG #forge :hello, world
 PING :are-you-there
@@ -78,7 +78,7 @@ Point any IRC client at `localhost` port `6697` with TLS enabled and
 **certificate verification disabled** (it's self-signed). For example, with
 [WeeChat](https://weechat.org/):
 
-```
+```text
 /server add ferrix localhost/6697 -tls
 /set irc.server.ferrix.tls_verify off
 /connect ferrix
@@ -93,7 +93,7 @@ between two clients over TLS.
 
 With a client that speaks IRCv3 (most do), try:
 
-```
+```text
 /msg #forge hello again
 /quote CHATHISTORY LATEST #forge * 10
 ```

@@ -43,7 +43,7 @@ engine below Safari, on Linux. Reports from real devices are welcome as
 
 ## Matrix
 
-| | Chrome, Edge (desktop) | Firefox (desktop) | Safari (macOS) | Android: Chrome | Android: Firefox | iPhone, iPad |
+| Feature | Chrome, Edge (desktop) | Firefox (desktop) | Safari (macOS) | Android: Chrome | Android: Firefox | iPhone, iPad |
 | --- | --- | --- | --- | --- | --- | --- |
 | Chat, history, search, reactions, replies | yes (T) | yes (T) | yes (E) | yes (E) | yes (D) | yes (E) |
 | Encrypted files | yes (T) | yes (T) | yes (E) | yes (D) | yes (D) | yes (D) |

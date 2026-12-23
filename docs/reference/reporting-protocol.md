@@ -1,3 +1,8 @@
+---
+maturity: experimental
+since: '1.13'
+---
+
 # Reporting Protocol
 
 Version 1 of the protocol between ferrixd and a directory service. For

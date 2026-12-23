@@ -26,28 +26,32 @@ shape everything:
 
 ## Component overview
 
-```
+::: diagram The components of the server process, from the listeners at the top to storage at the bottom.
+
+```text
   IRC clients            Browsers (web client, dashboard)        Linked servers
   TLS :6697 / ws(s)      HTTPS :8443 ─ /, /irc, /upload          mTLS link_bind
        │                         │            │                       │
 ┌──────┼─────────────────────────┼────────────┼───────────────────────┼──────┐
 │      ▼                         ▼            ▼                       ▼      │
 │  listener ─ tls/pqtls ─ codec   httpd ─ web ─ websocket      link ─ s2s/ts6│
-│      │                                 │      filehost ─────────► upload    │
-│      ▼                                 ▼         │               store (dir │
-│  connection (reader task) ─► command dispatch ◄──┘               or S3)     │
-│      ▲                            │   │   │                              │
-│  writer task ◄─ mailbox ◄─ deliver │   │   └─► plugin (wasmi) ─► bot, HTTP │
-│                                   ▼   ▼                                  │
-│                 state::Server (registries)   history ─► persist ─► SQLite │
+│      │                                 │      filehost ─────────► upload   │
+│      ▼                                 ▼         │               store (dir│
+│  connection (reader task) ─► command dispatch ◄──┘               or S3)    │
+│      ▲                            │   │   │                                │
+│  writer task ◄─ mailbox ◄ deliver │   │   └─► plugin (wasmi) ─► bot, HTTP  │
+│                                   ▼   ▼                                    │
+│                 state::Server (registries)   history ─► persist ─► SQLite  │
 │                 accounts · channels · bans   search (FTS5)      chanreg ─┘ │
 │                 calls · e2ee · webpush ─────────────────► TURN/SFU, push   │
-│                                                                          │
-│  ops: metrics (/metrics) · control (ferrixd ctl socket) · admin (API)    │
-│       backup · overrides · logctl · acme · dnsbl                         │
-└──────────────────────────────────────────────────────────────────────────┘
+│                                                                            │
+│  ops: metrics (/metrics) · control (ferrixd ctl socket) · admin (API)      │
+│       backup · overrides · logctl · acme · dnsbl                           │
+└────────────────────────────────────────────────────────────────────────────┘
                               ferrixd process
 ```
+
+:::
 
 Everything runs in **one process** on one tokio runtime, plus a dedicated
 OS thread for the history writer (`ferrixd-persist`). Password hashing
@@ -58,7 +62,7 @@ Web Push services are used only when configured.
 
 ## Workspace layout
 
-```
+```text
 ferrixd/
 ├── crates/
 │   ├── ferrix-protocol/   # zero-copy IRC/IRCv3 message model, parser, encoder
@@ -125,7 +129,7 @@ Module map (all under `crates/ferrixd/src/`):
 Inside `ferrixd`, dependencies point downwards; nothing below depends on
 anything above it:
 
-```
+```text
  cli / main ──────────────► config, listener, link, httpd, control, metrics
      │
  listener, websocket, httpd/web ──► connection ──► command (+ command/*)
@@ -157,7 +161,7 @@ talks to SQLite directly (`chanreg` is called through `state` helpers such as
 The shape: **one async task per connection** (tokio, fixed worker-thread
 count), **sharded shared state**, and **message-passing for output**.
 
-```
+```text
                     ┌───────────────────────────────────────────────┐
                     │                Arc<Server>                    │
                     │  DashMap<folded nick → ClientEntry>           │
@@ -217,7 +221,7 @@ for are never even serialized.
 What happens to one `PRIVMSG #chan :hi` from a TLS client, with the
 module responsible for each step:
 
-```
+```text
 socket bytes ─► codec (length budgets) ─► ferrix-protocol parse (zero-copy)
   ─► dispatch (auth chokepoint) ─► plugin veto? ─► history record (msgid)
   ─► channel fan-out (snapshot members) ─► per-recipient tagging

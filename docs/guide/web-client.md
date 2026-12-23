@@ -1,4 +1,10 @@
-# Web Client & Admin Dashboard <Badge type="info" text="Beta" />
+---
+maturity: beta
+since: '1.4'
+keywords: [admin dashboard, browser, webchat]
+---
+
+# Web Client & Admin Dashboard
 
 ::: info Maturity
 The web client and the admin dashboard are **Beta** — see

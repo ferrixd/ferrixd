@@ -8,7 +8,7 @@ and modeless `+` channels (opt-in via `server.chantypes`).
 
 ## Basics
 
-```
+```text
 JOIN #forge
 TOPIC #forge :welcome to the forge
 NAMES #forge
@@ -26,7 +26,7 @@ Names are case-folded with the network's `casemapping` (`ascii` or
 
 Set and query with `MODE`:
 
-```
+```text
 MODE #forge +m           # moderated
 MODE #forge +k hunter2   # key (password) required to join
 MODE #forge +l 100       # member limit
@@ -59,7 +59,7 @@ machine-readable summary clients get is
 
 ## Local and modeless channels
 
-```
+```text
 JOIN &ops        # exists only on this server; never linked
 JOIN +lobby      # no ops, no modes (needs "+" in server.chantypes)
 ```
@@ -76,7 +76,7 @@ should hold power.
 
 The three list modes share syntax and a 100-entries-per-list cap:
 
-```
+```text
 MODE #forge +b *!*@*.spam.example     # ban a host mask
 MODE #forge +e *!*@friend.example     # …but exempt this one
 MODE #forge +I *!*@*.trusted.example  # may join through +i
@@ -91,7 +91,7 @@ becomes `*!*@host`, a bare nick becomes `nick!*@*`.
 A mask starting with `~a:` matches the user's **logged-in account** instead
 of their mask:
 
-```
+```text
 MODE #forge +b ~a:mallory      # ban the account, not the hostname
 MODE #forge +e ~a:alice        # exempt alice regardless of where she connects
 MODE #forge +I ~a:staff*       # any account matching staff* joins through +i
@@ -106,7 +106,7 @@ advertised to clients as `EXTBAN=~,am` in `RPL_ISUPPORT` (005).
 `~m:` before any other mask silences who matches it, without keeping them
 out:
 
-```
+```text
 MODE #forge +b ~m:mallory      # may join and read, but not speak
 MODE #forge +b ~m:~a:mallory   # the same, by account
 MODE #forge +e ~m:~a:alice     # alice is never silenced by a ban or a mute
@@ -130,7 +130,7 @@ banned still cannot join.
 
 ## Moderation inside a channel
 
-```
+```text
 KICK #forge mallory :Enough
 MODE #forge +b ~a:mallory
 TOPIC #forge :New topic
@@ -145,7 +145,7 @@ channel all require channel-operator status. Everything propagates across
 
 A logged-in channel operator can register the channel to their account:
 
-```
+```text
 REGISTER #forge
 ```
 

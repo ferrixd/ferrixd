@@ -65,7 +65,9 @@ keeps working.
 - Keep a PR to one topic. A refactor and a fix in one branch is two reviews
   fighting each other.
 - Update the docs in `docs/` in the same PR. A feature nobody can find is not
-  finished.
+  finished. How they are written:
+  [Writing Documentation](docs/internals/docs-style.md); `npm run check` in
+  `docs/` checks it.
 
 ## AI-assisted contributions
 

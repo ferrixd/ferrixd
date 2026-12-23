@@ -1,3 +1,8 @@
+---
+maturity: beta
+since: '1.15'
+---
+
 # Plugin Catalog
 
 Plugins for ferrixd that you can install, or read to see how one is written.

@@ -1,66 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:ital,wght@0,400;0,500;0,600;1,400&display=swap');
-
-/**
- * ferrixd docs — "oxide" theme.
- *
- * The identity: iron (Fe, element 26) slowly oxidising. Rust-orange accents
- * on iron-grey, periodic-table tile as the mark, monospace everywhere the
- * protocol shows through.
- */
-
-:root {
-  /* oxide scale */
-  --fx-oxide-1: #e8763b;
-  --fx-oxide-2: #d4581e;
-  --fx-oxide-3: #b8430f;
-  --fx-oxide-4: #9c3a10;
-  --fx-ember: #f59e6c;
-
-  --vp-font-family-base: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
-  --vp-font-family-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
-
-  --vp-c-brand-1: var(--fx-oxide-3);
-  --vp-c-brand-2: var(--fx-oxide-2);
-  --vp-c-brand-3: var(--fx-oxide-2);
-  --vp-c-brand-soft: rgba(212, 88, 30, 0.14);
-
-  --vp-button-brand-bg: var(--fx-oxide-2);
-  --vp-button-brand-hover-bg: var(--fx-oxide-1);
-  --vp-button-brand-active-bg: var(--fx-oxide-3);
-
-  --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(115deg, var(--fx-ember) 10%, var(--fx-oxide-2) 55%, var(--fx-oxide-4));
-  --vp-home-hero-image-background-image: radial-gradient(closest-side, rgba(212, 88, 30, 0.32), transparent);
-  --vp-home-hero-image-filter: blur(56px);
-
-  --vp-custom-block-tip-border: rgba(212, 88, 30, 0.35);
-  --vp-custom-block-tip-text: var(--vp-c-text-1);
-  --vp-custom-block-tip-bg: rgba(212, 88, 30, 0.08);
-}
-
-:root {
-  /* light mode: paper with a faint warm cast instead of pure white */
-  --vp-c-bg: #fdfbf9;
-  --vp-c-bg-alt: #f7f3ef;
-  --vp-c-bg-soft: #f7f3ef;
-}
-
-.dark {
-  /* iron-grey with a warm cast, instead of VitePress's blue-black */
-  --vp-c-bg: #1b1815;
-  --vp-c-bg-alt: #15120f;
-  --vp-c-bg-soft: #242019;
-  --vp-c-bg-elv: #242019;
-  --vp-c-divider: #35302a;
-  --vp-c-gutter: #15120f;
-
-  --vp-c-brand-1: var(--fx-ember);
-  --vp-c-brand-2: var(--fx-oxide-1);
-  --vp-c-brand-3: var(--fx-oxide-2);
-  --vp-c-brand-soft: rgba(232, 118, 59, 0.16);
-
-  --vp-code-block-bg: #14110e;
-}
+/** The oxide theme on top of VitePress's. Colours and fonts: tokens.css. */
 
 /* ---- typography ------------------------------------------------------- */
 
@@ -72,7 +10,32 @@
 
 h1, h2, h3, h4 {
   letter-spacing: -0.015em;
+  text-wrap: balance;
 }
+
+.vp-doc h1 { font-size: 32px; line-height: 40px; }
+.vp-doc h2 { margin-top: 40px; padding-top: 20px; font-size: 24px; line-height: 32px; }
+.vp-doc h3 { font-size: 19px; line-height: 28px; }
+.vp-doc h4 { font-size: 16px; line-height: 24px; }
+
+/* Running text stays at a comfortable length; tables and code may be wider. */
+.vp-doc > div > :is(p, ul, ol, blockquote) { max-width: var(--fx-measure); }
+
+/* A long name in code breaks rather than widen a phone's page. */
+.vp-doc :is(p, li, h1, h2, h3, h4) code { overflow-wrap: anywhere; }
+
+.fx-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---- keyboard ---------------------------------------------------------- */
+
+:is(a, button, input, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* A heading a link leads to is not covered by the bars at the top (WCAG 2.4.11). */
+.vp-doc :is(h1, h2, h3, h4)[id] { scroll-margin-top: calc(var(--vp-nav-height) + 56px); }
 
 /* ---- home hero -------------------------------------------------------- */
 
@@ -113,34 +76,101 @@ h1, h2, h3, h4 {
   border-top: 1px solid var(--vp-c-divider);
 }
 
-.vp-doc h2 .header-anchor,
-.vp-doc h3 .header-anchor {
-  color: var(--fx-oxide-2);
+.vp-doc .header-anchor {
+  color: var(--vp-c-brand-1);
 }
 
+/* tables: quiet lines, a header that stands out, room on a phone */
 .vp-doc table {
   font-size: 0.9em;
+  line-height: 1.55;
 }
 
 .vp-doc th {
-  font-family: var(--vp-font-family-mono);
+  padding: 8px 12px;
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1);
   font-weight: 600;
   white-space: nowrap;
 }
 
+.vp-doc td {
+  padding: 8px 12px;
+  vertical-align: top;
+}
+
+.vp-doc tr:nth-child(2n) {
+  background-color: transparent;
+}
+
+@media (max-width: 639px) {
+  .vp-doc :is(th, td) { padding: 6px 8px; }
+  .vp-doc td:last-child { min-width: 14em; }
+}
+
+/* ---- code --------------------------------------------------------------- */
+
+.vp-doc div[class*='language-'] {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: var(--fx-radius);
+}
+
+/* the name of the file above a block: ```toml [ferrixd.toml] */
+.fx-file { margin: 16px 0; }
+.vp-doc .fx-file div[class*='language-'] { margin: 0; border-radius: 0 0 var(--fx-radius) var(--fx-radius); }
+.fx-file-name {
+  padding: 6px 14px;
+  border: 1px solid var(--vp-c-divider);
+  border-bottom: 0;
+  border-radius: var(--fx-radius) var(--fx-radius) 0 0;
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-2);
+  font: 500 12.5px/20px var(--vp-font-family-mono);
+}
+
+@media (max-width: 639px) {
+  .vp-doc div[class*='language-'], .fx-file { margin-inline: 0; }
+}
+
+/* ---- drawings: ::: diagram Caption -------------------------------------- */
+
+.fx-diagram {
+  margin: 20px 0;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: var(--fx-radius);
+  background: var(--vp-code-block-bg);
+}
+.vp-doc .fx-diagram div[class*='language-'] { margin: 0; border: 0; background: none; }
+.vp-doc .fx-diagram :is(.lang, button.copy) { display: none; }
+.vp-doc .fx-diagram pre { padding: 16px 0 8px; }
+.vp-doc .fx-diagram code { font-family: var(--fx-font-drawing); font-size: 13px; line-height: 1.3; }
+.fx-diagram figcaption { padding: 8px 24px 12px; font-size: 14px; line-height: 20px; color: var(--vp-c-text-2); }
+
+/* ---- notes: info, tip, warning, danger ----------------------------------- */
+
+.custom-block {
+  border: 0;
+  border-left: 4px solid;
+  border-radius: 0 var(--fx-radius) var(--fx-radius) 0;
+  font-size: 15px;
+  line-height: 24px;
+  color: var(--vp-c-text-1);
+}
+.custom-block.info { border-color: var(--fx-info); background: var(--fx-info-soft); }
+.custom-block.tip { border-color: var(--vp-c-green-1); background: var(--vp-c-green-soft); }
+.custom-block.warning { border-color: var(--vp-c-warning-1); background: var(--vp-c-warning-soft); }
+.custom-block.danger { border-color: var(--vp-c-danger-1); background: var(--vp-c-danger-soft); }
+.custom-block.details { border-color: var(--vp-c-border); background: var(--vp-c-bg-soft); }
+.custom-block.info .custom-block-title { color: var(--fx-info); }
+.custom-block.tip .custom-block-title { color: var(--vp-c-green-1); }
+.custom-block.warning .custom-block-title { color: var(--vp-c-warning-1); }
+.custom-block.danger .custom-block-title { color: var(--vp-c-danger-1); }
+.custom-block :is(a, code), .custom-block.warning :is(a, code), .custom-block.danger :is(a, code) { color: var(--vp-c-text-1); }
+.custom-block a { text-decoration: underline; }
+.custom-block code { background: var(--vp-code-bg); font-size: 13.5px; }
+
 .vp-doc :not(pre) > code {
   border-radius: 4px;
-}
-
-/* inline "wire literal" — used for raw IRC lines in prose */
-.vp-doc code.wire {
-  color: var(--fx-ember);
-}
-
-/* ---- badges ------------------------------------------------------------ */
-
-.VPBadge.tip {
-  border: 1px solid rgba(212, 88, 30, 0.4);
 }
 
 /* ---- global identity details ------------------------------------------- */
@@ -151,30 +181,6 @@ h1, h2, h3, h4 {
 
 html {
   scrollbar-color: rgba(212, 88, 30, 0.45) transparent;
-}
-
-/* sidebar section titles read like config-file sections */
-.VPSidebar .VPSidebarItem.level-0 > .item > .text {
-  font-family: var(--vp-font-family-mono);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--vp-c-text-2);
-}
-
-/* active sidebar link gets an oxide tick mark */
-.VPSidebarItem.level-1 .item,
-.VPSidebarItem.level-2 .item {
-  border-left: 2px solid transparent;
-  padding-left: 14px;
-  margin-left: -16px;
-  transition: border-color 0.25s;
-}
-
-.VPSidebarItem.level-1 .item:has(.link.active),
-.VPSidebarItem.level-2 .item:has(.link.active) {
-  border-left-color: var(--vp-c-brand-1);
 }
 
 /* prev/next footer cards */
@@ -207,7 +213,11 @@ html {
 .vp-code-group .tabs label {
   font-family: var(--vp-font-family-mono);
   font-size: 13px;
+  color: var(--vp-c-text-2);
 }
+.vp-code-group .tabs input:checked + label { color: var(--vp-c-text-1); }
+.vp-code-group .tabs input:focus-visible + label { outline: 2px solid var(--vp-c-brand-1); outline-offset: -4px; }
+.vp-doc .vp-code-group div[class*='language-'] { border-radius: 0 0 var(--fx-radius) var(--fx-radius); }
 
 /* copy-code feedback in brand color */
 .vp-doc [class*='language-'] > button.copy.copied,
@@ -243,3 +253,12 @@ html {
     animation: none !important;
   }
 }
+
+/* "text" says nothing about a block */
+.vp-doc .language-text > .lang { display: none; }
+
+/* The syntax colours (GitHub's) that are too weak for these backgrounds. */
+.vp-code span[style*='--shiki-light:#6A737D'] { --shiki-light: #5b636c !important; --shiki-dark: #98a1ab !important; }
+.vp-code span[style*='--shiki-light:#22863A'] { --shiki-light: #1b6b2e !important; }
+.vp-code span[style*='--shiki-light:#E36209'] { --shiki-light: #a34300 !important; }
+.vp-code span[style*='--shiki-light:#D73A49'] { --shiki-light: #b52a38 !important; }

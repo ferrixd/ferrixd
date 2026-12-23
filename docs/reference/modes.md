@@ -1,3 +1,7 @@
+---
+keywords: [channel modes, user modes, ISUPPORT, 005]
+---
+
 # Modes & ISUPPORT
 
 ## Channel modes

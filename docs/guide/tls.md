@@ -1,3 +1,7 @@
+---
+keywords: [certificate, ACME, Let’s Encrypt]
+---
+
 # TLS Certificates
 
 TLS is ferrixd's primary transport — the `[tls]` section is required, and
@@ -111,7 +115,7 @@ accept_terms = true                  # you agree to the CA's terms of service
 Watch the expiry in Prometheus: `ferrixd_tls_cert_not_after_seconds`
 ([metrics](/reference/metrics)).
 
-```promql
+```text
 ferrixd_tls_cert_not_after_seconds - time() < 14 * 86400
 ```
 

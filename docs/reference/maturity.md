@@ -13,11 +13,11 @@ minor release as part of the
 
 | Status | Meaning | What you can rely on |
 | --- | --- | --- |
-| <Badge type="tip" text="Stable" /> **Stable** | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly (except `draft/` names, which follow their specification); eligible fixes are backported to supported lines under the [backport policy](/internals/release-policy#backports) |
-| <Badge type="info" text="Beta" /> **Beta** | implemented, tested and documented; more real-world experience needed | configuration and wire format follow the stability promise (except `draft/` names); behaviour may still be refined in minor releases, always with a changelog entry; expect rough edges |
-| <Badge type="warning" text="Experimental" /> **Experimental** | may change or be limited at any time | off by default; **excluded** from the stability promise — its wire format, configuration or behaviour may change incompatibly in a minor release; not recommended for production |
-| <Badge type="danger" text="Deprecated" /> **Deprecated** | scheduled for removal | still works; the changelog names the replacement and the release that removes it (at least one minor release later) |
-| **Planned** | not yet implemented | nothing — see the [roadmap](/internals/roadmap#horizon) and the linked issue |
+| <Maturity level="stable" /> | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly (except `draft/` names, which follow their specification); eligible fixes are backported to supported lines under the [backport policy](/internals/release-policy#backports) |
+| <Maturity level="beta" /> | implemented, tested and documented; more real-world experience needed | configuration and wire format follow the stability promise (except `draft/` names); behaviour may still be refined in minor releases, always with a changelog entry; expect rough edges |
+| <Maturity level="experimental" /> | may change or be limited at any time | off by default; **excluded** from the stability promise — its wire format, configuration or behaviour may change incompatibly in a minor release; not recommended for production |
+| <Maturity level="deprecated" /> | scheduled for removal | still works; the changelog names the replacement and the release that removes it (at least one minor release later) |
+| <Maturity level="planned" /> | not yet implemented | nothing — see the [roadmap](/internals/roadmap#horizon) and the linked issue |
 
 ## Criteria
 
@@ -102,7 +102,7 @@ behaviour is solid, but the name and details follow upstream.
 | Web Push (`draft/webpush`) | Beta | 1.7 | follows an unmerged upstream proposal |
 | Voice and video calls — 1:1, channel (mesh or SFU), across links, screen sharing | Beta | 1.4–1.6 | quality [measured](/reference/media-quality) on emulated networks only |
 | End-to-end encrypted call media | Beta | 1.5, post-quantum 1.6 | [limits](/guide/encryption#media-of-calls) |
-| E2EE key directory (`ferrix.chat/e2ee`) | <Badge type="warning" text="Experimental" /> | 1.4 | no first-party client uses it; wire format may change |
+| E2EE key directory (`ferrix.chat/e2ee`) | Experimental | 1.4 | no first-party client uses it; wire format may change |
 
 ### Extensibility and operations
 

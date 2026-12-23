@@ -69,7 +69,7 @@ one series per plugin (`plugin` label, the file stem):
 so a trapping plugin quietly stops enforcing whatever policy it was loaded for
 while everything else keeps working.
 
-```promql
+```text
 increase(ferrixd_plugin_traps_total[15m]) > 0
 ```
 

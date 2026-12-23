@@ -135,7 +135,7 @@ The older hook receives the bare text and is not deprecated. To learn who
 wrote a message and where, export the newer one. **If both are exported, only
 the newer one is called**, so remove the old one:
 
-| | `ferrix_on_message` | `ferrix_on_message_v2` |
+| Property | `ferrix_on_message` | `ferrix_on_message_v2` |
 | --- | --- | --- |
 | Receives | `hello` | `{"source":"alice","target":"#lobby","text":"hello"}` |
 | Returns | 0 allows, anything else blocks | the same |

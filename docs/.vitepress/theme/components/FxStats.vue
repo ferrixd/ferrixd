@@ -41,7 +41,8 @@ const STATS: Stat[] = [
   },
 ]
 
-const shown = ref(STATS.map(() => 0))
+// The numbers themselves until the strip is in view: also without JavaScript.
+const shown = ref(STATS.map((s) => s.value))
 const host = ref<HTMLElement | null>(null)
 let raf = 0
 
@@ -58,7 +59,7 @@ function animate() {
 }
 
 onMounted(() => {
-  if (typeof IntersectionObserver === 'undefined') {
+  if (typeof IntersectionObserver === 'undefined' || matchMedia('(prefers-reduced-motion: reduce)').matches) {
     shown.value = STATS.map((s) => s.value)
     return
   }
@@ -126,7 +127,7 @@ onUnmounted(() => cancelAnimationFrame(raf))
 .fx-stat-detail {
   margin-top: 2px;
   font-size: 12px;
-  color: var(--vp-c-text-3);
+  color: var(--vp-c-text-2);
   font-family: var(--vp-font-family-mono);
 }
 

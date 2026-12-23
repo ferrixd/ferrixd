@@ -1,3 +1,9 @@
+---
+maturity: beta
+since: '1.15'
+keywords: [SDK, WebAssembly]
+---
+
 # Developing Plugins
 
 This guide takes you from nothing to a plugin that runs in a server. The exact
@@ -38,7 +44,7 @@ fx::hook!(ferrix_on_message_v2, |ev| {
 });
 ```
 
-| File | |
+| File | Contents |
 | --- | --- |
 | `src/lib.rs` | the plugin, with a unit test |
 | `my-plugin.plugin.toml` | the [manifest](#the-manifest) |
@@ -78,7 +84,7 @@ compiles to `wasm32` without WASI will do.
 
 Export a hook and the server calls it; leave it out and nothing happens.
 
-| Kind | Hooks | |
+| Kind | Hooks | What they can do |
 | --- | --- | --- |
 | Messages | `ferrix_on_message_v2`, `ferrix_on_private_message` | block, or replace the text with `set_text`. Private messages only if the operator allows it |
 | Moderation | `ferrix_on_join`, `_nick`, `_topic`, `_part`, `_kick`, `_mode`, `_invite` | block |

@@ -71,7 +71,7 @@ python3 loadtest/run-benchmarks.py --ferrixd target/release/ferrixd \
 
 ## What TLS costs
 
-| | Plaintext | TLS |
+| Measured | Plaintext | TLS |
 | --- | ---: | ---: |
 | Memory per idle connection, 10,000 users | 19 KiB | 29 KiB |
 | Memory, 10,000 users, active | 246 MiB | 343 MiB |

@@ -1,3 +1,7 @@
+---
+keywords: [login, password, passkey, registration, profile]
+---
+
 # Accounts & SASL
 
 ferrixd has accounts built in — no external services daemon. An account
@@ -67,7 +71,7 @@ transport is TLS, the password is never on the wire in the clear.
 
 Client-side (WeeChat):
 
-```
+```text
 /set irc.server.ferrix.sasl_mechanism plain
 /set irc.server.ferrix.sasl_username alice
 /set irc.server.ferrix.sasl_password s3cret
@@ -85,7 +89,7 @@ the plaintext, which a `password_hash` account never gives the server. Such
 an account can therefore do PLAIN but **not** SCRAM unless you also supply a
 `scram = "…"` credential. Mint both at once:
 
-```
+```text
 $ ferrixd hash-password --toml
 Password:
 password_hash = "$argon2id$v=19$m=19456,t=2,p=1$…"
@@ -107,7 +111,7 @@ from an unknown name's; to hide that account too, mint it again with
 `ferrixd hash-password --toml` (or set a new password).
 
 
-```
+```text
 /set irc.server.ferrix.sasl_mechanism scram-sha-256
 ```
 
@@ -134,7 +138,7 @@ name = "alice"
 fingerprints = ["<the fingerprint>"]
 ```
 
-```
+```text
 # 4. Point the client at the cert and select EXTERNAL (WeeChat)
 /set irc.server.ferrix.tls_cert ~/.config/weechat/alice.pem
 /set irc.server.ferrix.sasl_mechanism external
@@ -145,7 +149,7 @@ fingerprints = ["<the fingerprint>"]
 For the curious (or for writing a bot without a SASL library) — PLAIN looks
 like this during connection registration:
 
-```
+```text
 » CAP LS 302
 « :irc.example.org CAP * LS :sasl=PLAIN,EXTERNAL,SCRAM-SHA-256 …
 » CAP REQ :sasl
@@ -178,7 +182,7 @@ once (`907 ERR_SASLALREADY`).
 With the `draft/account-registration` capability, users can create their own
 account:
 
-```
+```text
 REGISTER * your@email.example s3cret
 ```
 
@@ -221,7 +225,7 @@ from = "irc@example.org"
 
 The capability then advertises `email-required`, and the flow is:
 
-```
+```text
 REGISTER alice alice@example.org s3cret
 « REGISTER VERIFICATION_REQUIRED alice :Account created; a verification code was sent to …
 VERIFY alice K7PQ2M9X
@@ -311,7 +315,7 @@ Every linked server that should accept passkey logins needs the same
 
 `CAP LS` lists `WEBAUTHN` in `sasl=` while passkeys are enabled.
 
-```
+```text
 → AUTHENTICATE WEBAUTHN
 ← AUTHENTICATE +
 → AUTHENTICATE YWxpY2U=        (base64 account name, or "+" for any passkey)
@@ -331,7 +335,7 @@ The HTTP endpoints (`/upload`) accept HTTP Basic with the account password.
 A session that logged in without one (passkey, client certificate) asks for
 a bearer token instead:
 
-```
+```text
 → ACCOUNT TOKEN
 ← NOTE ACCOUNT TOKEN alice <token> <expires-unix> :Upload token (HTTP Authorization: Bearer)
 ```
@@ -359,7 +363,7 @@ with `ferrixd ctl account create`); an account defined in the server
 configuration (`[[accounts]]`) answers `FAIL ACCOUNT ACCOUNT_READONLY`, so
 "Remember me" cannot keep its login:
 
-```
+```text
 → ACCOUNT LOGINTOKEN
 ← NOTE ACCOUNT LOGINTOKEN alice fxlt1.<token> <expires-unix> :Login token (use it as the SASL PLAIN password)
 ```
@@ -403,7 +407,7 @@ every login, on every device, and are visible on linked servers.
 | `avatar` | 256 | `https://` image URL (the web client uploads to `[filehost]`, end-to-end encrypted: the key is in the URL's `#fragment`, so the avatar is visible to everyone who can see the profile; the upload store holds only ciphertext, but the link with its key is stored in the account profile; other IRC clients cannot decrypt it and show no avatar — set a plain `https://` image URL with `METADATA` for them) |
 | `color` | 7 | `#rrggbb` accent colour |
 
-```
+```text
 METADATA * SET pronouns :they/them
 METADATA * SET avatar :https://files.example.org/u/alice/avatar.webp
 ```

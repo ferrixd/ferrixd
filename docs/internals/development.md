@@ -139,9 +139,12 @@ connection), scaling linearly with connection count.
 cd docs
 npm ci
 npm run dev      # live-reload dev server
-npm run build    # what CI runs; also checks internal links
+npm run build    # also checks internal links
+npm run check    # what CI runs: style, build, links, and every page in a browser
 npm run build:site  # the published site with all versions (needs the tags)
 ```
+
+The rules for writing are in [Writing Documentation](/internals/docs-style).
 
 ## Cutting a release
 

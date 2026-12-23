@@ -1,3 +1,9 @@
+---
+maturity: beta
+since: '1.13'
+keywords: [upgrade, new version]
+---
+
 # Updates
 
 ferrixd can tell you that a newer release exists. It only tells: it never

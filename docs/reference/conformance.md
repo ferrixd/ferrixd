@@ -46,7 +46,7 @@ does not offer:
 
 ## How it is run
 
-| | |
+| Setting | Value |
 | --- | --- |
 | irctest version | the commit pinned in [`ci/irctest/run.sh`](https://github.com/ferrixd/ferrixd/blob/main/ci/irctest/run.sh), moved deliberately |
 | Selected | `-m 'not implementation-specific and not deprecated'`, irctest's own marks for tests of one server's peculiarities and of obsolete behaviour |

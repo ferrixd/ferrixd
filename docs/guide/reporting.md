@@ -1,3 +1,8 @@
+---
+maturity: experimental
+since: '1.13'
+---
+
 # Directory & Heartbeat Reports
 
 ferrixd can report to a *directory service*: to be found in a public server
@@ -5,7 +10,7 @@ list, to be counted in anonymous statistics, or both. This is **optional and
 off by default**. There is no default service, no shipped configuration
 enables it, and an upgrade never does.
 
-| | Listing | Heartbeat |
+| Question | Listing | Heartbeat |
 | --- | --- | --- |
 | Purpose | advertise your server | count installations and versions |
 | Content | what you write in the configuration, published | coarse, anonymous figures |

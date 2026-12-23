@@ -1,3 +1,7 @@
+---
+keywords: [IRCv3, draft/metadata-3, draft/multiline]
+---
+
 # IRCv3 Capabilities
 
 ferrixd implements **35 negotiable capabilities**. 31 of them are always
@@ -130,7 +134,7 @@ for.
 
 ## Example negotiation
 
-```
+```text
 » CAP LS 302
 « :irc.example.org CAP * LS * :sasl=PLAIN,EXTERNAL,SCRAM-SHA-256 message-tags server-time echo-message account-tag away-notify extended-join chghost setname multi-prefix …
 « :irc.example.org CAP * LS :… batch draft/chathistory standard-replies draft/metadata-3=before-connect,max-subs=20 draft/metadata-2=max-subs=20 labeled-response draft/multiline draft/account-registration account-notify

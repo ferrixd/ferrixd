@@ -1,4 +1,10 @@
-# File Uploads <Badge type="info" text="Beta" />
+---
+maturity: beta
+since: '1.4'
+keywords: [filehost, S3, attachments, images]
+---
+
+# File Uploads
 
 ::: tip What "zero-knowledge" covers
 Encrypted uploads hide file contents from the **upload store**. The
@@ -50,7 +56,7 @@ front; set `public_url` to the address clients use.
 
 Connected clients see the upload endpoint in `ISUPPORT`:
 
-```
+```text
 :irc.example.org 005 alice … soju.im/FILEHOST=https://chat.example.org/upload :are supported by this server
 ```
 
@@ -116,7 +122,7 @@ for attachments, voice messages and avatars):
    `encrypted` (any name the client sent is discarded).
 4. The client shares the link with the key in its **fragment**:
 
-   ```
+   ```text
    https://chat.example.org/files/<id>/encrypted#fxe1.i.<key>
    ```
 
