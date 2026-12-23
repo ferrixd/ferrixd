@@ -64,7 +64,8 @@ ferrixd/
 │   ├── ferrix-protocol/   # zero-copy IRC/IRCv3 message model, parser, encoder
 │   └── ferrixd/           # the daemon
 ├── web/                   # web client + admin dashboard (TypeScript, bQuery, Vite)
-├── examples/plugins/      # example plugins (LLM assistant)
+├── examples/plugins/      # example plugins and the template for new ones
+├── catalog/               # entries of the plugin catalog
 ├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # this documentation (VitePress)
 ├── fuzz/                  # cargo-fuzz harness for the parser (nightly)
@@ -82,7 +83,7 @@ ferrixd/
 | `web/` | npm package (TypeScript, bQuery, Vite) | the web client and the admin dashboard, built to static files that `ferrixd` serves | the server's HTTP and IRC interfaces only — no shared code |
 | `fuzz/` | excluded crate (nightly) | `cargo-fuzz` targets for the parser | `ferrix-protocol` |
 | `loadtest/` | excluded crate | density and traffic load generator | talks IRC to a running server; no code dependency |
-| `examples/plugins/` | WASM crates | example plugins (`llm-assistant`) | the [Plugin ABI](/reference/plugin-abi) only |
+| `examples/plugins/` | WASM crates | example plugins (`word-filter`, `greeter`, `llm-assistant`) and the project template | the [Plugin ABI](/reference/plugin-abi) only |
 
 The Rust library APIs of both workspace crates are internal; only the
 daemon's external interfaces (below) are covered by the stability promise.
@@ -292,7 +293,7 @@ The external interfaces of the daemon — the surfaces covered by the
 | Admin API (`/api/…` on the `[admin]` listener) | the admin dashboard | `admin` | [Web Client & Admin](/guide/web-client) |
 | Control socket (`ferrixd ctl`) | operators, scripts | `control` | [CLI](/reference/cli) |
 | S2S link protocol (native and TS6) | other servers | `s2s`, `link`, `ts6` | [S2S Protocol](/reference/s2s-protocol) |
-| Plugin ABI (WASM imports/exports) | plugins | `plugin`, `pluginpkg` | [Plugin ABI](/reference/plugin-abi) |
+| Plugin ABI (WASM imports/exports) | plugins | `plugin`, `pluginpkg` | [Plugin ABI](/reference/plugin-abi), [policy](/reference/plugin-compatibility) |
 | Configuration file, CLI, `/metrics`, logs | operators | `config`, `cli`, `metrics` | [Config](/reference/config), [Metrics](/reference/metrics) |
 
 **Server ↔ web client.** The web client is a static bundle with no

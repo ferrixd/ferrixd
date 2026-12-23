@@ -109,7 +109,8 @@ behaviour is solid, but the name and details follow upstream.
 | Feature | Status | Since | Notes |
 | --- | --- | --- | --- |
 | WASM plugins: veto hooks, rewriting, key-value state, grants for notices/messages/kick/mode/topic/kline (ABI v1–v3) | Stable | 1.0–1.3 | |
-| Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | no SDK yet ([#129](https://github.com/ferrixd/ferrixd/issues/129)) |
+| Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | [compatibility policy](/reference/plugin-compatibility) since 1.15 |
+| [Plugin development guide and template](/guide/plugin-development), [catalog](/reference/plugin-catalog) | Beta | 1.15 | the SDK is a separate project with its own releases |
 | Prometheus metrics, tracing, JSON logs | Stable / Beta | 1.0 / 1.4 | JSON logs: Beta |
 | Control socket (`ferrixd ctl`), runtime switches, drain | Beta | 1.4–1.5 | |
 | Built-in ACME client | Beta | 1.4 | |
@@ -128,7 +129,6 @@ None at 1.14.0.
 | --- | --- |
 | End-to-end encrypted messages in the web client | [roadmap](/internals/roadmap#horizon) |
 | Ratified IRCv3 names as drafts graduate | [capabilities](/reference/capabilities#draft-specifications-and-ratification) |
-| WASM plugin SDK | [#129](https://github.com/ferrixd/ferrixd/issues/129) |
 
 Known limitations of each area are collected in
 [Known Limitations](/guide/known-limitations).

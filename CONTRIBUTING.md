@@ -47,6 +47,17 @@ Backwards compatibility on a link matters: extend a frame with optional trailing
 parameters and keep parsing the old form, so a 1.x network with mixed versions
 keeps working.
 
+## Plugins
+
+- To write one, follow the
+  [guide](https://ferrixd.github.io/ferrixd/guide/plugin-development); to have
+  it listed, [`catalog/README.md`](catalog/README.md).
+- A change to the plugin ABI follows
+  [Plugin Compatibility](https://ferrixd.github.io/ferrixd/reference/plugin-compatibility):
+  additions only, with an entry in `docs/public/plugin-abi.json` and a new
+  frozen module for a new ABI level. Never rebuild the modules in
+  `crates/ferrixd/tests/fixtures/plugin-abi/`.
+
 ## Commits and pull requests
 
 - Explain **why** in the commit body, not just what — the diff already says what.

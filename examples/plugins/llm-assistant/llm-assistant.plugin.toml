@@ -1,6 +1,6 @@
 # Sidecar manifest: copy next to llm-assistant.wasm in [plugins].dir.
 name = "llm-assistant"
-version = "0.1.0"
+version = "0.1.1"
 abi = 4
 description = "Answers mentions and private messages through an OpenAI-compatible chat API"
 capabilities = ["bot", "http"]

@@ -282,11 +282,14 @@ kick, set modes and topics, K-/G-line, `CONNECT`/`SQUIT`, call allowlisted
 HTTP APIs or run a bot pseudo-client. Each call runs under a bounded *fuel*
 and memory budget, so a runaway plugin traps instead of wedging the server
 (a trapping plugin fails open). Plugins have no ambient authority — only the
-host functions the operator grants. Plugin ABI v4 adds package manifests
-checked at load and an audit trail for network actions — see the
-[LLM assistant example](examples/plugins/llm-assistant/).
+host functions the operator grants. Manifests are checked at load, and network
+actions leave an audit trail. A plugin built for one 1.x release
+[works with every later one](https://ferrixd.github.io/ferrixd/reference/plugin-compatibility).
+Start from the [template](examples/plugins/template/), or pick one from the
+[catalog](https://ferrixd.github.io/ferrixd/reference/plugin-catalog).
 
-*Docs: [WASM Plugins](https://ferrixd.github.io/ferrixd/guide/plugins)*
+*Docs: [WASM Plugins](https://ferrixd.github.io/ferrixd/guide/plugins) ·
+[Developing Plugins](https://ferrixd.github.io/ferrixd/guide/plugin-development)*
 
 ### Hardening
 
@@ -503,7 +506,8 @@ ferrixd/
 │                          #   persist + chanreg (SQLite), metrics, s2s + link
 │                          #   (federation), plugin (WASM/wasmi), casemap, wire, numeric
 ├── web/                   # web client + admin dashboard (TypeScript, bQuery, Vite)
-├── examples/plugins/      # example plugins (LLM assistant)
+├── examples/plugins/      # example plugins and the template for new ones
+├── catalog/               # entries of the plugin catalog
 ├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # documentation site (VitePress → GitHub Pages)
 ├── fuzz/                  # cargo-fuzz harness for the parser (nightly)

@@ -183,9 +183,12 @@ The published numbers are narrow measurements, not capacity guarantees:
 
 - **Fail-open.** A plugin that traps or runs out of fuel lets the event
   through; a broken moderation plugin does not block spam.
-- **No SDK** and no versioning policy beyond the 1.x promise yet
-  ([#129](https://github.com/ferrixd/ferrixd/issues/129),
-  [#130](https://github.com/ferrixd/ferrixd/issues/130)).
+- **A restart to load or update** a plugin; `REHASH` only applies changed
+  grants.
+- **The SDK is GPL-3.0-or-later**, unlike ferrixd, and not on crates.io or npm.
+  [What that means](/guide/plugin-development#the-sdk)
+- **Catalog plugins are not audited.** Most have to be built from source, and an
+  entry says only that the plugin was tried with the version it names.
 
 ## Operations and documentation
 

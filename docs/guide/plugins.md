@@ -193,102 +193,34 @@ model = "<your model>"
 api_key = "$env:OPENAI_API_KEY"          # read from the server's environment
 ```
 
-A complete, buildable example lives in
+The complete plugin is in
 [`examples/plugins/llm-assistant`](https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/llm-assistant):
 it answers mentions through any OpenAI-compatible chat API, with a per-user
 cooldown.
 
-## Writing a plugin in Rust
+## Finding and installing plugins
 
-A plugin is a plain `wasm32-unknown-unknown` cdylib exporting the ABI
-(exact contract: [Plugin ABI reference](/reference/plugin-abi)). A minimal
-message filter:
+The [plugin catalog](/reference/plugin-catalog) lists plugins with the grants
+they need, their settings, and the ferrixd versions they work with. To install
+one:
 
-```rust
-// Cargo.toml: crate-type = ["cdylib"]; build with:
-//   cargo build --release --target wasm32-unknown-unknown
+1. Get the module, or build it as its entry says, and look at it:
+   `ferrixd plugin inspect word-filter.wasm`.
+2. Put `word-filter.wasm` and its manifest `word-filter.plugin.toml` into
+   `[plugins] dir`.
+3. Add its grants and settings to the configuration.
+4. Restart ferrixd: plugins are loaded at startup, not on `REHASH`. Then check
+   `ferrixd ctl plugins`.
 
-// The host calls `alloc(len)` once before each hook, writes the event payload
-// there, then calls the hook — which reads it and returns. IMPORTANT: the host
-// never frees what `alloc` returns, so handing out fresh memory every call
-// would grow this plugin's linear memory monotonically toward `max_memory` and
-// then fail-open. Reuse one fixed buffer instead: exactly one payload is live
-// at a time, so nothing needs to accumulate.
-const BUF_CAP: usize = 16 * 1024; // ample for a chat line + JSON context
-static mut BUF: [u8; BUF_CAP] = [0; BUF_CAP];
+A plugin that works with one 1.x release works with every later one
+([Plugin Compatibility](/reference/plugin-compatibility)), so an update of
+ferrixd needs no update of your plugins.
 
-#[no_mangle]
-pub extern "C" fn alloc(_len: i32) -> i32 {
-    // Payloads are bounded by the server's line limit, so the fixed buffer is
-    // always large enough; the host bounds-checks its write against our memory.
-    unsafe { core::ptr::addr_of_mut!(BUF) as i32 }
-}
+## Writing your own
 
-// Log through the host (the only capability we're granted).
-#[link(wasm_import_module = "ferrix")]
-extern "C" {
-    fn log(ptr: i32, len: i32);
-}
-
-fn host_log(msg: &str) {
-    unsafe { log(msg.as_ptr() as i32, msg.len() as i32) }
-}
-
-// v2 hook: payload is JSON {"source":"nick","target":"#chan","text":"..."}.
-// Return non-zero to block the message.
-#[no_mangle]
-pub extern "C" fn ferrix_on_message_v2(ptr: i32, len: i32) -> i32 {
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    let Ok(event) = std::str::from_utf8(bytes) else { return 0 };
-
-    if event.to_ascii_lowercase().contains("buy cheap gold") {
-        host_log("blocked a spam message");
-        return 1;
-    }
-    0
-}
-```
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo build --release --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/myplugin.wasm /etc/ferrixd/plugins/
-```
-
-Restart ferrixd (plugins are loaded at startup, not `REHASH`-able), and
-watch the log for the plugin being registered.
-
-::: details Why does the *plugin* use `unsafe` when ferrixd forbids it?
-The `unsafe` here lives in **your** plugin, on the far side of the sandbox
-boundary — it's the standard way to touch raw WASM linear memory. The
-server that executes it contains zero unsafe code and treats the plugin as
-untrusted input: whatever the plugin does, it can only compute (bounded by
-fuel) and call `ferrix.log`.
-:::
-
-Any language that compiles to WASM works the same way — export `memory`,
-`alloc`, and the hooks; that's the whole contract.
-
-## v1 vs v2 message hooks
-
-- `ferrix_on_message(ptr, len)` — **v1**: receives just the raw message
-  text. Simplest possible filter.
-- `ferrix_on_message_v2(ptr, len)` — **v2**: receives a JSON event with
-  `source` (nick), `target` (channel), and `text`. If a plugin exports
-  both, **only v2 is called**.
-
-`ferrix_on_join(ptr, len)` receives `{"nick":"…","channel":"…"}` and
-non-zero rejects the join (the user gets `FAIL JOIN JOIN_BLOCKED`).
-
-`ferrix_on_nick(ptr, len)` receives `{"old":"…","new":"…"}` for a
-registered client's nick change; non-zero keeps the old nick (the user
-gets `432 ERR_ERRONEUSNICKNAME`). `ferrix_on_topic(ptr, len)` receives
-`{"nick":"…","channel":"…","topic":"…"}` when a `TOPIC` sets a new topic
-(after the channel's own permission checks); non-zero rejects it (the user
-gets `FAIL TOPIC TOPIC_BLOCKED`). Every hook is an optional export, so
-existing plugins keep working unchanged — the full payload catalogue for
-the moderation and lifecycle hooks is in the
-[Plugin ABI reference](/reference/plugin-abi).
+[Developing Plugins](/guide/plugin-development) starts from a template and
+covers the SDK, manifests, testing, errors and publishing. The exact contract
+is the [Plugin ABI](/reference/plugin-abi).
 
 ## Choosing a fuel budget
 
@@ -303,8 +235,6 @@ the trap is logged. Watch your logs after deploying a new plugin.
 
 ## Debugging
 
-- `ferrix.log(ptr, len)` writes into ferrixd's structured log at `info`
-  level (truncated to 4 KiB) — your `println!` equivalent.
 - Load failures and traps appear in the server log with the plugin's
   filename.
 - `ferrixd plugin inspect file.wasm` shows the manifest, the hooks a
@@ -313,6 +243,5 @@ the trap is logged. Watch your logs after deploying a new plugin.
 - On a running server, `ferrixd ctl plugins` lists loaded plugins with
   their live grants and call/block/trap counters; the same counters are in
   [`/metrics`](/reference/metrics#plugin-counters).
-- Test locally with a small config (`ferrixd run --dev` ignores config
-  files, so it cannot load plugins): `self_signed_dev = true` in `[tls]`,
-  a `[plugins]` section, then `ferrixd -c dev.toml`.
+- To try a plugin before it goes to production, run a
+  [small local server](/guide/plugin-development#testing).

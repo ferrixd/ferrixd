@@ -81,30 +81,42 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
         run: cargo check --workspace --all-targets --locked
 
-  # The example plugin is a separate crate targeting wasm32; keep it building
-  # against the documented ABI.
-  example-plugin:
-    name: example plugin (wasm32)
+  # The plugin examples and the project template (examples/plugins) are crates
+  # of their own: lint them, build them, and use them in a running server,
+  # together with the released demo plugins of the SDK, one per language.
+  plugins:
+    name: plugins (examples, SDK, catalog)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: examples/plugins/llm-assistant
-      - name: Build llm-assistant
-        working-directory: examples/plugins/llm-assistant
-        run: cargo build --release --target wasm32-unknown-unknown
-      - name: Inspect it with the daemon
+          workspaces: |
+            .
+            examples/plugins/llm-assistant
+            examples/plugins/greeter
+      - name: Check the catalog
+        run: python3 ci/plugins/test_catalog.py && python3 ci/plugins/catalog.py
+      - name: Set up the template
+        run: examples/plugins/template/setup.sh
+      - name: Lint and unit-test the plugins
+        run: python3 ci/plugins/plugins.py lint
+      - name: Download the demo plugins of the SDK
+        run: |
+          curl -fsSL --retry 3 -o /tmp/demo-plugins.tar.gz \
+            https://github.com/ferrixd/ferrixd-plugin-sdk/releases/download/v1.0.0/demo-plugins.tar.gz
+          echo "5ab85851ee5ea4c46a7b54a14bdb70ff36b5382b685018b48a78d7bdf8090b2a  /tmp/demo-plugins.tar.gz" | sha256sum -c
+          tar xzf /tmp/demo-plugins.tar.gz -C /tmp
+      - name: Use all of them in a running server
         run: |
           cargo build -p ferrixd
-          mkdir -p /tmp/plugin
-          cp examples/plugins/llm-assistant/target/wasm32-unknown-unknown/release/llm_assistant.wasm /tmp/plugin/llm-assistant.wasm
-          cp examples/plugins/llm-assistant/llm-assistant.plugin.toml /tmp/plugin/
-          ./target/debug/ferrixd plugin inspect /tmp/plugin/llm-assistant.wasm
+          python3 ci/plugins/plugins.py run --binary target/debug/ferrixd --sdk-demos /tmp/demo-plugins
 
   # The web client and admin dashboard (web/): strict typecheck, unit and
   # accessibility tests, production build.

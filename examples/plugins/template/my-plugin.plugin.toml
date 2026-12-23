@@ -1,0 +1,11 @@
+# The manifest. It is installed next to the module: my-plugin.wasm and
+# my-plugin.plugin.toml, both in [plugins].dir.
+name = "my-plugin"
+version = "0.1.0"
+abi = 4                             # the ABI the plugin was written against
+description = "What the plugin does, in one sentence"
+capabilities = ["send_message"]     # what the operator has to grant
+
+# Defaults; the operator overrides them in [plugins.config.my-plugin].
+[config]
+answer = "pong"

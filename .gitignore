@@ -38,6 +38,7 @@ __pycache__/
 /loadtest-run
 /soak-run
 /restore-run
+/plugins-run
 
 # Browser tests: traces, reports, screenshots
 /web/test-results
