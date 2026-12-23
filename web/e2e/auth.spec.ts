@@ -63,5 +63,6 @@ test('nothing keeps moving while nothing happens', async ({ page, server }) => {
   await expect(page.locator('#login-nick')).toBeVisible();
   expect(await endless()).toEqual([]);
   await connect(page, server, unique('ann'));
-  expect(await endless()).toEqual([]);
+  // (The dot for "connecting" may still be on its last beat.)
+  await expect.poll(endless).toEqual([]);
 });

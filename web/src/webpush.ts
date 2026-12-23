@@ -238,7 +238,7 @@ export function syncPush(client: IrcClient): Promise<void> {
  * left. */
 async function dropBrowserSubscription(): Promise<boolean> {
   try {
-    const sub = await (await registration())?.pushManager.getSubscription();
+    const sub = await currentSubscription();
     const dropped = sub ? await sub.unsubscribe() : true;
     if (dropped) revokeFailed = false;
     return dropped;
@@ -304,8 +304,7 @@ function lastSuccess(account: string): number {
  * subscription goes either way: the server then forgets the endpoint at
  * its next push. `onUnregister` runs as the request goes out. */
 async function revoke(client: IrcClient, onUnregister?: () => void): Promise<boolean> {
-  const reg = await registration();
-  const sub = await reg?.pushManager.getSubscription();
+  const sub = await currentSubscription();
   // This browser's endpoint, and those of earlier turn-offs not confirmed.
   // Each is pending until the server confirms it: browser cleanup below may
   // remove the only other reference to the current one.
@@ -417,13 +416,24 @@ export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<b
   return !raced() && confirmed && dropped;
 }
 
-/** This browser's push subscription, or null. */
+/** Whether push may ever have been turned on in this browser. */
+function everSubscribed(): boolean {
+  try {
+    return Notification.permission === 'granted' || wantedBy() !== null || localStorage.getItem(SUCCESS_KEY) !== null;
+  } catch {
+    return true; // No storage to tell: better ask.
+  }
+}
+
+/** This browser's push subscription, or null. Not asked for where push was
+ * never on: there is none, and WebKit without a push service (its builds for
+ * Linux) stops the whole page at the question. */
 async function currentSubscription(): Promise<PushSubscription | null> {
+  if (!everSubscribed()) return null;
   return (await (await registration())?.pushManager.getSubscription()) ?? null;
 }
 
 /** Whether this browser currently holds a push subscription. */
 export async function pushActive(): Promise<boolean> {
-  const reg = await registration();
-  return Boolean(await reg?.pushManager.getSubscription());
+  return (await currentSubscription()) !== null;
 }
