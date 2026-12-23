@@ -349,7 +349,7 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 .me-text strong, .me-text span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .me-text span { font-weight: 450; }
 
-.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
+.main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
 .topbar {
   display: flex; align-items: center; gap: 4px; padding: max(6px, env(safe-area-inset-top)) 10px 6px; border-bottom: 1px solid var(--border);
   background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: saturate(1.4) blur(10px); min-height: 58px; position: relative; z-index: 3;
@@ -588,8 +588,7 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 /* ----- toasts ------------------------------------------------------------- */
 
 .toasts { position: fixed; right: 16px; bottom: calc(88px + env(safe-area-inset-bottom)); display: grid; gap: 8px; z-index: 60; max-width: min(380px, calc(100vw - 32px)); }
-.toast { background: var(--raised); border: 1px solid var(--border); border-left: 4px solid var(--ok); border-radius: var(--radius); padding: 10px 14px; box-shadow: var(--shadow-3); animation: toast-in var(--normal) var(--ease); }
-.toast { display: flex; align-items: flex-start; gap: 8px; }
+.toast { background: var(--raised); border: 1px solid var(--border); border-left: 4px solid var(--ok); border-radius: var(--radius); padding: 10px 14px; box-shadow: var(--shadow-3); animation: toast-in var(--normal) var(--ease); display: flex; align-items: flex-start; gap: 8px; }
 .toast > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .toast .icon-button { width: 28px; height: 28px; flex: none; margin: -3px -8px -3px 0; }
 .toast .icon-button .icon { width: 15px; height: 15px; }
@@ -814,7 +813,6 @@ dialog.profile-card {
 .minimized .ctl { width: 52px; min-height: 44px; }
 .minimized .ctl-face { width: 44px; height: 44px; }
 .minimized .ctl-label, .minimized .ctl-devices, .minimized .ctl-people, .minimized .ctl-hand, .minimized .ctl-flip, .minimized .ctl-screen { display: none; }
-.main { position: relative; }
 
 @media (max-width: 620px) {
   .ctl { width: auto; flex: 1 1 48px; }
