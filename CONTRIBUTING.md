@@ -51,7 +51,8 @@ keeps working.
 
 - To write one, follow the
   [guide](https://ferrixd.github.io/ferrixd/guide/plugin-development); to have
-  it listed, [`catalog/README.md`](catalog/README.md).
+  it listed, see the
+  [catalog's rules](https://github.com/ferrixd/ferrixd-plugins/blob/main/catalog/README.md).
 - A change to the plugin ABI follows
   [Plugin Compatibility](https://ferrixd.github.io/ferrixd/reference/plugin-compatibility):
   additions only, with an entry in `docs/public/plugin-abi.json` and a new

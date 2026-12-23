@@ -506,7 +506,6 @@ ferrixd/
 │                          #   (federation), plugin (WASM/wasmi), casemap, wire, numeric
 ├── web/                   # web client + admin dashboard (TypeScript, bQuery, Vite)
 ├── examples/plugins/      # example plugins and the template for new ones
-├── catalog/               # entries of the plugin catalog
 ├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # documentation site (VitePress → GitHub Pages)
 ├── fuzz/                  # cargo-fuzz harness for the parser (nightly)

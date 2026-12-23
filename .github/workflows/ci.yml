@@ -85,7 +85,7 @@ jobs:
   # of their own: lint them, build them, and use them in a running server,
   # together with the released demo plugins of the SDK, one per language.
   plugins:
-    name: plugins (examples, SDK, catalog)
+    name: plugins (examples, SDK)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -101,8 +101,6 @@ jobs:
             .
             examples/plugins/llm-assistant
             examples/plugins/greeter
-      - name: Check the catalog
-        run: python3 ci/plugins/test_catalog.py && python3 ci/plugins/catalog.py
       - name: Set up the template
         run: examples/plugins/template/setup.sh
       - name: Lint and unit-test the plugins

@@ -30,6 +30,7 @@ import shutil
 import subprocess  # nosec B404  -- runs cargo and the binary the caller names
 import sys
 import threading
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import ClassVar
@@ -128,6 +129,9 @@ def build(crate: Path, dest: Path) -> str:
     command(["cargo", "build", "--release", "--target", WASM], crate)
     [manifest] = crate.glob("*.plugin.toml")
     name = manifest.name.removesuffix(".plugin.toml")
+    says, package = tomllib.loads(manifest.read_text()), tomllib.loads((crate / "Cargo.toml").read_text())["package"]
+    if any(says[key] != package[key] for key in ("name", "version")):
+        raise IrcError(f"{crate.name}: name or version differ between the manifest and Cargo.toml")
     module = crate / "target" / WASM / "release" / f"{name.replace('-', '_')}.wasm"
     shutil.copy(module, dest / f"{name}.wasm")
     shutil.copy(manifest, dest)

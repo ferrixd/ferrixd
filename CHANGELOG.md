@@ -38,7 +38,8 @@ there is a catalog of plugins to install.
   a migration guide. The ABI is also published
   [as data](https://ferrixd.github.io/ferrixd/plugin-abi.json).
 - **[Plugin catalog](https://ferrixd.github.io/ferrixd/reference/plugin-catalog)**
-  with nine plugins, and rules for adding yours (#131).
+  with nine plugins, and rules for adding yours (#131). It lives in the
+  [ferrixd-plugins](https://github.com/ferrixd/ferrixd-plugins) repository.
 - **`ferrixd plugin inspect`** shows the lowest ABI a module needs, and notes
   misspelled hooks and a manifest whose `abi` is too low (#130). `--json` has
   `min_abi`, `server_abi` and `notes`.

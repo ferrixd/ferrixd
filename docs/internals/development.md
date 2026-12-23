@@ -58,12 +58,13 @@ Install the browsers for the last one with `npx playwright install`. More in
 cargo test -p ferrixd --test plugin_abi                     # frozen plugins, published ABI
 python3 ci/plugins/plugins.py lint                          # fmt, clippy, tests of the examples
 python3 ci/plugins/plugins.py run --binary target/release/ferrixd
-python3 ci/plugins/catalog.py --write                       # after a change in catalog/
 ```
 
 `examples/plugins/template/setup.sh` has to have run once. A change to the ABI
 follows [Plugin Compatibility](/reference/plugin-compatibility) and
-[ADR 0009](/adr/0009-plugin-abi-policy).
+[ADR 0009](/adr/0009-plugin-abi-policy). The [plugin catalog](/reference/plugin-catalog)
+is in the [ferrixd-plugins](https://github.com/ferrixd/ferrixd-plugins)
+repository, with a copy of `docs/public/plugin-abi.json`.
 
 ### Lint policies
 
@@ -125,7 +126,6 @@ connection), scaling linearly with connection count.
 | `crates/ferrixd/src/`     | the daemon (module map in [Architecture](/internals/architecture))                       |
 | `web/`                    | web client + admin dashboard (TypeScript, bQuery, Vite); `npm run dev` proxies to a local ferrixd |
 | `examples/plugins/`       | example plugins and the template for new ones                                            |
-| `catalog/`                | entries of the [plugin catalog](/reference/plugin-catalog)                               |
 | `ci/`                     | irctest controller + baseline, `ircv3-drafts.toml` draft-spec pins                       |
 | `fuzz/`                   | cargo-fuzz targets                                                                       |
 | `loadtest/`               | density load generator (own crate, excluded)                                             |
