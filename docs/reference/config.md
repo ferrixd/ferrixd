@@ -13,6 +13,27 @@ prevents startup instead of being silently ignored. Validate with
 Conventions below: **required** fields have no default; everything else may
 be omitted. Durations are integer seconds; sizes are bytes.
 
+## Keys by version {#keys-by-version}
+
+This page describes one version of ferrixd; choose yours in the version
+menu at the top. Because unknown keys are errors, a configuration that uses
+a newer key does not start an older server. Keys arrived in these releases:
+
+| Since | Keys |
+| --- | --- |
+| 1.13 | `[updates]`, `[reporting]` |
+| 1.11 | `[persistence] retain_messages` |
+| 1.7 | `[webpush]`, `[filehost] encryption` |
+| 1.6 | `[passkeys]`, `[tls] post_quantum` |
+| 1.5 | `[calls.sfu]`; `[calls]`: `relay_only`, `invites_per_minute`, `ring_timeout_secs`, `reconnect_grace_secs`, `screen_share`, `e2ee`, `start_level`, `moderate_level`, `max_bitrate_kbps` and the group-call keys; `[[links]] next_fingerprint`, `rotation_ends` |
+| 1.4 | `[[services]]`, `[account_registration]`, `[dnsbl]`, `[multiclient]`, `[web]`, `[admin]`, `[filehost]`, `[calls]`, `[e2ee]`, `[control]`, `[nicks]`, `[logging]`, `[tls.acme]`, `[tls] reload_interval_secs`, `[server] description`, `chantypes`, `[persistence] search`, `search_max_results`, `[plugins] on_missing_grants`, `http`, `bots` |
+| 1.3 | `[plugins] config`, `tick_secs` |
+| 1.2 | `[plugins] max_memory`, `expose_private_messages`, `state_dir`, `grants` |
+| 1.1 | `[[webirc]]`, `[server] icon`, `ws_bind`, `wss_bind` |
+
+1.8, 1.9, 1.10 and 1.12 added none. No key has been removed or renamed since
+1.0, so a configuration always works with a newer 1.x release.
+
 ## `[server]` — required {#server-required}
 
 Identity and listeners.
@@ -433,6 +454,52 @@ accounts. Omit for in-memory-only operation. See
 | `bind` | socket address | **required** | HTTP listener for `/metrics`; **bind to loopback** — the endpoint has no auth |
 
 Catalogue: [Metrics reference](/reference/metrics).
+
+## `[updates]` — optional {#updates-optional}
+
+The [update check](/guide/updates#update-check). Without this section no
+request is made; `ferrixd gen-config` writes it with `enabled = true`.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | ask the release source for newer versions |
+| `interval_hours` | integer | `24` | hours between checks (1–720), each moved by up to 10 % |
+| `source` | URL | `https://ferrixd.github.io/ferrixd/releases.json` | the release manifest, or [your mirror](/guide/updates#use-a-mirror) of it |
+| `include_prereleases` | bool | `false` | announce release candidates too |
+| `notify_operators` | bool | `true` | tell IRC operators: once when a release is found, and after `OPER` |
+
+## `[reporting]` — optional {#reporting-optional}
+
+[Opt-in reports to a directory service](/guide/reporting). Both switches are
+off by default and there is no default service.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | URL | — | base URL of the service; `https://` only (`http://` to a loopback address) |
+| `state_file` | path | — | where the random instance keys are kept (mode `0600`); required with either report |
+| `interval_hours` | integer | `6` | hours between reports (1–168), each moved by up to 10 % |
+| `token_env` | string | — | environment variable with a registration token, if the service wants one |
+
+### `[reporting.heartbeat]`
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | send the anonymous "I am alive" signal |
+
+### `[reporting.listing]`
+
+Everything here is **published as written**.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | advertise this server |
+| `name` | string | **required** | name in the list (1–64 characters) |
+| `description` | string | `""` | up to 300 characters |
+| `address` | `host:port` | **required** | the public client address; the service connects to it to verify the listing |
+| `tls` | bool | `true` | whether that port speaks TLS |
+| `website` | URL | — | `https://…` |
+| `contact` | string | — | public contact |
+| `tags` | strings | `[]` | up to 8 (lowercase letters, digits, `-`) |
 
 ## `[plugins]` — optional {#plugins-optional}
 

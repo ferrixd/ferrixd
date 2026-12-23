@@ -110,6 +110,30 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "consistent online copy of the SQLite database",
     ),
     (
+        "update-status",
+        "what the last check for a newer release found",
+    ),
+    (
+        "update-check",
+        "ask the release source now (installs nothing)",
+    ),
+    (
+        "reporting status",
+        "whether reports to the directory service succeed",
+    ),
+    (
+        "reporting preview",
+        "exactly what would be sent, without sending it",
+    ),
+    (
+        "reporting delist",
+        "remove this server's public listing (after disabling it)",
+    ),
+    (
+        "reporting reset-id [heartbeat|listing]",
+        "forget the random instance ID",
+    ),
+    (
         "drain",
         "refuse new connections, move clients off, flush persistence, then shut down (`ferrixd ctl drain --wait [--timeout <secs>]` waits for the verdict)",
     ),
@@ -340,6 +364,12 @@ pub async fn execute(
         "channel" => channel(server, args),
         "bans" => bans(server, args),
         "backup" => crate::backup::take(server, arg(args, 0, "backup <file>")?).await,
+        "update-status" => Ok(server.updates.status()),
+        "update-check" => {
+            crate::update::check(server).await?;
+            Ok(server.updates.status())
+        }
+        "reporting" => crate::reporting::control(server, args).await,
         "drain" => {
             if server.start_drain(options.shutdown_grace) {
                 let mut status = server.drain_status();
@@ -393,6 +423,7 @@ pub fn status(server: &Server) -> Value {
         "connections_total": load(&m.connections_total),
         "commands_total": load(&m.commands_total),
         "messages_total": load(&m.messages_total),
+        "update": server.updates.status(),
     })
 }
 

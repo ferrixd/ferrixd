@@ -1408,6 +1408,10 @@ pub struct Server {
     pub keys: crate::e2ee::KeyDirectory,
     /// Web Push subscriptions and the VAPID key (`[webpush]`).
     pub webpush: crate::webpush::WebPush,
+    /// The check for newer releases (`[updates]`).
+    pub updates: crate::update::Updates,
+    /// Reports to a directory service (`[reporting]`).
+    pub reporting: crate::reporting::Reporting,
     /// The passkey relying party (`[passkeys]`).
     pub passkeys: crate::passkey::Passkeys,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
@@ -1650,6 +1654,8 @@ impl Server {
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
             webpush: crate::webpush::WebPush::default(),
+            updates: crate::update::Updates::default(),
+            reporting: crate::reporting::Reporting::default(),
             passkeys: crate::passkey::Passkeys::default(),
             web_tokens: crate::passkey::WebTokens::default(),
             auth_throttle: crate::authlimit::AuthThrottle::default(),
@@ -2540,6 +2546,12 @@ impl Server {
     #[must_use]
     pub fn uptime_secs(&self) -> u64 {
         now_unix().saturating_sub(self.started_at)
+    }
+
+    /// When the server started (Unix seconds).
+    #[must_use]
+    pub fn started_at(&self) -> u64 {
+        self.started_at
     }
 
     /// Record a departed identity for `WHOWAS` (called on disconnect and on
@@ -3555,6 +3567,23 @@ impl Server {
             .iter()
             .find(|l| l.name.eq_ignore_ascii_case(name))
             .cloned()
+    }
+
+    /// The names of the configured links (`/metrics`).
+    #[must_use]
+    pub fn configured_link_names(&self) -> Vec<String> {
+        self.link_configs
+            .read()
+            .iter()
+            .map(|l| l.name.clone())
+            .collect()
+    }
+
+    /// Replace the configured links (tests; the daemon goes through
+    /// [`Server::apply_config`]).
+    #[cfg(test)]
+    pub(crate) fn set_link_configs(&self, links: Vec<crate::config::LinkConfig>) {
+        *self.link_configs.write() = links;
     }
 
     /// The configured link definition pinning `fingerprint` (lowercase hex
@@ -6525,6 +6554,8 @@ impl Server {
         self.calls.set_config(config.calls.clone());
         self.keys.set_config(config.e2ee.clone());
         self.webpush.set_config(config.webpush.clone());
+        self.updates.set_config(config.updates.clone());
+        self.reporting.set_config(config.reporting.clone());
         // With persistence, the key is loaded (or created and saved) once
         // the store is attached; without, it is created here.
         if config.persistence.is_none() || self.chanreg.get().is_some() {

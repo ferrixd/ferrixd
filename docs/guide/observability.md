@@ -35,6 +35,9 @@ What you get (full catalogue with types: [Metrics reference](/reference/metrics)
 | `ferrixd_channels` | channel count |
 | `ferrixd_connections_total` | accept rate; spikes = connect flood |
 | `ferrixd_commands_total` / `ferrixd_messages_total` | traffic shape |
+| `ferrixd_lines_sent_total` | delivery throughput: one message to 100 members is 100 lines |
+| `ferrixd_link_up` | a configured link that is down reads 0 |
+| `ferrixd_persist_pending` / `ferrixd_persist_failed_total` | a disk that cannot keep up / messages lost to the archive |
 | `ferrixd_sendq_drops_total` | clients too slow to drain their queue |
 | `ferrixd_flood_disconnects_total` | rate-limit kills — abuse or a broken bot |
 | `ferrixd_registration_timeouts_total` | connect-and-stall behavior, port scans |
@@ -49,27 +52,10 @@ bucket exhaustion ("Excess Flood"), and registration timeout. A healthy
 server shows them near zero; a server under attack shows you which control
 is absorbing it.
 
-### Alerting ideas
+### Dashboard and alerts
 
-```yaml
-# Sudden loss of >20% of clients in 5m (netsplit / crash-loop upstream)
-- alert: FerrixdPopulationDrop
-  expr: ferrixd_clients < 0.8 * max_over_time(ferrixd_clients[15m])
-  for: 5m
-
-# Sustained flood kills
-- alert: FerrixdFloodKills
-  expr: rate(ferrixd_flood_disconnects_total[5m]) > 1
-  for: 10m
-
-# Certificate expires within 14 days (renewal failing)
-- alert: FerrixdCertExpiring
-  expr: ferrixd_tls_cert_not_after_seconds - time() < 14 * 86400
-
-# A plugin is trapping (and therefore no longer enforcing anything)
-- alert: FerrixdPluginTraps
-  expr: increase(ferrixd_plugin_traps_total[10m]) > 0
-```
+The repository ships a Grafana dashboard and Prometheus alert rules for
+these metrics: see [Monitoring with Prometheus & Grafana](/guide/monitoring).
 
 ## Logging & tracing
 
@@ -144,6 +130,11 @@ instead of on the human-readable `message` (which may be reworded):
 | `tls.reload` | info | `cause` (`file_change` when the watcher installed it), `cert` |
 | `tls.reload_failed` | warn | `cert`, `err` |
 | `tls.acme_issued` / `tls.acme_failed` / `tls.acme_placeholder` | info / warn / warn | `domains` / `err`, `retry_secs` |
+| `update.available` | info / warn | `latest`, `security` (warn when a newer release fixes a security problem) |
+| `update.check_failed` | debug | `err` |
+| `reporting.on` / `reporting.off` | info | `kind` (`heartbeat`, `listing`), `url` |
+| `reporting.identity` | info | `kind` — a random instance ID was made |
+| `reporting.sent` / `reporting.failed` | debug / warn | `kind`, `err` (`failed` is `warn` once per outage, then `debug`) |
 | `link.up` / `link.down` | info | `peer`, `sid`, `protocol` |
 | `plugin.trap` | warn | `plugin`, `err` |
 | `plugin.action` | warn | `plugin`, `action` (`gline`/`connect`/`squit`), `detail`, `outcome` |

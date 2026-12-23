@@ -1,8 +1,51 @@
 # Production Deployment
 
-A checklist-driven guide from "it runs on my laptop" to "it serves a
-network". Two reference setups: **systemd** on a Linux host, and
-**Docker Compose**.
+Everything needed to run ferrixd for other people: what the host must
+offer, two reference installations (**systemd** on a Linux host and
+**Docker Compose**), certificates, monitoring, backups, updates, the way
+back, and a [checklist](#commissioning-checklist) before you announce the
+address.
+
+| Step | Section |
+| --- | --- |
+| 1. Choose a host | [System requirements](#system-requirements) |
+| 2. Install | [systemd](#systemd) or [Docker Compose](#docker-compose) |
+| 3. Know what to keep | [Data directories](#data-directories) |
+| 4. Certificates | [Certificates](#certificates) |
+| 5. Open the ports | [Firewalling](#firewalling) |
+| 6. Watch it | [Monitoring and logging](#monitoring-and-logging) |
+| 7. Save it | [Backup](#backup) and [the restore drill](#the-restore-drill) |
+| 8. Keep it current | [Updating](#updating) and [Rolling back](#rolling-back) |
+| 9. Go live | [Commissioning checklist](#commissioning-checklist) |
+
+## System requirements
+
+| | Minimum | Comfortable for 1,000 users |
+| --- | --- | --- |
+| CPU | 1 core of any [supported architecture](/guide/installation) | 1–2 cores |
+| Memory | 128 MiB free for the server | 512 MiB |
+| Disk | 1 GB | 10 GB SSD, more with uploads |
+| Open files | clients + 200 | 65,536 (`LimitNOFILE`) |
+
+What these are based on, larger networks, and disk for history and uploads:
+[Capacity Planning](/guide/capacity-planning).
+
+- **Operating system.** The Linux binaries are static and need no libraries;
+  any kernel that Rust supports (3.2 or newer) will do. This guide uses
+  systemd. FreeBSD, macOS and Windows work, but the reference setups are for
+  Linux.
+- **Disk.** The database must be on a local file system. SQLite's WAL mode
+  does not work over NFS or SMB.
+- **Time.** Keep the clock synchronised (NTP). Message times, certificate
+  checks and conflict resolution between linked servers depend on it.
+- **Network.** A public DNS name that resolves to the host, and the ports
+  under [Firewalling](#firewalling). Outbound connections are only made for
+  what you configure: links, ACME, DNSBLs, SMTP, S3, Web Push, plugins, the
+  [update check](/guide/updates).
+- **Open files.** Every client needs a file descriptor, and systemd starts
+  services with a limit of 1,024. ferrixd does not raise it by itself: at
+  the limit, new connections fail while existing ones continue. The unit
+  below sets `LimitNOFILE`.
 
 ## The shape of a production instance
 
@@ -98,6 +141,12 @@ Group=ferrixd
 ExecStart=/usr/local/bin/ferrixd -c /etc/ferrixd/ferrixd.toml
 Restart=on-failure
 RestartSec=2
+# One descriptor per client; the default of 1,024 ends at about 1,000 users.
+LimitNOFILE=65536
+# Stopping waits up to 2 seconds for queued messages to reach the database,
+# whatever is set here. `ferrixd ctl drain --wait` waits for all that were
+# queued when it began; for later ones from linked servers, 2 seconds apply.
+TimeoutStopSec=60
 # Creates /run/ferrixd (owned by ferrixd) for the [control] socket.
 RuntimeDirectory=ferrixd
 RuntimeDirectoryMode=0750
@@ -142,35 +191,16 @@ so run `ferrixd ctl` as that user:
 sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml ctl status
 ```
 
-### 4. Certificate renewal
-
-The simplest option is to let ferrixd do it: [`[tls.acme]`](/guide/tls#option-b-built-in-acme-automatic-certificates)
-obtains and renews certificates itself.
-
-With certbot (or any other ACME client), ferrixd watches the certificate
-and key files (`[tls] reload_interval_secs`, default 60 s) and installs a
-renewed pair on its own — no restart, no dropped connections. A deploy hook
-only has to put the files in place; `ferrixd ctl reload-certs` makes it
-take effect immediately instead of within the minute:
+### 4. Web client (optional)
 
 ```sh
-#!/bin/sh
-# /etc/letsencrypt/renewal-hooks/deploy/ferrixd
-install -o root -g ferrixd -m 640 \
-    /etc/letsencrypt/live/irc.example.org/privkey.pem /etc/ferrixd/privkey.pem
-install -o root -g ferrixd -m 644 \
-    /etc/letsencrypt/live/irc.example.org/fullchain.pem /etc/ferrixd/fullchain.pem
-# Optional — otherwise the file watch picks it up within reload_interval_secs.
-sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml ctl reload-certs
-# A bad PEM fails the reload and leaves the previous certificate armed,
-# so the listener never goes dark.
+mkdir -p /usr/share/ferrixd/web
+curl -fsSL https://github.com/ferrixd/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
+  | tar -xz -C /usr/share/ferrixd/web
 ```
 
-An established outbound S2S link keeps the certificate it handshook with until
-it reconnects. `REHASH` rebuilds the TLS client configuration for **every**
-outbound link, so the reloaded certificate is presented on the next (re)connect
-— whether that is the automatic reconnect loop after a drop, an operator
-`CONNECT`, or a `SQUIT` + `CONNECT` forcing it immediately.
+and enable [`[web]`](/guide/web-client). Repeat it with every update, so
+that client and server match.
 
 ## Docker Compose
 
@@ -178,11 +208,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.12.0, :1.12, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.13.0, :1.13, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/ferrixd/ferrixd:1.12.0`. To build locally instead, the
+`image: ghcr.io/ferrixd/ferrixd:1.13.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
@@ -212,6 +242,60 @@ docker compose exec ferrixd ferrixd check
 docker run --rm -it ferrixd hash-password
 ```
 
+## Data directories
+
+| Path (as set up above) | Setting | Content | If it is lost |
+| --- | --- | --- | --- |
+| `/etc/ferrixd/ferrixd.toml` | `-c` | the configuration, with password hashes and link passwords | write it again |
+| `/etc/ferrixd/*.pem` | `[tls]` | certificate and private key | issue them again |
+| `/var/lib/ferrixd/ferrixd.db` (and `-wal`, `-shm` beside it) | `[persistence] path` | history, accounts, registered channels, passkeys, push subscriptions | **gone**: back it up |
+| `/var/lib/ferrixd/uploads/` | `[filehost.storage]` | uploaded files and their `index.db` | **gone**: back it up |
+| `/var/lib/ferrixd/overrides.json` | `[admin] overrides` | runtime switches | falls back to the configuration |
+| `/var/lib/ferrixd/acme/` | `[tls.acme] dir` | ACME account and certificate | issued again (mind the CA's rate limits) |
+| `/var/lib/ferrixd/plugin-state/` | `[plugins] state_dir` | what plugins stored | depends on the plugin |
+| `/var/lib/ferrixd/reporting.json` | `[reporting] state_file` | random instance keys | a new identity; an old listing expires |
+
+The service user must be able to write to `/var/lib/ferrixd` and nothing
+else. In a container, all of it goes on one volume mounted at
+`/var/lib/ferrixd`; without a volume, everything is lost with the container.
+Without `[persistence]`, history, accounts and channel registrations live in
+memory only.
+
+## Certificates
+
+Clients refuse a certificate that is self-signed or does not cover the
+server's name, so production needs one from a public CA. One certificate
+serves the IRC port, the web client and server links. All options are on
+the [TLS page](/guide/tls).
+
+The simplest option is to let ferrixd do it: [`[tls.acme]`](/guide/tls#option-b-built-in-acme-automatic-certificates)
+obtains and renews certificates itself.
+
+With certbot (or any other ACME client), ferrixd watches the certificate
+and key files (`[tls] reload_interval_secs`, default 60 s) and installs a
+renewed pair on its own — no restart, no dropped connections. A deploy hook
+only has to put the files in place; `ferrixd ctl reload-certs` makes it
+take effect immediately instead of within the minute:
+
+```sh
+#!/bin/sh
+# /etc/letsencrypt/renewal-hooks/deploy/ferrixd
+install -o root -g ferrixd -m 640 \
+    /etc/letsencrypt/live/irc.example.org/privkey.pem /etc/ferrixd/privkey.pem
+install -o root -g ferrixd -m 644 \
+    /etc/letsencrypt/live/irc.example.org/fullchain.pem /etc/ferrixd/fullchain.pem
+# Optional — otherwise the file watch picks it up within reload_interval_secs.
+sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml ctl reload-certs
+# A bad PEM fails the reload and leaves the previous certificate armed,
+# so the listener never goes dark.
+```
+
+An established outbound S2S link keeps the certificate it handshook with until
+it reconnects. `REHASH` rebuilds the TLS client configuration for **every**
+outbound link, so the reloaded certificate is presented on the next (re)connect
+— whether that is the automatic reconnect loop after a drop, an operator
+`CONNECT`, or a `SQUIT` + `CONNECT` forcing it immediately.
+
 ## Firewalling
 
 | Port                     | Who needs it                                          |
@@ -223,6 +307,39 @@ docker run --rm -it ferrixd hash-password
 | `6666/tcp` (`link_bind`) | linked peers only — allowlist their addresses         |
 | `9090/tcp` (metrics)     | Prometheus only — bind loopback/private, never public |
 | `8080/tcp` (`[admin]`)   | **nobody** — loopback only; reach it over SSH         |
+
+## Monitoring and logging
+
+**Metrics.** Enable `[metrics]` on loopback and import the
+[ready-made Grafana dashboard and alert rules](/guide/monitoring). If you
+set up only a few alerts, take these:
+
+| Alert | Why |
+| --- | --- |
+| the server does not answer (`up == 0`) | it is down |
+| `ferrixd_persist_failed_total` increases | messages are being lost; usually a full disk |
+| certificate expires in less than 14 days | renewal is broken |
+| open files above 80 % of the limit | new users will soon be refused |
+| free disk space | history and uploads grow |
+
+**Logs.** ferrixd writes one line per event to standard output and never to a
+file of its own, so the service manager keeps and rotates the log:
+
+```sh
+journalctl -u ferrixd --since today
+journalctl -u ferrixd --since today -g "WARN|ERROR"
+docker compose logs --since 1h ferrixd
+```
+
+`[logging] format = "json"` is made for log collectors: every notable event
+has a stable [`event` name](/guide/observability). `ferrixd ctl log-level`
+changes the level without a restart. Logs contain IP addresses, nicks and
+account names, but no messages: set a retention that suits your privacy
+rules, for example `MaxRetentionSec=14day` in `journald.conf`.
+
+**Health check** for a load balancer or a script: a TCP connection to
+`6697`, or, with more meaning, `ferrixd ctl status` (exit status 0 while the
+server is running).
 
 ## Backup
 
@@ -337,7 +454,12 @@ restored server answering. It runs on every build (CI `restore`) and,
 larger, every week. The measured durations are in
 [Benchmarks](/internals/benchmarks#backup-and-restore).
 
-## Upgrades
+## Updating {#updating}
+
+To hear about new releases, enable the [update check](/guide/updates); which
+versions get fixes is in the [release policy](/internals/release-policy).
+Read *Upgrading from* in the
+[changelog](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md) first.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- update
@@ -362,11 +484,11 @@ its first start. That is tested, not assumed:
 
 | Test | From | Runs |
 | --- | --- | --- |
-| `crates/ferrixd/tests/upgrade.rs`: reference databases written by the real binaries, opened by the current code (accounts log in, founders, history order and msgids, search, `verify-backup`, a second open changes nothing; an interrupted migration completes) | 1.0.0, 1.3.1, 1.6.0, 1.9.1, 1.10.0, 1.11.0 | every build |
-| `ci/upgrade/upgrade.py`: a live old server is seeded over IRC (accounts, a registered channel, history, a DM), stopped, and the new binary started on its files, then checked over IRC | 1.0.0, 1.9.1, 1.10.0, 1.11.0 | every build (CI `upgrade`) |
+| `crates/ferrixd/tests/upgrade.rs`: reference databases written by the real binaries, opened by the current code (accounts log in, founders, history order and msgids, search, `verify-backup`, a second open changes nothing; an interrupted migration completes) | 1.0.0, 1.3.1, 1.6.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0 | every build |
+| `ci/upgrade/upgrade.py`: a live old server is seeded over IRC (accounts, a registered channel, history, a DM), stopped, and the new binary started on its files, then checked over IRC | 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0 | every build (CI `upgrade`) |
 | the same | every release since 1.0.0 | weekly (`reliability.yml`) |
 
-So skipping releases is fine: 1.2 → 1.12 is one step. Two things change
+So skipping releases is fine: 1.2 → 1.13 is one step. Two things change
 across versions by design:
 
 - **Direct messages from before 1.4.0** were filed by nick. Since 1.4.0
@@ -384,19 +506,22 @@ config with the new one, drain, and restart as shown above.
 
 ### Rolling back
 
-To roll back, stop the new version and start the old binary again. Two
+To roll back, stop the new version and start the old binary again (the
+installer can fetch it: `install --version v1.12.0`; in a container, set the
+image tag back). Put the web client of the same version back too. Two
 routes work:
 
 - **Back to the previous minor release on the same database.** This is
-  tested for 1.12 → 1.11.0, 1.10.0 and 1.9.1: a database 1.12 wrote opens
+  tested for 1.13 → 1.12.0, 1.11.0, 1.10.0 and 1.9.1: a database 1.13 wrote opens
   in those versions with accounts, channels, history and search intact.
-  1.12 adds no tables, columns or settings. A release that does will say so in its
+  1.13 adds no tables, columns or settings. A release that does will say so in its
   changelog's *Upgrading* section.
   **The configuration has to suit the old version too.** Releases reject
   keys they don't know, so a setting added after the version you go back
-  to stops it from starting (`unknown field`). The last one added is
-  `[persistence] retain_messages` (1.11): remove it before starting 1.10 or
-  older, which keep their built-in 100,000-row window. Run
+  to stops it from starting (`unknown field`). The last ones added are the
+  sections `[updates]` and `[reporting]` (1.13) and
+  `[persistence] retain_messages` (1.11): remove them before starting an
+  older version ([keys by version](/reference/config#keys-by-version)). Run
   `ferrixd -c <config> check` with the old binary first.
 - **To anything older, or if in doubt: restore the backup** taken before
   the upgrade (stop, put the files back, start the old binary). Messages
@@ -457,20 +582,61 @@ it still held counts as `failed_during_drain` (so `--wait` exits `4`), and
 
 For Docker: rebuild/pull the image, `docker compose up -d`. Watch `ferrixd_clients` recover and skim the log for anything new.
 
-## Pre-flight checklist
+## Commissioning checklist {#commissioning-checklist}
 
-- [ ] `ferrixd check` passes as the service user
-- [ ] TLS: real certs, renewal hook refreshes the PEMs and triggers `REHASH`
-- [ ] `[persistence]` on, database on durable storage, backup cronjob
-      (`ferrixd ctl backup`)
-- [ ] `[control]` socket configured, so you can back up and drain
-- [ ] `[metrics]` on loopback, Prometheus scraping, an alert or two
-- [ ] `[[operators]]` use `password_hash`, one block per human
-- [ ] plaintext listener absent (or loopback with a reason)
-- [ ] `link_bind` firewalled to peers (if federating)
-- [ ] rate limits reviewed for your audience
-      ([Limits & Defaults](/reference/limits))
-- [ ] `[admin]` (if used) on loopback or with `tls = true`
-- [ ] `[web]`/`[filehost]` (if used): `public_url` correct, upload quota and
-      retention chosen, storage on durable disk, `encryption` left at
-      `required` unless plain uploads from other IRC clients are needed
+Work through it once before users arrive. The commands assume the systemd
+setup; `ctl` stands for
+`sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml ctl`.
+
+**Host**
+
+- [ ] The clock is synchronised: `timedatectl` says `System clock synchronized: yes`.
+- [ ] The limit is in effect: `grep 'open files' /proc/$(pidof ferrixd)/limits`
+      shows more than your expected users + 200.
+- [ ] The service starts after a reboot (try it).
+- [ ] The database is on a local disk with room for
+      [the history and uploads you keep](/guide/capacity-planning).
+
+**Configuration**
+
+- [ ] `ferrixd check` passes as the service user.
+- [ ] `/etc/ferrixd` is not readable by other users.
+- [ ] `[persistence]` is on (`check` prints the database under `history`).
+- [ ] Every human operator has their own `[[operators]]` block with
+      `password_hash`.
+- [ ] [Rate limits](/reference/limits) suit your audience: many users behind
+      one address (a school, a gateway) need a higher `max_clients_per_ip`.
+- [ ] `[updates]` is on or off on purpose.
+- [ ] With `[web]` and `[filehost]`: `public_url` is right, quota and
+      retention are chosen, `encryption` stays `required` unless other IRC
+      clients have to upload plain files.
+
+**Reachable, and not more than intended**
+
+- [ ] From another network:
+      `openssl s_client -connect irc.example.org:6697 -servername irc.example.org </dev/null`
+      ends with `Verify return code: 0 (ok)`.
+- [ ] Certificate renewal was tried once
+      (`certbot renew --dry-run`, or the ACME log line).
+- [ ] A port scan from outside shows only the ports you
+      [meant to open](#firewalling): not `6667`, `8080` or `9090`.
+- [ ] `link_bind`, if used, is reachable by the peers only.
+- [ ] `[admin]` listens on loopback or has `tls = true`.
+
+**Operations**
+
+- [ ] Prometheus scrapes the server, and a test alert reached you.
+- [ ] A backup runs daily (`ctl backup`), is copied to another machine, and
+      its result is monitored.
+- [ ] `ferrixd verify-backup` passed on a real backup, and you have restored
+      one once.
+- [ ] You know how to [go back](#rolling-back) to the previous version.
+- [ ] `ctl drain --wait` was tried once.
+- [ ] Users know whom to contact, and that you
+      [can read their messages](/guide/encryption).
+
+**End to end**
+
+- [ ] Two clients on different networks exchange messages in a channel.
+- [ ] An account can be registered (if enabled), and logs in again after a
+      server restart; the channel's history is still there.

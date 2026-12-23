@@ -2,7 +2,7 @@
 
 The technical limits and known gaps of ferrixd, collected in one place.
 Each entry links to the page with the details and, where work is planned,
-to the GitHub issue that tracks it. This page describes **1.12.0**; it is
+to the GitHub issue that tracks it. This page describes **1.13.0**; it is
 reviewed with every minor release.
 
 For the maturity of each feature see [Feature Maturity](/reference/maturity);
@@ -143,8 +143,8 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   participants compare the safety code.
 - **The key directory** (`ferrix.chat/e2ee`) is experimental and not used by
   any first-party client.
-- **No independent security audit** has been done yet
-  ([#128](https://github.com/ferrixd/ferrixd/issues/128)).
+- **No independent security audit** has been done yet; one is
+  [prepared](/internals/security-assessment), not commissioned.
   [Security Reviews](/internals/security-reviews)
 
 Details: [Encryption & Trust Model](/guide/encryption).
@@ -172,8 +172,9 @@ The published numbers are narrow measurements, not capacity guarantees:
 - **Plugins** run in an interpreter, synchronously, on the path of the event
   they filter; see the
   [budget recommendation](/internals/benchmarks#budget-recommendation).
-- **Hardware sizing** guidance does not exist yet
-  ([#138](https://github.com/ferrixd/ferrixd/issues/138)).
+- **Capacity figures** come from one shared 4-vCPU host with the load
+  generator beside the server, up to 10,000 users; larger numbers are
+  extrapolated. [Capacity Planning](/guide/capacity-planning)
 
 ## Plugins
 
@@ -185,12 +186,17 @@ The published numbers are narrow measurements, not capacity guarantees:
 
 ## Operations and documentation
 
-- **Documentation tracks the latest release** only; there are no
-  version-specific docs ([#145](https://github.com/ferrixd/ferrixd/issues/145)).
-- **Monitoring** has metrics but no reference dashboard
-  ([#139](https://github.com/ferrixd/ferrixd/issues/139)).
-- **Release artifacts** are built for 13 targets but are not tested
-  functionally on each platform ([#140](https://github.com/ferrixd/ferrixd/issues/140)).
+- **Documentation per version** exists from 1.9 on, for the last release of
+  each minor line. Texts of older versions are not corrected afterwards.
+- **Monitoring** covers one server at a time: the dashboard and alert rules
+  have no network-wide view.
+- **Release artifacts** are built for 13 targets, and most are used on their
+  platform before a release is published. Which ones are not, and why, is in
+  [Installation](/guide/installation).
+- **Reporting** has a protocol and a client, but there is no public
+  directory service yet. [Server Listing & Reporting](/guide/reporting)
+- **The open-file limit** is not raised by the server; set it in the service
+  definition. [Production Deployment](/guide/deployment#system-requirements)
 - **Support window.** Only the latest minor release receives general bug
   fixes; superseded minor lines get security and data-loss fixes for 90
   days after their successor. See the

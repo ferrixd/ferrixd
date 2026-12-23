@@ -33,8 +33,8 @@ production, or follow `X.Y` to receive patch releases of one minor line.
 
 | Line | Support | Until |
 | --- | --- | --- |
-| **current minor** (1.12.x) | bug fixes and security fixes | the next minor release |
-| **superseded minor lines** (1.11.x, 1.10.x, 1.9.x) | security fixes and fixes for data loss only | **90 days** after the release of their successor — for 1.11 and 1.10: 2027-03-22, for 1.9: 2027-03-21 |
+| **current minor** (1.13.x) | bug fixes and security fixes | the next minor release |
+| **superseded minor lines** (1.12.x, 1.11.x, 1.10.x, 1.9.x) | security fixes and fixes for data loss only | **90 days** after the release of their successor — for 1.12, 1.11 and 1.10: 2027-03-22, for 1.9: 2027-03-21 |
 | older 1.x (≤ 1.8) | none — upgrade, which is drop-in within 1.x | — |
 | < 1.0 | none | — |
 
@@ -103,7 +103,9 @@ For every stable release (patch releases skip the items marked *minor*):
 - [ ] *minor:* [Known Limitations](/guide/known-limitations) reviewed:
       resolved items removed, new ones added.
 - [ ] *minor:* [Security Reviews](/internals/security-reviews) log updated
-      if a review took place.
+      if a review took place, and open rows of the
+      [assessment tracking](/internals/security-assessment#tracking-of-recommendations)
+      reviewed.
 - [ ] *minor:* the supported-versions tables here and in `SECURITY.md`
       updated.
 - [ ] *minor:* the previous release added to the upgrade and federation
@@ -121,6 +123,8 @@ For every stable release (patch releases skip the items marked *minor*):
       internal `ferrix-protocol` dependency in `Cargo.toml`, `Cargo.lock`
       (`cargo check`), `web/package.json` and `web/package-lock.json`, the
       README, and the version pins in the installation and deployment guides.
+- [ ] New configuration keys listed under *Keys by version* in the
+      [configuration reference](/reference/config#keys-by-version).
 - [ ] Docs updated for every user-visible change; the capability matrix
       test passes.
 
@@ -145,6 +149,8 @@ For every stable release (patch releases skip the items marked *minor*):
 - [ ] Check the release: all 13 archives and `SHA256SUMS` are attached, the
       installer installs the new version, and `ghcr.io/ferrixd/ferrixd:X.Y.Z`
       runs.
+- [ ] The documentation shows the new version, and
+      `https://ferrixd.github.io/ferrixd/releases.json` lists it.
 - [ ] The milestone is closed.
 
 ## Maintenance releases
@@ -178,6 +184,9 @@ line:
 4. Bring the changelog entry forward: add the `1.Y.(Z+1)` section to
    `CHANGELOG.md` on `dev` through a normal pull request, so the history on
    `main` lists every release.
+5. Start `docs.yml` on `main` (`gh workflow run docs.yml --ref main`), so
+   that the documentation of the line and the update manifest include the
+   release. A branch made from 1.13 or later does this by itself.
 
 `main` changes only through release pull requests from `dev`; it never
 receives a maintenance branch.

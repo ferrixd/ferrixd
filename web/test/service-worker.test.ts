@@ -1,21 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const origin = 'https://chat.example.org';
 const source = readFileSync(resolve(__dirname, '../public/sw.js'), 'utf8');
 
-function loadWorker(windows: Array<{ url: string; focused?: boolean; visibilityState?: string; postMessage?: unknown; focus?: unknown }>) {
+function loadWorker(windows: Array<{ url: string; focused?: boolean; visibilityState?: string; postMessage?: unknown; focus?: unknown }>, build = '__FERRIX_BUILD__') {
   const listeners = new Map<string, (event: unknown) => void>();
   const showNotification = vi.fn(async () => undefined);
   const openWindow = vi.fn(async () => undefined);
   const worker = {
     location: { origin },
+    skipWaiting: vi.fn(async () => undefined),
     addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener),
-    clients: { matchAll: vi.fn(async () => windows), openWindow },
+    clients: { matchAll: vi.fn(async () => windows), openWindow, claim: vi.fn(async () => undefined) },
     registration: { showNotification },
   };
-  new Function('self', source)(worker);
+  new Function('self', source.replace('__FERRIX_BUILD__', build))(worker);
 
   return {
     showNotification,
@@ -112,5 +113,77 @@ describe('service worker file navigation', () => {
     await worker.dispatch('fetch', { request, respondWith });
 
     expect(respondWith).not.toHaveBeenCalled();
+  });
+});
+
+describe('service worker caches', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** A cache storage, and a way to deploy build `id` to it. */
+  function browser(...existing: string[]) {
+    const stores = new Map<string, Map<string, Response>>(existing.map((name) => [name, new Map()]));
+    let offline = false;
+    vi.stubGlobal('caches', {
+      keys: async () => [...stores.keys()],
+      delete: async (name: string) => stores.delete(name),
+      open: async (name: string) => {
+        if (!stores.has(name)) stores.set(name, new Map());
+        const store = stores.get(name)!;
+        return {
+          match: async (key: string) => store.get(key)?.clone(),
+          put: async (key: string, value: Response) => void store.set(key, value),
+          addAll: async (keys: string[]) => {
+            if (offline) throw new TypeError('Failed to fetch');
+            for (const key of keys) store.set(key, new Response(name));
+          },
+        };
+      },
+    });
+    return {
+      stores,
+      builds: () => [...stores.keys()].filter((name) => name.startsWith('ferrix-shell-')).map((name) => name.slice(13)).sort(),
+      async deploy(id: string, fails = false) {
+        const worker = loadWorker([], id);
+        offline = fails;
+        if (fails) return expect(worker.dispatch('install', {})).rejects.toThrow();
+        await worker.dispatch('install', {});
+        await worker.dispatch('activate', {});
+      },
+    };
+  }
+
+  it('keep the previous build for tabs that still run it, and drop older ones', async () => {
+    const { deploy, builds, stores } = browser('another-app', 'ferrix-shell-v2', 'newer-app');
+    await deploy('a');
+    expect(builds()).toEqual(['a', 'v2']);
+    await deploy('b');
+    expect(builds()).toEqual(['a', 'b']);
+    expect(stores.has('another-app') && stores.has('newer-app')).toBe(true);
+  });
+
+  it('keep the cache of a build without a record when the first upgrade failed', async () => {
+    const { deploy, builds } = browser('ferrix-shell-v2');
+    await deploy('a', true);
+    await deploy('b');
+    expect(builds()).toEqual(['a', 'b', 'v2']);
+    await deploy('c');
+    expect(builds()).toEqual(['b', 'c']);
+  });
+
+  it('keep the build a rollback returned to', async () => {
+    const { deploy, builds } = browser();
+    for (const id of ['a', 'b', 'a', 'c']) await deploy(id);
+    expect(builds()).toEqual(['a', 'c']);
+  });
+
+  it('keep the active build when the installation of a rollback failed', async () => {
+    const { deploy, builds, stores } = browser();
+    await deploy('a');
+    await deploy('b');
+    stores.get('ferrix-shell-a')!.set('/assets/part.js', new Response('part'));
+    await deploy('a', true);
+    expect(stores.get('ferrix-shell-a')!.has('/assets/part.js')).toBe(true);
+    await deploy('c');
+    expect(builds()).toEqual(['b', 'c']);
   });
 });

@@ -78,7 +78,9 @@ jobs:
           - { target: aarch64-pc-windows-msvc, os: windows-latest, cross: false }
           - { target: i686-pc-windows-msvc, os: windows-latest, cross: false }
           - { target: aarch64-apple-darwin, os: macos-latest, cross: false }
-          - { target: x86_64-apple-darwin, os: macos-latest, cross: false }
+          # On Intel, where it runs natively: the other runners are often
+          # not available, and one build cancelled for that stops a release.
+          - { target: x86_64-apple-darwin, os: macos-15-intel, cross: false }
     steps:
       - uses: actions/checkout@v7
 
@@ -134,6 +136,113 @@ jobs:
           name: ferrixd-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+
+  # A build that succeeds is not yet a program that works: every archive is
+  # unpacked and used on its platform (ci/smoke/smoke.py) before anything is
+  # attached or pushed. What is tested how is in docs/guide/installation.md.
+  smoke:
+    name: smoke test ${{ matrix.target }}
+    needs: build
+    # Also when one target failed to build: the others still get their answer.
+    # Publishing needs every build and every smoke test regardless.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: i686-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          # 32-bit ARM runs in emulation (static binaries, so nothing else is needed).
+          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, qemu: arm }
+          - { target: arm-unknown-linux-musleabihf, os: ubuntu-latest, qemu: arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: i686-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.qemu
+        with:
+          platforms: ${{ matrix.qemu }}
+      # A pattern, unlike a name, may match nothing.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ferrixd-${{ matrix.target }}
+          merge-multiple: true
+          path: artifact
+      - name: Unpack and test
+        shell: bash
+        env:
+          BUILD: ${{ needs.build.result }}
+        run: |
+          if [ -z "$(ls artifact 2>/dev/null)" ]; then
+            # The failed build already stops the release; one failure is enough.
+            if [ "$BUILD" != success ]; then
+              echo "::warning::not tested: ${{ matrix.target }} was not built"
+              exit 0
+            fi
+            echo "::error::every build succeeded, but there is no archive for ${{ matrix.target }}"
+            exit 1
+          fi
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          cd artifact
+          if [ -f "ferrixd-${{ matrix.target }}.zip" ]; then
+            python -m zipfile -e "ferrixd-${{ matrix.target }}.zip" .
+            binary=./ferrixd.exe
+          else
+            tar -xzf "ferrixd-${{ matrix.target }}.tar.gz"
+            binary=./ferrixd
+          fi
+          python ../ci/smoke/smoke.py "$binary" --expect-version "$version"
+
+  # FreeBSD has no runner of its own; both binaries run in one amd64 virtual
+  # machine (which also runs i386 programs). Not a gate: the virtual machine
+  # comes from a third party, and its failure must not hold up a release.
+  smoke-freebsd:
+    name: smoke test FreeBSD (not a gate)
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ferrixd-*-unknown-freebsd
+          path: artifact
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          usesh: true
+          prepare: pkg install -y python3
+          run: |
+            set -e
+            version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+            for target in x86_64-unknown-freebsd i686-unknown-freebsd; do
+              echo "== $target"
+              if [ ! -d "artifact/ferrixd-$target" ]; then
+                echo "::warning::not tested: $target was not built"
+                continue
+              fi
+              tar -xzf "artifact/ferrixd-$target/ferrixd-$target.tar.gz" -C "artifact/ferrixd-$target"
+              if ! python3 ci/smoke/smoke.py "artifact/ferrixd-$target/ferrixd" --expect-version "$version"; then
+                # Nobody can log in here afterwards: say where it crashed.
+                dmesg | tail -n 5
+                for core in *.core; do
+                  [ -e "$core" ] && lldb --batch -o "bt 20" -o "register read" -o 'disassemble --start-address $pc --count 6' \
+                    -c "$core" "artifact/ferrixd-$target/ferrixd" || true
+                done
+                exit 1
+              fi
+            done
 
   # The conformance results of this release, attached to it as
   # irctest-results.{md,json,xml} (docs/reference/conformance.md). A job of
@@ -207,7 +316,7 @@ jobs:
 
   docker:
     name: container image (ghcr.io)
-    needs: [build, web]
+    needs: [build, smoke, web]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -286,7 +395,7 @@ jobs:
   # it rather than create it.
   release:
     name: attach assets to the release
-    needs: [build, web]
+    needs: [build, smoke, web]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
@@ -296,6 +405,8 @@ jobs:
       # verify with: gh attestation verify <file> --repo <owner>/ferrixd
       id-token: write
       attestations: write
+    outputs:
+      uploaded: ${{ steps.upload.outcome }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -309,9 +420,13 @@ jobs:
       # --clobber makes re-runs idempotent: existing assets are overwritten
       # instead of failing the upload.
       - name: Upload assets to the release
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+        run: |
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/ferrixd-*
+          # Last: docs.yml takes it as the sign that the downloads are complete.
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/SHA256SUMS
 
       # Provenance for the distributable archives (after upload, so a hiccup here
       # never blocks the release assets themselves).
@@ -321,3 +436,19 @@ jobs:
           subject-path: |
             dist/ferrixd-*.tar.gz
             dist/ferrixd-*.zip
+
+  # Publish the documentation of this version, and announce the release to
+  # servers with `[updates]` (releases.json), once its files are there. Pages
+  # may only be deployed from main, hence a run of docs.yml there.
+  docs:
+    name: publish the documentation
+    needs: release
+    # The files count, not the provenance that is attested after them.
+    if: ${{ !cancelled() && needs.release.outputs.uploaded == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref main

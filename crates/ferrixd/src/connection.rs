@@ -161,7 +161,7 @@ pub async fn serve<S>(
     let started = Instant::now();
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = FramedRead::new(read_half, IrcCodec::new(ctx.max_line));
-    let mut writer = FramedWrite::new(write_half, IrcCodec::new(ctx.max_line));
+    let writer = FramedWrite::new(write_half, IrcCodec::new(ctx.max_line));
 
     // Draining for a rolling restart: no new arrivals.
     if ctx.server.is_draining() {
@@ -169,8 +169,7 @@ pub async fn serve<S>(
             .command("ERROR")
             .trailing("Closing Link: this server is restarting, please try another")
             .build();
-        let _ = writer.send(bytes).await;
-        let _ = writer.close().await;
+        turn_away(writer, bytes, &ctx.server).await;
         return;
     }
 
@@ -181,8 +180,7 @@ pub async fn serve<S>(
             .command("ERROR")
             .trailing(&format!("Closing Link: D-Lined: {reason}"))
             .build();
-        let _ = writer.send(bytes).await;
-        let _ = writer.close().await;
+        turn_away(writer, bytes, &ctx.server).await;
         return;
     }
 
@@ -196,8 +194,7 @@ pub async fn serve<S>(
             .command("ERROR")
             .trailing("Too many connections from your IP")
             .build();
-        let _ = writer.send(bytes).await;
-        let _ = writer.close().await;
+        turn_away(writer, bytes, &ctx.server).await;
         return;
     }
 
@@ -222,8 +219,7 @@ pub async fn serve<S>(
                 .command("ERROR")
                 .trailing(&format!("Closing Link: {reason}"))
                 .build();
-            let _ = writer.send(bytes).await;
-            let _ = writer.close().await;
+            turn_away(writer, bytes, &ctx.server).await;
             return;
         }
     };
@@ -239,7 +235,7 @@ pub async fn serve<S>(
         d.tls_kx = kx;
         d.dnsbl_mark = dnsbl_mark;
     }
-    let mut writer_task = tokio::spawn(writer_loop(writer, rx));
+    let mut writer_task = tokio::spawn(writer_loop(writer, rx, ctx.server.clone()));
 
     let mut session = Session::new(ctx.server.clone(), entry.clone(), peer, cert_fp);
 
@@ -516,26 +512,68 @@ pub async fn serve<S>(
     info!(event = "connection.closed", %peer, elapsed = ?started.elapsed(), %reason, "connection finished");
 }
 
-/// Drain the mailbox to the socket until it closes or a `Close` is processed.
-async fn writer_loop<W>(mut writer: FramedWrite<W, IrcCodec>, mut rx: MailboxRx)
+/// Tell a connection that is refused why, and close it.
+async fn turn_away<W>(
+    mut writer: FramedWrite<W, IrcCodec>,
+    bytes: bytes::Bytes,
+    server: &crate::state::Server,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let unsent = send_counted(&mut writer, bytes, server).await.err();
+    finish(writer, unsent, server).await;
+}
+
+/// Write a line. It is counted once written, so a queue nobody reads is not
+/// mistaken for throughput. The error is the length of an unsent line.
+async fn send_counted<W>(
+    writer: &mut FramedWrite<W, IrcCodec>,
+    bytes: bytes::Bytes,
+    server: &crate::state::Server,
+) -> Result<(), u64>
 where
     W: AsyncWrite + Unpin,
 {
+    let len = bytes.len() as u64;
+    writer.send(bytes).await.map_err(|_| len)?;
+    server.metrics.note_line_sent(len);
+    Ok(())
+}
+
+/// Best-effort graceful shutdown (flush + TLS `close_notify`). The flush can
+/// still deliver a line whose first write failed.
+async fn finish<W>(
+    mut writer: FramedWrite<W, IrcCodec>,
+    unsent: Option<u64>,
+    server: &crate::state::Server,
+) where
+    W: AsyncWrite + Unpin,
+{
+    if let (Ok(()), Some(len)) = (writer.close().await, unsent) {
+        server.metrics.note_line_sent(len);
+    }
+}
+
+/// Drain the mailbox to the socket until it closes or a `Close` is processed.
+async fn writer_loop<W>(
+    mut writer: FramedWrite<W, IrcCodec>,
+    mut rx: MailboxRx,
+    server: std::sync::Arc<crate::state::Server>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let mut unsent = None;
     while let Some(message) = rx.recv().await {
-        match message {
-            Outbound::Line(bytes) => {
-                if writer.send(bytes).await.is_err() {
-                    break;
-                }
-            }
-            Outbound::Close(bytes) => {
-                let _ = writer.send(bytes).await;
-                break;
-            }
+        let (bytes, last) = match message {
+            Outbound::Line(bytes) => (bytes, false),
+            Outbound::Close(bytes) => (bytes, true),
+        };
+        unsent = send_counted(&mut writer, bytes, &server).await.err();
+        if last || unsent.is_some() {
+            break;
         }
     }
-    // Best-effort graceful shutdown (flush + TLS close_notify).
-    let _ = writer.close().await;
+    finish(writer, unsent, &server).await;
 }
 
 /// The (upper-cased) command of a raw line that failed to parse, or `*`:

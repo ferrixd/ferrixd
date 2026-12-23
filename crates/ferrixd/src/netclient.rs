@@ -277,11 +277,21 @@ where
     let invalid =
         |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
     let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: ferrixd/{}\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         url.path,
         url.host_header(),
-        env!("CARGO_PKG_VERSION")
     );
+    // A caller that must not reveal the version names its own agent.
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+    {
+        head.push_str(concat!(
+            "User-Agent: ferrixd/",
+            env!("CARGO_PKG_VERSION"),
+            "\r\n"
+        ));
+    }
     for (name, value) in headers {
         if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
             return Err(invalid("line break in an HTTP header"));

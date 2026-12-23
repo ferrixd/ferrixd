@@ -15,7 +15,8 @@ daemon's strict lints) with these modes:
 
 The full benchmark set this release publishes is run by
 [`run-benchmarks.py`](run-benchmarks.py); its results and how to read them
-are in [Benchmarks](../docs/internals/benchmarks.md).
+are in [Benchmarks](../docs/internals/benchmarks.md). `--only capacity` runs
+the profiles behind [Capacity Planning](../docs/guide/capacity-planning.md).
 
 ## Density mode
 

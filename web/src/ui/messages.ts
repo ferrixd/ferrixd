@@ -25,6 +25,13 @@ const GROUP_MS = 5 * 60 * 1000;
 /** Unsent text per buffer: a composer rebuilt (another buffer shown and
  * back, or the whole view after a language change) starts from it. */
 const drafts = new WeakMap<Buffer, string>();
+/** Uploads under way (a file or voice message that is not sent yet). */
+let uploads = 0;
+/** Whether leaving the page now would lose something the user has not sent
+ * from one of `buffers`: a text in a composer that is not open, an upload. */
+export function hasUnsent(buffers: readonly Buffer[]): boolean {
+  return uploads > 0 || buffers.some((buffer) => Boolean(drafts.get(buffer)));
+}
 /** The open composer of each buffer, to give it a message back that did
  * not go out (the one it was typed in may have closed since). */
 const composers = new WeakMap<Buffer, (text: string) => void>();
@@ -423,6 +430,8 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
   scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
   input.value = drafts.get(buffer) ?? '';
+  // This composer holds it from now on.
+  drafts.delete(buffer);
   let closed = false;
   // A message that did not go out (the connection closed while it waited):
   // its text back into this buffer's composer, unless something new is there.
@@ -499,6 +508,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     const target = ctx.uploadTarget();
     if (!target) return;
     busy.value = t('chat.uploading');
+    uploads += 1;
     try {
       const url = await upload(target.endpoint, target.auth, file, name);
       chat.say(buffer, url, replyTo.peek()?.msgid, tags, () => chat.toast(t('chat.notSent'), 'error'));
@@ -506,6 +516,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     } catch (err) {
       chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
     } finally {
+      uploads -= 1;
       busy.value = '';
     }
   };

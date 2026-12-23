@@ -205,12 +205,15 @@ upgrade_tests! {
     from_1_9_1 => "1.9.1",
     from_1_10_0 => "1.10.0",
     from_1_11_0 => "1.11.0",
+    from_1_12_0 => "1.12.0",
 }
 
 /// Every fixture in the directory is covered by a test above.
 #[test]
 fn every_reference_database_is_tested() {
-    let listed = ["1.0.0", "1.3.1", "1.6.0", "1.9.1", "1.10.0", "1.11.0"];
+    let listed = [
+        "1.0.0", "1.3.1", "1.6.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0",
+    ];
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/upgrade");
     for entry in std::fs::read_dir(dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();

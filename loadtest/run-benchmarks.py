@@ -18,6 +18,10 @@ Cases:
 * **traffic** — the traffic profiles `small-channels`, `large-channel`,
   `slow-receivers` and `reconnect-replay` in plaintext, and the first two
   over TLS (#110).
+* **capacity** — the reference profiles of docs/guide/capacity-planning.md:
+  100, 1,000 and 10,000 users, idle and talking in channels of 50 with one
+  user in ten writing, every 5 s (`active`) or every second (`peak`); idle
+  and active in plaintext too, for the cost of TLS (#138). Not run by default.
 * **plugins** — `large-channel` (500 clients) and `small-channels` at 2
   msg/s per client (~4,000 lines/s) with 0, 1, 4 and 8 copies of the filter
   plugin (`ci/loadtest/plugins/filter.wat`); the server's log must show each
@@ -215,6 +219,24 @@ def run_traffic(args) -> None:
         traffic(args, f"traffic-{profile}-tls", profile, tls=True)
 
 
+def run_capacity(args) -> None:
+    for users in (100, 1000, 10000):
+        for tls in (True, False):
+            suffix = "tls" if tls else "plain"
+            out, server = case(args, f"capacity-{users}-idle-{suffix}")
+            try:
+                loadtest(args, "connect", f"127.0.0.1:{TLS if tls else PLAIN}", "--count", str(users),
+                         *(["--tls"] if tls else []), "--src-ips", str(args.src_ips), "--concurrency", "200",
+                         "--hold", "10", "--server-pid", str(server.pid),
+                         "--host-label", args.host_label, "--out", str(out))
+            finally:
+                server.stop()
+            for load, rate in (("active", "0.2"), ("peak", "1")):
+                if tls or load == "active":
+                    traffic(args, f"capacity-{users}-{load}-{suffix}", "small-channels", "--clients", str(users),
+                            "--channel-size", "50", "--senders", "5", "--rate", rate, "--duration", "20", tls=tls)
+
+
 def run_plugins(args) -> None:
     wasm_dir = Path(tempfile.mkdtemp(prefix="ferrixd-plugins-"))
     wasm = wasm_dir / "filter.wasm"
@@ -344,7 +366,7 @@ def main() -> int:
     args.ferrixd = str(Path(args.ferrixd).resolve())
     args.loadtest = str(Path(args.loadtest).resolve())
     Path(args.out).mkdir(parents=True, exist_ok=True)
-    runners = {"connect": run_connect, "traffic": run_traffic, "plugins": run_plugins, "search": run_search}
+    runners = {"connect": run_connect, "traffic": run_traffic, "capacity": run_capacity, "plugins": run_plugins, "search": run_search}
     for name in args.only.split(","):
         runners[name](args)
     return 0

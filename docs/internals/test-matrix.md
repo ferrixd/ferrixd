@@ -25,6 +25,7 @@ Test references are `<file>::<test>`:
 - `integration::…` is `crates/ferrixd/tests/integration.rs`.
 - `federation::…` is `crates/ferrixd/tests/federation.rs`.
 - `upgrade::…` is `crates/ferrixd/tests/upgrade.rs`.
+- `outbound::…` is `crates/ferrixd/tests/outbound.rs`.
 - `webpush_persistence::…` is `crates/ferrixd/tests/webpush_persistence.rs`.
 - `state::…`, `persist::…`, `search::…` and the like are the unit tests in `crates/ferrixd/src/<file>.rs`.
 - A path is a script that CI runs.
@@ -47,6 +48,9 @@ Test references are `<file>::<test>`:
 | 12 | Persistence | Retention | Search index | P2 | covered | `persist::the_writer_keeps_the_archive_within_the_retention_window`, `persist::a_pruned_search_index_is_merged_as_it_goes`, `persist::an_index_an_interrupted_migration_left_empty_is_rebuilt`, `persist::an_index_holding_only_later_messages_is_rebuilt`, `persist::a_migration_stopped_part_way_leaves_no_half_index` |
 | 13 | Federation | Netsplit and reconnect | Channel and user state | P1 | covered | `federation::three_servers_agree_through_a_partition_and_a_reconnect`, `federation::conflicting_changes_during_a_split_converge`, `federation::the_older_channel_wins_everywhere`, `federation::nick_collisions_leave_one_holder_everywhere`, `federation::random_partitions_converge_seed_1` (and three more seeds, on four servers) |
 | 14 | Federation | Channel registration | Netjoin | P2 | covered | `federation::a_registered_channel_s_saved_state_reaches_the_others`, `federation::a_cleared_default_mode_survives_the_burst` |
+| 15 | Update check, reporting | Upgraded configuration | Privacy | P1 | covered | `outbound::upgraded_and_example_configurations_report_nothing`, `outbound::nothing_is_sent_while_the_switches_are_off`, `outbound::an_update_check_sends_nothing_about_the_server`, `outbound::a_heartbeat_holds_the_documented_fields_and_nothing_personal` |
+| 16 | Update check, reporting | Unreachable service | Client connections | P1 | covered | `outbound::a_failed_update_check_is_only_noted`, `outbound::a_source_that_hangs_holds_up_nothing`, `outbound::failed_reports_back_off_and_recover` |
+| 17 | Release archives | Every supported platform | Persistence | P1 | covered | `ci/smoke/smoke.py`, on each release ([which platforms](/guide/installation)) |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover

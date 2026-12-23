@@ -4,11 +4,12 @@
 
 | Version | Supported                                                   |
 | ------- | ----------------------------------------------------------- |
-| 1.12.x  | ✅ bug and security fixes (current minor line)               |
+| 1.13.x  | ✅ bug and security fixes (current minor line)               |
+| 1.12.x  | ✅ security and data-loss fixes until 2027-03-22             |
 | 1.11.x  | ✅ security and data-loss fixes until 2027-03-22             |
 | 1.10.x  | ✅ security and data-loss fixes until 2027-03-22             |
 | 1.9.x   | ✅ security and data-loss fixes until 2027-03-21             |
-| ≤ 1.8   | ❌ upgrade to 1.12 (drop-in within 1.x)                      |
+| ≤ 1.8   | ❌ upgrade to 1.13 (drop-in within 1.x)                      |
 | < 1.0   | ❌ pre-release, unsupported                                  |
 
 The current minor line gets bug and security fixes. Every superseded
@@ -65,6 +66,8 @@ ferrixd has had internal, AI-assisted security reviews and automated
 checks, but **no independent external audit** yet. What was reviewed, when,
 how, and with which limits is recorded in
 [Security Reviews](https://ferrixd.github.io/ferrixd/internals/security-reviews).
+An external assessment is prepared:
+[scope, contacts and how results are published](https://ferrixd.github.io/ferrixd/internals/security-assessment).
 
 ## Hardening
 

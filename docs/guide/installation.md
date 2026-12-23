@@ -2,21 +2,36 @@
 
 Every release ships prebuilt, checksum-verified binaries for:
 
-| Platform                 | Target                           | Notes                             |
-| ------------------------ | -------------------------------- | --------------------------------- |
-| Linux x86_64             | `x86_64-unknown-linux-musl`      | fully static — runs on any distro |
-| Linux aarch64            | `aarch64-unknown-linux-musl`     | fully static                      |
-| Linux i686               | `i686-unknown-linux-musl`        | fully static                      |
-| Linux armv7 (hard-float) | `armv7-unknown-linux-musleabihf` | fully static                      |
-| Linux armv6 (hard-float) | `arm-unknown-linux-musleabihf`   | fully static                      |
-| macOS Apple Silicon      | `aarch64-apple-darwin`           |                                   |
-| macOS Intel              | `x86_64-apple-darwin`            |                                   |
-| Windows x64              | `x86_64-pc-windows-msvc`         |                                   |
-| Windows ARM64            | `aarch64-pc-windows-msvc`        |                                   |
-| Windows x86              | `i686-pc-windows-msvc`           |                                   |
-| FreeBSD x86_64           | `x86_64-unknown-freebsd`         |                                   |
-| FreeBSD i686             | `i686-unknown-freebsd`           |                                   |
-| Android (Termux)         | `aarch64-linux-android`          | installs to `$PREFIX/bin`         |
+| Platform                 | Target                           | Notes                             | Functional test |
+| ------------------------ | -------------------------------- | --------------------------------- | --- |
+| Linux x86_64             | `x86_64-unknown-linux-musl`      | fully static — runs on any distro | tested |
+| Linux aarch64            | `aarch64-unknown-linux-musl`     | fully static                      | tested |
+| Linux i686               | `i686-unknown-linux-musl`        | fully static                      | tested |
+| Linux armv7 (hard-float) | `armv7-unknown-linux-musleabihf` | fully static                      | tested (emulated CPU) |
+| Linux armv6 (hard-float) | `arm-unknown-linux-musleabihf`   | fully static                      | tested (emulated CPU) |
+| macOS Apple Silicon      | `aarch64-apple-darwin`           |                                   | tested |
+| macOS Intel              | `x86_64-apple-darwin`            |                                   | tested |
+| Windows x64              | `x86_64-pc-windows-msvc`         |                                   | tested |
+| Windows ARM64            | `aarch64-pc-windows-msvc`        |                                   | tested |
+| Windows x86              | `i686-pc-windows-msvc`           |                                   | tested |
+| FreeBSD x86_64           | `x86_64-unknown-freebsd`         |                                   | tested, not a gate |
+| FreeBSD i686             | `i686-unknown-freebsd`           |                                   | tested, not a gate |
+| Android (Termux)         | `aarch64-linux-android`          | installs to `$PREFIX/bin`         | **build only** |
+
+**Functional test** says what happens to the finished archive before a
+release's files are published:
+
+- **tested** — the archive is unpacked on that platform and
+  [used](https://github.com/ferrixd/ferrixd/blob/main/ci/smoke/smoke.py):
+  start, login over TLS and in plaintext, messages, `ferrixd ctl`, clean
+  shutdown, and history from SQLite after a restart. If this fails, nothing
+  is published. 32-bit ARM runs on an emulated CPU;
+- **tested, not a gate** — the same test in a FreeBSD virtual machine; a
+  failure is visible in the release run, but does not stop the release;
+- **build only** — it compiles; nobody runs it before the release. Please
+  [report](https://github.com/ferrixd/ferrixd/issues) problems.
+
+The complete test suite runs on Linux x86_64 only.
 
 Asset names are version-less (`ferrixd-<target>.tar.gz` / `.zip`), so
 `releases/latest/download/…` URLs are stable. Every download is verified
@@ -93,11 +108,11 @@ stay where they are.
 ## Pinning a version
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.12.0
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.13.0
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) install v1.12.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) install v1.13.0
 ```
 
 Other installer flags: `--dry-run` prints what would happen without touching
@@ -119,7 +134,7 @@ If you pinned the server to a version, fetch the bundle of the same
 release instead:
 
 ```sh
-curl -fsSL https://github.com/ferrixd/ferrixd/releases/download/v1.12.0/ferrixd-web.tar.gz \
+curl -fsSL https://github.com/ferrixd/ferrixd/releases/download/v1.13.0/ferrixd-web.tar.gz \
   | tar -xz -C /usr/share/ferrixd/web
 ```
 
@@ -131,7 +146,7 @@ enable `[web]` — see [Web Client & Admin](/guide/web-client).
 Prebuilt images are published for every release:
 
 ```sh
-docker pull ghcr.io/ferrixd/ferrixd:latest   # or :1.12.0, :1.12, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or :1.13.0, :1.13, :1
 docker run --rm ghcr.io/ferrixd/ferrixd --version
 ```
 

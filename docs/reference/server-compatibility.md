@@ -31,10 +31,11 @@ and frames a server does not know are ignored. Supported combinations are
 those of two [supported releases](/internals/release-policy#supported-versions);
 older ones work but get no fixes.
 
-Result for 1.12 linked with the last release of each earlier line:
+Result for 1.13 linked with the last release of each earlier line:
 
 | Linked with | link | burst | live | messages | partition | features |
 | --- | --- | --- | --- | --- | --- | --- |
+| 1.12.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.11.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.10.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.9.1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -48,7 +49,7 @@ Result for 1.12 linked with the last release of each earlier line:
 | 1.1.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.0.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-CI repeats this on every push with 1.0.0, 1.9.1, 1.10.0 and 1.11.0, and
+CI repeats this on every push with 1.0.0, 1.9.1, 1.10.0, 1.11.0 and 1.12.0, and
 weekly with all of them. Only pairs that include the current build are
 tested, not two older releases with each other.
 

@@ -1,0 +1,74 @@
+# Alert rules for ferrixd. Thresholds are starting points: adjust them to what
+# is normal on your network. Check with `promtool check rules alerts.yml`.
+groups:
+  - name: ferrixd
+    rules:
+      - alert: FerrixdDown
+        expr: up{job="ferrixd"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "ferrixd on {{ $labels.instance }} does not answer scrapes"
+
+      - alert: FerrixdPopulationDrop
+        expr: >-
+          ferrixd_clients < 0.8 * max_over_time(ferrixd_clients[15m])
+          and max_over_time(ferrixd_clients[15m]) > 20
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} lost more than 20 % of its clients"
+
+      - alert: FerrixdLinkDown
+        expr: ferrixd_link_up == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The link from {{ $labels.instance }} to {{ $labels.peer }} is down"
+
+      - alert: FerrixdCertExpiring
+        expr: ferrixd_tls_cert_not_after_seconds - time() < 14 * 86400
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "The TLS certificate of {{ $labels.instance }} expires in {{ $value | humanizeDuration }}"
+
+      - alert: FerrixdPersistenceBacklog
+        expr: ferrixd_persist_pending > 1000
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value }} writes waiting for the database"
+
+      - alert: FerrixdPersistenceFailed
+        expr: increase(ferrixd_persist_failed_total[15m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} gave up on database writes: messages are lost"
+
+      - alert: FerrixdFileDescriptors
+        expr: process_open_fds{job="ferrixd"} / process_max_fds > 0.8
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} uses over 80 % of its file descriptors"
+
+      - alert: FerrixdFloodKills
+        expr: rate(ferrixd_flood_disconnects_total[5m]) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} keeps disconnecting flooding clients"
+
+      - alert: FerrixdPluginTraps
+        expr: increase(ferrixd_plugin_traps_total[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Plugin {{ $labels.plugin }} traps and no longer enforces its policy"
+
+      - alert: FerrixdUpdateCheckFailing
+        expr: ferrixd_update_check_failures > 0
+        for: 1d
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has not been able to check for updates for a day"
