@@ -204,10 +204,18 @@ ferrixd plugin inspect /etc/ferrixd/plugins/modbot.wasm [--json]
 ```
 
 Prints a plugin module's manifest (sidecar or embedded), SHA-256, hook
-exports, `ferrix.*` imports and the capabilities those imports need —
-without loading it into a server. Exits `1` when it finds a problem (a
-newer ABI than this server, a checksum mismatch, an unknown capability, or
-imports the manifest does not declare).
+exports, `ferrix.*` imports, the capabilities those imports need and the lowest
+plugin ABI that has them (*uses*) — without loading it into a server. Exits `1`
+when it finds a problem:
+
+- a newer ABI than this server's, or an import this server does not provide,
+- no `memory` or `alloc` export,
+- a checksum mismatch, an unknown capability, or imports whose capability the
+  manifest does not declare.
+
+A `note` is a probable mistake that does not keep the plugin from loading: an
+export that looks like a hook but is never called, or a manifest whose `abi` is
+lower than what the module uses.
 
 ## `ferrixd completions`
 

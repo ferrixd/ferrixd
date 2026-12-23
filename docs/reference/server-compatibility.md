@@ -18,7 +18,7 @@ and relay for others. On every chain it checks:
 | live | joins, parts, kicks, modes, topics, nick changes, away changes and invitations from every server arrive on all of them |
 | messages | channel messages, notices, direct messages and `@#channel` messages arrive between all servers, from the right sender |
 | partition | a link is cut, both sides change the same channel, the link returns, and all servers agree again |
-| features | reactions, redactions and realname changes are seen exactly by those who can see them, and so are channel renames (in *this build – P – this build*); every line of a multi-line message arrives, as one message or several; the network still agrees afterwards |
+| features | reactions, redactions and realname changes are seen exactly by those who can see them, and so are channel renames (in *this build – P – this build*); with solanum, mutes and `+C` set on either side hold on the other; every line of a multi-line message arrives, as one message or several; the network still agrees afterwards |
 
 What a server believes is read over IRC (`NAMES`, `MODE`, `TOPIC`,
 `WHOIS`), as a user would see it.
@@ -31,10 +31,11 @@ and frames a server does not know are ignored. Supported combinations are
 those of two [supported releases](/internals/release-policy#supported-versions);
 older ones work but get no fixes.
 
-Result for 1.14 linked with the last release of each earlier line:
+Result for 1.15 linked with the last release of each earlier line:
 
 | Linked with | link | burst | live | messages | partition | features |
 | --- | --- | --- | --- | --- | --- | --- |
+| 1.14.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.13.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.12.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.11.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -50,7 +51,8 @@ Result for 1.14 linked with the last release of each earlier line:
 | 1.1.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.0.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-CI repeats this on every push with 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0 and 1.13.0, and
+CI repeats this on every push with 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0 and
+1.14.0, and
 weekly with all of them. Only pairs that include the current build are
 tested, not two older releases with each other.
 
@@ -66,6 +68,8 @@ them** knows it. A server in between that does not know a frame drops it.
 | Channel calls across servers | 1.5 | the call stays on its side |
 | Multi-line messages as one message | 1.9.1 | every line arrives as a message of its own |
 | Agreement after a netsplit in all cases | 1.12 | see below |
+| Mutes (`+b ~m:`) and no CTCP (`+C`) | 1.15 | users of an older server are not held to them. It passes both on, but does not remember `+C`: a server that links to it later is not told |
+| Member limit over the whole network, invitations that lift it | 1.15 | an older server counts its own users only, and an invitation does not lift the limit for its users |
 
 ### Rolling updates
 
@@ -116,7 +120,9 @@ solanum publishes no releases, so a commit is pinned
 | Away, nick changes, host changes, quits, kills | ✅ | ✅ | solanum tells who is away at link-up only with `burst_away = yes` |
 | Channels, `@`/`+` status, creation time | ✅ | ✅ | `#` channels only |
 | Channel modes `+imnpst`, `+k`, `+l` | ✅ | ✅ | keys of up to 23 characters |
-| Other channel modes | ❌ | ❌ | not enforced on the other side (solanum's `+q`, `+r`, `+z`, `+f`, `+j`, …) |
+| No CTCP (`+C`) | ✅ | ✅ | solanum applies it only with its `extensions/chm_noctcp` module loaded |
+| Mutes | ✅ | ✅ | `+b ~m:mask` here is `+q mask` there; `+e ~m:mask` does not cross, as solanum has no exception from quiets alone |
+| Other channel modes | ❌ | ❌ | not enforced on the other side (solanum's `+r`, `+z`, `+f`, `+j`, …) |
 | Ban, exception and invite lists | ✅ | ✅ | the account ban `~a:name` is `$a:name` there, which solanum applies only with its `extensions/extb_account` module loaded; other extended bans do not cross |
 | Topics with setter and time | ✅ | ✅ | solanum cuts them to 390 bytes |
 | `PRIVMSG`, `NOTICE`, `@#channel` | ✅ | ✅ | the far side gives them its own `msgid` and time |

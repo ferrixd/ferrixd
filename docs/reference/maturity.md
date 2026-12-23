@@ -5,7 +5,7 @@ the platform features arrived in December 2026. *Implemented* is not the
 same as *proven in production*. This page gives every major feature a
 maturity status, separately from whether it exists.
 
-**Last reviewed:** 1.14.0 (2026-12-23). The status is reviewed for every
+**Last reviewed:** 1.15.0 (2026-12-23). The status is reviewed for every
 minor release as part of the
 [release checklist](/internals/release-policy#release-checklist).
 
@@ -13,11 +13,11 @@ minor release as part of the
 
 | Status | Meaning | What you can rely on |
 | --- | --- | --- |
-| <Badge type="tip" text="Stable" /> **Stable** | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly (except `draft/` names, which follow their specification); eligible fixes are backported to supported lines under the [backport policy](/internals/release-policy#backports) |
-| <Badge type="info" text="Beta" /> **Beta** | implemented, tested and documented; more real-world experience needed | configuration and wire format follow the stability promise (except `draft/` names); behaviour may still be refined in minor releases, always with a changelog entry; expect rough edges |
-| <Badge type="warning" text="Experimental" /> **Experimental** | may change or be limited at any time | off by default; **excluded** from the stability promise — its wire format, configuration or behaviour may change incompatibly in a minor release; not recommended for production |
-| <Badge type="danger" text="Deprecated" /> **Deprecated** | scheduled for removal | still works; the changelog names the replacement and the release that removes it (at least one minor release later) |
-| **Planned** | not yet implemented | nothing — see the [roadmap](/internals/roadmap#horizon) and the linked issue |
+| <Maturity level="stable" /> | intended for regular production use | covered by the [1.x stability promise](/internals/roadmap#stability-promise-1-x); changes only backwards-compatibly (except `draft/` names, which follow their specification); eligible fixes are backported to supported lines under the [backport policy](/internals/release-policy#backports) |
+| <Maturity level="beta" /> | implemented, tested and documented; more real-world experience needed | configuration and wire format follow the stability promise (except `draft/` names); behaviour may still be refined in minor releases, always with a changelog entry; expect rough edges |
+| <Maturity level="experimental" /> | may change or be limited at any time | off by default; **excluded** from the stability promise — its wire format, configuration or behaviour may change incompatibly in a minor release; not recommended for production |
+| <Maturity level="deprecated" /> | scheduled for removal | still works; the changelog names the replacement and the release that removes it (at least one minor release later) |
+| <Maturity level="planned" /> | not yet implemented | nothing — see the [roadmap](/internals/roadmap#horizon) and the linked issue |
 
 ## Criteria
 
@@ -64,7 +64,8 @@ behaviour is solid, but the name and details follow upstream.
 | Self-registration (`REGISTER`), account self-service | Stable | 1.0 / 1.4 | |
 | E-mail verification (`VERIFY`, SMTP) | Beta | 1.4 | |
 | Passkeys (SASL `WEBAUTHN`) and login tokens | Beta | 1.6 / 1.8 | |
-| Account profiles (`draft/metadata-2` keys) | Beta | 1.6 | |
+| Mutes (`+b ~m:`), no CTCP (`+C`) | Beta | 1.15 | needs 1.15 on [every server](/reference/server-compatibility) of a network |
+| Account profiles (`draft/metadata-3` keys) | Beta | 1.6 | |
 | Multiclient / always-on sessions, nick protection | Beta | 1.4 | |
 | Channel registration | Stable | 1.0 | |
 | Bans, K/D/G-lines, cloaking, flood and connection limits | Stable | 1.0 | |
@@ -102,14 +103,15 @@ behaviour is solid, but the name and details follow upstream.
 | Web Push (`draft/webpush`) | Beta | 1.7 | follows an unmerged upstream proposal |
 | Voice and video calls — 1:1, channel (mesh or SFU), across links, screen sharing | Beta | 1.4–1.6 | quality [measured](/reference/media-quality) on emulated networks only |
 | End-to-end encrypted call media | Beta | 1.5, post-quantum 1.6 | [limits](/guide/encryption#media-of-calls) |
-| E2EE key directory (`ferrix.chat/e2ee`) | <Badge type="warning" text="Experimental" /> | 1.4 | no first-party client uses it; wire format may change |
+| E2EE key directory (`ferrix.chat/e2ee`) | Experimental | 1.4 | no first-party client uses it; wire format may change |
 
 ### Extensibility and operations
 
 | Feature | Status | Since | Notes |
 | --- | --- | --- | --- |
 | WASM plugins: veto hooks, rewriting, key-value state, grants for notices/messages/kick/mode/topic/kline (ABI v1–v3) | Stable | 1.0–1.3 | |
-| Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | no SDK yet ([#129](https://github.com/ferrixd/ferrixd/issues/129)) |
+| Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | [compatibility policy](/reference/plugin-compatibility) since 1.15 |
+| [Plugin development guide and template](/guide/plugin-development), [catalog](/reference/plugin-catalog) | Beta | 1.15 | the SDK is a separate project with its own releases |
 | Prometheus metrics, tracing, JSON logs | Stable / Beta | 1.0 / 1.4 | JSON logs: Beta |
 | Control socket (`ferrixd ctl`), runtime switches, drain | Beta | 1.4–1.5 | |
 | Built-in ACME client | Beta | 1.4 | |
@@ -120,7 +122,7 @@ behaviour is solid, but the name and details follow upstream.
 
 ### Deprecated
 
-None at 1.14.0.
+None at 1.15.0.
 
 ### Planned
 
@@ -128,7 +130,6 @@ None at 1.14.0.
 | --- | --- |
 | End-to-end encrypted messages in the web client | [roadmap](/internals/roadmap#horizon) |
 | Ratified IRCv3 names as drafts graduate | [capabilities](/reference/capabilities#draft-specifications-and-ratification) |
-| WASM plugin SDK | [#129](https://github.com/ferrixd/ferrixd/issues/129) |
 
 Known limitations of each area are collected in
 [Known Limitations](/guide/known-limitations).

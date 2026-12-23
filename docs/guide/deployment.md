@@ -1,3 +1,7 @@
+---
+keywords: [systemd, production, hardening, reverse proxy]
+---
+
 # Production Deployment
 
 Everything needed to run ferrixd for other people: what the host must
@@ -20,7 +24,7 @@ address.
 
 ## System requirements
 
-| | Minimum | Comfortable for 1,000 users |
+| Resource | Minimum | Comfortable for 1,000 users |
 | --- | --- | --- |
 | CPU | 1 core of any [supported architecture](/guide/installation) | 1–2 cores |
 | Memory | 128 MiB free for the server | 512 MiB |
@@ -49,18 +53,21 @@ What these are based on, larger networks, and disk for history and uploads:
 
 ## The shape of a production instance
 
+::: diagram A production instance: IRC clients, browsers and linked servers reach it from outside; metrics, admin and control listen on this machine only.
+
+```text
+                 ┌─────────────────────────────┐
+clients ── TLS ──┤ :6697  IRC       [metrics]  ├── 127.0.0.1:9090 ─ Prometheus
+browsers ─ HTTPS ┤ :8443  [web]     [admin]    ├── 127.0.0.1:8080 ─ SSH tunnel
+peers ──── mTLS ─┤ :6666  link_bind [control]  ├── ctl.sock ─────── ferrixd ctl
+                 └──────────────┬──────────────┘
+                                │
+      /var/lib/ferrixd/ferrixd.db   history, channels, accounts, keys
+      /var/lib/ferrixd/uploads/     uploads, if [filehost] is local
+      /etc/ferrixd/ferrixd.toml     configuration, certificates
 ```
-                    ┌──────────────────────────────────────┐
-   clients ── TLS ──┤ :6697  ferrixd            [metrics]  ├── 127.0.0.1:9090 ── Prometheus
-   browsers ─ HTTPS ┤ :8443  ([web], optional)  [admin]    ├── 127.0.0.1:8080 ── SSH tunnel
-                    │        (unprivileged user) [control] ├── /run/ferrixd/ctl.sock ── ferrixd ctl
-   peers ── mTLS ───┤ :6666  (link_bind, firewalled)       │
-                    └───────────────┬──────────────────────┘
-                                    │
-                        /var/lib/ferrixd/ferrixd.db   (history, channels, accounts, keys)
-                        /var/lib/ferrixd/uploads/     (uploads, if [filehost] is local)
-                        /etc/ferrixd/ferrixd.toml     (config, certs)
-```
+
+:::
 
 - One static binary, no runtime dependencies. The web client is a separate
   directory of static files (`ferrixd-web.tar.gz` from the release, or
@@ -208,11 +215,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.14.0, :1.14, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.15.0, :1.15, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/ferrixd/ferrixd:1.14.0`. To build locally instead, the
+`image: ghcr.io/ferrixd/ferrixd:1.15.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
@@ -484,11 +491,11 @@ its first start. That is tested, not assumed:
 
 | Test | From | Runs |
 | --- | --- | --- |
-| `crates/ferrixd/tests/upgrade.rs`: reference databases written by the real binaries, opened by the current code (accounts log in, founders, history order and msgids, search, `verify-backup`, a second open changes nothing; an interrupted migration completes) | 1.0.0, 1.3.1, 1.6.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0 | every build |
-| `ci/upgrade/upgrade.py`: a live old server is seeded over IRC (accounts, a registered channel, history, a DM), stopped, and the new binary started on its files, then checked over IRC | 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0 | every build (CI `upgrade`) |
+| `crates/ferrixd/tests/upgrade.rs`: reference databases written by the real binaries, opened by the current code (accounts log in, founders, history order and msgids, search, `verify-backup`, a second open changes nothing; an interrupted migration completes) | 1.0.0, 1.3.1, 1.6.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0, 1.14.0 | every build |
+| `ci/upgrade/upgrade.py`: a live old server is seeded over IRC (accounts, a registered channel, history, a DM), stopped, and the new binary started on its files, then checked over IRC | 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0, 1.14.0 | every build (CI `upgrade`) |
 | the same | every release since 1.0.0 | weekly (`reliability.yml`) |
 
-So skipping releases is fine: 1.2 → 1.14 is one step. Two things change
+So skipping releases is fine: 1.2 → 1.15 is one step. Two things change
 across versions by design:
 
 - **Direct messages from before 1.4.0** were filed by nick. Since 1.4.0
@@ -507,14 +514,15 @@ config with the new one, drain, and restart as shown above.
 ### Rolling back
 
 To roll back, stop the new version and start the old binary again (the
-installer can fetch it: `install --version v1.13.0`; in a container, set the
+installer can fetch it: `install --version v1.14.0`; in a container, set the
 image tag back). Put the web client of the same version back too. Two
 routes work:
 
 - **Back to the previous minor release on the same database.** This is
-  tested for 1.14 → 1.13.0, 1.12.0, 1.11.0, 1.10.0 and 1.9.1: a database 1.14 wrote opens
-  in those versions with accounts, channels, history and search intact.
-  1.14 adds no tables, columns or settings. A release that does will say so in its
+  tested for 1.15 → 1.14.0, 1.13.0, 1.12.0, 1.11.0, 1.10.0 and 1.9.1: a database 1.15 wrote
+  opens in those versions with accounts, channels, history and search intact.
+  1.15 adds no tables, columns or settings; going back loses the channel
+  mode `+C`, and mutes (`+b ~m:`) have no effect. A release that does will say so in its
   changelog's *Upgrading* section.
   **The configuration has to suit the old version too.** Releases reject
   keys they don't know, so a setting added after the version you go back

@@ -1,0 +1,107 @@
+/**
+ * Design tokens of the ferrixd documentation — the "oxide" identity: iron
+ * (Fe, element 26) slowly oxidising. Rust-orange accents on warm paper or
+ * iron-grey, monospace wherever the protocol shows through.
+ *
+ * Colours, type and spacing are decided here and nowhere else; the other
+ * style sheets only use them. The contrast noted beside a text colour is the
+ * one on the darkest (light theme) or lightest (dark theme) background it
+ * appears on; `npm run check` verifies it on every page.
+ */
+
+:root {
+  /* the oxide scale, from ember to rust */
+  --fx-oxide-1: #f59e6c;
+  --fx-oxide-2: #e8763b;
+  --fx-oxide-3: #d4581e;
+  --fx-oxide-4: #b8430f;
+  --fx-oxide-5: #96360a;
+
+  --fx-radius: 8px;
+  --fx-motion: 0.2s;
+  --fx-measure: 74ch; /* length of a line of text */
+
+  --vp-font-family-base: 'Space Grotesk Variable', 'Space Grotesk Fallback', ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji';
+  --vp-font-family-mono: 'IBM Plex Mono', 'IBM Plex Mono Fallback', ui-monospace, Menlo, Consolas, monospace;
+  /* for drawings: a font that has the box-drawing characters itself */
+  --fx-font-drawing: Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', 'Droid Sans Mono', monospace;
+
+  /* ---- light: paper with a faint warm cast ---- */
+  --vp-c-bg: #fdfbf9;
+  --vp-c-bg-alt: #f7f3ef;
+  --vp-c-bg-soft: #f7f3ef;
+  --vp-c-bg-elv: #ffffff;
+  --vp-c-divider: #e6dfd8;
+  --vp-c-gutter: #e6dfd8;
+  --vp-c-border: #cfc5bb;
+  --fx-line-strong: #8f857b; /* 3.2: the outline of a control */
+
+  --vp-c-text-1: #2b2622; /* 13 */
+  --vp-c-text-2: #5c544d; /* 6.2 */
+  --vp-c-text-3: #6b625a; /* 5.0 */
+
+  --vp-c-brand-1: var(--fx-oxide-5); /* 6.3 */
+  --vp-c-brand-2: var(--fx-oxide-4);
+  --vp-c-brand-3: var(--fx-oxide-4);
+  --vp-c-brand-soft: rgba(212, 88, 30, 0.12);
+  --fx-info: #1f5a91;
+  --fx-info-soft: rgba(31, 90, 145, 0.09);
+  --vp-c-green-1: #17603f;
+  --vp-c-warning-1: #7a4a05;
+  --vp-c-warning-soft: rgba(222, 160, 20, 0.15);
+  --vp-c-danger-1: #a31d22;
+  --vp-c-danger-soft: rgba(214, 48, 58, 0.1);
+
+  --vp-code-color: var(--fx-oxide-5);
+  --vp-code-bg: rgba(120, 90, 60, 0.1);
+  --vp-code-block-bg: #f7f3ef;
+  --vp-code-lang-color: var(--vp-c-text-2);
+  --vp-code-copy-copied-text-color: var(--vp-c-text-2);
+
+  /* ---- what VitePress makes of them ---- */
+  --vp-button-brand-bg: var(--fx-oxide-4);
+  --vp-button-brand-hover-bg: var(--fx-oxide-5);
+  --vp-button-brand-active-bg: var(--fx-oxide-5);
+  --vp-button-alt-bg: var(--vp-c-bg-elv);
+  --vp-button-alt-border: var(--fx-line-strong);
+  --vp-button-alt-hover-bg: var(--vp-c-bg-soft);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(115deg, var(--fx-oxide-3), var(--fx-oxide-5));
+  --vp-home-hero-image-background-image: radial-gradient(closest-side, rgba(212, 88, 30, 0.32), transparent);
+  --vp-home-hero-image-filter: blur(56px);
+}
+
+.dark {
+  /* ---- dark: iron-grey with a warm cast ---- */
+  --vp-c-bg: #1b1815;
+  --vp-c-bg-alt: #15120f;
+  --vp-c-bg-soft: #242019;
+  --vp-c-bg-elv: #242019;
+  --vp-c-divider: #3a342d;
+  --vp-c-gutter: #15120f;
+  --vp-c-border: #544c43;
+  --fx-line-strong: #857b70; /* 3.7 */
+
+  --vp-c-text-1: #ece6df; /* 12 */
+  --vp-c-text-2: #b9afa5; /* 7.0 */
+  --vp-c-text-3: #a3998e; /* 5.4 */
+
+  --vp-c-brand-1: var(--fx-oxide-1); /* 7.4 */
+  --vp-c-brand-2: var(--fx-oxide-2);
+  --vp-c-brand-3: var(--fx-oxide-4);
+  --vp-c-brand-soft: rgba(232, 118, 59, 0.16);
+  --fx-info: #8fc1ee;
+  --fx-info-soft: rgba(143, 193, 238, 0.12);
+  --vp-c-green-1: #5fd39c;
+  --vp-c-warning-1: #f2bd5c;
+  --vp-c-warning-soft: rgba(234, 179, 8, 0.12);
+  --vp-c-danger-1: #ff9aa3;
+  --vp-c-danger-soft: rgba(244, 63, 94, 0.15);
+
+  --vp-code-color: var(--fx-oxide-1);
+  --vp-code-bg: rgba(200, 170, 140, 0.13);
+  --vp-code-block-bg: #14110e;
+
+  --vp-home-hero-name-background: linear-gradient(115deg, var(--fx-oxide-1), var(--fx-oxide-3));
+}

@@ -81,30 +81,40 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
         run: cargo check --workspace --all-targets --locked
 
-  # The example plugin is a separate crate targeting wasm32; keep it building
-  # against the documented ABI.
-  example-plugin:
-    name: example plugin (wasm32)
+  # The plugin examples and the project template (examples/plugins) are crates
+  # of their own: lint them, build them, and use them in a running server,
+  # together with the released demo plugins of the SDK, one per language.
+  plugins:
+    name: plugins (examples, SDK)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: examples/plugins/llm-assistant
-      - name: Build llm-assistant
-        working-directory: examples/plugins/llm-assistant
-        run: cargo build --release --target wasm32-unknown-unknown
-      - name: Inspect it with the daemon
+          workspaces: |
+            .
+            examples/plugins/llm-assistant
+            examples/plugins/greeter
+      - name: Set up the template
+        run: examples/plugins/template/setup.sh
+      - name: Lint and unit-test the plugins
+        run: python3 ci/plugins/plugins.py lint
+      - name: Download the demo plugins of the SDK
+        run: |
+          curl -fsSL --retry 3 -o /tmp/demo-plugins.tar.gz \
+            https://github.com/ferrixd/ferrixd-plugin-sdk/releases/download/v1.0.0/demo-plugins.tar.gz
+          echo "5ab85851ee5ea4c46a7b54a14bdb70ff36b5382b685018b48a78d7bdf8090b2a  /tmp/demo-plugins.tar.gz" | sha256sum -c
+          tar xzf /tmp/demo-plugins.tar.gz -C /tmp
+      - name: Use all of them in a running server
         run: |
           cargo build -p ferrixd
-          mkdir -p /tmp/plugin
-          cp examples/plugins/llm-assistant/target/wasm32-unknown-unknown/release/llm_assistant.wasm /tmp/plugin/llm-assistant.wasm
-          cp examples/plugins/llm-assistant/llm-assistant.plugin.toml /tmp/plugin/
-          ./target/debug/ferrixd plugin inspect /tmp/plugin/llm-assistant.wasm
+          python3 ci/plugins/plugins.py run --binary target/debug/ferrixd --sdk-demos /tmp/demo-plugins
 
   # The web client and admin dashboard (web/): strict typecheck, unit and
   # accessibility tests, production build.
@@ -179,13 +189,18 @@ jobs:
           name: browser-tests-${{ matrix.browser }}
           path: web/playwright-report
 
-  # The irctest conformance suite (progval/irctest) against a release build.
+  # The irctest conformance suite (progval/irctest) against a release build,
+  # with each of ferrixd's case mappings.
   # Fails on failures not in ci/irctest/expected-failures.txt; see
   # ci/irctest/README.md.
   irctest:
-    name: irctest conformance
+    name: irctest conformance (${{ matrix.casemapping }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        casemapping: [ascii, rfc1459]
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -199,13 +214,15 @@ jobs:
       - name: Install faketime
         run: sudo apt-get install -y --no-install-recommends faketime
       - name: Run irctest and compare with the expected failures
+        env:
+          FERRIXD_CASEMAPPING: ${{ matrix.casemapping }}
         run: ci/irctest/run.sh target/release/ferrixd irctest-run
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: irctest-report
+          name: irctest-report-${{ matrix.casemapping }}
           path: |
-            irctest-run/irctest-results.*
+            irctest-run/irctest-results*
             irctest-run/pytest.log
 
   # Active message load with end-to-end latency (loadtest/README.md). The
@@ -263,7 +280,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [v1.0.0, v1.9.1, v1.10.0, v1.11.0, v1.12.0, v1.13.0]
+        from: [v1.0.0, v1.9.1, v1.10.0, v1.11.0, v1.12.0, v1.13.0, v1.14.0]
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -301,7 +318,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for tag in v1.0.0 v1.9.1 v1.10.0 v1.11.0 v1.12.0 v1.13.0; do
+          for tag in v1.0.0 v1.9.1 v1.10.0 v1.11.0 v1.12.0 v1.13.0 v1.14.0; do
             ci/upgrade/fetch-release.sh "$tag" "old/$tag"
           done
       - name: Link them with this build

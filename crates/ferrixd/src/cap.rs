@@ -44,7 +44,9 @@ pub enum Cap {
     Batch,
     ChatHistory,
     StandardReplies,
-    Metadata,
+    /// `draft/metadata-2`, the predecessor of [`Cap::Metadata3`], kept for a
+    /// transition. A client negotiates one of the two.
+    Metadata2,
     LabeledResponse,
     Multiline,
     AccountRegistration,
@@ -70,6 +72,8 @@ pub enum Cap {
     /// `draft/oper-tag` — a `draft/oper` tag on everything an IRC operator
     /// sends.
     OperTag,
+    /// `draft/metadata-3` — metadata on users and channels.
+    Metadata3,
 }
 
 impl Cap {
@@ -91,7 +95,8 @@ impl Cap {
         Cap::Batch,
         Cap::ChatHistory,
         Cap::StandardReplies,
-        Cap::Metadata,
+        Cap::Metadata3,
+        Cap::Metadata2,
         Cap::LabeledResponse,
         Cap::Multiline,
         Cap::AccountRegistration,
@@ -137,7 +142,8 @@ impl Cap {
             Cap::Batch => "batch",
             Cap::ChatHistory => "draft/chathistory",
             Cap::StandardReplies => "standard-replies",
-            Cap::Metadata => "draft/metadata-2",
+            Cap::Metadata2 => "draft/metadata-2",
+            Cap::Metadata3 => "draft/metadata-3",
             Cap::LabeledResponse => "labeled-response",
             Cap::Multiline => "draft/multiline",
             Cap::AccountRegistration => "draft/account-registration",
@@ -189,14 +195,24 @@ impl Cap {
                     "draft/account-registration=before-connect,custom-account-name,max-password-length={MAX_PASSWORD_LEN}"
                 )
             }
-            // The limits a client must respect (draft/metadata-2). Only
+            // The limits a client must respect (draft/metadata). Only
             // `max-subs`: `max-keys` and `max-value-bytes` would be global
             // limits, but profile keys (`display-name`, `bio`, …) have their
             // own (outside the key count, and in characters, not bytes).
-            Cap::Metadata => format!(
-                "draft/metadata-2=max-subs={}",
-                crate::command::MAX_METADATA_SUBS
-            ),
+            // `max-key-bytes` is left out with them: a longer key is
+            // answered with `INVALID_KEY`.
+            Cap::Metadata2 | Cap::Metadata3 => {
+                let before = if matches!(self, Cap::Metadata3) {
+                    "before-connect,"
+                } else {
+                    ""
+                };
+                format!(
+                    "{}={before}max-subs={}",
+                    self.name(),
+                    crate::command::MAX_METADATA_SUBS
+                )
+            }
             // The signalling protocol version (features: `CALL INFO`).
             Cap::Calls => format!(
                 "ferrix.chat/calls=version={}",
@@ -243,6 +259,19 @@ impl CapSet {
     #[must_use]
     pub const fn admits(self, cap: Cap) -> bool {
         self.has(cap) && (!matches!(cap, Cap::Multiline) || self.has(Cap::Batch))
+    }
+
+    /// Does this client get metadata, in either version's format?
+    #[must_use]
+    pub const fn metadata(self) -> bool {
+        self.has(Cap::Metadata2) || self.has(Cap::Metadata3)
+    }
+
+    /// Is this a *metadata-aware client* of `draft/metadata-3`, which
+    /// synchronizes metadata by itself? That needs `batch` too.
+    #[must_use]
+    pub const fn metadata_sync(self) -> bool {
+        self.has(Cap::Metadata3) && self.has(Cap::Batch)
     }
 
     /// Add a capability.

@@ -44,7 +44,7 @@ The same call on the *mobile, 4G* network, which then fails or changes. The
 time counts from the moment there is a working network again, until pictures
 flow both ways without gaps.
 
-| | Pictures again after |
+| Network | Pictures again after |
 | --- | --- |
 | interrupted for 2 seconds | 1.6 s |
 | interrupted for 10 seconds | 2.5 s |

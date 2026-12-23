@@ -26,6 +26,7 @@ use crate::cap::{self, Cap, CapSet, ReqParse};
 use crate::casemap;
 use crate::deliver::{self, Event};
 use crate::history::{History, MessageKind, Selector, StoredMessage};
+use crate::metadata;
 use crate::numeric::*;
 use crate::sasl::{self, ChunkResult, Mechanism, ScramPhase};
 use crate::scram;
@@ -38,10 +39,6 @@ mod calls;
 mod rfc2812;
 mod search;
 mod webpush;
-
-/// Room a `METADATA SYNC` leaves in the SendQ when it queues its reply at
-/// once (batch markers, labels, and whatever else is on the way).
-const SYNC_HEADROOM: usize = 64;
 
 /// How long `REGISTER`/`RENAME` wait for an earlier channel's history
 /// erasure (queued when the channel was created) before refusing.
@@ -144,6 +141,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "INFO" => "INFO",
         "LINKS" => "LINKS",
         "HELP" => "HELP",
+        "HELPOP" => "HELPOP",
         "WHOWAS" => "WHOWAS",
         "STATS" => "STATS",
         "KNOCK" => "KNOCK",
@@ -231,6 +229,11 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         // status before registration completes (bouncers/multi-connection).
         Some("AWAY") if session.entry.caps().has(Cap::PreAway) => {
             return session.cmd_away(params);
+        }
+        // draft/metadata-3 (`before-connect`): set and subscribe to keys
+        // before registration completes.
+        Some("METADATA") if !session.registered && session.caps().has(Cap::Metadata3) => {
+            return session.cmd_metadata(params);
         }
         // draft/extended-isupport: the `ISUPPORT` list on request during
         // the handshake for a client that negotiated the cap (once
@@ -330,7 +333,8 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("ADMIN") => session.cmd_admin(),
         Some("INFO") => session.cmd_info(),
         Some("LINKS") => session.cmd_links(),
-        Some("HELP") => session.cmd_help(params),
+        // HELPOP is what several IRC servers and clients call it.
+        Some("HELP" | "HELPOP") => session.cmd_help(params),
         Some("WHOWAS") => session.cmd_whowas(params),
         Some("STATS") => session.cmd_stats(params),
         Some("KNOCK") => session.cmd_knock(params),
@@ -559,6 +563,7 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         ],
     ),
     ("HELP", &["HELP [topic]", "This help."]),
+    ("HELPOP", &["HELPOP [topic]", "The same as HELP."]),
     (
         "BATCH",
         &[
@@ -1059,24 +1064,36 @@ fn sanitize_username(raw: &str) -> String {
 /// Minimum time between two delivered `KNOCK`s on one channel.
 pub(crate) const KNOCK_DELAY_MS: u64 = 30_000;
 
-/// Whether a ban keeps this sender from speaking in a channel: it matches a
-/// `+b` mask, no `+e` exception, and the sender holds neither op nor voice
-/// there.
+/// Whether a ban or a mute keeps this sender from speaking in a channel: it
+/// matches a `+b` mask, no `+e` exception, and the sender holds neither op nor
+/// voice there.
 fn banned_from_speaking(
     data: &state::ChannelData,
     member: Option<&state::Member>,
     hostmask: &str,
     account: Option<&str>,
 ) -> bool {
-    !member.is_some_and(|m| m.prefix.op || m.prefix.voice)
-        && data.is_banned(hostmask, account)
-        && !data.is_excepted(hostmask, account)
+    !member.is_some_and(|m| m.prefix.op || m.prefix.voice) && data.is_silenced(hostmask, account)
+}
+
+/// Whether `+C` stops this text: a CTCP query or answer, but not an `ACTION`
+/// (`/me`), which is ordinary conversation.
+fn is_blocked_ctcp(text: &str) -> bool {
+    let Some(ctcp) = text.strip_prefix('\x01') else {
+        return false;
+    };
+    let verb = ctcp.split([' ', '\x01']).next().unwrap_or_default();
+    !verb.eq_ignore_ascii_case("ACTION")
 }
 
 /// Limits advertised in `RPL_ISUPPORT` and enforced here, so what the server
 /// promises and what it accepts cannot drift (see `Session::send_isupport`).
 /// Mode changes applied per `MODE` command (`MODES=6`).
 pub(crate) const MAX_MODE_CHANGES: usize = 6;
+/// Users one `KICK` removes (`TARGMAX=KICK:4`); the ones after are ignored.
+pub(crate) const MAX_KICK_TARGETS: usize = 4;
+/// Channels one `NAMES` lists (`TARGMAX=NAMES:10`); the ones after are ignored.
+pub(crate) const MAX_NAMES_TARGETS: usize = 10;
 /// Topic length in characters (`TOPICLEN`).
 pub(crate) const MAX_TOPIC_LEN: usize = 390;
 /// Kick-reason length in characters (`KICKLEN`).
@@ -1105,50 +1122,39 @@ pub(crate) fn truncate_chars(text: &str, max: usize) -> &str {
     }
 }
 
-/// Tell `owner`'s co-members (and `owner`) subscribed to `key` that it
-/// changed.
-fn announce_user_metadata(
+/// A connection became another one of `user` (multiclient): what it set and
+/// subscribed to before registration is theirs. Profile keys come from the
+/// account, which has them already.
+pub(crate) fn adopt_metadata(
     server: &state::Server,
-    owner: &Arc<ClientEntry>,
-    key: &str,
-    value: Option<&str>,
+    user: &Arc<ClientEntry>,
+    set: HashMap<String, String>,
+    subs: HashSet<String>,
+    origin: u64,
 ) {
-    let mut line = Line::server(&server.info.name)
-        .command("METADATA")
-        .param(&owner.nick())
-        .param(key)
-        .param("*");
-    if let Some(value) = value {
-        line = line.trailing(value);
-    }
-    let bytes = line.build();
-    let deliver_to = |entry: &Arc<ClientEntry>| {
-        let subscribed = entry.data.lock().metadata_subs.contains(key);
-        if subscribed && entry.caps().has(Cap::Metadata) {
-            entry.send(bytes.clone());
-        }
-    };
-    let mut seen: HashSet<u64> = HashSet::new();
-    let channels = owner.data.lock().channels.clone();
-    for folded in &channels {
-        if let Some(channel) = server.find_channel(folded) {
-            // +q/+a hide members from each other: no metadata through them.
-            if channel_hides_members(&channel) {
-                continue;
+    let mut changed = Vec::new();
+    {
+        let mut data = user.data.lock();
+        for (key, value) in set {
+            if !profile::is_profile_key(&key)
+                && data.metadata.get(&key) != Some(&value)
+                && apply_metadata(&mut data.metadata, &key, Some(&value))
+            {
+                changed.push((key, value));
             }
-            for (entry, _) in channel.member_snapshot() {
-                if seen.insert(entry.id) {
-                    deliver_to(&entry);
-                }
+        }
+        for key in subs {
+            if data.metadata_subs.len() < MAX_METADATA_SUBS {
+                data.metadata_subs.insert(key);
             }
         }
     }
-    if seen.insert(owner.id) {
-        deliver_to(owner);
+    for (key, value) in changed {
+        metadata::announce_user(server, user, &key, Some(&value), Some(origin));
     }
 }
 
-/// Account-bound profile keys: `draft/metadata-2` user metadata that is
+/// Account-bound profile keys: user metadata that is
 /// saved on the account, restored at login and shown in `WHOIS`.
 pub mod profile {
     /// The profile keys, in `WHOIS` order.
@@ -1236,7 +1242,7 @@ pub mod profile {
     }
 }
 
-/// Metadata limits (draft/metadata-2).
+/// Metadata limits (draft/metadata).
 pub(crate) const MAX_METADATA_KEYS: usize = 20;
 /// Maximum keys one client may subscribe to.
 pub(crate) const MAX_METADATA_SUBS: usize = 20;
@@ -1255,6 +1261,27 @@ enum MetadataWrite {
     /// A removal of a key that is not set.
     NotSet,
     LimitReached,
+}
+
+/// `caps` after a `CAP REQ` with `changes`.
+fn apply_caps(mut caps: CapSet, changes: &[(Cap, bool)]) -> CapSet {
+    for &(cap, enable) in changes {
+        if enable {
+            caps.insert(cap);
+        } else {
+            caps.remove(cap);
+        }
+    }
+    caps
+}
+
+/// `param` as a middle parameter of a reply, or `*` if it cannot be one.
+fn middle(param: &str) -> &str {
+    if param.is_empty() || param.starts_with(':') || param.contains(' ') {
+        "*"
+    } else {
+        param
+    }
 }
 
 /// Is `key` a valid metadata key?
@@ -1320,7 +1347,7 @@ fn valid_channel_key(key: &str) -> bool {
 
 /// Whether RFC 2811 hides a channel's members from each other (`+q` quiet,
 /// `+a` anonymous), so nothing may announce who did what in it.
-fn channel_hides_members(channel: &ChannelEntry) -> bool {
+pub(crate) fn channel_hides_members(channel: &ChannelEntry) -> bool {
     let d = channel.data.lock();
     d.modes.quiet || d.modes.anonymous
 }
@@ -1328,6 +1355,12 @@ fn channel_hides_members(channel: &ChannelEntry) -> bool {
 /// Normalise a ban/K-Line mask to full `nick!user@host` glob form. Extended
 /// bans (`~a:…`) and IP masks are left untouched.
 pub fn normalize_ban_mask(mask: &str) -> String {
+    // A mute (`~m:…`) wraps any of the other forms.
+    if let Some(inner) = mask.strip_prefix(state::MUTE_PREFIX)
+        && !inner.is_empty()
+    {
+        return format!("{}{}", state::MUTE_PREFIX, normalize_ban_mask(inner));
+    }
     if mask.starts_with('~') {
         return mask.to_owned();
     }
@@ -1460,18 +1493,39 @@ impl Session {
                                 .trailing(requested),
                         );
                     }
+                    // One version of draft/metadata at a time.
+                    ReqParse::Ok(changes)
+                        if {
+                            let caps = apply_caps(self.caps(), &changes);
+                            caps.has(Cap::Metadata2) && caps.has(Cap::Metadata3)
+                        } =>
+                    {
+                        self.send(
+                            Line::server(self.server_name())
+                                .command("CAP")
+                                .param(&target)
+                                .param("NAK")
+                                .trailing(requested),
+                        );
+                    }
                     ReqParse::Ok(changes) => {
-                        let mut caps = self.caps();
-                        for (c, enable) in changes {
-                            if enable {
-                                caps.insert(c);
-                            } else {
-                                caps.remove(c);
-                            }
-                        }
+                        let before = self.caps();
+                        let caps = apply_caps(before, &changes);
                         self.conn.set_caps(caps);
                         // A multiclient user renders for all its connections.
                         self.entry.recompute_caps();
+                        // draft/metadata-3: without the capability or `batch`
+                        // the subscriptions end (unless another connection
+                        // of the user still uses them).
+                        let lost = before.metadata() && !caps.metadata()
+                            || before.metadata_sync()
+                                && caps.has(Cap::Metadata3)
+                                && !caps.metadata_sync();
+                        let used =
+                            |c: &Arc<ClientEntry>| c.id != self.conn.id && c.own_caps().metadata();
+                        if lost && !self.entry.connections().iter().any(used) {
+                            self.entry.data.lock().metadata_subs.clear();
+                        }
                         self.send(
                             Line::server(self.server_name())
                                 .command("CAP")
@@ -2222,8 +2276,10 @@ impl Session {
                 .then(|| self.server.find_channel(&self.server.fold(channel_name)))
                 .flatten(),
         };
+        // Any line: those without the cap get each as a message of its own.
+        let ctcp = batch.lines.iter().any(|(line, _)| is_blocked_ctcp(line));
         if let Some(channel) = &batch_channel
-            && let Some((display, reason)) = self.channel_send_refusal(channel)
+            && let Some((display, reason)) = self.channel_send_refusal(channel, ctcp)
         {
             if !batch.is_notice {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
@@ -2686,7 +2742,12 @@ impl Session {
     /// recipients that negotiated `draft/multiline` (nobody else may see it).
     /// Why this client may not speak in `channel` right now (its display
     /// name and the `404` text), or `None` if it may.
-    fn channel_send_refusal(&self, channel: &ChannelEntry) -> Option<(String, &'static str)> {
+    /// `ctcp` says whether the message is a CTCP `+C` stops.
+    fn channel_send_refusal(
+        &self,
+        channel: &ChannelEntry,
+        ctcp: bool,
+    ) -> Option<(String, &'static str)> {
         let hostmask = self.entry.hostmask();
         let account = self.account();
         let data = channel.data.lock();
@@ -2700,6 +2761,8 @@ impl Session {
             // channel) is silenced until voiced, opped or excepted: a ban
             // must not leave its target talking.
             "Cannot send to channel (+b)"
+        } else if ctcp && data.modes.no_ctcp {
+            "Cannot send to channel (+C)"
         } else {
             return None;
         };
@@ -3321,7 +3384,8 @@ impl Session {
         let (channel, created, _join_guard) = self.server.begin_join(&folded, name);
 
         // Enforce join restrictions (never for the creator of a fresh channel).
-        // Operators bypass all; an invite bypasses `+i`.
+        // IRC operators bypass bans and `+i`; an invite bypasses `+i`, and one
+        // from a channel operator `+l` as well.
         let hostmask = self.entry.hostmask();
         let folded_nick = self.server.fold(&self.entry.nick());
         let (is_oper, account) = {
@@ -3330,21 +3394,21 @@ impl Session {
         };
         if !created {
             let mut data = channel.data.lock();
-            let invited = data.invited.contains(&folded_nick);
+            let invite = data.invited.get(&folded_nick).copied();
             let rejection: Option<(u16, &str)> = if !is_oper
                 && data.is_banned(&hostmask, account.as_deref())
                 && !data.is_excepted(&hostmask, account.as_deref())
             {
                 Some((ERR_BANNEDFROMCHAN, "Cannot join channel (+b)"))
             } else if data.modes.invite_only
-                && !invited
+                && invite.is_none()
                 && !is_oper
                 && !data.matches_invex(&hostmask, account.as_deref())
             {
                 Some((ERR_INVITEONLYCHAN, "Cannot join channel (+i)"))
             } else if data.modes.key.is_some() && data.modes.key.as_deref() != key {
                 Some((ERR_BADCHANNELKEY, "Cannot join channel (+k)"))
-            } else if data.modes.limit.is_some_and(|l| data.members.len() >= l) {
+            } else if data.is_full() && invite != Some(state::Invite::ByOperator) {
                 Some((ERR_CHANNELISFULL, "Cannot join channel (+l)"))
             } else {
                 None
@@ -3790,7 +3854,9 @@ impl Session {
                 }
                 return;
             };
-            if let Some((display, reason)) = self.channel_send_refusal(&channel) {
+            if let Some((display, reason)) =
+                self.channel_send_refusal(&channel, is_blocked_ctcp(text))
+            {
                 if !is_notice {
                     self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
                 }
@@ -4417,18 +4483,24 @@ impl Session {
             self.numeric(RPL_ENDOFNAMES, &["*"], Some("End of /NAMES list"));
             return;
         };
-        for name in target.split(',') {
-            let folded = self.server.fold(name);
-            match self.server.find_channel(&folded) {
-                Some(channel) if self.may_list_channel(&channel) => {
-                    let display = channel.data.lock().name.clone();
-                    self.send_names(&channel, &display);
-                }
-                // Unknown channel, or a secret channel the requester cannot see:
-                // reveal nothing beyond the terminator.
-                _ => self.numeric(RPL_ENDOFNAMES, &[name], Some("End of /NAMES list")),
+        let names: Vec<&str> = target.split(',').take(MAX_NAMES_TARGETS).collect();
+        let mut display = String::new();
+        for name in &names {
+            // Of an unknown channel, or a secret one the requester cannot see,
+            // reveal nothing beyond the terminator.
+            if let Some(channel) = self.server.find_channel(&self.server.fold(name))
+                && self.may_list_channel(&channel)
+            {
+                display = channel.data.lock().name.clone();
+                self.send_name_list(&channel, &display);
             }
         }
+        // One terminator per command, for the list as it was sent.
+        let ended = match names.as_slice() {
+            [_] if !display.is_empty() => display,
+            _ => names.join(","),
+        };
+        self.numeric(RPL_ENDOFNAMES, &[&ended], Some("End of /NAMES list"));
     }
 
     /// A channel's topic and (unless `no-implicit-names`) member list, as
@@ -4454,6 +4526,12 @@ impl Session {
     }
 
     fn send_names(&self, channel: &Arc<ChannelEntry>, display: &str) {
+        self.send_name_list(channel, display);
+        self.numeric(RPL_ENDOFNAMES, &[display], Some("End of /NAMES list"));
+    }
+
+    /// The `353` lines of a channel, without the terminating `366`.
+    fn send_name_list(&self, channel: &Arc<ChannelEntry>, display: &str) {
         let multi = self.caps().has(Cap::MultiPrefix);
         let userhost = self.caps().has(Cap::UserhostInNames);
         // Channel status symbol: `@` secret (+s), `*` private (+p), `=` public.
@@ -4508,7 +4586,6 @@ impl Session {
         if !chunk.is_empty() {
             self.numeric(RPL_NAMREPLY, &[symbol, display], Some(&chunk));
         }
-        self.numeric(RPL_ENDOFNAMES, &[display], Some("End of /NAMES list"));
     }
 
     fn cmd_who(&mut self, params: &[&str]) {
@@ -4754,6 +4831,25 @@ impl Session {
         }
     }
 
+    /// A user's profile in `WHOIS`: as `RPL_WHOISKEYVALUE` with every key for
+    /// a client of draft/metadata-3, as text for the others.
+    fn whois_profile<'a>(&self, nick: &str, get: impl Fn(&str) -> Option<&'a String>) {
+        if self.caps().has(Cap::Metadata3) {
+            for key in profile::KEYS {
+                if let Some(value) = get(key) {
+                    self.numeric(RPL_WHOISKEYVALUE, &[nick, key, "*"], Some(value));
+                }
+            }
+            return;
+        }
+        for (key, label) in profile::WHOIS {
+            if let Some(value) = get(key) {
+                let text = format!("{label}: {value}");
+                self.numeric(RPL_WHOISSPECIAL, &[nick], Some(&text));
+            }
+        }
+    }
+
     fn whois_one(&mut self, target: &str) {
         let folded = self.server.fold(target);
         let Some(entry) = self.server.find_client(&folded) else {
@@ -4771,15 +4867,7 @@ impl Session {
                 // (`SACCT`), so it answers for the remote connection.
                 if let Some(account) = &remote.account {
                     let stored = self.server.accounts.profile(account);
-                    for (key, label) in profile::WHOIS {
-                        if let Some(value) = stored.get(*key) {
-                            self.numeric(
-                                RPL_WHOISSPECIAL,
-                                &[&remote.nick],
-                                Some(&format!("{label}: {value}")),
-                            );
-                        }
-                    }
+                    self.whois_profile(&remote.nick, |key| stored.get(key));
                 }
                 let (server, description) = self.server.server_label(&remote.server_sid);
                 self.numeric(
@@ -4846,22 +4934,16 @@ impl Session {
         let is_self = entry.id == self.entry.id;
         let (target_bot, target_kx, target_meta) = {
             let d = entry.data.lock();
-            (d.bot, d.tls_kx.clone(), d.metadata.clone())
+            // Before registration a connection shows nobody its metadata.
+            let metadata = d.registered.then(|| d.metadata.clone());
+            (d.bot, d.tls_kx.clone(), metadata.unwrap_or_default())
         };
 
         self.numeric(RPL_WHOISUSER, &[&nick, &user, &host, "*"], Some(&realname));
         if target_bot {
             self.numeric(RPL_WHOISBOT, &[&nick], Some("is a bot"));
         }
-        for (key, label) in profile::WHOIS {
-            if let Some(value) = target_meta.get(*key) {
-                self.numeric(
-                    RPL_WHOISSPECIAL,
-                    &[&nick],
-                    Some(&format!("{label}: {value}")),
-                );
-            }
-        }
+        self.whois_profile(&nick, |key| target_meta.get(key));
 
         // Operators (and the user themselves) see the real IP behind any cloak.
         if requester_oper || is_self {
@@ -5300,6 +5382,18 @@ impl Session {
                     'b' | 'e' | 'I' => {
                         let Some(raw) = rest.next() else { continue };
                         let mask = normalize_ban_mask(raw);
+                        if adding && !state::valid_list_mask(c, &mask) {
+                            self.numeric(
+                                ERR_INVALIDMODEPARAM,
+                                &[
+                                    display,
+                                    &c.to_string(),
+                                    if raw.is_empty() { "*" } else { raw },
+                                ],
+                                Some("Invalid mask: a mute (~m:) takes one mask, in +b or +e"),
+                            );
+                            continue;
+                        }
                         let by = self.entry.nick();
                         let list = match c {
                             'b' => &mut data.bans,
@@ -5425,8 +5519,14 @@ impl Session {
             self.need_more_params("KICK");
             return;
         };
-        let channels: Vec<&str> = chanlist.split(',').filter(|c| !c.is_empty()).collect();
-        let users: Vec<&str> = userlist.split(',').filter(|u| !u.is_empty()).collect();
+        let targets = |list| -> Vec<&str> {
+            str::split(list, ',')
+                .filter(|t| !t.is_empty())
+                .take(MAX_KICK_TARGETS)
+                .collect()
+        };
+        let channels = targets(chanlist);
+        let users = targets(userlist);
         if channels.len() == 1 {
             for user in users {
                 self.kick_one(channels[0], user, params);
@@ -5594,7 +5694,7 @@ impl Session {
             for channel in self.server.channels_snapshot() {
                 let name = {
                     let d = channel.data.lock();
-                    d.invited.contains(&folded_nick).then(|| d.name.clone())
+                    d.invited.contains_key(&folded_nick).then(|| d.name.clone())
                 };
                 if let Some(name) = name {
                     self.numeric(RPL_INVITELIST, &[&name], None);
@@ -5674,18 +5774,9 @@ impl Session {
         }
 
         {
-            // Bound the pending-invite set so a rapid INVITE flood cannot grow a
-            // channel's memory without limit (invites are consumed on JOIN; any
-            // that are never accepted would otherwise persist for the channel's
-            // whole lifetime). When full, drop an arbitrary older pending invite.
-            const MAX_PENDING_INVITES: usize = 256;
-            let mut data = channel.data.lock();
-            if data.invited.len() >= MAX_PENDING_INVITES
-                && let Some(victim) = data.invited.iter().next().cloned()
-            {
-                data.invited.remove(&victim);
-            }
-            data.invited.insert(self.server.fold(&target_nick_display));
+            let folded = self.server.fold(&target_nick_display);
+            let invite = state::Invite::by(is_op);
+            channel.data.lock().add_invite(folded, invite);
         }
         self.numeric(RPL_INVITING, &[&target_nick_display, &display], None);
 
@@ -6440,7 +6531,7 @@ impl Session {
                 .param(&format!("-{reference}"))
                 .build()
         });
-        if frames.len() + SYNC_HEADROOM > self.conn.send_room() {
+        if frames.len() + metadata::SYNC_HEADROOM > self.conn.send_room() {
             let open = use_batch.then(|| self.history_batch_line(&reference, kind, target, end));
             self.stream_reply(open, frames, close);
             return;
@@ -6694,20 +6785,38 @@ impl Session {
         }
     }
 
+    /// `METADATA <target> <subcommand> [<param>…]`: `draft/metadata-3`, and
+    /// `draft/metadata-2` for a client that negotiated that one (or none).
+    /// They differ in error codes, in what `SUB` leads to, and in the format
+    /// of `SYNC` and of notifications ([`metadata::line`]).
     fn cmd_metadata(&mut self, params: &[&str]) {
+        let v3 = self.caps().has(Cap::Metadata3);
         let (Some(&target), Some(&sub)) = (params.first(), params.get(1)) else {
-            self.fail("METADATA", "INVALID_PARAMS", &[], "Not enough parameters");
+            let context: &[&str] = if v3 { &["*"] } else { &[] };
+            self.fail(
+                "METADATA",
+                "INVALID_PARAMS",
+                context,
+                "Not enough parameters",
+            );
             return;
         };
-        match sub.to_ascii_uppercase().as_str() {
+        let sub = sub.to_ascii_uppercase();
+        if v3 && !self.metadata_params_fit(&sub, params) {
+            return;
+        }
+        // Without a nick yet, the client can only mean itself, as `*`.
+        if !self.registered && target != "*" {
+            self.metadata_invalid_target(target);
+            return;
+        }
+        // Replies about oneself name the nick instead of the `*`.
+        let nick = self.nick_or_star();
+        let shown = if v3 && target == "*" { &nick } else { target };
+        match sub.as_str() {
             "GET" => {
                 let Some(map) = self.metadata_snapshot(target) else {
-                    self.fail(
-                        "METADATA",
-                        "INVALID_TARGET",
-                        &[target],
-                        "Invalid metadata target",
-                    );
+                    self.metadata_invalid_target(target);
                     return;
                 };
                 // One reply per key, in order, all in a `metadata` batch:
@@ -6715,42 +6824,41 @@ impl Session {
                 self.open_reply_batch("metadata", &[target]);
                 for &key in &params[2..] {
                     if !valid_metadata_key(key) {
-                        self.fail("METADATA", "KEY_INVALID", &[key], "Invalid key");
+                        self.metadata_invalid_key(key, true);
                         continue;
                     }
                     match map.get(key) {
-                        Some(value) => self.numeric(RPL_KEYVALUE, &[target, key, "*"], Some(value)),
-                        None => self.numeric(RPL_KEYNOTSET, &[target, key], Some("Key not set")),
+                        Some(value) => self.numeric(RPL_KEYVALUE, &[shown, key, "*"], Some(value)),
+                        None => self.numeric(RPL_KEYNOTSET, &[shown, key], Some("Key not set")),
                     }
                 }
                 self.close_reply_batch();
             }
             "LIST" => {
                 let Some(map) = self.metadata_snapshot(target) else {
-                    self.fail(
-                        "METADATA",
-                        "INVALID_TARGET",
-                        &[target],
-                        "Invalid metadata target",
-                    );
+                    self.metadata_invalid_target(target);
                     return;
                 };
                 let mut entries: Vec<(&String, &String)> = map.iter().collect();
                 entries.sort();
                 self.open_reply_batch("metadata", &[target]);
                 for (key, value) in entries {
-                    self.numeric(RPL_KEYVALUE, &[target, key, "*"], Some(value));
+                    self.numeric(RPL_KEYVALUE, &[shown, key, "*"], Some(value));
                 }
                 self.close_reply_batch();
             }
             "SYNC" => self.metadata_sync(target),
             "SET" => {
+                if v3 && self.metadata_snapshot(target).is_none() {
+                    self.metadata_invalid_target(target);
+                    return;
+                }
                 let Some(&key) = params.get(2) else {
                     self.fail("METADATA", "INVALID_PARAMS", &["SET"], "Missing key");
                     return;
                 };
                 if !valid_metadata_key(key) {
-                    self.fail("METADATA", "KEY_INVALID", &[key], "Invalid key");
+                    self.metadata_invalid_key(key, false);
                     return;
                 }
                 let value = params.get(3).copied().filter(|v| !v.is_empty());
@@ -6759,13 +6867,13 @@ impl Session {
                 if !profile::is_profile_key(key)
                     && value.is_some_and(|v| v.len() > MAX_METADATA_VALUE_LEN)
                 {
-                    self.fail("METADATA", "VALUE_INVALID", &[], "Value too long");
+                    self.metadata_invalid_value(key, "Value too long");
                     return;
                 }
                 if let Some(v) = value
                     && let Err(why) = profile::validate(key, v)
                 {
-                    self.fail("METADATA", "VALUE_INVALID", &[], why);
+                    self.metadata_invalid_value(key, why);
                     return;
                 }
                 let profile_write = self.is_self_target(target) && profile::is_profile_key(key);
@@ -6783,15 +6891,22 @@ impl Session {
                     Some(MetadataWrite::Done) => {}
                     // Removing a key that is not set fails (`KEY_NOT_SET`),
                     // once the write itself was permitted.
+                    // For draft/metadata-3 it is a success.
+                    Some(MetadataWrite::NotSet) if v3 => {
+                        self.numeric(RPL_KEYNOTSET, &[shown, key], Some("Key not set"));
+                        return;
+                    }
                     Some(MetadataWrite::NotSet) => {
                         self.fail("METADATA", "KEY_NOT_SET", &[target, key], "Key not set");
                         return;
                     }
                     Some(MetadataWrite::LimitReached) => {
+                        let limit = MAX_METADATA_KEYS.to_string();
+                        let context = [target, &limit];
                         self.fail(
                             "METADATA",
                             "LIMIT_REACHED",
-                            &[target],
+                            &context[..if v3 { 2 } else { 1 }],
                             "Metadata limit reached",
                         );
                         return;
@@ -6841,8 +6956,8 @@ impl Session {
                     return;
                 }
                 match value {
-                    Some(value) => self.numeric(RPL_KEYVALUE, &[target, key, "*"], Some(value)),
-                    None => self.numeric(RPL_KEYNOTSET, &[target, key], Some("Key not set")),
+                    Some(value) => self.numeric(RPL_KEYVALUE, &[shown, key, "*"], Some(value)),
+                    None => self.numeric(RPL_KEYNOTSET, &[shown, key], Some("Key not set")),
                 }
                 self.announce_metadata(target, key, value);
             }
@@ -6854,6 +6969,10 @@ impl Session {
                 // The whole clear holds the profile save lock, so a save
                 // from another session cannot land (and be mirrored here)
                 // between the account update and the local clear.
+                if v3 && self.metadata_snapshot(target).is_none() {
+                    self.metadata_invalid_target(target);
+                    return;
+                }
                 let own = self.is_self_target(target);
                 let _saving = own.then(|| self.server.accounts.profile_save_lock());
                 let keys: Vec<String> = self
@@ -6874,7 +6993,7 @@ impl Session {
                     keys.sort();
                     self.open_reply_batch("metadata", &[target]);
                     for key in &keys {
-                        self.numeric(RPL_KEYNOTSET, &[target, key], Some("Key not set"));
+                        self.numeric(RPL_KEYNOTSET, &[shown, key], Some("Key not set"));
                     }
                     self.close_reply_batch();
                     for key in &keys {
@@ -6896,26 +7015,39 @@ impl Session {
                     self.fail("METADATA", "INVALID_PARAMS", &["SUB"], "Missing keys");
                     return;
                 }
+                let mut owed = false;
                 for &key in &params[2..] {
                     if !valid_metadata_key(key) {
-                        self.fail("METADATA", "KEY_INVALID", &[key], "Invalid key");
+                        self.metadata_invalid_key(key, true);
                         continue;
                     }
                     let mut d = self.entry.data.lock();
                     if d.metadata_subs.len() >= MAX_METADATA_SUBS && !d.metadata_subs.contains(key)
                     {
                         drop(d);
+                        let limit = MAX_METADATA_SUBS.to_string();
+                        let context = [key, &limit];
                         self.fail(
                             "METADATA",
                             "TOO_MANY_SUBS",
-                            &[key],
+                            &context[..if v3 { 2 } else { 1 }],
                             "Too many subscriptions",
                         );
                         break;
                     }
-                    d.metadata_subs.insert(key.to_owned());
+                    owed |= d.metadata_subs.insert(key.to_owned());
                     drop(d);
+                    // Another connection of the user may have subscribed
+                    // first; this one still lacks the values.
+                    owed |= self.metadata_offered.insert(key.to_owned());
                     self.numeric(RPL_METADATASUBOK, &[key], None);
+                }
+                // The values these keys have now: the client asks for them
+                // when it has sent all its SUBs and JOINs, once for
+                // everything it sees, and `SYNC` streams them.
+                if owed && self.registered && self.caps().metadata_sync() {
+                    let server = self.server_name();
+                    self.send_bytes(metadata::sync_later(server, &nick, "*ALL", 0));
                 }
             }
             "UNSUB" => {
@@ -6925,7 +7057,7 @@ impl Session {
                 }
                 for &key in &params[2..] {
                     if !valid_metadata_key(key) {
-                        self.fail("METADATA", "KEY_INVALID", &[key], "Invalid key");
+                        self.metadata_invalid_key(key, true);
                         continue;
                     }
                     self.entry.data.lock().metadata_subs.remove(key);
@@ -6933,7 +7065,7 @@ impl Session {
                 }
             }
             "SUBS" => {
-                let subs: Vec<String> = self
+                let mut subs: Vec<String> = self
                     .entry
                     .data
                     .lock()
@@ -6941,7 +7073,6 @@ impl Session {
                     .iter()
                     .cloned()
                     .collect();
-                let mut subs = subs;
                 subs.sort();
                 self.open_reply_batch("metadata-subs", &[]);
                 for chunk in subs.chunks(10) {
@@ -6950,69 +7081,92 @@ impl Session {
                 }
                 self.close_reply_batch();
             }
+            // For draft/metadata-3 it was refused above.
             other => self.fail(
                 "METADATA",
                 "SUBCOMMAND_INVALID",
-                &[other],
+                &[middle(other)],
                 "Invalid subcommand",
             ),
         }
     }
 
-    /// Tell subscribers that `target`'s `key` changed (draft/metadata-2). A
-    /// channel's metadata goes to its members; a user's to everyone sharing a
-    /// channel with them, plus the user itself.
-    fn announce_metadata(&self, target: &str, key: &str, value: Option<&str>) {
-        let is_channel = self.server.is_channel(target);
-        let display = if is_channel {
-            self.server
-                .find_channel(&self.server.fold(target))
-                .map(|c| c.data.lock().name.clone())
-        } else if self.is_self_target(target) {
-            Some(self.entry.nick())
+    /// Whether `params` are as many as the subcommand `sub` takes
+    /// (draft/metadata-3); if not, the client is told.
+    fn metadata_params_fit(&self, sub: &str, params: &[&str]) -> bool {
+        let (least, most) = match sub {
+            "GET" | "SUB" | "UNSUB" => (3, usize::MAX),
+            "SET" => (3, 4),
+            "SYNC" => (2, 3),
+            "LIST" | "CLEAR" | "SUBS" => (2, 2),
+            _ => {
+                let context = &[middle(sub)];
+                self.fail("METADATA", "INVALID_PARAMS", context, "Unknown subcommand");
+                return false;
+            }
+        };
+        let why = if params.len() < least {
+            "Not enough parameters"
+        } else if params.len() > most {
+            "Too many parameters"
+        } else if sub == "SYNC"
+            && params
+                .get(2)
+                .is_some_and(|since| state::parse_server_time(since).is_none())
+        {
+            "Not a timestamp"
+        } else if sub.starts_with("SUB") || sub == "UNSUB" {
+            // Subscriptions are the client's own.
+            if self.is_self_target(params[0]) {
+                return true;
+            }
+            self.metadata_invalid_target(params[0]);
+            return false;
         } else {
-            self.server
-                .find_client(&self.server.fold(target))
-                .map(|c| c.nick())
+            return true;
         };
-        let Some(display) = display else {
-            return;
-        };
-        let mut line = Line::server(self.server_name())
-            .command("METADATA")
-            .param(&display)
-            .param(key)
-            .param("*");
-        if let Some(value) = value {
-            line = line.trailing(value);
-        }
-        let bytes = line.build();
+        self.fail("METADATA", "INVALID_PARAMS", &[sub], why);
+        false
+    }
 
-        let deliver_to = |entry: &Arc<ClientEntry>| {
-            let subscribed = entry.data.lock().metadata_subs.contains(key);
-            if subscribed && entry.caps().has(Cap::Metadata) {
-                entry.send(bytes.clone());
-            }
-        };
-        let mut seen: HashSet<u64> = HashSet::new();
-        if is_channel {
-            if let Some(channel) = self.server.find_channel(&self.server.fold(target)) {
-                for (entry, _) in channel.member_snapshot() {
-                    if seen.insert(entry.id) {
-                        deliver_to(&entry);
-                    }
-                }
-            }
-            return;
+    fn metadata_invalid_target(&self, target: &str) {
+        self.fail(
+            "METADATA",
+            "INVALID_TARGET",
+            &[middle(target)],
+            "Invalid metadata target",
+        );
+    }
+
+    /// A key that cannot exist. In a list of keys (`one_of_many`) it does not
+    /// fail the others, which draft/metadata-3 says with `WARN`.
+    fn metadata_invalid_key(&self, key: &str, one_of_many: bool) {
+        let context = &[middle(key)];
+        match (self.caps().has(Cap::Metadata3), one_of_many) {
+            (true, true) => self.warn("METADATA", "INVALID_KEY", context, "Invalid key"),
+            (true, false) => self.fail("METADATA", "INVALID_KEY", context, "Invalid key"),
+            (false, _) => self.fail("METADATA", "KEY_INVALID", context, "Invalid key"),
         }
-        // A user's metadata: co-members across their channels, and themselves.
-        let owner = if self.is_self_target(target) {
-            Some(self.entry.clone())
+    }
+
+    fn metadata_invalid_value(&self, key: &str, why: &str) {
+        if self.caps().has(Cap::Metadata3) {
+            self.fail("METADATA", "INVALID_VALUE", &[key], why);
         } else {
-            self.server.find_client(&self.server.fold(target))
-        };
-        let Some(owner) = owner else { return };
-        announce_user_metadata(&self.server, &owner, key, value);
+            self.fail("METADATA", "VALUE_INVALID", &[], why);
+        }
+    }
+
+    /// Tell subscribers that this connection changed `target`'s `key`. A
+    /// channel's metadata goes to its members; a user's to everyone who
+    /// shares a channel with them or monitors them.
+    fn announce_metadata(&self, target: &str, key: &str, value: Option<&str>) {
+        let origin = Some(self.conn.id);
+        if self.is_self_target(target) {
+            metadata::announce_user(&self.server, &self.entry, key, value, origin);
+        } else if let Some(channel) = self.server.find_channel(&self.server.fold(target)) {
+            metadata::announce_channel(&self.server, &channel, key, value, origin);
+        }
     }
 
     /// Whether `target` addresses this client's own metadata.
@@ -7028,16 +7182,14 @@ impl Session {
             return Some(self.entry.data.lock().metadata.clone());
         }
         if self.server.is_channel(target) {
-            // A secret or private channel answers like a missing one to
-            // outsiders, as NAMES/WHO/LIST do.
             return self
-                .server
-                .find_channel(&self.server.fold(target))
-                .filter(|c| self.may_list_channel(c))
+                .visible_metadata_channel(target)
                 .map(|c| c.data.lock().metadata.clone());
         }
         if let Some(client) = self.server.find_client(&self.server.fold(target)) {
-            return Some(client.data.lock().metadata.clone());
+            // A connection that has not registered is nobody yet.
+            let data = client.data.lock();
+            return data.registered.then(|| data.metadata.clone());
         }
         // A user on a linked server: its account's profile (synced with the
         // account record) stands in for its connection metadata.
@@ -7090,6 +7242,7 @@ impl Session {
             return false;
         };
         {
+            let before = self.server.accounts.profile(&account);
             let Some((synced, writes)) = self.server.accounts.update_profile(
                 &account,
                 Some(login),
@@ -7111,6 +7264,8 @@ impl Session {
                 self.server.announce_account(&account);
             }
             self.mirror_profile(&account, login, changes);
+            // Its sessions on linked servers have the new profile, too.
+            self.server.announce_remote_profile(&account, &before);
         }
         true
     }
@@ -7144,7 +7299,7 @@ impl Session {
                 }
             };
             for (key, value) in changed {
-                announce_user_metadata(&self.server, &other, key, value);
+                metadata::announce_user(&self.server, &other, key, value, None);
             }
         }
     }
@@ -7187,7 +7342,7 @@ impl Session {
                 (None, Some(v)) if from_guest => imported.push((key, Some(v))),
                 _ => {
                     if apply_metadata(&mut self.entry.data.lock().metadata, key, new) {
-                        announce_user_metadata(&self.server, &self.entry, key, new);
+                        metadata::announce_user(&self.server, &self.entry, key, new, None);
                     }
                 }
             }
@@ -7198,7 +7353,7 @@ impl Session {
             // login would silently drop, and the client is told.
             for &(key, _) in &imported {
                 if apply_metadata(&mut self.entry.data.lock().metadata, key, None) {
-                    announce_user_metadata(&self.server, &self.entry, key, None);
+                    metadata::announce_user(&self.server, &self.entry, key, None, None);
                 }
             }
             self.fail(
@@ -7219,174 +7374,98 @@ impl Session {
         for key in profile::KEYS {
             let had = self.entry.data.lock().metadata.remove(*key).is_some();
             if had {
-                announce_user_metadata(&self.server, &self.entry, key, None);
+                metadata::announce_user(&self.server, &self.entry, key, None, None);
             }
         }
     }
 
-    /// `METADATA <target> SYNC`: the subscribed metadata of `target` (for a
-    /// channel, also of its members) in a `metadata` batch.
-    fn metadata_sync(&self, target: &str) {
-        let subs = self.entry.data.lock().metadata_subs.clone();
-        let reference;
-        let mut out: Vec<(String, String, String)> = Vec::new();
-        let mut add = |who: &str, meta: &HashMap<String, String>| {
-            let mut keys: Vec<(&String, &String)> =
-                meta.iter().filter(|(k, _)| subs.contains(*k)).collect();
-            keys.sort();
-            for (key, value) in keys {
-                out.push((who.to_owned(), key.clone(), value.clone()));
-            }
+    /// The channel `target`, if this client may read its metadata. A secret or
+    /// private channel answers like a missing one to outsiders, as
+    /// NAMES/WHO/LIST do; so does one that takes an invitation to join.
+    fn visible_metadata_channel(&self, target: &str) -> Option<Arc<ChannelEntry>> {
+        let channel = self.server.find_channel(&self.server.fold(target))?;
+        let invited_only = {
+            let data = channel.data.lock();
+            data.modes.invite_only && data.member(self.entry.id).is_none()
         };
-        if self.server.is_channel(target) {
-            let Some(channel) = self.server.find_channel(&self.server.fold(target)) else {
-                self.fail(
-                    "METADATA",
-                    "INVALID_TARGET",
-                    &[target],
-                    "Invalid metadata target",
-                );
-                return;
-            };
-            // A +s/+p channel stays hidden from outsiders, as in GET/LIST.
-            if !self.may_list_channel(&channel) {
-                self.fail(
-                    "METADATA",
-                    "INVALID_TARGET",
-                    &[target],
-                    "Invalid metadata target",
-                );
-                return;
-            }
-            // The batch opens before anything is read (see
-            // [`Session::open_snapshot`]).
-            reference = self.open_snapshot("metadata", &[target]);
-            let (name, meta, member) = {
-                let d = channel.data.lock();
-                (
-                    d.name.clone(),
-                    d.metadata.clone(),
-                    d.member(self.entry.id).is_some(),
-                )
-            };
-            add(&name, &meta);
-            if member && !channel_hides_members(&channel) {
-                for (entry, _) in channel.member_snapshot() {
-                    let (nick, meta) = {
-                        let d = entry.data.lock();
-                        (d.nick.clone(), d.metadata.clone())
-                    };
-                    add(&nick, &meta);
-                }
-                // Members on linked servers: their account profile, as a
-                // direct `GET` on their nick answers.
-                for member in channel.remote_member_snapshot() {
-                    if let Some(user) = self
-                        .server
-                        .find_remote_user(&self.server.fold(&member.nick))
-                    {
-                        let meta: HashMap<String, String> = user
-                            .account
-                            .map(|a| self.server.accounts.profile(&a).into_iter().collect())
-                            .unwrap_or_default();
-                        add(&user.nick, &meta);
-                    }
-                }
-            }
+        let visible =
+            self.may_list_channel(&channel) && (!invited_only || self.entry.data.lock().oper);
+        visible.then_some(channel)
+    }
+
+    /// `METADATA <target> SYNC [<since>]`: the subscribed metadata of `target`
+    /// (for a channel, also of its members; for `*ALL`, of everything the
+    /// client sees) in a `metadata` batch. When a key was changed is not
+    /// recorded, so `since` leaves nothing out.
+    fn metadata_sync(&self, target: &str) {
+        let caps = self.caps();
+        let channel = if self.server.is_channel(target) {
+            self.visible_metadata_channel(target)
         } else {
-            if self.metadata_snapshot(target).is_none() {
-                self.fail(
-                    "METADATA",
-                    "INVALID_TARGET",
-                    &[target],
-                    "Invalid metadata target",
-                );
-                return;
-            }
-            reference = self.open_snapshot("metadata", &[target]);
-            // Read again after the opener: a target gone meanwhile has no
-            // metadata left to show.
-            let map = self.metadata_snapshot(target).unwrap_or_default();
-            let who = if self.is_self_target(target) {
-                self.entry.nick()
-            } else {
-                target.to_owned()
-            };
-            add(&who, &map);
+            None
+        };
+        let all = target == "*ALL" && caps.has(Cap::Metadata3);
+        if !all && channel.is_none() && self.metadata_snapshot(target).is_none() {
+            self.metadata_invalid_target(target);
+            return;
         }
-        let lines: Vec<Bytes> = out
+        let nick = self.nick_or_star();
+        let own = target == "*";
+        let shown = if own && caps.has(Cap::Metadata3) {
+            &nick
+        } else {
+            target
+        };
+        let subs = self.entry.data.lock().metadata_subs.clone();
+        // The batch opens before anything is read (see
+        // [`Session::open_snapshot`]).
+        let reference = self.open_snapshot("metadata", &[shown]);
+        let rows = if all {
+            metadata::all_rows(&self.server, &self.entry, &subs)
+        } else if let Some(channel) = channel {
+            metadata::channel_rows(&self.server, self.entry.id, &channel, &subs)
+        } else if own {
+            metadata::own_rows(&self.entry, &subs)
+        } else {
+            metadata::user_rows(&self.server, &self.server.fold(target), &subs)
+        };
+        let lines: Vec<Bytes> = rows
             .iter()
             .map(|(who, key, value)| {
-                Line::server(self.server_name())
-                    .command("METADATA")
-                    .param(who)
-                    .param(key)
-                    .param("*")
-                    .trailing(value)
-                    .build()
+                metadata::line(self.server_name(), &nick, caps, who, key, Some(value))
             })
             .collect();
         // A large channel can yield more rows than the SendQ holds at once:
         // stream those instead of overflowing it (and dropping the client).
-        let stream = lines.len() + SYNC_HEADROOM > self.conn.send_room();
+        let stream = lines.len() + metadata::SYNC_HEADROOM > self.conn.send_room();
         self.finish_snapshot(reference, lines, stream);
     }
 
     /// On JOIN: the joiner learns the subscribed metadata of the channel and
-    /// its members, and members learn the joiner's (draft/metadata-2).
+    /// its members, and members learn the joiner's.
     fn sync_metadata_on_join(&self, channel: &Arc<ChannelEntry>) {
-        let me_caps = self.caps().has(Cap::Metadata);
-        let my_subs = self.entry.data.lock().metadata_subs.clone();
-        let (chan_name, chan_meta) = {
-            let d = channel.data.lock();
-            (d.name.clone(), d.metadata.clone())
+        let name = channel.data.lock().name.clone();
+        let (nick, subs, own) = {
+            let data = self.entry.data.lock();
+            (
+                data.nick.clone(),
+                data.metadata_subs.clone(),
+                data.metadata.clone(),
+            )
         };
-        let line = |target: &str, key: &str, value: &str| {
-            Line::server(self.server_name())
-                .command("METADATA")
-                .param(target)
-                .param(key)
-                .param("*")
-                .trailing(value)
-                .build()
-        };
-        let pull = me_caps && !my_subs.is_empty();
-        if pull {
-            for (key, value) in &chan_meta {
-                if my_subs.contains(key) {
-                    self.entry.send(line(&chan_name, key, value));
-                }
+        let read = || metadata::channel_rows(&self.server, self.entry.id, channel, &subs);
+        self.push_metadata(&name, read);
+        for conn in self.entry.connections() {
+            if conn.id != self.conn.id {
+                metadata::push_sync(&self.server, &conn, &nick, &name, None, read);
             }
         }
         // +q/+a hide members from each other: no metadata exchange.
         if channel_hides_members(channel) {
             return;
         }
-        let my_meta = self.entry.data.lock().metadata.clone();
-        let my_nick = self.entry.nick();
-        for (member, _) in channel.member_snapshot() {
-            if member.id == self.entry.id {
-                continue;
-            }
-            if pull {
-                let (nick, meta) = {
-                    let d = member.data.lock();
-                    (d.nick.clone(), d.metadata.clone())
-                };
-                for (key, value) in &meta {
-                    if my_subs.contains(key) {
-                        self.entry.send(line(&nick, key, value));
-                    }
-                }
-            }
-            if !my_meta.is_empty() && member.caps().has(Cap::Metadata) {
-                let subs = member.data.lock().metadata_subs.clone();
-                for (key, value) in &my_meta {
-                    if subs.contains(key) {
-                        member.send(line(&my_nick, key, value));
-                    }
-                }
-            }
+        for (key, value) in &own {
+            metadata::announce_join(&self.server, channel, &self.entry, key, value);
         }
     }
 
@@ -7988,6 +8067,7 @@ impl Session {
                 if !offline.is_empty() {
                     self.numeric(RPL_MONOFFLINE, &[], Some(&offline.join(",")));
                 }
+                self.sync_monitored_metadata(&online);
             }
             "-" => {
                 let Some(&list) = params.get(1) else {
@@ -8028,8 +8108,22 @@ impl Session {
                 if !offline.is_empty() {
                     self.numeric(RPL_MONOFFLINE, &[], Some(&offline.join(",")));
                 }
+                self.sync_monitored_metadata(&online);
             }
             _ => {}
+        }
+    }
+
+    /// The subscribed metadata of the monitored users just reported online.
+    fn sync_monitored_metadata(&self, online: &[String]) {
+        if !self.caps().metadata() {
+            return;
+        }
+        let subs = self.entry.data.lock().metadata_subs.clone();
+        for mask in online {
+            let nick = mask.split('!').next().unwrap_or(mask);
+            let folded = self.server.fold(nick);
+            self.push_metadata(nick, || metadata::user_rows(&self.server, &folded, &subs));
         }
     }
 

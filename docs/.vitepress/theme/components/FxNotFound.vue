@@ -8,21 +8,28 @@ import { withBase } from 'vitepress'
 </script>
 
 <template>
-  <div class="fx-nf">
+  <main class="fx-nf">
     <pre class="fx-nf-wire" aria-hidden="true">
 » WHOIS this-page
 « :irc.example.test 401 you this-page :No such nick/channel</pre>
-    <h1 class="fx-nf-title">404 — no such nick/channel</h1>
+    <h1 class="fx-nf-title">404 — no such page</h1>
     <p class="fx-nf-text">
-      The page you asked for isn't connected to this network. It may have been
-      renamed, netsplit, or K-lined during a docs restructure.
+      There is nothing at this address. The page may have been renamed, or
+      belong to another version of ferrixd. Press <kbd>/</kbd> to search, or
+      go on from here:
     </p>
-    <div class="fx-nf-actions">
-      <a class="fx-nf-btn brand" :href="withBase('/')">/join home</a>
-      <a class="fx-nf-btn" :href="withBase('/guide/what-is-ferrixd')">/topic guide</a>
-      <a class="fx-nf-btn" :href="withBase('/reference/cli')">/list reference</a>
-    </div>
-  </div>
+    <nav class="fx-nf-actions" aria-label="Main pages">
+      <a class="fx-nf-btn brand" :href="withBase('/')">Start page</a>
+      <a class="fx-nf-btn" :href="withBase('/guide/quick-start')">Quick Start</a>
+      <a class="fx-nf-btn" :href="withBase('/guide/configuration')">Configuration</a>
+      <a class="fx-nf-btn" :href="withBase('/reference/commands')">IRC Commands</a>
+      <a class="fx-nf-btn" :href="withBase('/reference/config')">Configuration File</a>
+    </nav>
+    <p class="fx-nf-text">
+      A link on this site led you here?
+      <a href="https://github.com/ferrixd/ferrixd/issues/new?template=documentation.yml&title=docs%3A+broken+link">Report it</a>.
+    </p>
+  </main>
 </template>
 
 <style scoped>
@@ -58,7 +65,7 @@ import { withBase } from 'vitepress'
 }
 
 .fx-nf-text {
-  margin: 14px auto 32px;
+  margin: 24px auto;
   max-width: 44em;
   color: var(--vp-c-text-2);
   line-height: 1.7;
@@ -98,4 +105,7 @@ import { withBase } from 'vitepress'
   border-color: var(--vp-c-brand-2);
   color: #fff;
 }
+
+.fx-nf-text a { color: var(--vp-c-brand-1); text-decoration: underline; }
+.fx-nf-text kbd { padding: 1px 7px; border: 1px solid var(--fx-line-strong); border-radius: 4px; font-family: var(--vp-font-family-mono); }
 </style>

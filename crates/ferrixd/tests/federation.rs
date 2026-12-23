@@ -512,6 +512,141 @@ async fn three_servers_agree_through_a_partition_and_a_reconnect() {
     }
 }
 
+/// `+l` counts the whole channel, an operator's invitation lifts it on the
+/// invited user's server, and mutes and `+C` hold wherever their target is.
+#[tokio::test]
+async fn limits_invites_mutes_and_no_ctcp_hold_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    net.converged().await;
+    let mut bob = net.client(1, "bob").await;
+    bob.run("JOIN #hall").await;
+    net.converged().await;
+    // Two members on two servers, neither of them s2.
+    alice.run("MODE #hall +l 2").await;
+    net.converged().await;
+    let mut carol = net.client(2, "carol").await;
+    net.converged().await;
+    assert!(carol.run("JOIN #hall").await.contains(" 471 "));
+    // A member's invitation is not enough, an operator's is.
+    bob.run("INVITE carol #hall").await;
+    carol.expect("INVITE carol").await;
+    assert!(carol.run("JOIN #hall").await.contains(" 471 "));
+    alice.run("INVITE carol #hall").await;
+    carol.expect("INVITE carol").await;
+    assert!(carol.run("JOIN #hall").await.contains("JOIN #hall"));
+    net.converged().await;
+
+    alice.run("MODE #hall +bC ~m:carol").await;
+    let state = net.converged().await;
+    assert!(state["#hall lists"].contains("~m:carol!*@*"), "{state:?}");
+    assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
+    let refused = bob.run("PRIVMSG #hall :\x01VERSION\x01").await;
+    assert!(refused.contains(" 404 "), "{refused}");
+
+    // Both are in a burst, too.
+    net.cut(1, 2).await;
+    net.converged_in(&[0, 1]).await;
+    net.link(2, 0).await;
+    net.converged().await;
+    assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
+}
+
+/// A profile changed on one server reaches those who subscribed to its keys
+/// on another, through a shared channel or `MONITOR`.
+#[tokio::test]
+async fn profile_changes_are_announced_across_links() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut setup = net.client(0, "setup").await;
+    setup.run("REGISTER zoe * secret-pass-1").await;
+    net.converged().await;
+    let mut zoe = net.sasl_client(0, "zoe", "secret-pass-1").await;
+    zoe.run("JOIN #hall").await;
+    net.converged().await;
+    let mut bob = net.client(1, "bob").await;
+    let mut eve = net.client(1, "eve").await;
+    for conn in [&mut bob, &mut eve] {
+        conn.run("CAP REQ :draft/metadata-3 batch").await;
+        conn.run("METADATA * SUB display-name").await;
+    }
+    bob.run("JOIN #hall").await;
+    eve.run("MONITOR + zoe").await;
+    zoe.run("METADATA * SET display-name :Zoe Z.").await;
+    bob.expect(" 761 bob zoe display-name * :Zoe Z.").await;
+    eve.expect(" 761 eve zoe display-name * :Zoe Z.").await;
+    zoe.run("METADATA * SET display-name").await;
+    bob.expect(" 766 bob zoe display-name :").await;
+}
+
+/// Log a registered connection in to `account`.
+async fn log_in(conn: &mut Conn, account: &str, password: &str) {
+    conn.run("CAP REQ :sasl").await;
+    conn.send("AUTHENTICATE PLAIN").await;
+    conn.expect("AUTHENTICATE +").await;
+    let payload =
+        base64::engine::general_purpose::STANDARD.encode(format!("\0{account}\0{password}"));
+    conn.send(&format!("AUTHENTICATE {payload}")).await;
+    conn.expect(" 903 ").await;
+}
+
+/// A profile comes and goes with its user on another server: at a join, a
+/// login, a logout, and when a link brings many users at once.
+#[tokio::test]
+async fn profiles_follow_remote_joins_logins_and_bursts() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut zoe = net.client(0, "zoe").await;
+    zoe.run("CAP REQ :draft/metadata-3 batch").await;
+    zoe.run("REGISTER zoe * secret-pass-1").await;
+    zoe.run("METADATA * SET display-name :Zoe").await;
+    let mut bob = net.client(1, "bob").await;
+    bob.run("CAP REQ :draft/metadata-3 batch").await;
+    bob.run("METADATA * SUB display-name").await;
+    bob.run("JOIN #hall").await;
+    net.converged().await;
+
+    zoe.run("JOIN #hall").await;
+    let joined = bob.expect(" 761 bob zoe display-name * :Zoe").await;
+    assert!(joined.contains("JOIN #hall"), "{joined}");
+
+    // Another session of the account, a guest until it logs in.
+    let mut lola = net.client(0, "lola").await;
+    lola.run("JOIN #hall").await;
+    net.converged().await;
+    assert!(!bob.run("PING x").await.contains("display-name"));
+    log_in(&mut lola, "zoe", "secret-pass-1").await;
+    bob.expect(" 761 bob lola display-name * :Zoe").await;
+
+    // A session on bob's own server changes the profile of the others.
+    let mut here = net.client(1, "here").await;
+    log_in(&mut here, "zoe", "secret-pass-1").await;
+    here.run("METADATA * SET display-name :Zed").await;
+    let changed = bob.run("PING x").await;
+    for nick in ["zoe", "lola"] {
+        let row = format!(" 761 bob {nick} display-name * :Zed");
+        assert_eq!(changed.matches(&row).count(), 1, "{changed}");
+    }
+    net.converged().await;
+
+    // A new link brings both back: one request for everything at the end.
+    net.cut(0, 1).await;
+    net.converged_in(&[1]).await;
+    bob.run("PING x").await;
+    net.link(0, 1).await;
+    net.converged().await;
+    let burst = bob.expect(" 774 bob *ALL 0 :").await;
+    assert!(burst.contains("JOIN #hall"), "{burst}");
+    assert!(!burst.contains(" 761 "), "{burst}");
+    assert!(!bob.run("PING y").await.contains(" 774 "));
+
+    net.nodes[0].server.logout_local_sessions("zoe");
+    bob.expect(" 766 bob lola display-name :").await;
+}
+
 /// `WHOIS` and `WHO` name a remote user's server, however far away it is, and
 /// `WHO` marks a remote operator.
 #[tokio::test]

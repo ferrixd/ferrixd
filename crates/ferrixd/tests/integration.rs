@@ -1631,6 +1631,11 @@ async fn help_lists_topics_and_details() {
     assert!(index.contains("704"), "no RPL_HELPSTART: {index}");
     assert!(index.contains("JOIN"), "JOIN missing from index: {index}");
 
+    a.send("HELPOP").await;
+    assert!(a.expect("End of /HELP").await.contains(" 704 "));
+    a.send("HELPOP nope").await;
+    assert!(a.sync().await.contains(" 524 "));
+
     a.send("HELP JOIN").await;
     let topic = a.expect("End of /HELP").await;
     assert!(topic.contains("JOIN <#chan>"), "no JOIN usage: {topic}");
@@ -2313,6 +2318,229 @@ async fn kick_accepts_comma_lists() {
         kicks.contains("KICK #k bob") && kicks.contains("KICK #k carl"),
         "comma-list KICK did not kick both: {kicks}"
     );
+}
+
+/// `TARGMAX` is what `KICK` and `NAMES` do: the targets up to it are served,
+/// the others ignored.
+#[tokio::test]
+async fn targmax_is_enforced() {
+    let ctx = test_context();
+    let mut op = Conn::spawn(ctx.clone(), 9978);
+    let welcome = op.register("opal").await + &op.sync().await;
+    assert!(
+        welcome.contains(
+            "TARGMAX=JOIN:,KICK:4,LIST:,NAMES:10,NOTICE:1,PART:,PRIVMSG:1,TAGMSG:1,WHOIS:"
+        ),
+        "{welcome}"
+    );
+    op.send("JOIN #k,#l").await;
+    op.sync().await;
+    let mut users = Vec::new();
+    for i in 1..=5 {
+        let mut user = Conn::spawn(ctx.clone(), 9980 + i);
+        user.register(&format!("u{i}")).await;
+        user.send("JOIN #k").await;
+        user.sync().await;
+        users.push(user);
+    }
+
+    // Two channels, one terminator, naming the list as it was sent.
+    op.sync().await;
+    op.send("NAMES #k,#l,#none").await;
+    let names = op.sync().await;
+    assert!(names.contains(" 353 opal = #k :"), "{names}");
+    assert!(names.contains(" 353 opal = #l :@opal"), "{names}");
+    assert_eq!(names.matches(" 366 ").count(), 1, "{names}");
+    assert!(names.contains(" 366 opal #k,#l,#none :"), "{names}");
+    // One channel is still named as it is spelled there.
+    op.send("NAMES #K").await;
+    assert!(op.sync().await.contains(" 366 opal #k :"));
+    // The eleventh is not looked at.
+    op.send("NAMES #1,#2,#3,#4,#5,#6,#7,#8,#9,#10,#k").await;
+    let names = op.sync().await;
+    assert!(!names.contains(" 353 "), "{names}");
+    assert!(names.contains("#9,#10 :"), "{names}");
+
+    op.send("KICK #k u1,u2,u3,u4,u5 :out").await;
+    let kicks = op.sync().await;
+    assert_eq!(kicks.matches(" KICK #k ").count(), 4, "{kicks}");
+    assert!(!kicks.contains("u5"), "{kicks}");
+}
+
+#[tokio::test]
+async fn an_operators_invite_lifts_the_limit_once() {
+    let ctx = test_context();
+    let mut op = Conn::spawn(ctx.clone(), 9986);
+    let mut member = Conn::spawn(ctx.clone(), 9987);
+    let mut bob = Conn::spawn(ctx.clone(), 9988);
+    op.register("opal").await;
+    member.register("mel").await;
+    bob.register("bob").await;
+    op.send("JOIN #full").await;
+    op.sync().await;
+    member.send("JOIN #full").await;
+    member.sync().await;
+    op.send("MODE #full +l 2").await;
+    op.sync().await;
+
+    bob.send("JOIN #full").await;
+    assert!(bob.sync().await.contains(" 471 "));
+    // Any member may invite without +i, but only an operator set the limit.
+    member.send("INVITE bob #full").await;
+    member.sync().await;
+    bob.send("JOIN #full").await;
+    assert!(bob.sync().await.contains(" 471 "));
+
+    // The key and bans still apply; a refused attempt keeps the invitation.
+    op.send("INVITE bob #full").await;
+    op.send("MODE #full +kb key bob!*@*").await;
+    op.sync().await;
+    bob.send("JOIN #full key").await;
+    assert!(bob.sync().await.contains(" 474 "));
+    op.send("MODE #full -b bob!*@*").await;
+    op.sync().await;
+    bob.send("JOIN #full").await;
+    assert!(bob.sync().await.contains(" 475 "));
+    // A member's later invitation does not weaken the operator's.
+    member.send("INVITE bob #full").await;
+    member.sync().await;
+    bob.send("JOIN #full key").await;
+    assert!(bob.sync().await.contains("JOIN #full"));
+
+    // It was good for one join.
+    bob.send("PART #full").await;
+    bob.send("JOIN #full key").await;
+    // bob's place is free again only if the limit counts bob: 2 of 2 are in.
+    assert!(bob.sync().await.contains(" 471 "));
+}
+
+#[tokio::test]
+async fn a_mute_silences_without_keeping_out() {
+    let ctx = test_context_with_account("bob", "secret");
+    let mut op = Conn::spawn(ctx.clone(), 9990);
+    let mut bob = Conn::spawn(ctx.clone(), 9991);
+    op.register("opal").await;
+    bob.send("CAP REQ :sasl batch draft/multiline message-tags")
+        .await;
+    bob.expect("ACK").await;
+    bob.send("NICK bob").await;
+    bob.send("USER bob 0 * :Bob").await;
+    bob.send("AUTHENTICATE PLAIN").await;
+    bob.expect("AUTHENTICATE +").await;
+    bob.send(&format!("AUTHENTICATE {}", plain_payload("bob", "secret")))
+        .await;
+    bob.expect(" 903 ").await;
+    bob.send("CAP END").await;
+    bob.sync().await;
+    op.send("JOIN #m").await;
+    op.send("MODE #m +b ~m:bob").await;
+    let mode = op.sync().await;
+    assert!(mode.contains("MODE #m +b ~m:bob!*@*"), "{mode}");
+
+    // Joining works, every way of speaking does not.
+    bob.send("JOIN #m").await;
+    assert!(bob.sync().await.contains("JOIN #m"));
+    op.sync().await;
+    for line in [
+        "PRIVMSG #m :hi",
+        "PRIVMSG @#m :hi",
+        "@+typing=active TAGMSG #m",
+    ] {
+        bob.send(line).await;
+        let refused = bob.sync().await;
+        assert!(refused.contains(" 404 bob #m "), "{line}: {refused}");
+    }
+    bob.send("BATCH +1 draft/multiline #m").await;
+    bob.send("@batch=1 PRIVMSG #m :hi").await;
+    bob.send("BATCH -1").await;
+    assert_eq!(bob.sync().await.matches(" 404 ").count(), 1);
+    bob.send("NOTICE #m :hi").await;
+    assert!(!bob.sync().await.contains(" 404 "));
+    assert!(!op.sync().await.contains("hi"));
+
+    // Voice, an exception from mutes, and a plain exception each lift it.
+    for (lift, back) in [
+        ("+v bob", "-v bob"),
+        ("+e ~m:*!*@*", "-e ~m:*!*@*"),
+        ("+e bob", "-e bob"),
+    ] {
+        op.send(&format!("MODE #m {lift}")).await;
+        op.sync().await;
+        bob.send("PRIVMSG #m :now").await;
+        assert!(!bob.sync().await.contains(" 404 "), "{lift}");
+        assert!(op.sync().await.contains("PRIVMSG #m :now"), "{lift}");
+        op.send(&format!("MODE #m {back}")).await;
+        op.sync().await;
+        bob.send("PRIVMSG #m :now").await;
+        assert!(bob.sync().await.contains(" 404 "), "{back}");
+    }
+
+    // By account; and an exception from mutes does not let a banned user in.
+    op.send("MODE #m -b+b ~m:bob ~m:~a:b*").await;
+    op.sync().await;
+    bob.send("PRIVMSG #m :hi").await;
+    assert!(bob.sync().await.contains(" 404 "));
+    op.send("MODE #m -b+be ~m:~a:b* bob ~m:bob").await;
+    op.sync().await;
+    bob.send("PRIVMSG #m :hi").await;
+    assert!(!bob.sync().await.contains(" 404 "));
+    bob.send("PART #m").await;
+    bob.send("JOIN #m").await;
+    assert!(bob.sync().await.contains(" 474 "));
+
+    // Nothing to mute, mutes of mutes, and +I are refused.
+    for bad in ["+b ~m:", "+b ~m:~m:x", "+I ~m:x"] {
+        op.send(&format!("MODE #m {bad}")).await;
+        let refused = op.sync().await;
+        assert!(refused.contains(" 696 opal #m "), "{bad}: {refused}");
+    }
+}
+
+#[tokio::test]
+async fn no_ctcp_lets_only_actions_through() {
+    let ctx = test_context();
+    let mut op = Conn::spawn(ctx.clone(), 9994);
+    let mut bob = Conn::spawn(ctx.clone(), 9995);
+    op.register("opal").await;
+    bob.register_caps("bob", "batch draft/multiline message-tags")
+        .await;
+    op.send("JOIN #c").await;
+    op.sync().await;
+    bob.send("JOIN #c").await;
+    bob.sync().await;
+    op.send("MODE #c +C").await;
+    assert!(op.sync().await.contains("MODE #c +C"));
+
+    for line in [
+        "PRIVMSG #c :\x01VERSION\x01",
+        "PRIVMSG @#c :\x01VERSION\x01",
+        "PRIVMSG #c :\x01",
+        "PRIVMSG #c :\x01ACTIONS\x01",
+    ] {
+        bob.send(line).await;
+        let refused = bob.sync().await;
+        assert!(
+            refused.contains(" 404 bob #c :Cannot send to channel (+C)"),
+            "{refused}"
+        );
+    }
+    // An answer is dropped, but never answered itself.
+    bob.send("NOTICE #c :\x01VERSION x\x01").await;
+    assert!(!bob.sync().await.contains(" 404 "));
+    // Hidden behind the first line of a batch.
+    bob.send("BATCH +1 draft/multiline #c").await;
+    bob.send("@batch=1 PRIVMSG #c :fine").await;
+    bob.send("@batch=1 PRIVMSG #c :\x01VERSION\x01").await;
+    bob.send("BATCH -1").await;
+    assert_eq!(bob.sync().await.matches(" 404 ").count(), 1);
+
+    bob.send("PRIVMSG #c :\x01ACTION waves\x01").await;
+    bob.send("PRIVMSG opal :\x01VERSION\x01").await;
+    assert!(!bob.sync().await.contains(" 404 "));
+    let got = op.sync().await;
+    assert_eq!(got.matches("PRIVMSG #c").count(), 1, "{got}");
+    assert!(got.contains("ACTION waves") && got.contains("PRIVMSG opal :\x01VERSION"));
+    assert!(!got.contains("NOTICE"), "{got}");
 }
 
 #[tokio::test]
@@ -9429,6 +9657,46 @@ fn bang_blocker() -> ferrixd::plugin::PluginHost {
     host
 }
 
+/// What plugins get from `user_info`, `channel_info` and `server_info` keeps
+/// the fields published in `docs/public/plugin-abi.json`.
+#[tokio::test]
+async fn plugin_queries_answer_with_the_published_fields() {
+    use ferrixd::plugin::WorldView;
+
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9971);
+    a.register("alice").await;
+    a.send("JOIN #general").await;
+    a.expect("366").await;
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/public/plugin-abi.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for (function, answer) in [
+        ("user_info", ctx.server.user_info_json("alice")),
+        ("channel_info", ctx.server.channel_info_json("#general")),
+        ("server_info", Some(ctx.server.server_info_json())),
+    ] {
+        let answer: serde_json::Value = serde_json::from_str(&answer.unwrap()).unwrap();
+        let mut fields: Vec<&str> = answer
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut published: Vec<&str> = doc["imports"][function]["answer"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        fields.sort_unstable();
+        published.sort_unstable();
+        assert_eq!(fields, published, "{function}");
+    }
+}
+
 /// WASM plugins × message processing × persistence: what a plugin blocks is
 /// neither delivered nor stored; what it rewrites is stored as rewritten.
 /// After a restart, history and search show exactly what members saw. (The
@@ -9579,4 +9847,329 @@ async fn a_reconnect_resumes_at_the_read_marker_with_the_missed_messages() {
         .filter_map(|l| l.split("PRIVMSG #resume :").nth(1))
         .collect();
     assert_eq!(texts, ["before 3", "missed 1", "missed 2"], "{replay}");
+}
+
+/// Subscribe to `keys` and wait for the hint to synchronize.
+async fn metadata_sub(conn: &mut Conn, keys: &str) -> String {
+    conn.send(&format!("METADATA * SUB {keys}")).await;
+    conn.expect(" 774 ").await
+}
+
+#[tokio::test]
+async fn metadata_3_can_be_set_before_registration() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12401);
+    a.send("CAP LS 302").await;
+    let ls = a.expect("LS :").await;
+    assert!(
+        ls.contains("draft/metadata-3=before-connect,max-subs=20 "),
+        "{ls}"
+    );
+    // One version at a time.
+    a.send("CAP REQ :draft/metadata-2 draft/metadata-3").await;
+    a.expect(" NAK ").await;
+    a.send("CAP REQ :batch draft/metadata-3").await;
+    a.expect(" ACK ").await;
+    a.send("CAP REQ :draft/metadata-2").await;
+    a.expect(" NAK ").await;
+
+    a.send("METADATA * SET display-name :a b c").await;
+    a.expect(" 761 * * display-name * :a b c").await;
+    a.send("METADATA alice GET display-name").await;
+    a.expect("FAIL METADATA INVALID_TARGET alice").await;
+    a.send("METADATA * SUB display-name").await;
+    a.expect(" 770 * display-name").await;
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :A").await;
+    a.send("CAP END").await;
+    let burst = a.expect(" 422 ").await;
+    assert!(!burst.contains(" 774 "), "{burst}");
+    assert!(burst.contains(" metadata alice"), "{burst}");
+    assert!(
+        burst.contains(" 761 alice alice display-name * :a b c"),
+        "{burst}"
+    );
+    a.send("METADATA * SUBS").await;
+    a.expect(" 772 alice display-name").await;
+
+    // The subscriptions end with `batch`.
+    a.send("CAP REQ :-batch").await;
+    a.expect(" ACK ").await;
+    a.send("METADATA * SUBS").await;
+    let subs = a.sync().await;
+    assert!(!subs.contains(" 772 "), "{subs}");
+
+    // Without the capability nothing changes: not before registration.
+    let mut b = Conn::spawn(ctx, 12402);
+    b.send("CAP REQ :draft/metadata-2").await;
+    b.send("METADATA * SET display-name :B").await;
+    b.expect(" 451 ").await;
+}
+
+/// A nick alone gives no voice: password and K-Lines are checked later.
+#[tokio::test]
+async fn metadata_set_before_registration_stays_unheard_until_then() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12412);
+    a.register_caps("alice", "draft/metadata-3 batch").await;
+    metadata_sub(&mut a, "status").await;
+    a.send("MONITOR + bob").await;
+    a.expect(" 731 ").await;
+
+    let mut b = Conn::spawn(ctx, 12413);
+    b.send("CAP REQ :draft/metadata-3 batch").await;
+    b.send("NICK bob").await;
+    b.send("METADATA * SET status :early").await;
+    b.expect(" 761 bob bob status * :early").await;
+    b.send("METADATA * SUB status").await;
+    b.send("METADATA * SYNC").await;
+    b.expect(" 761 bob bob status * :early").await;
+    let heard = a.sync().await;
+    assert!(!heard.contains("early"), "{heard}");
+    for sub in ["GET status", "LIST", "SYNC"] {
+        a.send(&format!("METADATA bob {sub}")).await;
+        let reply = a.expect("INVALID_TARGET bob").await;
+        assert!(!reply.contains("early"), "{reply}");
+    }
+    a.send("WHOIS bob").await;
+    let whois = a.expect(" 318 ").await;
+    assert!(!whois.contains("early"), "{whois}");
+    a.send("METADATA *ALL SYNC").await;
+    let all = a.expect("BATCH -").await;
+    assert!(!all.contains("early"), "{all}");
+
+    b.send("USER bob 0 * :B").await;
+    b.send("CAP END").await;
+    let online = a.expect("BATCH -").await;
+    assert!(online.contains(" 730 "), "{online}");
+    assert!(
+        online.contains(" 761 alice bob status * :early"),
+        "{online}"
+    );
+}
+
+/// Subscriptions belong to the user, but each device needs the values.
+#[tokio::test]
+async fn a_second_device_is_told_to_synchronize_metadata() {
+    let ctx = multiclient_context(false, false);
+    let mut bob = Conn::spawn(ctx.clone(), 12414);
+    bob.register("bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect(" 366 ").await;
+    bob.send("METADATA * SET status :busy").await;
+    bob.sync().await;
+
+    let caps = "draft/metadata-3 batch";
+    let mut a = Conn::spawn(ctx.clone(), 12415);
+    sasl_register_caps(&mut a, "alice", "pw", caps).await;
+    a.send("JOIN #room").await;
+    a.expect(" 366 ").await;
+    metadata_sub(&mut a, "status").await;
+
+    // At once for what the user has subscribed to, not again when the
+    // device asks for the same.
+    let mut b = Conn::spawn(ctx.clone(), 12416);
+    sasl_register_caps(&mut b, "alice", "pw", caps).await;
+    let attached = b.expect(" 774 alice *ALL 0 :").await;
+    assert!(attached.contains("JOIN #room"), "{attached}");
+    b.send("METADATA * SUB status").await;
+    assert!(!b.sync().await.contains(" 774 "));
+    b.send("METADATA *ALL SYNC").await;
+    b.expect(" 761 alice bob status * :busy").await;
+
+    // A key the other device adds is new to this one.
+    metadata_sub(&mut b, "url").await;
+    metadata_sub(&mut a, "url").await;
+    a.send("METADATA * SUB url").await;
+    assert!(!a.sync().await.contains(" 774 "));
+
+    // A device that asks for the capability later has heard nothing either.
+    let mut c = Conn::spawn(ctx, 12417);
+    sasl_register(&mut c, "alice", "pw", "alice").await;
+    c.sync().await;
+    c.send(&format!("CAP REQ :{caps}")).await;
+    c.expect(" ACK ").await;
+    metadata_sub(&mut c, "status").await;
+}
+
+#[tokio::test]
+async fn metadata_3_errors_name_what_was_wrong() {
+    let mut a = Conn::spawn(test_context(), 12403);
+    a.register_caps("alice", "draft/metadata-3 batch").await;
+    for (command, answer) in [
+        ("METADATA", "FAIL METADATA INVALID_PARAMS * :"),
+        ("METADATA * GET", "FAIL METADATA INVALID_PARAMS GET :"),
+        ("METADATA * LIST x", "FAIL METADATA INVALID_PARAMS LIST :"),
+        ("METADATA * SNEEZE", "FAIL METADATA INVALID_PARAMS SNEEZE :"),
+        ("METADATA * :: hi!", "FAIL METADATA INVALID_PARAMS * :"),
+        (
+            "METADATA * SYNC yesterday",
+            "FAIL METADATA INVALID_PARAMS SYNC :",
+        ),
+        ("METADATA bob LIST", "FAIL METADATA INVALID_TARGET bob :"),
+        (
+            "METADATA bob SET k :v",
+            "FAIL METADATA INVALID_TARGET bob :",
+        ),
+        ("METADATA bob SUB k", "FAIL METADATA INVALID_TARGET bob :"),
+        (
+            "METADATA * SET $url$ :v",
+            "FAIL METADATA INVALID_KEY $url$ :",
+        ),
+        ("METADATA * GET $url$", "WARN METADATA INVALID_KEY $url$ :"),
+        ("METADATA * SUB $url$", "WARN METADATA INVALID_KEY $url$ :"),
+        (
+            "METADATA * SET color :red",
+            "FAIL METADATA INVALID_VALUE color :",
+        ),
+        // Removing what is not there succeeds.
+        ("METADATA * SET k", " 766 alice alice k :"),
+        ("METADATA * UNSUB k", " 771 alice k"),
+    ] {
+        a.send(command).await;
+        a.expect(answer).await;
+    }
+    let keys = |from: u32, to: u32| {
+        let keys: Vec<String> = (from..to).map(|i| format!("k{i}")).collect();
+        keys.join(" ")
+    };
+    metadata_sub(&mut a, &keys(0, 10)).await;
+    metadata_sub(&mut a, &keys(10, 19)).await;
+    let last = metadata_sub(&mut a, "k0 k19 k20 k21").await;
+    assert!(last.contains(" 770 alice k19"), "{last}");
+    assert!(last.contains("TOO_MANY_SUBS k20 20 :"), "{last}");
+    assert!(!last.contains("k21"), "{last}");
+    // Nothing new, nothing to synchronize.
+    a.send("METADATA * SUB k0").await;
+    assert!(!a.sync().await.contains(" 774 "));
+    for i in 0..20 {
+        a.send(&format!("METADATA * SET m{i} :v")).await;
+    }
+    a.send("METADATA * SET m20 :v").await;
+    a.expect("FAIL METADATA LIMIT_REACHED * 20 :").await;
+}
+
+#[tokio::test]
+async fn metadata_3_subscribers_hear_of_channels_people_and_monitored_nicks() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12404);
+    a.register_caps("alice", "draft/metadata-3 batch labeled-response")
+        .await;
+    let subscribed = metadata_sub(&mut a, "display-name url").await;
+    assert!(subscribed.contains(" 774 alice *ALL 0 :"), "{subscribed}");
+    let mut b = Conn::spawn(ctx.clone(), 12405);
+    b.register("bob").await;
+    b.send("JOIN #m").await;
+    b.expect(" 366 ").await;
+    b.send("METADATA #m SET url :https://m/").await;
+    b.send("METADATA * SET display-name :Bob").await;
+    b.send("METADATA * SET secret :x").await;
+    b.sync().await;
+
+    // Joining brings the channel's and the members' subscribed keys.
+    a.send("@label=j JOIN #m").await;
+    let join = a.sync().await;
+    let open = join
+        .lines()
+        .find(|l| l.contains(" metadata #m"))
+        .expect("a batch");
+    assert!(open.starts_with("@batch="), "nested in the label: {join}");
+    assert!(join.contains(" 761 alice #m url * :https://m/"), "{join}");
+    assert!(
+        join.contains(" 761 alice bob display-name * :Bob"),
+        "{join}"
+    );
+    assert!(!join.contains("secret"), "{join}");
+
+    // Changes come as the same numerics, and only once to who made them.
+    b.send("METADATA * SET display-name :Bobby").await;
+    a.expect(" 761 alice bob display-name * :Bobby").await;
+    b.send("METADATA #m SET url").await;
+    a.expect(" 766 alice #m url :").await;
+    a.send("METADATA alice SET url :https://a/").await;
+    let own = a.sync().await;
+    assert_eq!(own.matches(" 761 ").count(), 1, "{own}");
+
+    // Somebody monitored counts as seen, without a common channel.
+    let mut c = Conn::spawn(ctx.clone(), 12406);
+    c.register("carol").await;
+    c.send("METADATA * SET url :https://c/").await;
+    c.sync().await;
+    a.send("MONITOR + carol,dave").await;
+    let monitor = a.sync().await;
+    assert!(monitor.contains(" metadata carol"), "{monitor}");
+    assert!(
+        monitor.contains(" 761 alice carol url * :https://c/"),
+        "{monitor}"
+    );
+    c.send("METADATA * SET url").await;
+    a.expect(" 766 alice carol url :").await;
+    let mut d = Conn::spawn(ctx, 12407);
+    d.register("dave").await;
+    let online = a.expect("BATCH -").await;
+    assert!(
+        online.contains(" 730 ") && online.contains(" metadata dave"),
+        "{online}"
+    );
+
+    // All of it at once, everybody once.
+    d.send("METADATA * SET url :https://d/").await;
+    a.expect("https://d/").await;
+    a.send("METADATA *ALL SYNC").await;
+    let all = a.expect("BATCH -").await;
+    assert!(all.contains(" metadata *ALL"), "{all}");
+    for row in [
+        "alice url * :https://a/",
+        "bob display-name * :Bobby",
+        "dave url * :https://d/",
+    ] {
+        assert_eq!(all.matches(row).count(), 1, "{row}: {all}");
+    }
+
+    // WHOIS has the profile as numerics.
+    a.send("WHOIS bob").await;
+    let whois = a.expect(" 318 ").await;
+    assert!(
+        whois.contains(" 760 alice bob display-name * :Bobby"),
+        "{whois}"
+    );
+    assert!(!whois.contains(" 320 "), "{whois}");
+}
+
+#[tokio::test]
+async fn metadata_of_an_invite_only_channel_is_for_its_members() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12408);
+    a.register("alice").await;
+    a.send("JOIN #inv").await;
+    a.expect(" 366 ").await;
+    a.send("MODE #inv +i").await;
+    a.send("METADATA #inv SET url :https://hidden/").await;
+    a.expect(" 761 ").await;
+    for (port, cap) in [(12409, "draft/metadata-2"), (12410, "draft/metadata-3")] {
+        let mut b = Conn::spawn(ctx.clone(), port);
+        b.register_caps(&format!("b{port}"), &format!("{cap} batch"))
+            .await;
+        b.send("METADATA * SUB url").await;
+        for sub in ["GET url", "LIST", "SYNC"] {
+            b.send(&format!("METADATA #inv {sub}")).await;
+            let reply = b.expect("INVALID_TARGET #inv").await;
+            assert!(!reply.contains("hidden"), "{reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_metadata_sync_that_does_not_fit_is_postponed() {
+    let mut ctx = test_context();
+    ctx.sendq_lines = 60;
+    let mut a = Conn::spawn(ctx, 12411);
+    a.register_caps("alice", "draft/metadata-3 batch").await;
+    metadata_sub(&mut a, "url").await;
+    a.send("JOIN #small").await;
+    a.expect(" 774 alice #small 2 :").await;
+    // Asked for, it is streamed.
+    a.send("METADATA #small SYNC").await;
+    a.expect(" metadata #small").await;
+    a.expect("BATCH -").await;
 }

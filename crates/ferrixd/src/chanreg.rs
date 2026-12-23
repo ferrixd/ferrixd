@@ -16,21 +16,23 @@ use tracing::warn;
 use crate::scram::ScramCreds;
 
 /// `+n` no-external-messages.
-pub const MODE_NO_EXTERNAL: u8 = 1;
+pub const MODE_NO_EXTERNAL: u32 = 1;
 /// `+t` topic locked to ops.
-pub const MODE_TOPIC_LOCK: u8 = 2;
+pub const MODE_TOPIC_LOCK: u32 = 2;
 /// `+m` moderated.
-pub const MODE_MODERATED: u8 = 4;
+pub const MODE_MODERATED: u32 = 4;
 /// `+i` invite-only.
-pub const MODE_INVITE_ONLY: u8 = 8;
+pub const MODE_INVITE_ONLY: u32 = 8;
 /// `+s` secret.
-pub const MODE_SECRET: u8 = 16;
+pub const MODE_SECRET: u32 = 16;
 /// `+p` (private, RFC 2811).
-pub const MODE_PRIVATE: u8 = 32;
+pub const MODE_PRIVATE: u32 = 32;
 /// `+q` (quiet, RFC 2811).
-pub const MODE_QUIET: u8 = 64;
+pub const MODE_QUIET: u32 = 64;
 /// `+a` (anonymous, RFC 2811; `&` channels only).
-pub const MODE_ANONYMOUS: u8 = 128;
+pub const MODE_ANONYMOUS: u32 = 128;
+/// `+C` (no CTCP).
+pub const MODE_NO_CTCP: u32 = 256;
 
 /// A persisted channel registration.
 #[derive(Debug, Clone)]
@@ -48,7 +50,7 @@ pub struct RegisteredChannel {
     /// When the topic was set (Unix seconds).
     pub topic_setat: u64,
     /// Bitfield of the boolean channel modes (see the `MODE_*` constants).
-    pub mode_flags: u8,
+    pub mode_flags: u32,
     /// `+k` key.
     pub key: Option<String>,
     /// `+l` member limit.
@@ -168,7 +170,7 @@ impl ChanRegStore {
                 topic_text: row.get(3)?,
                 topic_setby: row.get(4)?,
                 topic_setat: row.get::<_, i64>(5)? as u64,
-                mode_flags: row.get::<_, i64>(6)? as u8,
+                mode_flags: row.get::<_, i64>(6)? as u32,
                 key: row.get(7)?,
                 limit: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
             })
@@ -768,7 +770,7 @@ mod tests {
             topic_text: Some("hello".to_owned()),
             topic_setby: "alice".to_owned(),
             topic_setat: 1234,
-            mode_flags: MODE_NO_EXTERNAL | MODE_MODERATED,
+            mode_flags: MODE_NO_EXTERNAL | MODE_NO_CTCP,
             key: Some("sekret".to_owned()),
             limit: Some(42),
         };
@@ -786,7 +788,7 @@ mod tests {
         assert_eq!(got.name, "#Room");
         assert_eq!(got.founder, "alice");
         assert_eq!(got.topic_text.as_deref(), Some("hello"));
-        assert_eq!(got.mode_flags, MODE_NO_EXTERNAL | MODE_MODERATED);
+        assert_eq!(got.mode_flags, MODE_NO_EXTERNAL | MODE_NO_CTCP);
         assert_eq!(got.key.as_deref(), Some("sekret"));
         assert_eq!(got.limit, Some(42));
     }

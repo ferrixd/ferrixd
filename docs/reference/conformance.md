@@ -18,35 +18,40 @@ results attached on the
 | `irctest-results.json` | the same, plus the list of passed tests |
 | `irctest-results.xml` | the JUnit report as pytest wrote it |
 
+From 1.15.0 on the suite runs twice, once with each value of
+[`casemapping`](/reference/config#server-required). The files above are from the run
+with the default, `ascii`; those from the run with `rfc1459` are called
+`irctest-results-rfc1459.*`.
+
 They are published whether tests fail or not. For any other commit, open
-its CI run: the job *irctest conformance* shows the table in its summary
-and keeps the files as the artifact `irctest-report`.
+its CI run: the jobs *irctest conformance (ascii)* and *(rfc1459)* show the
+table in their summary and keep the files as artifacts.
 
-## Result for 1.14.0
+## Result for 1.15.0
 
-| Passed | Failed | Skipped | Not selected |
-| --- | --- | --- | --- |
-| 510 | 0 | 51 | 111 |
+| `casemapping` | Passed | Failed | Skipped | Not selected |
+| --- | --- | --- | --- | --- |
+| `ascii` (default) | 550 | 0 | 11 | 111 |
+| `rfc1459` | 552 | 0 | 9 | 111 |
 
 **A skipped test says nothing about ferrixd.** irctest skips what a server
 does not offer:
 
 | Skipped | Why |
 | --- | --- |
-| 27 | **metadata.** irctest now tests `draft/metadata-3`; ferrixd implements the previous draft, `draft/metadata-2`. Its metadata support is therefore covered only by ferrixd's own tests |
-| 9 | optional behaviour ferrixd does not have: several targets in one `PRIVMSG`, `KICK` or `NAMES`, an invitation that overrides `+l`, a no-CTCP channel mode, messages that are not UTF-8, metadata before registration |
-| 6 | the `HELPOP` command and the mute extended ban, which ferrixd does not have |
-| 4 | `rfc1459` case mapping: the suite runs with ferrixd's default, `ascii` |
-| 5 | tests irctest itself skips for lack of consistent behaviour among servers, or of an expectation to check |
+| 4 or 2 | the tests of the other case mapping: together, the two runs cover both |
+| 4 | tests of `WHO` that irctest itself skips, because servers do not agree on the behaviour |
+| 2 | messages that are not UTF-8, which ferrixd refuses (`UTF8ONLY`) |
+| 1 | several targets in one `PRIVMSG`, which ferrixd does not allow (`TARGMAX=PRIVMSG:1`) |
 
 ## How it is run
 
-| | |
+| Setting | Value |
 | --- | --- |
 | irctest version | the commit pinned in [`ci/irctest/run.sh`](https://github.com/ferrixd/ferrixd/blob/main/ci/irctest/run.sh), moved deliberately |
 | Selected | `-m 'not implementation-specific and not deprecated'`, irctest's own marks for tests of one server's peculiarities and of obsolete behaviour |
 | Left out | `ServicesLinksTestCase`: it links a separate services server; ferrixd's services are built in |
-| Server configuration | the template in [`ci/irctest/ferrixd.py`](https://github.com/ferrixd/ferrixd/blob/main/ci/irctest/ferrixd.py): defaults, except raised flood and connection limits, no limit on account registrations, and multiclient with rejoin |
+| Server configuration | the template in [`ci/irctest/ferrixd.py`](https://github.com/ferrixd/ferrixd/blob/main/ci/irctest/ferrixd.py): defaults apart from the case mapping of the second run, raised flood and connection limits, no limit on account registrations, and multiclient with rejoin |
 | Expected failures | [`expected-failures.txt`](https://github.com/ferrixd/ferrixd/blob/main/ci/irctest/expected-failures.txt), empty since 1.4.0. Any failure not on it fails CI |
 
 To run it yourself (Linux, with git, Python 3 and `faketime`):
@@ -54,6 +59,7 @@ To run it yourself (Linux, with git, Python 3 and `faketime`):
 ```sh
 cargo build --release -p ferrixd
 ci/irctest/run.sh target/release/ferrixd irctest-run
+FERRIXD_CASEMAPPING=rfc1459 ci/irctest/run.sh target/release/ferrixd irctest-run-rfc1459
 ```
 
 The directory has to be new or empty; use another one for the next run.

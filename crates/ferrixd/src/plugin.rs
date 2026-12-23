@@ -441,27 +441,80 @@ impl Hook {
     }
 }
 
-/// Export-name table; also drives hook discovery at load time.
-const HOOK_EXPORTS: &[(Hook, &str)] = &[
-    (Hook::Message, "ferrix_on_message"),
-    (Hook::MessageV2, "ferrix_on_message_v2"),
-    (Hook::Join, "ferrix_on_join"),
-    (Hook::Nick, "ferrix_on_nick"),
-    (Hook::Topic, "ferrix_on_topic"),
-    (Hook::Part, "ferrix_on_part"),
-    (Hook::Kick, "ferrix_on_kick"),
-    (Hook::Mode, "ferrix_on_mode"),
-    (Hook::Invite, "ferrix_on_invite"),
-    (Hook::PrivateMessage, "ferrix_on_private_message"),
-    (Hook::Connect, "ferrix_on_connect"),
-    (Hook::Quit, "ferrix_on_quit"),
-    (Hook::Away, "ferrix_on_away"),
-    (Hook::Account, "ferrix_on_account"),
-    (Hook::Timer, "ferrix_on_timer"),
-    (Hook::Load, "ferrix_on_load"),
-    (Hook::HttpResponse, "ferrix_on_http_response"),
-    (Hook::BotMessage, "ferrix_on_bot_message"),
+/// Export-name table; also drives hook discovery at load time. The number is
+/// the ABI level that introduced the hook.
+const HOOK_EXPORTS: &[(Hook, &str, u32)] = &[
+    (Hook::Message, "ferrix_on_message", 1),
+    (Hook::MessageV2, "ferrix_on_message_v2", 1),
+    (Hook::Join, "ferrix_on_join", 1),
+    (Hook::Nick, "ferrix_on_nick", 1),
+    (Hook::Topic, "ferrix_on_topic", 1),
+    (Hook::Part, "ferrix_on_part", 2),
+    (Hook::Kick, "ferrix_on_kick", 2),
+    (Hook::Mode, "ferrix_on_mode", 2),
+    (Hook::Invite, "ferrix_on_invite", 2),
+    (Hook::PrivateMessage, "ferrix_on_private_message", 2),
+    (Hook::Connect, "ferrix_on_connect", 2),
+    (Hook::Quit, "ferrix_on_quit", 2),
+    (Hook::Away, "ferrix_on_away", 3),
+    (Hook::Account, "ferrix_on_account", 3),
+    (Hook::Timer, "ferrix_on_timer", 3),
+    (Hook::Load, "ferrix_on_load", 2),
+    (Hook::HttpResponse, "ferrix_on_http_response", 4),
+    (Hook::BotMessage, "ferrix_on_bot_message", 4),
 ];
+
+/// Every host function of the `ferrix` module, with the ABI level that
+/// introduced it. The tests check that the linker provides exactly these.
+const HOST_IMPORTS: &[(&str, u32)] = &[
+    ("log", 1),
+    ("set_text", 2),
+    ("set_reason", 2),
+    ("kv_set", 2),
+    ("kv_get", 2),
+    ("now_ms", 2),
+    ("channel_members", 2),
+    ("user_info", 2),
+    ("send_notice", 2),
+    ("log_at", 3),
+    ("user_channels", 3),
+    ("channel_info", 3),
+    ("server_info", 3),
+    ("config_get", 3),
+    ("random_bytes", 3),
+    ("send_message", 3),
+    ("kick", 3),
+    ("set_mode", 3),
+    ("set_topic", 3),
+    ("kline", 3),
+    ("gline", 4),
+    ("connect", 4),
+    ("squit", 4),
+    ("http_request", 4),
+    ("bot_join", 4),
+    ("bot_part", 4),
+    ("bot_say", 4),
+];
+
+/// The ABI level that introduced the hook export `name`; `None` for a name
+/// this server does not know.
+#[must_use]
+pub fn hook_since(name: &str) -> Option<u32> {
+    HOOK_EXPORTS
+        .iter()
+        .find(|&&(_, export, _)| export == name)
+        .map(|&(_, _, since)| since)
+}
+
+/// The ABI level that introduced the host function `name`; `None` for a name
+/// this server does not provide.
+#[must_use]
+pub fn import_since(name: &str) -> Option<u32> {
+    HOST_IMPORTS
+        .iter()
+        .find(|&&(import, _)| import == name)
+        .map(|&(_, since)| since)
+}
 
 /// Per-hook-call scratch space host functions write into; harvested (and
 /// reset) by the host after each call.
@@ -1163,6 +1216,13 @@ impl PluginHost {
     /// Returns an error if the module is invalid or lacks the required exports.
     pub fn load_bytes(&mut self, name: &str, wasm: &[u8]) -> Result<()> {
         let module = Module::new(&self.engine, wasm).context("compiling module")?;
+        let unknown = crate::pluginpkg::unknown_imports(&module);
+        if !unknown.is_empty() {
+            anyhow::bail!(
+                "the module imports {}, which plugin ABI {ABI_VERSION} does not provide",
+                unknown.join(", ")
+            );
+        }
         let caps = self.grants.get(name).cloned().unwrap_or_default();
         let mut kv = KvStore {
             path: self
@@ -1210,10 +1270,15 @@ impl PluginHost {
             .get_typed_func::<i32, i32>(&store, "alloc")
             .context("plugin must export `alloc(i32) -> i32`")?;
         let mut hooks = HashMap::new();
-        for &(hook, export) in HOOK_EXPORTS {
+        for &(hook, export, _) in HOOK_EXPORTS {
             if let Ok(func) = instance.get_typed_func::<(i32, i32), i32>(&store, export) {
                 hooks.insert(hook, func);
             }
+        }
+        // A misspelled hook, or one with the wrong signature, is never called.
+        // Loading still succeeds, as it always has.
+        for problem in crate::pluginpkg::unusable_hooks(&module) {
+            warn!(event = "plugin.hook_ignored", plugin = %name, "{problem}");
         }
 
         let mut plugin = PluginInstance {

@@ -2,9 +2,9 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 
 /**
- * An animated capture of a real ferrixd session: TLS connect, CAP
- * negotiation, SASL SCRAM, join, chathistory. Lines "arrive" one by one,
- * client-sent lines are typed out.
+ * A ferrixd session, shortened: TLS connect, CAP negotiation, SASL SCRAM,
+ * join, chathistory. Lines "arrive" one by one, client-sent lines are typed
+ * out. It can be paused (WCAG 2.2.2); with reduced motion it is just there.
  */
 
 interface Line {
@@ -40,10 +40,26 @@ const typingDir = ref<'in' | 'out' | 'sys'>('out')
 const done = ref(false)
 const host = ref<HTMLElement | null>(null)
 
-let timers: ReturnType<typeof setTimeout>[] = []
+const paused = ref(false)
+let timer: ReturnType<typeof setTimeout> | undefined
+/** The step to go on with after a pause. */
+let next: (() => void) | undefined
 
 function later(fn: () => void, ms: number) {
-  timers.push(setTimeout(fn, ms))
+  next = fn
+  if (!paused.value) timer = setTimeout(fn, ms)
+}
+
+function toggle() {
+  if (done.value) {
+    done.value = false
+    shown.value = []
+    play(0)
+    return
+  }
+  paused.value = !paused.value
+  clearTimeout(timer)
+  if (!paused.value) next?.()
 }
 
 function play(i: number) {
@@ -86,6 +102,11 @@ function scroll() {
 }
 
 onMounted(() => {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    shown.value = SCRIPT
+    done.value = true
+    return
+  }
   const start = () => later(() => play(0), 600)
   if (typeof IntersectionObserver === 'undefined') {
     start()
@@ -103,15 +124,15 @@ onMounted(() => {
   if (host.value) io.observe(host.value)
 })
 
-onUnmounted(() => timers.forEach(clearTimeout))
+onUnmounted(() => clearTimeout(timer))
 </script>
 
 <template>
-  <div class="fx-term">
+  <div class="fx-term" role="group" aria-label="Example of an IRC session with ferrixd">
     <div class="fx-term-bar">
       <span class="fx-dot" /><span class="fx-dot" /><span class="fx-dot" />
       <span class="fx-term-title">irc.example.test:6697 — TLS 1.3</span>
-      <span class="fx-term-badge">SASL ✓</span>
+      <button type="button" class="fx-term-button" @click="toggle">{{ done ? 'Replay' : paused ? 'Continue' : 'Pause' }}</button>
     </div>
     <div ref="host" class="fx-term-body" aria-hidden="true">
       <div v-for="(l, i) in shown" :key="i" :class="['fx-line', `fx-${l.dir}`]">
@@ -124,7 +145,7 @@ onUnmounted(() => timers.forEach(clearTimeout))
       </div>
       <div v-if="done" class="fx-line fx-sys">
         <span class="fx-gutter"> </span>
-        <span class="fx-text">— live session, 0 allocations parsing hostile input, 0 lines of unsafe —<span class="fx-cursor" /></span>
+        <span class="fx-text">— a session with ferrixd, shortened —<span class="fx-cursor" /></span>
       </div>
     </div>
   </div>
@@ -163,12 +184,13 @@ onUnmounted(() => timers.forEach(clearTimeout))
 .fx-term-title {
   margin-left: 10px;
   font-size: 12px;
-  color: #8d8478;
+  color: #a89e92;
 }
 
-.fx-term-badge {
+.fx-term-button {
   margin-left: auto;
-  font-size: 11px;
+  min-height: 24px;
+  font-size: 12px;
   color: #f59e6c;
   border: 1px solid rgba(245, 158, 108, 0.35);
   border-radius: 99px;
@@ -202,7 +224,7 @@ onUnmounted(() => timers.forEach(clearTimeout))
 .fx-in .fx-gutter { color: #f59e6c; }
 .fx-out .fx-text { color: #ffd9c2; }
 .fx-out .fx-gutter { color: #e8763b; }
-.fx-sys .fx-text { color: #6f675c; font-style: italic; }
+.fx-sys .fx-text { color: #a89e92; font-style: italic; }
 
 .fx-cursor {
   display: inline-block;

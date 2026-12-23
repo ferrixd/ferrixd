@@ -8,7 +8,7 @@ and modeless `+` channels (opt-in via `server.chantypes`).
 
 ## Basics
 
-```
+```text
 JOIN #forge
 TOPIC #forge :welcome to the forge
 NAMES #forge
@@ -26,7 +26,7 @@ Names are case-folded with the network's `casemapping` (`ascii` or
 
 Set and query with `MODE`:
 
-```
+```text
 MODE #forge +m           # moderated
 MODE #forge +k hunter2   # key (password) required to join
 MODE #forge +l 100       # member limit
@@ -40,6 +40,7 @@ MODE #forge -o+v alice   # …swap for voice
 | `v` | member | voice — may speak under `+m` (`+` prefix) |
 | `i` | flag | invite-only — join requires `INVITE` or a `+I` match |
 | `a` | flag | anonymous — `&` channels only; everyone appears as `anonymous` |
+| `C` | flag | no CTCP, except `/me` |
 | `m` | flag | moderated — only `+o`/`+v` may speak |
 | `n` | flag | no external messages (default on) |
 | `p` | flag | private — listed, but topic and members hidden from non-members |
@@ -47,18 +48,18 @@ MODE #forge -o+v alice   # …swap for voice
 | `s` | flag | secret — hidden from `LIST` and `WHOIS` of non-members |
 | `t` | flag | topic settable by ops only (default on) |
 | `k` | param | join key |
-| `l` | param | member limit |
+| `l` | param | member limit, over all linked servers |
 | `b` | list | ban list |
 | `e` | list | ban exceptions |
 | `I` | list | invite exceptions (bypass `+i`) |
 
 Up to 6 mode changes are accepted per `MODE` command (`MODES=6`). The
 machine-readable summary clients get is
-`CHANMODES=beI,k,l,aimnpqst` — see [Modes & ISUPPORT](/reference/modes).
+`CHANMODES=beI,k,l,Caimnpqst` — see [Modes & ISUPPORT](/reference/modes).
 
 ## Local and modeless channels
 
-```
+```text
 JOIN &ops        # exists only on this server; never linked
 JOIN +lobby      # no ops, no modes (needs "+" in server.chantypes)
 ```
@@ -75,7 +76,7 @@ should hold power.
 
 The three list modes share syntax and a 100-entries-per-list cap:
 
-```
+```text
 MODE #forge +b *!*@*.spam.example     # ban a host mask
 MODE #forge +e *!*@friend.example     # …but exempt this one
 MODE #forge +I *!*@*.trusted.example  # may join through +i
@@ -90,7 +91,7 @@ becomes `*!*@host`, a bare nick becomes `nick!*@*`.
 A mask starting with `~a:` matches the user's **logged-in account** instead
 of their mask:
 
-```
+```text
 MODE #forge +b ~a:mallory      # ban the account, not the hostname
 MODE #forge +e ~a:alice        # exempt alice regardless of where she connects
 MODE #forge +I ~a:staff*       # any account matching staff* joins through +i
@@ -98,24 +99,44 @@ MODE #forge +I ~a:staff*       # any account matching staff* joins through +i
 
 Account extbans survive IP changes, cloaks, and nick changes — they follow
 the identity. They work in all three lists (`+b`/`+e`/`+I`). The support is
-advertised to clients as `EXTBAN=~,a` in `RPL_ISUPPORT` (005).
+advertised to clients as `EXTBAN=~,am` in `RPL_ISUPPORT` (005).
+
+### Mutes: `~m:`
+
+`~m:` before any other mask silences who matches it, without keeping them
+out:
+
+```text
+MODE #forge +b ~m:mallory      # may join and read, but not speak
+MODE #forge +b ~m:~a:mallory   # the same, by account
+MODE #forge +e ~m:~a:alice     # alice is never silenced by a ban or a mute
+MODE #forge -b ~m:mallory      # lift it
+```
+
+A muted user gets `404` for messages, typing notices and reactions, and only
+listens in a channel call. Voice (`+v`) lifts the mute, and so does a plain
+`+e` exception. `+e ~m:` exempts from being silenced only: someone who is
+banned still cannot join.
 
 ### Enforcement
 
 - Bans are enforced on `JOIN` (banned users can't join unless a `+e`
   exception matches).
 - A user matching `+I` may join an invite-only channel without an `INVITE`.
-- `INVITE` from a channel op bypasses `+i` for the invitee; with the
-  `invite-notify` capability, other ops see who invited whom.
+- `INVITE` from a channel op bypasses `+i` and the member limit (`+l`) for the
+  invitee's next join, not a ban or the key. Without `+i` any member may
+  invite, but that does not lift `+l`. With the `invite-notify` capability,
+  other members see who invited whom.
 
 ## Moderation inside a channel
 
-```
+```text
 KICK #forge mallory :Enough
 MODE #forge +b ~a:mallory
 TOPIC #forge :New topic
 ```
 
+One `KICK` can name up to four users (`KICK #forge a,b,c,d :Enough`).
 `KICK`, topic changes under `+t`, mode changes, and `INVITE` into a `+i`
 channel all require channel-operator status. Everything propagates across
 [federation links](/guide/federation) with the acting user attributed.
@@ -124,7 +145,7 @@ channel all require channel-operator status. Everything propagates across
 
 A logged-in channel operator can register the channel to their account:
 
-```
+```text
 REGISTER #forge
 ```
 

@@ -397,7 +397,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ferrix-protocol"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "memchr",
  "smallvec",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "ferrixd"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "anyhow",
  "argon2",

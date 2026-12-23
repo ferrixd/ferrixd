@@ -1,0 +1,10 @@
+# Sidecar manifest: copy next to greeter.wasm in [plugins].dir.
+name = "greeter"
+version = "1.0.0"
+abi = 3
+description = "Welcomes people who join a channel for the first time"
+capabilities = ["send_notice"]
+
+[config]
+channels = ""
+message = "Welcome to {channel}, {nick}!"

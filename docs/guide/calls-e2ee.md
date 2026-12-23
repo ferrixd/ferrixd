@@ -1,4 +1,10 @@
-# Calls & End-to-End Encryption <Badge type="info" text="Beta" />
+---
+maturity: beta
+since: '1.4'
+keywords: [voice, video, WebRTC, SFU, LiveKit, TURN]
+---
+
+# Calls & End-to-End Encryption
 
 ::: tip Scope of encryption
 Which data is end-to-end encrypted and which is readable by the server is
@@ -47,7 +53,7 @@ All settings are in the [configuration reference](/reference/config#calls-option
 
 ### How media flows
 
-| | Media path | Who enforces mute/removal |
+| Mode | Media path | Who enforces mute/removal |
 | --- | --- | --- |
 | **1:1 call** | WebRTC directly between the two browsers; TURN relays when a direct path fails (or always, with `relay_only`) | the server ends the call |
 | **Channel call, SFU** | every participant sends once to the SFU, which forwards to the others | the SFU (the server revokes publish rights / removes the participant through the LiveKit room-service API) |
@@ -71,7 +77,7 @@ only ever handle ciphertext.
 
 ### Discovery — `CALL INFO`
 
-```
+```text
 CALL INFO
 :irc.example.org CALL INFO :{"version":2,"group":true,"groupMode":"sfu","maxParticipants":25,"meshMaxParticipants":4,"ringTimeout":45,"reconnectGrace":30,"requireAccount":true,"relayOnly":false,"maxBitrateKbps":0,"startLevel":"member","moderateLevel":"op","privacy":"all","screenShare":true,"e2ee":"optional"}
 ```
@@ -82,7 +88,7 @@ The capability is advertised as `ferrix.chat/calls=version=2`. `INFO` and
 
 ### ICE servers — `CALL ICE` {#ice-servers-call-ice}
 
-```
+```text
 CALL ICE
 :irc.example.org CALL ICE :{"iceServers":[{"urls":["stun:…"]},{"urls":["turn:…"],"username":"1767225600:alice","credential":"…"}],"ttl":3600}
 ```
@@ -135,7 +141,7 @@ split into chunks of ≤ 3000 characters: the first chunk rides on the frame's
 own kind with `call-seq=1/n`, the others follow as `part` frames with the
 same call id and `call-seq=2/n` … `n/n`.
 
-```
+```text
 @+ferrix.chat/call=offer;+ferrix.chat/call-id=k3j9;+ferrix.chat/call-media=video;+ferrix.chat/call-data=eyJ0eXBl…;+ferrix.chat/call-seq=1/2 TAGMSG bob
 @+ferrix.chat/call=part;+ferrix.chat/call-id=k3j9;+ferrix.chat/call-data=…;+ferrix.chat/call-seq=2/2 TAGMSG bob
 @+ferrix.chat/call=ringing;+ferrix.chat/call-id=k3j9 TAGMSG alice
@@ -187,7 +193,7 @@ work the same way.
 
 #### Who may call you — `CALL PRIVACY` {#who-may-call-you-call-privacy}
 
-```
+```text
 CALL PRIVACY [all|accounts|channels|none]
 :irc.example.org CALL PRIVACY channels
 ```
@@ -300,8 +306,7 @@ valid `token_ttl_secs`) and calls the room-service API (`UpdateParticipant`
 to mute, `RemoveParticipant` to kick or ban, `DeleteRoom` when the call
 ends). Run a LiveKit server with the same API key and secret:
 
-```yaml
-# livekit.yaml
+```yaml [livekit.yaml]
 keys:
   ferrixd: <the secret in FERRIXD_SFU_SECRET>
 room:
@@ -318,7 +323,7 @@ be reachable from the browsers.
 A participant raises a hand with a `TAGMSG` to the channel, and lowers it the
 same way:
 
-```
+```text
 @+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=<id> TAGMSG #rust
 @+ferrix.chat/call-hand=lowered;+ferrix.chat/call-id=<id> TAGMSG #rust
 ```
@@ -480,7 +485,7 @@ Calls work across [linked servers](/guide/federation):
 - What to expect from slow or lossy networks is measured in
   [Call Quality](/reference/media-quality).
 
-## End-to-end encryption key directory <Badge type="warning" text="Experimental" />
+## End-to-end encryption key directory <Maturity level="experimental" since="1.4" />
 
 ```toml
 [e2ee]

@@ -1,4 +1,10 @@
-# Web Client & Admin Dashboard <Badge type="info" text="Beta" />
+---
+maturity: beta
+since: '1.4'
+keywords: [admin dashboard, browser, webchat]
+---
+
+# Web Client & Admin Dashboard
 
 ::: info Maturity
 The web client and the admin dashboard are **Beta** — see
@@ -99,7 +105,7 @@ caveats:
   removed under Settings → Security, which also shows whether the
   connection uses post-quantum key exchange.
 - **Profiles**: avatar, display name, pronouns, status, bio, homepage,
-  location, time zone and accent colour (`draft/metadata-2`, saved on the
+  location, time zone and accent colour (`draft/metadata-3`, saved on the
   account). Avatars appear in messages and the member list; clicking a name
   opens a profile card with the person's local time. An avatar hosted on
   another site shows initials unless Settings → Appearance → "Load images

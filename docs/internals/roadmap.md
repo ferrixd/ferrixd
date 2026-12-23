@@ -32,7 +32,7 @@ Covered by semantic versioning; these will not change incompatibly within 1.x:
 | Configuration schema | new keys may appear with defaults; existing keys keep their meaning                                             |
 | Client protocol      | commands, numerics, and the advertised capability set                                                           |
 | CLI                  | subcommands and flags                                                                                           |
-| Plugin ABI           | hook signatures and the memory contract ([reference](/reference/plugin-abi))                                    |
+| Plugin ABI           | hook signatures and the memory contract ([reference](/reference/plugin-abi), [policy](/reference/plugin-compatibility)) |
 | S2S wire protocol    | frames extend only backwards-compatibly; older forms stay parseable, so mixed-version 1.x networks interoperate |
 
 Three deliberate exceptions:
@@ -196,6 +196,12 @@ holding the 1.x stability promise:
   a [browser matrix](/reference/browser-compatibility),
   [call quality](/reference/media-quality) measured on emulated networks, and
   the client's [architecture](/internals/web-client) documented.
+- **1.15 — developer ecosystem.** A [guide](/guide/plugin-development) and
+  template for plugin authors, a
+  [compatibility policy](/reference/plugin-compatibility) for the plugin ABI
+  that is tested with plugins compiled for every earlier level, and a
+  [catalog](/reference/plugin-catalog). Mutes, `+C` and `draft/metadata-3` for
+  clients, and a [reviewed](/internals/docs-audit) documentation website.
 
 ## Horizon
 

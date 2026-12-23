@@ -1,6 +1,10 @@
+---
+keywords: [IRCv3, draft/metadata-3, draft/multiline]
+---
+
 # IRCv3 Capabilities
 
-ferrixd implements **34 negotiable capabilities**. 30 of them are always
+ferrixd implements **35 negotiable capabilities**. 31 of them are always
 advertised in `CAP LS 302`; the other four — `soju.im/search`,
 `draft/webpush`, `ferrix.chat/calls` and `ferrix.chat/e2ee` — only when
 their feature is enabled (search is on by default whenever `[persistence]`
@@ -66,7 +70,8 @@ experimental) is a separate question, answered in
 | `no-implicit-names` | stable | [ircv3.net](https://ircv3.net/specs/extensions/no-implicit-names) | always | suppress the automatic `NAMES` reply on `JOIN` (explicit `NAMES` still answers) — faster joins for clients that don't need member lists |
 | `sts` | stable | [ircv3.net](https://ircv3.net/specs/extensions/sts) | `[server].sts` configured (never `REQ`able) | strict transport security policy (`[server].sts` config); advertised per connection, never `REQ`able |
 | `draft/chathistory` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/chathistory.md) | always | server-side history replay; the batch start carries `draft/chathistory-end` (a message tag, so only with `message-tags`) when no further page exists; it can be missing when a page exactly fills the limit, and `AROUND` never carries it — [reference](/reference/chathistory) |
-| `draft/metadata-2` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/metadata.md) | always | key-value metadata on users and channels via `METADATA`, incl. `SUB`/`UNSUB`/`SUBS` subscriptions, `SYNC`, and push notifications when a subscribed key changes; value `max-subs=20` (custom keys: at most 20 per target and 300 bytes each; profile keys have their own limits) — [commands](/reference/commands#history-metadata) |
+| `draft/metadata-3` | proposed | [open proposal](https://github.com/ircv3/ircv3-specifications/pull/613) | always | key-value metadata on users and channels via `METADATA`, before registration too: subscriptions (`SUB`/`UNSUB`/`SUBS`), `SYNC` of one target or of everything visible (`*ALL`), changes as `761`/`766` to those who share a channel with the user or `MONITOR` them, and automatic synchronization at `JOIN` and `730`; needs `batch`. Value `before-connect,max-subs=20` (custom keys: at most 20 per target and 300 bytes each; profile keys have their own limits) — [commands](/reference/commands#metadata) |
+| `draft/metadata-2` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/metadata.md) | always | the previous version, for clients that do not know the new one: changes and `SYNC` as `METADATA` messages, value `max-subs=20`. A client can negotiate one of the two — [differences](/reference/commands#metadata) |
 | `draft/multiline` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/multiline.md) | always | multi-line messages in a batch; the cap's value carries the limits (`max-bytes=4096,max-lines=100`, line feeds between lines count), which are enforced (`FAIL BATCH MULTILINE_MAX_LINES/MULTILINE_MAX_BYTES`), as are one target and one command per batch. Client batches follow the client-batch framework (`FAIL BATCH INVALID_REFTAG/UNKNOWN_TYPE/TIMEOUT`, 30 s). Capable recipients receive a real batch; everyone else gets the lines as individual messages (the spec's fallback) |
 | `draft/account-registration` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/account-registration.md) | always | account self-registration via `REGISTER` / `VERIFY`; value `custom-account-name,max-password-length=256`, plus `before-connect` when `[account_registration] before_connect` is on and `email-required` when `[account_registration] verification` is on. `draft/ACCOUNTREQUIRED` is never advertised: no setting makes an account mandatory for connecting |
 | `draft/read-marker` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/read-marker.md) | always | per-account read markers via `MARKREAD`, synced across a user's connections |
@@ -81,7 +86,7 @@ experimental) is a separate question, answered in
 | `ferrix.chat/calls` | vendor | [ferrixd docs](/guide/calls-e2ee#calls) | `[calls] enabled = true` | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
 | `ferrix.chat/e2ee` | vendor | [ferrixd docs](/guide/calls-e2ee#end-to-end-encryption-key-directory) | `[e2ee] enabled = true` | **experimental**: end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
 
-Counted as **34**: every row except `sts`. The matrix is checked
+Counted as **35**: every row except `sts`. The matrix is checked
 against the implementation by a unit test (`cap::tests::capability_matrix_matches_the_implementation`):
 a capability added to the code without a row here, a row for a capability the
 server does not implement, a spec status that contradicts the name, or a
@@ -108,14 +113,14 @@ rather than `CAP`, so clients never `REQ` them:
 | Encrypted uploads | `ISUPPORT ferrix.chat/FILEHOST-E2EE=required\|optional` | whether uploads must be end-to-end encrypted client-side (`application/vnd.ferrix.encrypted`) — [guide](/guide/uploads#end-to-end-encryption) |
 | Multiline flood cost | `ISUPPORT ferrix.chat/MULTILINE-COST=0.1` | what one line of an open `draft/multiline` batch (within its `max-lines`/`max-bytes`) costs in the inbound flood limit, where a command costs 1; clients may pace batch lines by it |
 | Web Push key | `ISUPPORT VAPID=<base64url>` | the server's VAPID public key (P-256), for `PushManager.subscribe`; present while Web Push is offered — [guide](/guide/web-push) |
-| Account bans | `ISUPPORT EXTBAN=~,a ACCOUNTEXTBAN=a` | `MODE #chan +b ~a:<account>` bans (or with `+e`/`+I` excepts/invites) by account name (IRCv3 account-extban) |
+| Account bans | `ISUPPORT EXTBAN=~,am ACCOUNTEXTBAN=a` | `MODE #chan +b ~a:<account>` bans (or with `+e`/`+I` excepts/invites) by account name (IRCv3 account-extban) |
 | Realname length | `ISUPPORT NAMELEN=150` | the longest realname `USER` keeps and `SETNAME` accepts |
 | Bot mode | `ISUPPORT BOT=B`, umode `+B` | a user sets `MODE <nick> +B` to declare itself a bot; shown in `WHOIS` (`RPL_WHOISBOT`, 335), the `WHO` flags, and a bare `@bot` message tag on its messages (for `message-tags` clients). Synced across S2S links |
 | UTF8ONLY | `ISUPPORT UTF8ONLY` | the wire protocol is UTF-8-validated at parse time, so non-UTF-8 content is never relayed |
 | Network icon | `ISUPPORT draft/ICON=<url>` | set via `[server].icon`; a URL (ideally HTTPS, square) to the network's icon, with an optional `{size}` template |
 | WEBIRC | `WEBIRC` command | trusted gateways (`[[webirc]]`) rewrite a client's apparent host/IP after a constant-time password check and a source-address allow-list |
 | WebSockets | `ws://` / `wss://` listeners | `ws_bind`/`wss_bind`; negotiates the `text.ircv3.net` and `binary.ircv3.net` subprotocols, one IRC line per WebSocket message |
-| Profiles | `draft/metadata-2` keys | `display-name`, `pronouns`, `status`, `bio`, `homepage`, `location`, `timezone`, `avatar`, `color` are saved on the logged-in account and restored at every login — [guide](/guide/accounts#profiles) |
+| Profiles | metadata keys | `display-name`, `pronouns`, `status`, `bio`, `homepage`, `location`, `timezone`, `avatar`, `color` are saved on the logged-in account and restored at every login — [guide](/guide/accounts#profiles) |
 | Voice messages | client tag `+ferrix.chat/voice` | `<milliseconds>.<waveform>` (48 base-32 bar heights) on a `PRIVMSG` whose text is the audio file's URL; relayed like any client tag, so other clients see a plain link |
 
 ## A note on tagged delivery
@@ -129,10 +134,10 @@ for.
 
 ## Example negotiation
 
-```
+```text
 » CAP LS 302
 « :irc.example.org CAP * LS * :sasl=PLAIN,EXTERNAL,SCRAM-SHA-256 message-tags server-time echo-message account-tag away-notify extended-join chghost setname multi-prefix …
-« :irc.example.org CAP * LS :… batch draft/chathistory standard-replies draft/metadata-2 labeled-response draft/multiline draft/account-registration account-notify
+« :irc.example.org CAP * LS :… batch draft/chathistory standard-replies draft/metadata-3=before-connect,max-subs=20 draft/metadata-2=max-subs=20 labeled-response draft/multiline draft/account-registration account-notify
 » CAP REQ :sasl server-time message-tags batch labeled-response
 « :irc.example.org CAP * ACK :sasl server-time message-tags batch labeled-response
 » AUTHENTICATE SCRAM-SHA-256

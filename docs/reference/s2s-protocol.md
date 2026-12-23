@@ -21,7 +21,7 @@ this protocol and TS6 at the edge of the network.) Operational guide:
 
 Both sides send, immediately upon connect:
 
-```
+```text
 PASS <shared-secret>
 SERVER <name> <sid> :<description>
 ```

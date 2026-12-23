@@ -1,0 +1,10 @@
+# Sidecar manifest: copy next to word-filter.wasm in [plugins].dir.
+name = "word-filter"
+version = "1.0.0"
+abi = 3
+description = "Blocks channel messages that contain listed words"
+capabilities = []
+
+[config]
+words = ""
+reason = "Your message contains a word that is not allowed here"

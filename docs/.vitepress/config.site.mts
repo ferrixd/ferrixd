@@ -5,12 +5,13 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import original from './config.original.mts';
+import { markdown, search, transformHead, vite, withoutRemoteFonts } from './theme/build.mts';
 
 const SITE = 'https://ferrixd.github.io';
 const site = JSON.parse(readFileSync(fileURLToPath(new URL('./site.json', import.meta.url)), 'utf8'));
 const { current, versions } = site;
 const rebase = (value: string) => value.replace(/^\/ferrixd\//, current.base);
-const head = (original.head ?? []).map(([tag, attrs, ...rest]: any) =>
+const head = withoutRemoteFonts(original.head ?? []).map(([tag, attrs, ...rest]: any) =>
   [tag, Object.fromEntries(Object.entries(attrs).map(([k, v]) => [k, k === 'href' ? rebase(String(v)) : v])), ...rest]);
 // Search engines should find the current documentation only.
 if (current.kind !== 'latest') head.push(['meta', { name: 'robots', content: 'noindex' }]);
@@ -19,11 +20,15 @@ export default {
   ...original,
   base: current.base,
   head,
+  vite,
+  markdown,
+  transformHead,
   // No git history in the exported trees.
   lastUpdated: false,
   sitemap: current.kind === 'latest' ? original.sitemap : undefined,
   themeConfig: {
     ...original.themeConfig,
+    search,
     nav: [
       ...(original.themeConfig?.nav ?? []),
       {

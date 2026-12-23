@@ -37,8 +37,8 @@ cargo deny check                          # license/advisory/dependency audit
 ```
 
 CI additionally checks the MSRV (`cargo check` on Rust 1.95), builds and
-tests the web client, builds the example plugin for `wasm32` and inspects it
-with `ferrixd plugin inspect`, and runs the irctest conformance suite. The
+tests the web client, uses the [plugins](#plugins) in a running server, and runs
+the irctest conformance suite. The
 web client's gates, from `web/` (Node 24):
 
 ```sh
@@ -51,6 +51,22 @@ npm run e2e         # browser tests; need the build and target/release/ferrixd
 
 Install the browsers for the last one with `npx playwright install`. More in
 [Web Client Architecture](/internals/web-client#working-on-it).
+
+### Plugins
+
+```sh
+cargo test -p ferrixd --test plugin_abi                     # frozen plugins, published ABI
+python3 ci/plugins/plugins.py lint                          # fmt, clippy, tests of the examples
+python3 ci/plugins/plugins.py run --binary target/release/ferrixd
+```
+
+`examples/plugins/template/setup.sh` has to have run once. A change to the ABI
+follows [Plugin Compatibility](/reference/plugin-compatibility) and
+[ADR 0009](/adr/0009-plugin-abi-policy). The [plugin catalog](/reference/plugin-catalog)
+is in the [ferrixd-plugins](https://github.com/ferrixd/ferrixd-plugins)
+repository, with a copy of `docs/public/plugin-abi.json`.
+
+### Lint policies
 
 Two lint policies deserve a call-out, because they're unusual and
 non-negotiable:
@@ -109,7 +125,7 @@ connection), scaling linearly with connection count.
 | `crates/ferrix-protocol/` | wire model, parser, encoder — dependency-light, fuzz-facing                              |
 | `crates/ferrixd/src/`     | the daemon (module map in [Architecture](/internals/architecture))                       |
 | `web/`                    | web client + admin dashboard (TypeScript, bQuery, Vite); `npm run dev` proxies to a local ferrixd |
-| `examples/plugins/`       | example plugins built for `wasm32` in CI (the LLM assistant)                             |
+| `examples/plugins/`       | example plugins and the template for new ones                                            |
 | `ci/`                     | irctest controller + baseline, `ircv3-drafts.toml` draft-spec pins                       |
 | `fuzz/`                   | cargo-fuzz targets                                                                       |
 | `loadtest/`               | density load generator (own crate, excluded)                                             |
@@ -123,9 +139,12 @@ connection), scaling linearly with connection count.
 cd docs
 npm ci
 npm run dev      # live-reload dev server
-npm run build    # what CI runs; also checks internal links
+npm run build    # also checks internal links
+npm run check    # what CI runs: style, build, links, and every page in a browser
 npm run build:site  # the published site with all versions (needs the tags)
 ```
+
+The rules for writing are in [Writing Documentation](/internals/docs-style).
 
 ## Cutting a release
 

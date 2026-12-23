@@ -2,7 +2,7 @@
 """Compare an irctest JUnit report with the expected-failures baseline.
 
     compare.py irctest-results.xml [--out PREFIX] [--server VERSION]
-               [--irctest COMMIT] [--selection OPTIONS] [--log COLLECTED.log]
+               [--irctest COMMIT] [--setting SETTING] [--selection OPTIONS] [--log COLLECTED.log]
 
 Exit 1 when a test fails that is not listed in expected-failures.txt, or
 when no test ran. Tests listed there that now pass are reported so the list
@@ -59,6 +59,8 @@ def markdown(result: dict) -> str:
     lines = ["## irctest", ""]
     if result["server"]:
         lines += [f"- Server: `{result['server']}`"]
+    if result["setting"]:
+        lines += [f"- Setting: `{result['setting']}`"]
     if result["irctest"]:
         commit = result["irctest"]
         lines += [f"- irctest: [`{commit[:12]}`](https://github.com/progval/irctest/tree/{commit})"]
@@ -97,12 +99,14 @@ def main() -> int:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--server", default="")
     ap.add_argument("--irctest", default="")
+    ap.add_argument("--setting", default="")
     ap.add_argument("--selection", default="")
     ap.add_argument("--log", type=Path)
     args = ap.parse_args()
 
     expected = baseline((HERE / "expected-failures.txt").read_text())
-    result = {"server": args.server, "irctest": args.irctest, "selection": args.selection}
+    result = {"server": args.server, "setting": args.setting}
+    result |= {"irctest": args.irctest, "selection": args.selection}
     result["deselected"] = deselected(args.log.read_text(errors="replace")) if args.log else None
     result |= outcomes(args.report)
     result["new_failures"] = sorted(set(result["failed"]) - expected)

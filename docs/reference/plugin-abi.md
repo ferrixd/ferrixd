@@ -1,7 +1,10 @@
 # Plugin ABI
 
-The exact contract between ferrixd and a WASM plugin. Tutorial with a
-complete Rust example: [WASM Plugins guide](/guide/plugins).
+The exact contract between ferrixd and a WASM plugin. To write one, start with
+[Developing Plugins](/guide/plugin-development). What may change, and how, is
+in [Plugin Compatibility](/reference/plugin-compatibility). The same contract
+as data:
+[plugin-abi.json](https://ferrixd.github.io/ferrixd/plugin-abi.json).
 
 ## Runtime
 
@@ -316,15 +319,11 @@ Payloads are never null-terminated; always use the `len` you're given.
 
 ## Versioning expectations
 
-- New hooks arrive as new optional exports — old plugins keep working.
-- New host functions arrive as new imports under the `ferrix` module; a
-  plugin that doesn't import them is unaffected.
-- Message-event schema changes arrive as a new suffix (`_v3`, …) rather
-  than mutating `_v2`'s JSON.
-- Unknown JSON fields may appear in payloads at any time; parse leniently.
-- New capabilities arrive as new names in `[plugins.grants]`; an
-  unrecognised name is logged and ignored, never granted.
-- The `api` field in the `ferrix_on_load` payload identifies the ABI
-  level (currently `4`). Every ABI 1–3 plugin loads and runs unchanged:
-  the newer hooks are optional exports, the newer host functions optional
-  imports, and a manifest is optional.
+The current level is ABI 4. Every ABI 1–3 plugin loads and runs unchanged, and
+stays supported for all of 1.x: [Plugin Compatibility](/reference/plugin-compatibility).
+
+What a module can get wrong is caught when it loads: one that imports a
+function the server does not provide is refused with the function's name, and
+an export that looks like a hook but is none (`ferrix_on_mesage`), or has the
+wrong signature, is logged as `plugin.hook_ignored`. `ferrixd plugin inspect`
+reports the same beforehand.
