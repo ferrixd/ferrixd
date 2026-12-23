@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
+import { readableOn } from '../src/ui/profile';
+
 /** The colour tokens of styles.css, checked against WCAG 2.2 AA (1.4.3 text
  * 4.5:1, 1.4.11 controls 3:1) in both themes. */
 const css = readFileSync('src/styles.css', 'utf8');
@@ -97,4 +99,13 @@ describe.each([['light', light], ['dark', dark]] as const)('colour contrast, %s 
 
 it('defines the same dark theme for the system setting and the chosen one', () => {
   expect(Object.fromEntries(darkMedia)).toEqual(Object.fromEntries(darkChosen));
+});
+
+it('keeps initials readable on every avatar colour', () => {
+  const rgb = (hex: string) => [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16)) as unknown as Rgb;
+  const steps = ['00', '33', '66', '77', '99', 'cc', 'ff'];
+  for (const r of steps) for (const g of steps) for (const b of steps) {
+    const bg = `#${r}${g}${b}`;
+    expect(contrast(rgb(readableOn(bg)), rgb(bg)), bg).toBeGreaterThanOrEqual(4.5);
+  }
 });

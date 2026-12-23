@@ -339,7 +339,7 @@ export class IrcClient {
    * queues the extra lines instead of getting the connection dropped as a
    * flood. A PONG jumps the queue. `hooks.dropped` runs when the line is
    * forgotten instead, the connection having closed before it went out. */
-  send(command: string, params: readonly string[] = [], tags: Tags = {}, hooks: Pick<OutLine, 'dropped'> = {}): boolean {
+  send(command: string, params: readonly string[] = [], tags: Tags = {}, hooks: Pick<OutLine, 'sent' | 'dropped'> = {}): boolean {
     return this.enqueue(command, params, tags, hooks);
   }
 
@@ -556,12 +556,12 @@ export class IrcClient {
   /** Send with a `label` and resolve with the labelled response (or after
    * a timeout with what arrived). Falls back to an immediate resolve.
    * `first` sends it ahead of the send bucket's queue, as `sendFirst`;
-   * `sent` runs once the line has gone out. */
+   * `sent` runs once the line has gone out, `lost` when no answer came. */
   request(
     command: string,
     params: readonly string[] = [],
     tags: Tags = {},
-    { first = false, timeoutMs = 15_000, sent, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; quiet?: boolean } = {},
+    { first = false, timeoutMs = 15_000, sent, lost, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; lost?: () => void; quiet?: boolean } = {},
   ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
       this.enqueue(command, params, tags, sent ? { first, sent } : { first });
@@ -574,8 +574,12 @@ export class IrcClient {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const give = () => {
         this.pendingLabels.delete(label);
-        this.quietLabels.delete(label);
+        lost?.();
         resolve([]);
+      };
+      const dropped = () => {
+        this.quietLabels.delete(label);
+        give();
       };
       this.pendingLabels.set(label, (messages) => {
         clearTimeout(timer);
@@ -586,12 +590,13 @@ export class IrcClient {
       const queued = this.enqueue(command, params, { ...tags, label }, {
         first,
         sent: () => {
+          // (A quiet answer after that is still not for the listeners.)
           timer = setTimeout(give, timeoutMs);
           sent?.(label);
         },
-        dropped: give,
+        dropped,
       });
-      if (!queued) give();
+      if (!queued) dropped();
     });
   }
 
@@ -604,6 +609,7 @@ export class IrcClient {
     this.user = null;
     this.host = null;
     this.openBatches.clear();
+    this.quietLabels.clear();
     this.triedPlain = false;
     this.nickTries = 0;
     // A new connection starts with a full bucket and nothing left over.
@@ -794,7 +800,7 @@ export class IrcClient {
 
   /** Hand `messages` to whoever waits for the answer to `label`; whether
    * anyone did. */
-  private answerLabel(label: string | undefined, messages: Message[]): label is string {
+  private answerLabel(label: string | undefined, messages: Message[]): boolean {
     const waiting = label ? this.pendingLabels.get(label) : undefined;
     if (!label || !waiting) return false;
     waiting(messages);
@@ -993,7 +999,8 @@ export class IrcClient {
     }
     const answer = batch.type === 'labeled-response';
     const { label } = batch.tags;
-    if (this.answerLabel(label, whole ? [whole] : batch.messages) && (this.quietLabels.delete(label) || answer)) return;
+    const awaited = this.answerLabel(label, whole ? [whole] : batch.messages);
+    if ((label && this.quietLabels.delete(label)) || (awaited && answer)) return;
     if (whole) {
       this.emit(whole);
     } else if (answer) {

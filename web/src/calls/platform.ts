@@ -18,6 +18,8 @@ export interface CallActions {
 export class CallPlatform {
   private lock: WakeLockSentinel | null = null;
   private active = false;
+  /** A lock is asked for already. */
+  private asking = false;
   private readonly visible = () => {
     // The system takes the lock back whenever the page is hidden.
     if (document.visibilityState === 'visible') void this.keepAwake();
@@ -72,8 +74,10 @@ export class CallPlatform {
   }
 
   private async keepAwake(): Promise<void> {
-    if (!this.active || (this.lock && !this.lock.released)) return;
+    if (!this.active || this.asking || (this.lock && !this.lock.released)) return;
+    this.asking = true;
     const lock = await (navigator.wakeLock as WakeLock | undefined)?.request('screen').catch(() => null);
+    this.asking = false;
     if (!lock) return;
     // The call ended while the lock was asked for.
     if (!this.active) void lock.release().catch(() => undefined);

@@ -95,6 +95,56 @@ describe('messages on their way', () => {
     vi.advanceTimersByTime(31_000);
     expect(failed()).not.toBeNull();
   });
+
+  const history = (...lines: string[]) => [':srv BATCH +h chathistory #rust', ...lines.map((l) => `@batch=h;${l}`), ':srv BATCH -h'];
+  const now = () => new Date().toISOString();
+
+  it('does not take an earlier message with the same text for the lost one', () => {
+    const { chat, feed, type, key, buffer } = open();
+    const earlier = `msgid=1;time=${now()} :me!u@h PRIVMSG #rust :ok`;
+    feed(`@${earlier}`);
+    type('ok');
+    key('Enter');
+    chat.client.disconnect();
+    feed(...history(earlier));
+    expect(failed()).not.toBeNull();
+    feed(...history(earlier, `msgid=2;time=${now()} :me!u@h PRIVMSG #rust :ok`));
+    expect(failed()).toBeNull();
+    expect(buffer.lines.peek().filter((l) => l.text === 'ok')).toHaveLength(2);
+  });
+
+  it('finds a long message in the history that went out in parts', () => {
+    const { chat, feed, sent, type, key } = open();
+    type(`/me ${'waves and '.repeat(120)}`.trim());
+    key('Enter');
+    const parts = sent.filter((l) => l.includes('ACTION'));
+    expect(parts.length).toBeGreaterThan(1);
+    chat.client.disconnect();
+    const bodies = parts.map((l, i) => `msgid=p${i};time=${now()} :me!u@h PRIVMSG #rust :${l.slice(l.indexOf('\x01'))}`);
+    feed(...history(...bodies.slice(0, 1)));
+    expect(failed()).not.toBeNull();
+    feed(...history(...bodies));
+    expect(failed()).toBeNull();
+  });
+
+  it('waits for the answer from when the message goes out, and takes a late one', () => {
+    vi.useFakeTimers();
+    const { chat, feed, sent, type, key } = open();
+    const raw = chat.client as unknown as { outTokens: number; outStamp: number };
+    raw.outTokens = -20;
+    raw.outStamp = Date.now();
+    type('hello');
+    key('Enter');
+    const line = () => sent.find((l) => l.includes('PRIVMSG #rust'));
+    expect(line()).toBeUndefined();
+    while (!line()) vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(25_000);
+    expect(failed()).toBeNull();
+    vi.advanceTimersByTime(6000);
+    expect(failed()).not.toBeNull();
+    feed(`@label=${label(line())};msgid=1 :me!u@h PRIVMSG #rust :hello`);
+    expect(document.querySelector('.line.outgoing')).toBeNull();
+  });
 });
 
 describe('drafts', () => {
@@ -150,6 +200,15 @@ describe('completion', () => {
     type('@al');
     key('Escape');
     expect(popup.hidden).toBe(true);
+    expect(input().value).toBe('@al');
+  });
+
+  it('closes when the caret goes elsewhere', () => {
+    const { input, type, key } = open();
+    type('@al');
+    input().setSelectionRange(1, 1);
+    key('Enter', { shiftKey: true });
+    expect(document.querySelector<HTMLElement>('.complete')!.hidden).toBe(true);
     expect(input().value).toBe('@al');
   });
 
@@ -225,6 +284,19 @@ describe('search', () => {
     expect(document.querySelector('dialog.search')).toBeNull();
   });
 
+  it('tells no answer from no match, and keeps a late one out of the conversation', async () => {
+    vi.useFakeTimers();
+    const { sent, feed, key, buffer } = open();
+    const before = buffer.lines.peek().length;
+    key('f', { ctrlKey: true, shiftKey: true }, document);
+    document.querySelector<HTMLInputElement>('#search-text')!.value = 'borrow';
+    document.querySelector<HTMLFormElement>('.search form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(document.querySelector('.search')?.textContent).toContain('The search failed');
+    feed(`@label=${label(sent.findLast((l) => l.includes('SEARCH')))} :srv BATCH +s soju.im/search`, '@batch=s;msgid=m1 :alice!u@h PRIVMSG #rust :the borrow checker', ':srv BATCH -s');
+    expect(buffer.lines.peek()).toHaveLength(before);
+  });
+
   it('says so when the server cannot search', () => {
     const { chat, key } = open();
     (chat.client as unknown as { caps: Set<string> }).caps.delete('soju.im/search');
@@ -265,6 +337,16 @@ describe('message list', () => {
     expect(said()).toBe('alice: two');
     feed(':srv BATCH +h chathistory #rust', '@batch=h;msgid=0;time=2020-01-01T00:00:00.000Z :alice!u@h PRIVMSG #rust :old', ':srv BATCH -h');
     expect(said()).toBe('alice: two');
+  });
+
+  it('announces the first message of an empty conversation', () => {
+    const { chat, feed } = open();
+    const query = chat.buffer('alice', 'query');
+    chat.select('alice');
+    feed(':srv BATCH +x chathistory alice', ':srv BATCH -x');
+    expect(query.lines.peek()).toHaveLength(0);
+    feed('@msgid=1 :alice!u@h PRIVMSG me :hello');
+    expect(document.querySelector('.pane > [aria-live]')?.textContent).toBe('alice: hello');
   });
 
   it('folds a long message', () => {

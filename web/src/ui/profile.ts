@@ -12,6 +12,17 @@ import { UploadError, type UploadTarget, upload } from '../upload';
 import { Scope, h, icon } from './dom';
 import { nickColour } from './messages';
 
+/** Black or white, whichever reads better on the colour `#rrggbb` (always
+ * at least 4.5:1). */
+export function readableOn(color: string): string {
+  const [r, g, b] = [1, 3, 5].map((at) => {
+    const c = parseInt(color.slice(at, at + 2), 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  }) as [number, number, number];
+  // Where both give the same contrast (WCAG's relative luminance).
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#000000' : '#ffffff';
+}
+
 /** An avatar for `nick`: its picture, or initials on its colour. */
 export function avatar(scope: Scope, chat: Chat, nick: string | (() => string), size: 'xs' | 'sm' | 'md' | 'lg' | 'xl' = 'md'): HTMLElement {
   const nickOf = typeof nick === 'function' ? nick : () => nick;
@@ -30,7 +41,11 @@ export function avatar(scope: Scope, chat: Chat, nick: string | (() => string), 
     shown = key;
     el.className = `avatar ${size} c${nickColour(name)}`;
     el.style.removeProperty('--avatar-bg');
-    if (profile.color && /^#[0-9a-fA-F]{6}$/.test(profile.color)) el.style.setProperty('--avatar-bg', profile.color);
+    el.style.removeProperty('--on-avatar');
+    if (profile.color && /^#[0-9a-fA-F]{6}$/.test(profile.color)) {
+      el.style.setProperty('--avatar-bg', profile.color);
+      el.style.setProperty('--on-avatar', readableOn(profile.color));
+    }
     const letters = h('span', { class: 'initials' }, initials(profile['display-name'] || name));
     const encrypted = url ? parseEncryptedLink(url) : null;
     if (encrypted) {

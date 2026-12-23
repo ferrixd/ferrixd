@@ -71,6 +71,10 @@ itself is the same as in 1.13.
   gap.
 - The client froze after login in WebKit builds that have no push service.
   It no longer asks for a push subscription where push was never turned on.
+- A message whose confirmation came late, or that went out in several parts,
+  could stay marked as unconfirmed; and an earlier message with the same text
+  could be taken for it.
+- Muting while a lost microphone was being replaced was undone.
 - The background of the login screen moved without end, which kept the
   processor busy, most of all in Safari's engine.
 

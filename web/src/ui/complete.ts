@@ -131,6 +131,12 @@ export function attachCompletion(scope: Scope, chat: Chat, buffer: Buffer, input
   });
   const blur = () => close();
   input.addEventListener('blur', blur);
+  // The list is for the word at the caret: elsewhere it is stale.
+  const moved = () => !!open && (input.selectionStart !== open.end || input.selectionEnd !== open.end);
+  const follow = () => {
+    if (moved()) close();
+  };
+  for (const type of ['keyup', 'click', 'select']) input.addEventListener(type, follow);
   scope.onCleanup(close);
 
   /** Tab, while no list is open: complete, or offer what there is. */
@@ -158,6 +164,7 @@ export function attachCompletion(scope: Scope, chat: Chat, buffer: Buffer, input
   };
   const key = (e: KeyboardEvent): boolean => {
     if (e.isComposing) return false;
+    follow();
     if (!open) return start(e);
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const { length } = open.items;

@@ -367,6 +367,9 @@ export class CallManager {
       case 'KICK':
         this.leftChannel(msg.params[1], msg.params[0]);
         return;
+      case 'NICK':
+        this.moveHand(msg.source?.name ?? '', msg.params[0] ?? '');
+        return;
       case '001':
         this.welcomed();
         return;
@@ -484,6 +487,13 @@ export class CallManager {
 
   raised(nick: string): boolean {
     return this.hands.value.has(this.client.fold(nick));
+  }
+
+  /** Whoever changes their nick keeps their hand up. */
+  private moveHand(from: string, to: string): void {
+    if (!this.hands.peek().has(this.client.fold(from))) return;
+    this.setHand(from, false);
+    this.setHand(to, true);
   }
 
   private setHand(nick: string, raised: boolean): void {
@@ -1720,9 +1730,11 @@ export class CallManager {
     const { stream } = this.local.peek();
     if (!this.call.peek() || !stream?.getTracks().includes(track)) return;
     const kind = track.kind as 'audio' | 'video';
-    const on = kind === 'audio' ? this.local.peek().audio : true;
+    const { epoch } = this;
     this.problem.value = null;
-    await this.addTrack(kind, () => on);
+    // Muted or unmuted while the replacement opens: that counts.
+    await this.addTrack(kind, () => kind !== 'audio' || this.local.peek().audio);
+    if (epoch !== this.epoch) return;
     const replaced = this.local.peek().stream?.getTracks().some((t) => t.kind === kind && t.readyState === 'live') ?? false;
     if (!replaced) {
       // addTrack said why nothing else could be opened.
@@ -1742,12 +1754,16 @@ export class CallManager {
     this.facing.value = before === 'environment' ? 'user' : 'environment';
     const live = this.local.peek().stream?.getVideoTracks().find((t) => t.readyState === 'live');
     if (!this.call.peek() || !live) return;
+    const { epoch } = this;
     // Phones open one camera at a time.
     live.stop();
     await this.addTrack('video');
-    if (this.call.peek() && !this.local.peek().stream?.getVideoTracks().some((t) => t.readyState === 'live')) {
+    // Another call by now: its camera is not ours to switch on.
+    if (epoch !== this.epoch) return;
+    if (!this.local.peek().stream?.getVideoTracks().some((t) => t.readyState === 'live')) {
       this.facing.value = before;
       await this.addTrack('video');
+      if (epoch !== this.epoch) return;
     }
     this.setSelfTile();
     this.sendMedia();

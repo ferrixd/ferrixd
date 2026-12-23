@@ -66,6 +66,9 @@ export interface Outgoing {
   reason: string;
   /** It went out, but its answer never came: the server may have it. */
   unconfirmed: boolean;
+  /** The parts of it (a long text goes out as several messages) without an
+   * answer, when `unconfirmed`. */
+  missing: string[];
 }
 
 export interface Member {
@@ -233,7 +236,7 @@ export class Chat {
   private nextBatchRef = 0;
   private nextOutgoing = 0;
   /** Labels of messages sent and not answered yet, with what they belong to. */
-  private readonly sending = new Map<string, { buffer: Buffer; id: number }>();
+  private readonly sending = new Map<string, { buffer: Buffer; id: number; text: string }>();
   /** Reactions this client knows to be its own (acknowledged by the
    * server), by buffer, message and emoji: an anonymous channel's echo does
    * not name me, so my nick in the list cannot tell. */
@@ -264,17 +267,22 @@ export class Chat {
 
   /** The connection closed: nothing asked on it is answered any more. */
   private connectionGone(): void {
-    const sent = [...this.sending.values()];
+    for (const { buffer, id } of this.sending.values()) this.outgoingUnconfirmed(buffer, id);
     this.sending.clear();
-    for (const { buffer, id } of sent) this.outgoingFailed(buffer, id, t('chat.unconfirmed'), true);
     for (const buffer of this.buffers.peek()) {
       if (buffer.loadingHistory.peek()) buffer.setLoading(false);
       buffer.gap = null;
     }
   }
 
-  private outgoingFailed(buffer: Buffer, id: number, reason: string, unconfirmed = false): void {
-    buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, state: 'failed', reason, unconfirmed } : o));
+  private outgoingFailed(buffer: Buffer, id: number, reason: string, missing?: string[]): void {
+    buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, state: 'failed', reason, unconfirmed: !!missing, missing: missing ?? [] } : o));
+  }
+
+  /** No answer to a message, or to parts of it. */
+  private outgoingUnconfirmed(buffer: Buffer, id: number): void {
+    const missing = [...this.sending.values()].filter((s) => s.id === id).map((s) => s.text);
+    if (missing.length) this.outgoingFailed(buffer, id, t('chat.unconfirmed'), missing);
   }
 
   /** Forget an unsent message. */
@@ -302,7 +310,10 @@ export class Chat {
       for (const [other, s] of this.sending) if (s.id === sent.id) this.sending.delete(other);
       this.outgoingFailed(sent.buffer, sent.id, msg.params.at(-1) ?? '');
     } else if (![...this.sending.values()].some((s) => s.id === sent.id)) {
-      sent.buffer.outgoing.value = sent.buffer.outgoing.peek().filter((o) => o.id !== sent.id || o.state === 'failed');
+      // (An answer that comes late still settles it.)
+      sent.buffer.outgoing.value = sent.buffer.outgoing.peek().filter((o) => o.id !== sent.id || (o.state === 'failed' && !o.unconfirmed));
+    } else if (sent.buffer.outgoing.peek().some((o) => o.id === sent.id && o.unconfirmed)) {
+      this.outgoingUnconfirmed(sent.buffer, sent.id);
     }
     return refused;
   }
@@ -908,10 +919,11 @@ export class Chat {
     const { gap } = buffer;
     const oldest = lines[0];
     buffer.gap = null;
+    const known = new Set(buffer.lines.peek().map((l) => l.msgid));
     batch(() => {
       buffer.add(lines, false, true);
       buffer.setLoading(false);
-      this.dropConfirmed(buffer, lines);
+      this.dropConfirmed(buffer, lines.filter((l) => !l.msgid || !known.has(l.msgid)));
       if (gap && full && oldest && oldest.time > gap.until && gap.pages > 0) {
         buffer.gap = { until: gap.until, pages: gap.pages - 1 };
         this.requestBefore(buffer, oldest);
@@ -933,14 +945,18 @@ export class Chat {
     const own = lines.filter((l) => l.self);
     const waiting = buffer.outgoing.peek();
     if (!own.length || !waiting.some((o) => o.unconfirmed)) return;
-    buffer.outgoing.value = waiting.filter((o) => {
-      if (!o.unconfirmed) return true;
-      const text = o.text.startsWith('/me ') ? o.text.slice(4) : o.text;
-      // (A minute for a server whose clock is behind.)
-      const at = own.findIndex((l) => l.text === text && l.time > o.time - 60_000);
-      if (at >= 0) own.splice(at, 1);
-      return at < 0;
-    });
+    buffer.outgoing.value = waiting
+      .map((o) => {
+        if (!o.unconfirmed) return o;
+        const missing = o.missing.filter((text) => {
+          // (A minute for a server whose clock is behind.)
+          const at = own.findIndex((l) => l.text === text && l.time > o.time - 60_000);
+          if (at >= 0) own.splice(at, 1);
+          return at < 0;
+        });
+        return { ...o, missing };
+      })
+      .filter((o) => !o.unconfirmed || o.missing.length);
   }
 
   // ----- actions ---------------------------------------------------------
@@ -1025,7 +1041,7 @@ export class Chat {
   say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => boolean | void): void {
     const target = buffer.name.peek();
     const id = ++this.nextOutgoing;
-    const message: Outgoing = { id, text, time: Date.now(), tags: extraTags, state: 'sending', reason: '', unconfirmed: false, ...(replyTo ? { replyTo } : {}) };
+    const message: Outgoing = { id, text, time: Date.now(), tags: extraTags, state: 'sending', reason: '', unconfirmed: false, missing: [], ...(replyTo ? { replyTo } : {}) };
     const tracked = this.client.has('echo-message') && this.client.has('labeled-response');
     if (tracked) buffer.outgoing.value = [...buffer.outgoing.peek(), message];
     let lost = false;
@@ -1035,26 +1051,26 @@ export class Chat {
       this.discard(buffer, id);
       if (unsent?.() === false) buffer.outgoing.value = [...buffer.outgoing.peek(), { ...message, state: 'failed', reason: t('chat.notSent') }];
     };
+    // The wait for the answer starts when the last line has gone out, not
+    // while it waits for the send bucket.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sent = () => {
+      clearTimeout(timer);
+      if (tracked && !lost) timer = setTimeout(() => this.outgoingUnconfirmed(buffer, id), SEND_TIMEOUT_MS);
+    };
     const send = (command: string, params: string[], lineTags: Record<string, string> = {}) => {
-      if (!this.client.send(command, params, lineTags, { dropped })) dropped();
+      if (!this.client.send(command, params, lineTags, { dropped, sent })) dropped();
     };
     // Each message (or batch) of the text has a label its answer repeats.
     let part = 0;
-    const labelled = (lineTags: Record<string, string>): Record<string, string> => {
+    const labelled = (lineTags: Record<string, string>, piece: string): Record<string, string> => {
       if (!tracked || lost) return lineTags;
       const label = `m${id}.${++part}`;
-      this.sending.set(label, { buffer, id });
+      this.sending.set(label, { buffer, id, text: piece });
       return { ...lineTags, label };
     };
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
-    this.sendText(target, text, send, () => labelled(tags));
-    if (tracked && !lost) {
-      setTimeout(() => {
-        const open = [...this.sending].filter(([, s]) => s.id === id);
-        for (const [label] of open) this.sending.delete(label);
-        if (open.length) this.outgoingFailed(buffer, id, t('chat.unconfirmed'), true);
-      }, SEND_TIMEOUT_MS);
-    }
+    this.sendText(target, text, send, (piece) => labelled(tags, piece));
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
     if (!this.client.has('echo-message')) this.deliver(buffer, this.ownLine(text, replyTo, decodeVoice(extraTags[VOICE_TAG])));
   }
@@ -1078,19 +1094,22 @@ export class Chat {
   }
 
   /** Send `text` to `target` in as few messages as the server allows; `tags`
-   * gives each message (or batch) its own. */
-  private sendText(target: string, text: string, send: (command: string, params: string[], tags?: Record<string, string>) => void, tags: () => Record<string, string>): void {
+   * gives each message (or batch), as it will read, its own. */
+  private sendText(target: string, text: string, send: (command: string, params: string[], tags?: Record<string, string>) => void, tags: (piece: string) => Record<string, string>): void {
     const lines = text.replace(/\r/g, '').split('\n');
     const budget = this.client.textBudget(target);
     if (isAction(text)) {
       // Each piece a whole CTCP ACTION: a batch would split the CTCP.
-      for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags());
+      for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags(piece));
       return;
     }
     if (!this.client.has('draft/multiline') || !this.client.has('batch')) {
       // Each piece a message of its own, with the formatting the text
       // had where it starts.
-      for (const piece of multilinePieces(lines, budget)) send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], tags());
+      for (const piece of multilinePieces(lines, budget)) {
+        const whole = (piece.restore ?? '') + piece.text;
+        send('PRIVMSG', [target, whole], tags(whole));
+      }
       return;
     }
     const limits = this.client.multilineLimits();
@@ -1100,11 +1119,11 @@ export class Chat {
       // A run of one line (one too long for a batch) is a plain message:
       // the server counts it as a full command, and so does the bucket.
       if (chunk.length === 1) {
-        send('PRIVMSG', [target, chunk[0]!.text], tags());
+        send('PRIVMSG', [target, chunk[0]!.text], tags(chunk[0]!.text));
         continue;
       }
       const ref = `ml${Date.now().toString(36)}${(++this.nextBatchRef).toString(36)}`;
-      send('BATCH', [`+${ref}`, 'draft/multiline', target], tags());
+      send('BATCH', [`+${ref}`, 'draft/multiline', target], tags(chunk.map((piece, i) => (i && !piece.concat ? '\n' : '') + piece.text).join('')));
       for (const piece of chunk) {
         send('PRIVMSG', [target, piece.text], piece.concat ? { batch: ref, 'draft/multiline-concat': '' } : { batch: ref });
       }

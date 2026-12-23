@@ -151,6 +151,10 @@ describe('call panel', () => {
     // Of another call, or of someone who is not in this one: not shown.
     feed('@+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=other :bob!u@h TAGMSG #c', '@+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=g1 :mallory!u@h TAGMSG #c');
     expect([...calls.hands.peek()].sort()).toEqual(['alice', 'me']);
+    // Also after a change of nick.
+    feed(':alice!u@h NICK alicia');
+    expect([...calls.hands.peek()].sort()).toEqual(['alicia', 'me']);
+    feed(':alicia!u@h NICK alice');
     feed(':srv CALL PARTICIPANT g1 alice LEAVE reason=left,sid=alice~2');
     expect(calls.hands.peek().has('alice')).toBe(false);
   });
@@ -197,6 +201,64 @@ describe('call panel', () => {
     expect(now).toBeDefined();
     expect(now).not.toBe(first);
     expect(chat.toasts.peek().at(-1)?.text).toContain('Another one is used now');
+  });
+
+  it('keeps a mute that came while the other microphone opened', async () => {
+    let release: (() => void) | undefined;
+    let wait = false;
+    const { calls } = await inCall({
+      capture: async (a, v) => {
+        if (wait) await new Promise<void>((resolve) => (release = resolve));
+        return endable(a, v);
+      },
+    });
+    wait = true;
+    lose(calls.local.peek().stream!.getAudioTracks()[0]);
+    await flush();
+    await calls.toggleAudio();
+    expect(calls.local.peek().audio).toBe(false);
+    release!();
+    await flush();
+    await flush();
+    expect(calls.local.peek().audio).toBe(false);
+    expect(calls.local.peek().stream!.getAudioTracks().find((x) => x.readyState === 'live')?.enabled).toBe(false);
+  });
+
+  it('leaves the camera of the next call alone when a flip ends late', async () => {
+    let release: (() => void) | undefined;
+    let wait = false;
+    const { calls, feed } = await inCall({
+      capture: async (a, v) => {
+        if (wait) await new Promise<void>((resolve) => (release = resolve));
+        return endable(a, v);
+      },
+    });
+    wait = true;
+    const flip = calls.flipCamera();
+    await flush();
+    calls.hangup();
+    wait = false;
+    const next = calls.joinGroup('g1', false);
+    await flush();
+    feed(joined().replace('"media":"video"', '"media":"audio"'));
+    await next;
+    release!();
+    await flip;
+    await flush();
+    expect(calls.call.peek()).not.toBeNull();
+    expect(calls.local.peek().stream?.getVideoTracks() ?? []).toHaveLength(0);
+    expect(calls.facing.peek()).toBeNull();
+  });
+
+  it('keeps the Tab stop on a control the small view shows', async () => {
+    const { panel, button } = await inCall();
+    const stops = () => [...panel.querySelectorAll<HTMLElement>('.call-controls button')].filter((b) => b.tabIndex === 0);
+    button('Raise your hand')!.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    for (const b of panel.querySelectorAll<HTMLElement>('.call-controls button')) b.tabIndex = b.matches('.ctl-hand') ? 0 : -1;
+    button('Minimise call')!.click();
+    expect(panel.classList.contains('minimized')).toBe(true);
+    expect(stops()).toHaveLength(1);
+    expect(stops()[0]!.matches('.ctl-hand')).toBe(false);
   });
 
   it('says so when no other microphone is there', async () => {

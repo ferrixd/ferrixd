@@ -102,12 +102,14 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       }
       if (!query.in && here.peek()) query.in = active.name.peek();
       status.textContent = t('search.loading');
-      const answer: Message[] = await client.request('SEARCH', [searchAttributes(query)], {}, { quiet: true });
+      let lost = false;
+      const answer: Message[] = await client.request('SEARCH', [searchAttributes(query)], {}, { quiet: true, lost: () => (lost = true) });
       if (mine !== run || !scope.alive) return;
       const refusal = answer.find((m) => m.command === 'FAIL');
-      if (refusal) {
+      // (No answer is not the same as no match.)
+      if (refusal || lost) {
         results.replaceChildren();
-        status.textContent = refusal.params.at(-1) ?? t('search.failed');
+        status.textContent = refusal?.params.at(-1) ?? t('search.failed');
         return;
       }
       const words = query.text.split(/\s+/);

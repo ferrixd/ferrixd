@@ -131,9 +131,12 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   const top = h('div', { class: 'history-top' });
   scroller.append(top, list);
 
+  /** The conversation was seen without any message: its first one is new. */
+  let seenEmpty = false;
   // One place for what the history is up to: loading, failed, more, none.
   scope.effect(() => {
     const empty = !buffer.lines.value.some((l) => isMessage(l.kind));
+    if (empty && !buffer.loadingHistory.value && (buffer.historyDone.value || !chat.client.has('draft/chathistory'))) seenEmpty = true;
     if (buffer.loadingHistory.value) {
       top.replaceChildren(h('p', { class: 'muted loading-note', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), t('chat.loadingHistory')));
     } else if (buffer.historyFailed.value) {
@@ -489,9 +492,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const last = lines.at(-1);
     const before = newest;
     newest = last;
-    if (!before || !last || last.key === before.key || buffer.loadingHistory.peek()) return;
-    const from = lines.findLastIndex((l) => l.key === before.key);
-    const fresh = lines.slice(from + 1).filter((l) => isMessage(l.kind) && !l.self && l.time >= before.time);
+    if (!last || last.key === before?.key || buffer.loadingHistory.peek() || (!before && !seenEmpty)) return;
+    const from = lines.findLastIndex((l) => l.key === before?.key);
+    const fresh = lines.slice(from + 1).filter((l) => isMessage(l.kind) && !l.self && l.time >= (before?.time ?? 0));
     if (!fresh.length) return;
     announcer.textContent =
       fresh.length > ANNOUNCE_MAX

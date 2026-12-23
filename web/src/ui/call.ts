@@ -90,6 +90,8 @@ export function callButtons(scope: Scope, calls: CallManager, active: () => Buff
  * conversation's, or a small window over it. */
 export type CallView = 'docked' | 'full' | 'mini';
 
+/** Controls the small view leaves out (as in styles.css). */
+const NOT_IN_MINI = '.ctl-devices, .ctl-people, .ctl-hand, .ctl-flip, .ctl-screen';
 const selfCorner = persistedSignal<Corner>('ferrix.callSelfCorner', 'top-right');
 const layout = persistedSignal<'grid' | 'speaker'>('ferrix.callLayout', 'grid');
 
@@ -195,8 +197,10 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   );
   // One Tab stop for the toolbar, the arrow keys move within it.
   const toolbar = panel.querySelector<HTMLElement>('.call-controls')!;
+  // (The small view shows only some of them.)
+  const usableIn = () => [...toolbar.querySelectorAll<HTMLButtonElement>('button:not([hidden]):not(:disabled)')].filter((b) => !panel.classList.contains('minimized') || !b.matches(NOT_IN_MINI));
   toolbar.addEventListener('keydown', (e) => {
-    const buttons = [...toolbar.querySelectorAll<HTMLButtonElement>('button:not([hidden]):not(:disabled)')];
+    const buttons = usableIn();
     const at = buttons.indexOf(e.target as HTMLButtonElement);
     const next = e.key === 'ArrowRight' ? at + 1 : e.key === 'ArrowLeft' ? at - 1 + buttons.length : e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 : -1;
     if (at < 0 || next < 0) return;
@@ -205,7 +209,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   });
   const rove = () => {
     const buttons = [...toolbar.querySelectorAll<HTMLButtonElement>('button')];
-    const usable = buttons.filter((b) => !b.hidden && !b.disabled);
+    const usable = usableIn();
     const current = usable.find((b) => b === document.activeElement) ?? usable.find((b) => b.tabIndex === 0) ?? usable[0];
     for (const b of buttons) b.tabIndex = b === current ? 0 : -1;
   };
@@ -309,6 +313,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
     const inCall = !!call.value;
     const mini = size === 'mini';
     panel.classList.toggle('minimized', mini);
+    rove();
     panel.classList.toggle('full', size === 'full');
     // (The panel is put into the page after this first runs.)
     panel.closest('.main')?.classList.toggle('call-full', inCall && size === 'full');
