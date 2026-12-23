@@ -313,6 +313,22 @@ The SFU decides what it forwards; set its own TURN/ports according to the
 The web client's CSP already allows `wss:` connections; the SFU's URL must
 be reachable from the browsers.
 
+#### Raised hands
+
+A participant raises a hand with a `TAGMSG` to the channel, and lowers it the
+same way:
+
+```
+@+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=<id> TAGMSG #rust
+@+ferrix.chat/call-hand=lowered;+ferrix.chat/call-id=<id> TAGMSG #rust
+```
+
+The server relays these client tags like any others and does not interpret
+them. Clients show the hand of anyone who takes part in the call with that ID
+until it is lowered or they leave, and ignore everything else. A client whose
+hand is up tells each newcomer with the same `TAGMSG` sent to their nick.
+Since 1.14; older clients ignore it.
+
 ### Screen sharing
 
 A participant shares a screen (or a window, or a tab) as an additional video
@@ -461,6 +477,8 @@ Calls work across [linked servers](/guide/federation):
   compare it, and it checks the set of keys (with the small collision risk
   of a shortened digest), not which participant holds which key.
 - No recording.
+- What to expect from slow or lossy networks is measured in
+  [Call Quality](/reference/media-quality).
 
 ## End-to-end encryption key directory <Badge type="warning" text="Experimental" />
 
