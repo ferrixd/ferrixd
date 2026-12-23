@@ -144,8 +144,8 @@ the newer one is called**, so remove the old one:
 
 The plugin guide of ferrixd 1.0 and 1.1 showed an `alloc` that returned new
 memory for each event. The server never frees it, so such a plugin fills its
-16 MiB in time, and from then on does nothing. Return the same buffer every
-time, as the
+16 MiB in time, and from then on does nothing. Keep one buffer only, and
+free or reuse it for the next event, as the
 [word-filter](https://github.com/ferrixd/ferrixd/blob/main/examples/plugins/word-filter/src/lib.rs)
 does, or use the SDK.
 

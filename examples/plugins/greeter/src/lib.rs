@@ -21,40 +21,42 @@
 /// host, so the tests below cover the logic only.
 #[cfg(target_arch = "wasm32")]
 mod host {
+    /// As large as the largest value the store accepts.
+    const SIZE: usize = 8192;
+    type Buffer = [u8; SIZE];
+
+    #[repr(i32)]
+    enum Size {
+        OfBuffer = SIZE as i32,
+    }
+
+    // `safe`, so callers need no `unsafe`: no arguments can break the plugin's
+    // memory. The server checks every address, and only copies what `ptr` and
+    // `len` name. It writes through `out` alone: a reference to all of a
+    // buffer, whose size is the only value `Size` has.
     #[link(wasm_import_module = "ferrix")]
     unsafe extern "C" {
-        fn log_at(level: i32, ptr: *const u8, len: i32);
-        fn config_get(kptr: *const u8, klen: i32, out: *mut u8, cap: i32) -> i32;
-        fn kv_get(kptr: *const u8, klen: i32, out: *mut u8, cap: i32) -> i32;
-        fn kv_set(kptr: *const u8, klen: i32, vptr: *const u8, vlen: i32) -> i32;
-        fn send_notice(tptr: *const u8, tlen: i32, ptr: *const u8, len: i32) -> i32;
+        safe fn log_at(level: i32, ptr: *const u8, len: i32);
+        safe fn config_get(kptr: *const u8, klen: i32, out: &mut Buffer, cap: Size) -> i32;
+        safe fn kv_get(kptr: *const u8, klen: i32, out: &mut Buffer, cap: Size) -> i32;
+        safe fn kv_set(kptr: *const u8, klen: i32, vptr: *const u8, vlen: i32) -> i32;
+        safe fn send_notice(tptr: *const u8, tlen: i32, ptr: *const u8, len: i32) -> i32;
     }
 
     /// Log at `warn` level.
     pub fn warn(text: &str) {
-        // SAFETY: a valid buffer for the duration of the call.
-        unsafe { log_at(2, text.as_ptr(), text.len() as i32) };
+        log_at(2, text.as_ptr(), text.len() as i32);
     }
 
-    type Query = unsafe extern "C" fn(*const u8, i32, *mut u8, i32) -> i32;
+    type Query = extern "C" fn(*const u8, i32, &mut Buffer, Size) -> i32;
 
     /// `config_get` and `kv_get` share one contract: the length is returned,
     /// the value is written when it fits, and -1 means there is none.
     fn query(ask: Query, key: &str) -> Option<String> {
-        // Larger than the largest value the store accepts (8192 bytes).
-        let mut buf = vec![0u8; 8192];
-        // SAFETY: key and buffer are valid; the host writes at most `cap`.
-        let n = unsafe {
-            ask(
-                key.as_ptr(),
-                key.len() as i32,
-                buf.as_mut_ptr(),
-                buf.len() as i32,
-            )
-        };
-        let n = usize::try_from(n).ok().filter(|n| *n <= buf.len())?;
-        buf.truncate(n);
-        String::from_utf8(buf).ok()
+        let mut buf = Box::new([0; SIZE]);
+        let n = ask(key.as_ptr(), key.len() as i32, &mut buf, Size::OfBuffer);
+        let value = buf.get(..usize::try_from(n).ok()?)?;
+        String::from_utf8(value.to_vec()).ok()
     }
 
     /// A setting from `[plugins.config.greeter]` or the manifest.
@@ -69,28 +71,22 @@ mod host {
 
     /// Store a value; `false` if the store is full.
     pub fn store(key: &str, value: &str) -> bool {
-        // SAFETY: valid buffers for the duration of the call.
-        unsafe {
-            kv_set(
-                key.as_ptr(),
-                key.len() as i32,
-                value.as_ptr(),
-                value.len() as i32,
-            ) == 0
-        }
+        kv_set(
+            key.as_ptr(),
+            key.len() as i32,
+            value.as_ptr(),
+            value.len() as i32,
+        ) == 0
     }
 
     /// Queue a notice; `false` if the server refused it.
     pub fn notice(nick: &str, text: &str) -> bool {
-        // SAFETY: valid buffers for the duration of the call.
-        unsafe {
-            send_notice(
-                nick.as_ptr(),
-                nick.len() as i32,
-                text.as_ptr(),
-                text.len() as i32,
-            ) == 0
-        }
+        send_notice(
+            nick.as_ptr(),
+            nick.len() as i32,
+            text.as_ptr(),
+            text.len() as i32,
+        ) == 0
     }
 }
 
@@ -133,28 +129,26 @@ mod plugin {
     use super::{greeting, host, listed, remember};
 
     thread_local! {
-        static PAYLOAD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        /// The event the server is about to report.
+        static EVENT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// The host writes event payloads into memory it obtains from here. It
-    /// never frees them, and only one is in use at a time, so one buffer
-    /// serves all.
+    /// The host asks for memory here before each hook and writes the event
+    /// into it. It never frees anything; here the next event does. One is in
+    /// use at a time.
     #[unsafe(no_mangle)]
     pub extern "C" fn alloc(len: i32) -> i32 {
-        PAYLOAD.with(|buf| {
-            let mut buf = buf.borrow_mut();
-            buf.clear();
-            buf.reserve(len.max(0) as usize);
-            buf.as_mut_ptr() as i32
-        })
+        let mut buf = vec![0; len.max(0) as usize];
+        let ptr = buf.as_mut_ptr() as i32;
+        EVENT.set(buf); // moves the vector, not the bytes: `ptr` stays right
+        ptr
     }
 
-    /// Someone is joining a channel: `{"nick":"…","channel":"…"}`.
+    /// Someone is joining a channel: `{"nick":"…","channel":"…"}`. The two
+    /// parameters are the address and length of what `alloc` returned.
     #[unsafe(no_mangle)]
-    pub extern "C" fn ferrix_on_join(ptr: i32, len: i32) -> i32 {
-        // SAFETY: the host wrote `len` bytes at `ptr`, which `alloc` returned.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
-        let Ok(event) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    pub extern "C" fn ferrix_on_join(_ptr: i32, _len: i32) -> i32 {
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&EVENT.take()) else {
             return 0;
         };
         let (Some(nick), Some(channel)) = (event["nick"].as_str(), event["channel"].as_str())
