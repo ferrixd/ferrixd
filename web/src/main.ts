@@ -22,6 +22,8 @@ import { Chat } from './state';
 import { appView, applyTheme, markdownEnabled, theme } from './ui/app';
 import { Scope, h } from './ui/dom';
 import { previewText } from './ui/format';
+import { forgetPeople } from './remember';
+import { notify } from './notify';
 import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
 import { PushOpener, validTarget } from './pushopen';
 import { type RegisterOp, RegisterQueue } from './register';
@@ -223,6 +225,15 @@ async function main(): Promise<void> {
     const chat = new Chat(client);
     const calls = new CallManager(client);
     session = { chat, calls };
+    calls.ignores = (nick) => chat.ignored.has(nick);
+    // A nick chosen while connected is the one to come back with.
+    effect(() => {
+      const nick = client.chosenNick.value;
+      if (!nick || login.nick === nick) return;
+      login.nick = nick;
+      const saved = savedLogin();
+      if (saved.url === login.url) saveLogin({ ...saved, nick });
+    });
     let welcomed = false;
     let pendingRegister = login.register ? { ...login.register } : null;
     client.passkeyAsserter = (request) => assertPasskey(request);
@@ -335,13 +346,32 @@ async function main(): Promise<void> {
           // The login screen then opens without the warning.
         }
       }
+      forgetAndLeave();
+    };
+
+    /** Back to the login screen, with nothing of this account left here. */
+    const forgetAndLeave = () => {
+      loggingOut = true;
+      calls.hangup();
       abandon();
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
       // Ends the view first: what is still in a composer is not kept.
       screen.dispose();
       clearDrafts();
+      forgetPeople();
       location.reload();
+    };
+
+    /** The account's tokens have ended, this browser's too (the password was
+     * changed, or the logins elsewhere were ended): get new ones. */
+    const renewLogin = (password?: string) => {
+      const { credentials: used } = client;
+      if (password && used?.password) client.setCredentials({ account: used.account, password });
+      if (password && login.password) login.password = password;
+      client.fetchUploadToken();
+      tokenRequested = tokenReceived = false;
+      requestLoginToken();
     };
 
     /** The way to an account without one: back to the login screen, on the
@@ -437,6 +467,12 @@ async function main(): Promise<void> {
       return registering;
     };
 
+    const openTarget = (target: string) => {
+      if (!client.isChannel(target)) chat.openQuery(target);
+      // A channel left since: join it again (the JOIN focuses it).
+      else if (chat.find(target)) chat.select(chat.key(target));
+      else chat.join(target);
+    };
     const showApp = (settingsTab?: 'appearance') =>
       show((scope) =>
         appView(scope, {
@@ -457,6 +493,8 @@ async function main(): Promise<void> {
             return token ? { endpoint: config.filehost, auth: { token } } : null;
           },
           logout,
+          open: openTarget,
+          accountEvents: { loginsEnded: renewLogin, deleted: forgetAndLeave },
           accountOffer: {
             login: loginWithAccount,
             ...(config.registration ? { register: registerAccount } : {}),
@@ -471,12 +509,7 @@ async function main(): Promise<void> {
     // Every welcome (a reconnect too) opens the target that waited.
     client.onMessage((msg) => {
       if (msg.command === '376' || msg.command === '422') {
-        pushOpener.ready((target) => {
-          if (!client.isChannel(target)) chat.openQuery(target);
-          // A channel left since: join it again (the JOIN focuses it).
-          else if (chat.find(target)) chat.select(chat.key(target));
-          else chat.join(target);
-        });
+        pushOpener.ready(openTarget);
       }
     });
 
@@ -584,7 +617,8 @@ async function main(): Promise<void> {
       if (answered && msg.command === 'REGISTER') finishRegistration(answered);
       if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS') accountReady(msg, t('login.registered'));
       verifying.answer(msg, login.account);
-      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS') accountReady(msg, t('login.verified'));
+      // (With an account already, a new e-mail address was confirmed.)
+      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && !client.account.peek()) accountReady(msg, t('login.verified'));
     });
 
     // A failure before the first welcome (bad password, unreachable
@@ -634,19 +668,15 @@ async function main(): Promise<void> {
       document.title = `${unread ? `(${unread}) ` : ''}${network} · ${t('app.title')}`;
     });
     chat.onNotify = (buffer, line) => {
-      if (!('Notification' in window) || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
-      const n = new Notification(buffer.kind === 'query' ? line.nick : `${line.nick} · ${buffer.name.peek()}`, {
+      const target = buffer.name.peek();
+      void notify({
+        title: buffer.kind === 'query' ? line.nick : `${line.nick} · ${target}`,
         body: line.voice ? t('voice.message') : previewText(line.text, markdownEnabled(), 200),
         // The same tag the service worker uses for a push, so a page
         // notification and a push for one conversation replace each other.
-        tag: buffer.name.peek().toLowerCase(),
-        icon: '/icon.svg',
-      });
-      n.onclick = () => {
-        window.focus();
-        chat.select(chat.key(buffer.name.peek()));
-        n.close();
-      };
+        tag: target.toLowerCase(),
+        target,
+      }, openTarget);
     };
 
     const credentials = credentialsOf(login, usingToken);

@@ -530,8 +530,6 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 .emoji-grid .emoji:hover, .emoji-grid .emoji:focus-visible { background: var(--surface-2); }
 .emoji-empty { padding: 16px 4px; text-align: center; }
 
-.upload-status { font-size: var(--fs-xs); color: var(--muted); padding: 0 6px 4px; }
-.upload-status:empty { display: none; }
 
 /* Voice recording bar. */
 .recording-bar {
@@ -564,10 +562,14 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 
 /* ----- members ------------------------------------------------------------ */
 
-.members { border-left: 1px solid var(--border); background: var(--surface); overflow-y: auto; padding: max(8px, env(safe-area-inset-top)) 8px 8px; display: none; }
-.members-open .members { display: block; }
+.members { border-left: 1px solid var(--border); background: var(--surface); min-height: 0; flex-direction: column; padding: max(8px, env(safe-area-inset-top)) 8px 8px; display: none; }
+.members-open .members { display: flex; }
 .members h2 { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 12px 10px 8px; font-weight: 700; }
-.members-list { list-style: none; margin: 0; padding: 0; }
+.members-search { margin: 0 2px 8px; width: calc(100% - 4px); }
+.members-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+/* Only the rows in view exist: their height is ROW in ui/members.ts. */
+.members-list { --member-row: 46px; list-style: none; margin: 0; padding: 0; position: relative; }
+.members-list > li { position: absolute; left: 0; right: 0; height: var(--member-row); display: flex; align-items: center; }
 .member { width: 100%; text-align: left; justify-content: flex-start; background: none; border: none; padding: 5px 8px; min-height: 42px; border-radius: var(--radius-sm); gap: 10px; font-weight: 500; }
 .member:hover { background: var(--surface-2); }
 .member-text { display: grid; min-width: 0; line-height: 1.25; }
@@ -579,6 +581,36 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 .members-list .away .presence::after { background: var(--warn); }
 .members-list .away .member-name { color: var(--muted); }
 .members-list .away .avatar { opacity: 0.6; }
+
+/* ----- channels: list, settings, moderation --------------------------------- */
+
+.nav-head { display: flex; align-items: end; justify-content: space-between; }
+.nav-head .icon-button { width: 32px; height: 32px; min-height: 0; margin-right: 4px; }
+.nav-head .icon-button .icon { width: 15px; height: 15px; }
+.channel-list { list-style: none; margin: 0; padding: 0; height: min(420px, 50vh); overflow-y: auto; overscroll-behavior: contain; }
+.channel-entry { width: 100%; justify-content: flex-start; text-align: left; background: none; border: none; gap: 10px; min-height: 46px; padding: 6px 10px; font-weight: 500; }
+.channel-entry:hover { background: var(--surface-2); }
+.channel-entry .icon { width: 17px; height: 17px; color: var(--muted); flex: none; }
+.channel-text { flex: 1; min-width: 0; display: grid; }
+.channel-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ban-list, .ignore-list { list-style: none; margin: 0; padding: 0; }
+.ban-list li, .ignore-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.ban-text { display: grid; min-width: 0; }
+.ban-text code { overflow-wrap: anywhere; }
+.account-part { border-bottom: 1px solid var(--border); padding: 0 0 var(--sp-2); }
+.account-part > summary { cursor: pointer; font-weight: 550; padding: var(--sp-2) 0; }
+.moderation { border-top: 1px solid var(--border); margin-top: var(--sp-3); }
+.moderation h3 { font-size: var(--fs-sm); margin: var(--sp-3) 0 var(--sp-2); }
+
+/* ----- files on their way --------------------------------------------------- */
+
+.uploads { list-style: none; margin: 0; padding: 0 6px 4px; display: grid; gap: 4px; font-size: var(--fs-sm); }
+.upload { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.upload-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.upload progress { width: 120px; accent-color: var(--accent); }
+.upload .icon-button { width: 28px; height: 28px; min-height: 0; }
+.upload .error-text { color: var(--mention); }
+.history-bottom { display: grid; place-items: center; min-height: 44px; font-size: var(--fs-sm); }
 
 /* ----- "a new version is ready" ------------------------------------------- */
 .update-host { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(88px + env(safe-area-inset-bottom)); z-index: 55; width: max-content; max-width: calc(100vw - 32px); }

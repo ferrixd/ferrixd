@@ -75,6 +75,7 @@ export const WANTED_CAPS = [
   'invite-notify',
   'standard-replies',
   'draft/chathistory',
+  'draft/event-playback',
   'draft/read-marker',
   'draft/multiline',
   'draft/message-redaction',
@@ -222,6 +223,11 @@ export class IrcClient {
   private outBatchSplits = 0;
   /** Other nicks tried for this connection after a 433 at registration. */
   private nickTries = 0;
+  /** The nick the user chose last, for the next connection (null: the one
+   * from the login). One the server gave is not kept. */
+  readonly chosenNick: Signal<string | null> = signal(null);
+  /** The nick the user asked for and the server has not confirmed yet. */
+  private askedNick: string | null = null;
   private saslBuffer = '';
   /** `renames`: nick changes seen while the batch was open (folded old
    * nick to new nick), applied to the snapshot rows that arrive later. */
@@ -493,6 +499,7 @@ export class IrcClient {
 
   private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    if (command === 'NICK' && this.state.peek() === 'connected') this.askedNick = params[0] ?? null;
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
     const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, command, params, tags, ...hooks };
@@ -615,6 +622,7 @@ export class IrcClient {
     this.quietLabels.clear();
     this.triedPlain = false;
     this.nickTries = 0;
+    this.askedNick = null;
     // A new connection starts with a full bucket and nothing left over.
     this.dropQueue();
     this.outTokens = SEND_BURST;
@@ -641,7 +649,7 @@ export class IrcClient {
       this.lastSeen = Date.now();
       this.capListing = true;
       this.send('CAP', ['LS', '302']);
-      this.send('NICK', [options.nick]);
+      this.send('NICK', [this.chosenNick.peek() ?? options.nick]);
       this.send('USER', [options.nick.toLowerCase().replace(/[^a-z0-9]/g, '') || 'web', '0', '*', options.realname ?? options.nick]);
       clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => this.keepalive(), 30_000);
@@ -853,6 +861,8 @@ export class IrcClient {
       case 'NICK':
         if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {
           this.nick.value = msg.params[0] ?? this.nick.value;
+          if (this.nick.value === this.askedNick) this.chosenNick.value = this.askedNick;
+          this.askedNick = null;
         }
         break;
       case 'ERROR':
@@ -922,6 +932,14 @@ export class IrcClient {
   /** The server does not take our nick, before the welcome. */
   private nickRefused(msg: Message): void {
     const refused = msg.params[1];
+    // The one chosen last is taken (or no longer allowed) by now: back to
+    // the one from the login.
+    const chosen = this.chosenNick.peek();
+    if (chosen && this.options && chosen !== this.options.nick && refused === chosen) {
+      this.chosenNick.value = null;
+      this.send('NICK', [this.options.nick]);
+      return;
+    }
     // An invalid nick never gets a welcome: stop here with the reason
     // instead of waiting for the server's registration timeout.
     if (msg.command === '432') throw new FatalError(t('login.badNick', { nick: refused ?? this.options?.nick ?? '' }));

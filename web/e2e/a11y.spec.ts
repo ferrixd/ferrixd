@@ -55,6 +55,24 @@ for (const scheme of ['light', 'dark'] as const) {
     await audit(page, 'shortcuts');
     await page.keyboard.press('Escape');
 
+    // Where one is an operator, there is more.
+    const own = `#${unique('own')}`;
+    await open(page, own);
+    bob.send(`JOIN ${own}`);
+    await page.getByRole('button', { name: 'Channel settings' }).click();
+    await expect(page.getByText('Nobody.')).toBeVisible();
+    await audit(page, 'channel settings');
+    await page.keyboard.press('Escape');
+    if (isMobile) await page.getByRole('button', { name: 'Members' }).click();
+    await page.locator('.members').getByRole('button', { name: bob.nick }).click();
+    await audit(page, 'profile card');
+    await page.keyboard.press('Escape');
+    await composer(page, own).fill('/list ');
+    await composer(page, own).press('Enter');
+    await expect(page.locator('.channel-entry').first()).toBeVisible();
+    await audit(page, 'channels');
+    await page.keyboard.press('Escape');
+
     await page.keyboard.press('Control+,');
     const tabs = page.getByRole('dialog').getByRole('tab');
     for (let i = 0; i < (await tabs.count()); i++) {

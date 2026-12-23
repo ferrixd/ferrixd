@@ -4,12 +4,17 @@
  * signals and driven by an {@link IrcClient}.
  */
 
-import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
+import { batch, effect, persistedSignal, signal, type Signal } from '@bquery/bquery/reactive';
 
 import { isCallFailure } from './calls/codes';
+import { plainError } from './errors';
+import { type Cursor, type Gap, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
 import { t } from './i18n';
+import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
+import { Presence } from './presence';
+import { type SavedQueries, saveChannels, saveKeys, saveQueries, savedChannels, savedKeys, savedQueries } from './remember';
 import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone } from './irc/split';
 import { Profiles } from './profiles';
 import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
@@ -93,7 +98,11 @@ export interface Member {
 
 export type BufferKind = 'server' | 'channel' | 'query';
 
-/** Most lines kept per buffer. */
+/** Whether others are told that the user is typing. */
+export const sendTyping = persistedSignal('ferrix.sendTyping', true);
+
+/** Most lines kept per buffer: a window of the history, which moves on when
+ * more is loaded at either end. */
 export const MAX_LINES = 1000;
 /** Lines asked for per history request. */
 export const HISTORY_PAGE = 50;
@@ -104,46 +113,26 @@ const SEND_TIMEOUT_MS = 30_000;
 const HISTORY_TIMEOUT_MS = 20_000;
 /** Pages fetched at most to close a gap after a reconnect. */
 const GAP_PAGES = 10;
+/** New messages kept while the window is not at the newest one. */
+const MAX_NEWER = 200;
+/** How far back to look for direct conversations on a new device. */
+const FIRST_LOOK_MS = 30 * 24 * 60 * 60 * 1000;
+/** Conversations with news that are loaded at once; others when opened. */
+const NEWS_LOADED = 20;
+/** Direct conversations a `CHATHISTORY TARGETS` answer lists at most. */
+const TARGETS_PAGE = 100;
+/** Closed conversations remembered as closed. */
+const MAX_CLOSED = 200;
 
 let localSeq = 0;
 const localKey = () => `local-${++localSeq}`;
 
-/** `current` with a page of history in it. Sorting by time alone cannot order
- * messages of the very same millisecond: the page's own order does, around
- * the messages both have. */
-function withPage(current: readonly Line[], page: readonly Line[], known: ReadonlySet<string | undefined>, place: 'latest' | 'before'): Line[] {
-  const ahead = new Map<string, Line[]>();
-  let run: Line[] = [];
-  let last: string | undefined;
-  for (const line of page) {
-    if (line.msgid && known.has(line.msgid)) {
-      ahead.set(line.msgid, run);
-      last = line.msgid;
-      run = [];
-    } else run.push(line);
-  }
-  const merged = place === 'before' && !last ? [...run] : [];
-  for (const line of current) {
-    if (line.msgid) merged.push(...(ahead.get(line.msgid) ?? []));
-    merged.push(line);
-    if (last && line.msgid === last) merged.push(...run);
-  }
-  if (place === 'latest' && !last) merged.push(...run);
-  return merged;
-}
-
-interface Gap {
-  until: number;
-  /** Of the message at `until`, to tell it from others of that moment. */
-  msgid: string | undefined;
-  pages: number;
-}
-
-/** Whether this page of history leaves some of the gap open. */
-function open(gap: Gap, page: readonly Line[]): boolean {
-  const oldest = page[0];
-  if (!oldest || gap.pages <= 0 || (gap.msgid && page.some((l) => l.msgid === gap.msgid))) return false;
-  return gap.msgid ? oldest.time >= gap.until : oldest.time > gap.until;
+/** A request for history: the newest page (`latest`, joined to what is there;
+ * `restart`, in place of it), or the page before or after a message. */
+interface HistoryRequest {
+  kind: 'latest' | 'restart' | 'before' | 'after';
+  from: Cursor | null;
+  gap: Gap | null;
 }
 
 export class Buffer {
@@ -157,18 +146,29 @@ export class Buffer {
   readonly joined = signal(false);
   readonly historyDone = signal(false);
   readonly loadingHistory = signal(false);
+  /** Set while the newest messages are not loaded (the window is further
+   * up): the live ones that came since. Null at the newest message. */
+  readonly newer = signal<Line[] | null>(null);
+  /** The channel's modes, as far as they are known, with their parameters. */
+  readonly modes = signal<ReadonlyMap<string, string>>(new Map());
   /** The last history request got no answer, or a refusal. */
   readonly historyFailed = signal(false);
   /** Our messages the server has not confirmed (yet). */
   readonly outgoing = signal<Outgoing[]>([]);
   /** The message (by ID) the view should go to. */
   readonly jump = signal<string | null>(null);
-  /** While a reconnect's history is fetched: the newest message we had
-   * before it, and the pages left to reach it. */
+  /** The user reads further up: what they look at stays, and new messages
+   * wait in `newer` once the window is full. */
+  reading = false;
+  /** While a reconnect's history is fetched, what is still missing. */
   gap: Gap | null = null;
-  /** The history request that is out or failed: the page before a message
-   * (as the protocol names it), or the latest one. */
-  request: { before: string | null; gap: Gap | null } | null = null;
+  /** The history request that is out or failed. */
+  request: HistoryRequest | null = null;
+  /** The ends of the window where they are not a line (a page can start with
+   * a reaction, say). */
+  start: Cursor | null = null;
+  end: Cursor | null = null;
+  readonly loose = new LooseReactions();
   private historyTimer: ReturnType<typeof setTimeout> | undefined;
   readonly readMarker = signal(0);
   private readonly typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -182,25 +182,91 @@ export class Buffer {
 
   /** Merge lines in, deduplicating by msgid and keeping time order. `page`:
    * they are a page of history (the latest, or one before what is there),
-   * not something that just happened. */
-  add(lines: Line[], countUnread: boolean, page?: 'latest' | 'before'): void {
+   * not something that just happened. A full window drops its oldest lines,
+   * or with `keep: 'oldest'` its newest. */
+  add(lines: Line[], countUnread: boolean, page?: 'latest' | 'before', keep: 'newest' | 'oldest' = 'newest'): void {
     if (!lines.length) return;
-    const current = this.lines.peek();
+    const current = page ? adopt(this.lines.peek(), lines) : this.lines.peek();
     const known = new Set(current.map((l) => l.msgid).filter(Boolean));
     const fresh = lines.filter((l) => !l.msgid || !known.has(l.msgid));
     if (!fresh.length) return;
+    // Not next to what is loaded, or it would push away what is being read.
+    if (!page && (this.newer.peek() || (this.reading && current.length >= MAX_LINES))) {
+      this.wait(fresh);
+      return;
+    }
     const merged = page ? withPage(current, lines, known, page) : [...current, ...fresh];
     const first = page ? 1 : Math.max(1, current.length);
     if (merged.some((l, i) => i >= first && merged[i - 1]!.time > l.time)) merged.sort((a, b) => a.time - b.time);
     batch(() => {
-      this.lines.value = merged.slice(-MAX_LINES);
-      if (countUnread) {
-        const marker = this.readMarker.peek();
-        const counted = fresh.filter((l) => !l.self && l.time > marker && isMessage(l.kind));
-        this.unread.value += counted.length;
-        this.highlights.value += counted.filter((l) => l.highlight).length;
-      }
+      this.lines.value = this.fit(merged, keep);
+      if (countUnread) this.count(fresh);
     });
+  }
+
+  /** `lines` within the window's size; what is dropped can be loaded again. */
+  private fit(lines: Line[], keep: 'newest' | 'oldest'): Line[] {
+    if (lines.length <= MAX_LINES) return lines;
+    const cut = keep === 'oldest' ? MAX_LINES : lines.length - MAX_LINES;
+    const [head, tail] = [lines.slice(0, cut), lines.slice(cut)];
+    for (const line of keep === 'oldest' ? tail : head) this.loose.keep(line);
+    if (keep === 'oldest') {
+      this.end = null;
+      this.newer.value ??= [];
+      return head;
+    }
+    this.start = null;
+    this.historyDone.value = false;
+    return tail;
+  }
+
+  /** New messages that cannot be shown yet. */
+  private wait(lines: Line[]): void {
+    const waiting = this.newer.peek() ?? [];
+    const known = new Set(waiting.map((l) => l.msgid).filter(Boolean));
+    const fresh = lines.filter((l) => !l.msgid || !known.has(l.msgid));
+    batch(() => {
+      this.newer.value = [...waiting, ...fresh].slice(-MAX_NEWER);
+      this.count(fresh);
+    });
+  }
+
+  private count(fresh: readonly Line[]): void {
+    const marker = this.readMarker.peek();
+    const counted = fresh.filter((l) => !l.self && l.time > marker && isMessage(l.kind));
+    this.unread.value += counted.length;
+    this.highlights.value += counted.filter((l) => l.highlight).length;
+  }
+
+  /** The window reached the newest message: what waited belongs to it. */
+  attach(): void {
+    const waiting = this.newer.peek();
+    if (!waiting) return;
+    this.newer.value = null;
+    this.end = null;
+    if (waiting.length) this.add(waiting, false, 'latest');
+  }
+
+  /** Start over with `lines`, the newest page. */
+  restart(lines: Line[]): void {
+    for (const line of this.lines.peek()) this.loose.keep(line);
+    const waiting = this.newer.peek() ?? [];
+    this.lines.value = lines;
+    this.start = this.end = this.newer.value = null;
+    if (waiting.length) this.add(waiting, false, 'latest');
+  }
+
+  /** Drop what is older than `time`: messages after it are missing. */
+  dropBefore(time: number): void {
+    const lines = this.lines.peek();
+    for (const line of lines) if (line.time < time) this.loose.keep(line);
+    this.lines.value = lines.filter((l) => l.time >= time);
+    this.start = null;
+  }
+
+  /** Whether the message `msgid` is there (or waits to be shown). */
+  holds(msgid: string): boolean {
+    return [...this.lines.peek(), ...(this.newer.peek() ?? [])].some((l) => l.msgid === msgid);
   }
 
   /** A history request is out (`true`), answered (`false`) or failed. */
@@ -214,7 +280,10 @@ export class Buffer {
   }
 
   update(key: string, fn: (line: Line) => Line): void {
-    this.lines.value = this.lines.peek().map((l) => (l.msgid === key || l.key === key ? fn(l) : l));
+    const change = (l: Line) => (l.msgid === key || l.key === key ? fn(l) : l);
+    this.lines.value = this.lines.peek().map(change);
+    const waiting = this.newer.peek();
+    if (waiting?.some((l) => l.msgid === key)) this.newer.value = waiting.map(change);
   }
 
   setTyping(nick: string, active: boolean): void {
@@ -254,6 +323,8 @@ export interface Toast {
   id: number;
   kind: 'info' | 'error';
   text: string;
+  /** What can be done about it. */
+  action?: { label: string; run: () => void };
 }
 
 export class Chat {
@@ -269,11 +340,26 @@ export class Chat {
   readonly opened = signal(0);
   /** Channels asked for before the connection was ready, with their keys. */
   private readonly waitingJoins = new Map<string, string | undefined>();
+  /** Channel keys by folded name: those that worked, and those just tried. */
+  private readonly keys = savedKeys();
+  private readonly triedKeys = new Map<string, string>();
+  /** Channels asked for on this connection and not answered yet: still ours
+   * to join after a reload. */
+  private readonly joining = new Map<string, string>();
+  /** Channels that need another key than the one we have, to be asked for. */
+  readonly keyWanted = signal<string[]>([]);
+  /** The direct conversations to come back to (loaded with the welcome). */
+  private queries: SavedQueries | null = null;
+  /** Everything that happened in them before this connection is known. */
+  private caughtUp = false;
   private pendingNames = new Map<string, Map<string, Member>>();
   private toastSeq = 0;
   readonly server: Buffer;
   /** Everyone's profiles (`draft/metadata-3`). */
   readonly profiles: Profiles;
+  /** People the user does not want to hear from. */
+  readonly ignored: IgnoreList;
+  readonly presence: Presence;
 
   /** Reaction toggles sent but not answered yet, by buffer, message and
    * emoji: the state each one asked for, so a second click before the echo
@@ -300,6 +386,8 @@ export class Chat {
 
   constructor(readonly client: IrcClient) {
     this.profiles = new Profiles(client);
+    this.ignored = new IgnoreList(client);
+    this.presence = new Presence(client, () => this.buffers.peek());
     this.server = this.buffer('*', 'server');
     this.active.value = this.key('*');
     client.onMessage((msg) => this.handle(msg));
@@ -313,10 +401,21 @@ export class Chat {
         this.connectionGone();
       }
     });
+    // A guest who gets an account keeps the conversations.
+    effect(() => {
+      const owner = this.owner(client.account.value);
+      if (this.queries && client.state.value === 'connected' && this.queries.account !== owner) {
+        this.queries = { ...this.queries, account: owner };
+        this.saveQueries();
+      }
+    });
   }
 
   /** The connection closed: nothing asked on it is answered any more. */
   private connectionGone(): void {
+    this.presence.reset();
+    this.joining.clear();
+    this.caughtUp = false;
     for (const { buffer, id } of this.sending.values()) this.outgoingUnconfirmed(buffer, id);
     this.sending.clear();
     for (const buffer of this.buffers.peek()) {
@@ -428,6 +527,10 @@ export class Chat {
       buf = new Buffer(name, kind);
       this.byKey.set(key, buf);
       this.buffers.value = sortBuffers([...this.buffers.peek(), buf]);
+      if (kind === 'query' && this.queries) {
+        this.queries.closed.delete(key);
+        this.saveQueries();
+      }
     }
     return buf;
   }
@@ -439,17 +542,26 @@ export class Chat {
     this.byKey.delete(key);
     this.buffers.value = this.buffers.peek().filter((b) => b !== buf);
     if (this.active.peek() === key) this.active.value = '*';
+    if (buf.kind === 'query' && this.queries) {
+      // Closed until something new arrives, also for the next visit.
+      const { closed } = this.queries;
+      closed.delete(key);
+      closed.set(key, Math.max(this.queries.seen, lastTime(buf)));
+      for (const old of [...closed.keys()].slice(0, -MAX_CLOSED)) closed.delete(old);
+      this.saveQueries();
+    }
   }
 
   activeBuffer(): Buffer {
     return this.byKey.get(this.active.value) ?? this.server;
   }
 
-  /** Show a notice for a moment; errors stay longer (both can be closed). */
-  toast(text: string, kind: Toast['kind'] = 'info'): void {
+  /** Show a notice for a moment; errors, and what one can act on, stay
+   * longer (all can be closed). */
+  toast(text: string, kind: Toast['kind'] = 'info', action?: Toast['action']): void {
     const id = ++this.toastSeq;
-    this.toasts.value = [...this.toasts.peek(), { id, kind, text }].slice(-4);
-    setTimeout(() => this.dismissToast(id), kind === 'error' ? 12_000 : 6000);
+    this.toasts.value = [...this.toasts.peek(), { id, kind, text, ...(action ? { action } : {}) }].slice(-4);
+    setTimeout(() => this.dismissToast(id), action ? 30_000 : kind === 'error' ? 12_000 : 6000);
   }
 
   dismissToast(id: number): void {
@@ -500,15 +612,24 @@ export class Chat {
 
   /** The buffer a PRIVMSG/NOTICE/TAGMSG belongs to. */
   private targetBuffer(msg: Message): Buffer {
-    const target = msg.params[0] ?? '*';
+    const target = this.wholeChannel(msg.params[0] ?? '*');
     const from = msg.source?.name ?? '*';
     if (this.client.isChannel(target)) return this.buffer(target, 'channel');
     if (target.startsWith('$') || !msg.source?.user || target === '*') return this.server;
     return this.me(from) ? this.buffer(target, 'query') : this.buffer(from, 'query');
   }
 
+  /** `#chan` for a message to its operators (`@#chan`) only. */
+  private wholeChannel(target: string): string {
+    const prefixes = this.client.isupport.get('STATUSMSG') ?? '';
+    const channel = target.slice(1);
+    return target && prefixes.includes(target[0]!) && this.client.isChannel(channel) ? channel : target;
+  }
+
   private messageLine(msg: Message): { buffer: Buffer; line: Line } | null {
     const line = this.lineOf(msg);
+    // The history does not keep what was not for everybody.
+    if (line && this.wholeChannel(msg.params[0] ?? '') !== msg.params[0]) delete line.msgid;
     return line && { buffer: this.targetBuffer(msg), line };
   }
 
@@ -552,20 +673,34 @@ export class Chat {
   }
 
   private deliver(buffer: Buffer, line: Line): void {
-    const seen = this.visible(buffer);
-    buffer.add([line], !seen);
+    const shown = this.visible(buffer);
+    buffer.add([line], !shown || Boolean(buffer.newer.peek()));
+    // (Shown, but with the view further up in the history: not seen.)
+    const seen = shown && !buffer.newer.peek();
     if (seen && !line.self) this.markRead(buffer);
-    if (!seen && !line.self && (line.highlight || buffer.kind === 'query') && isMessage(line.kind)) {
-      this.onNotify?.(buffer, line);
+    if (buffer.kind === 'query' && this.caughtUp && this.queries && line.time > this.queries.seen) {
+      this.queries.seen = line.time;
+      this.saveQueries();
     }
+    if (!shown && !line.self && (line.highlight || buffer.kind === 'query') && isMessage(line.kind)) {
+      try {
+        this.onNotify?.(buffer, line);
+      } catch (err) {
+        console.error(err);
+      }
+    }
+    // What one sends goes to the end of the conversation, and so does one.
+    if (line.self && buffer.newer.peek() && isMessage(line.kind)) this.toLatest(buffer);
   }
 
   private handle(msg: Message): void {
     // A refused message says so itself, where it stands.
     if (msg.tags.label && this.answered(msg, msg.tags.label)) return;
+    if (HIDEABLE.has(msg.command) && this.ignored.has(msg.source?.name, msg.tags.account)) return;
     const handler = this.handlers.get(msg.command);
     if (handler) handler(msg, msg.params);
-    else if (/^[0-9]{3}$/.test(msg.command)) this.numeric(msg);
+    // The answer to a question of the client's own is not for the log.
+    else if (/^[0-9]{3}$/.test(msg.command) && !(asked(msg.tags.label) && msg.command < '400')) this.numeric(msg);
   }
 
   /** What each command does to the chat; other numerics go to `numeric`. */
@@ -575,7 +710,7 @@ export class Chat {
     ['TAGMSG', (msg) => this.tagged(msg)],
     ['REDACT', (msg, [target = '', id = '']) => {
       const buffer = this.find(target) ?? this.find(msg.source?.name ?? '');
-      buffer?.update(id, (l) => ({ ...l, redacted: true, text: '' }));
+      buffer?.update(id, redacted);
     }],
     ['JOIN', (msg) => this.joined(msg)],
     ['PART', (msg) => this.left(msg)],
@@ -589,27 +724,71 @@ export class Chat {
     ['332', (_msg, [, channel = '', topic = '']) => void this.setTopic(channel, topic)],
     ['353', (msg) => this.names(msg)],
     ['366', (_msg, [, channel = '']) => this.namesEnd(this.key(channel))],
+    ['324', (_msg, [, channel = '', ...modes]) => {
+      const buffer = this.find(channel);
+      if (!buffer) return;
+      buffer.modes.value = new Map();
+      this.applyModes(buffer, modes);
+    }],
+    ['475', (msg, [, channel = '']) => this.wrongKey(msg, channel)],
     ['MODE', (msg, [target = '', ...modes]) => {
       const buffer = this.find(target);
       if (buffer?.kind !== 'channel') return;
-      this.applyPrefixModes(buffer, modes);
+      this.applyModes(buffer, modes);
       buffer.add([this.line(msg, 'mode', modes.join(' '))], false);
     }],
-    ['AWAY', (msg, params) => this.setAway(msg.source?.name ?? '', params.length > 0)],
+    ['AWAY', (msg, params) => this.setMember(msg.source?.name ?? '', (m) => ({ ...m, away: params.length > 0 }))],
+    ['ACCOUNT', (msg, [account = '*']) => this.setMember(msg.source?.name ?? '', ({ account: _old, ...m }) => (account === '*' ? m : { ...m, account }))],
     ['MARKREAD', (msg) => this.markedRead(msg)],
     ['RENAME', (msg) => this.channelRenamed(msg)],
-    ['INVITE', (msg, [, channel = '']) => {
-      const text = t('chat.invited', { nick: msg.source?.name ?? '', channel });
+    ['INVITE', (msg, [who = '', channel = '']) => this.invited(msg.source?.name ?? '', who, channel)],
+    ['WALLOPS', (msg, params) => {
+      const text = t('chat.wallops', { nick: msg.source?.name ?? '', text: params.at(-1) ?? '' });
       this.toast(text);
       this.info(text);
     }],
+    ['WARN', (_msg, params) => {
+      this.toast(params.at(-1) ?? '', 'error');
+      this.info(params.at(-1) ?? '', 'error');
+    }],
+    ['NOTE', (msg, params) => this.noted(msg, params)],
     ['FAIL', (_msg, params) => this.failed(params)],
     ['ERROR', (_msg, [reason]) => this.info(reason ?? t('state.disconnected'), 'error')],
     ['001', (_msg, params) => {
       this.rejoin();
+      this.restoreQueries();
       this.info(params.at(-1) ?? '');
     }],
+    ['376', (msg) => this.greeted(msg)],
+    ['422', (msg) => this.greeted(msg)],
   ]);
+
+  /** The welcome is complete, and with it what the server supports. */
+  private greeted(msg: Message): void {
+    if (msg.command === '376') this.numeric(msg);
+    // Announcements of the operators reach only those who want them (`+w`).
+    this.client.send('MODE', [this.client.nick.peek(), '+w']);
+    this.ignored.sync();
+    void this.catchUp();
+  }
+
+  /** Somebody was invited to `channel`: me, or (`invite-notify`) another. */
+  private invited(by: string, who: string, channel: string): void {
+    if (!this.me(who)) {
+      this.info(t('chat.invitedOther', { nick: by, who }), 'info', this.find(channel) ?? this.server);
+      return;
+    }
+    const text = t('chat.invited', { nick: by, channel });
+    this.toast(text, 'info', { label: t('chat.joinInvited', { channel }), run: () => this.join(channel) });
+    this.info(text);
+  }
+
+  /** A note of the server, unless it answers something the client asked for
+   * by itself (a token among them, which is nobody's to read). */
+  private noted(msg: Message, params: string[]): void {
+    if (asked(msg.tags.label) || (params[0] === 'ACCOUNT' && /TOKEN/.test(params[1] ?? ''))) return;
+    this.info(params.at(-1) ?? '');
+  }
 
   /** A message or notice. */
   private spoken(msg: Message): void {
@@ -630,15 +809,30 @@ export class Chat {
     const pending = this.pendingNames.get(channel);
     this.pendingNames.delete(channel);
     const buffer = this.byKey.get(channel);
-    if (buffer && pending) buffer.members.value = pending;
+    if (!buffer || !pending) return;
+    // Who was away is so until we hear otherwise.
+    const before = buffer.members.peek();
+    for (const [key, member] of pending) {
+      const known = before.get(key);
+      if (known) pending.set(key, { ...known, nick: member.nick, prefix: member.prefix });
+    }
+    buffer.members.value = pending;
+    if (this.active.peek() === channel) this.presence.look(buffer);
   }
 
-  private setAway(nick: string, away: boolean): void {
+  /** What is known about `nick` changes, in every channel. */
+  private setMember(nick: string, change: (member: Member) => Member): void {
     const folded = this.client.fold(nick);
     for (const buffer of this.buffers.peek()) {
       const member = buffer.members.peek().get(folded);
-      if (member) buffer.setMembers((m) => m.set(folded, { ...member, away }));
+      if (member) buffer.setMembers((m) => m.set(folded, change(member)));
     }
+  }
+
+  /** The account `nick` is logged in to, as far as it is known. */
+  accountOf(nick: string): string | undefined {
+    const folded = this.client.fold(nick);
+    return this.buffers.peek().map((b) => b.members.peek().get(folded)?.account).find(Boolean);
   }
 
   private failed(p: string[]): void {
@@ -668,6 +862,29 @@ export class Chat {
     if ((react || unreact) && target) this.reaction(msg, buffer, target, react, unreact);
   }
 
+  /** The key we have for `channel` is wrong, or there is none yet. */
+  private wrongKey(msg: Message, channel: string): void {
+    const key = this.key(channel);
+    this.triedKeys.delete(key);
+    this.info(plainError(msg), 'error');
+    // Kept, so the channel is still there after a reload.
+    this.joining.set(key, channel);
+    if (!this.keyWanted.peek().includes(channel)) this.keyWanted.value = [...this.keyWanted.peek(), channel];
+  }
+
+  /** The user gave a key for a channel that wants one, or gave up. */
+  answerKey(channel: string, key: string | null): void {
+    this.keyWanted.value = this.keyWanted.peek().filter((c) => c !== channel);
+    if (key) {
+      this.join(channel, key);
+      return;
+    }
+    this.joining.delete(this.key(channel));
+    this.keys.delete(this.key(channel));
+    saveKeys(this.keys);
+    this.saveChannels();
+  }
+
   /** Somebody joined a channel, maybe me. */
   private joined(msg: Message): void {
     const p = msg.params;
@@ -677,7 +894,7 @@ export class Chat {
     if (this.me(nick)) {
       buffer.joined.value = true;
       buffer.name.value = channel;
-      this.saveChannels();
+      this.inChannel(channel);
       this.requestHistory(buffer);
       if (this.active.peek() === '*' || this.pendingFocus === this.key(channel)) {
         this.active.value = this.key(channel);
@@ -695,6 +912,20 @@ export class Chat {
       this.joinSeen.set(`${this.key(channel)}\0${this.client.fold(nick)}`, this.reactSeq);
       buffer.add([this.line(msg, 'join', '')], false);
     }
+  }
+
+  /** I am in `channel`: the key that opened it is the one to keep. */
+  private inChannel(channel: string): void {
+    const key = this.key(channel);
+    const tried = this.triedKeys.get(key);
+    this.triedKeys.delete(key);
+    this.joining.delete(key);
+    if (this.keyWanted.peek().some((c) => this.key(c) === key)) this.keyWanted.value = this.keyWanted.peek().filter((c) => this.key(c) !== key);
+    if (tried && this.keys.get(key) !== tried) {
+      this.keys.set(key, tried);
+      saveKeys(this.keys);
+    }
+    this.saveChannels();
   }
 
   private quit(msg: Message): void {
@@ -715,6 +946,7 @@ export class Chat {
     const from = msg.source?.name ?? '';
     const to = p[0] ?? '';
     const folded = this.client.fold(from);
+    this.ignored.renamed(from, to, msg.tags.account);
     for (const buffer of this.buffers.peek()) {
       const member = buffer.members.peek().get(folded);
       if (member) {
@@ -731,6 +963,7 @@ export class Chat {
       this.byKey.delete(folded);
       this.byKey.set(this.client.fold(to), query);
       query.name.value = to;
+      this.saveQueries();
       if (this.active.peek() === folded) this.active.value = this.client.fold(to);
     }
   }
@@ -771,6 +1004,12 @@ export class Chat {
       this.byKey.delete(oldKey);
       this.byKey.set(this.key(p[1] ?? ''), buffer);
       buffer.name.value = p[1] ?? '';
+      const key = this.keys.get(oldKey);
+      if (key) {
+        this.keys.delete(oldKey);
+        this.keys.set(this.key(p[1] ?? ''), key);
+        saveKeys(this.keys);
+      }
       if (this.active.peek() === oldKey) this.active.value = this.key(p[1] ?? '');
       this.saveChannels();
     }
@@ -793,7 +1032,7 @@ export class Chat {
       buffer.setMembers((m) => m.delete(this.client.fold(gone)));
     }
     const line = this.line(msg, msg.command === 'KICK' ? 'kick' : 'part', reason);
-    if (msg.command === 'KICK') line.text = `${gone}${reason ? `: ${reason}` : ''}`;
+    if (msg.command === 'KICK') line.text = kickText(gone, reason);
     buffer.add([line], false);
   }
 
@@ -868,12 +1107,18 @@ export class Chat {
       if (react) this.ownReacts.add(ownKey);
       else this.ownReacts.delete(ownKey);
     }
-    if (react) {
-      this.noteReaction(bufferKey, target, react, nick);
-      buffer.update(target, (l) => withReaction(l, react, nick, (n) => this.client.fold(n)));
-    } else if (unreact) {
-      buffer.update(target, (l) => withoutReaction(l, unreact, nick, (n) => this.client.fold(n)));
-    }
+    if (react) this.noteReaction(bufferKey, target, react, nick);
+    if (buffer.loose.first(msg.tags.msgid)) this.reacted(buffer, { target, emoji, nick, on: Boolean(react) });
+  }
+
+  /** Show a reaction with its message, or keep it until that is loaded. */
+  private reacted(buffer: Buffer, reaction: Reaction): void {
+    if (buffer.holds(reaction.target)) buffer.update(reaction.target, (l) => this.withChange(l, reaction));
+    else buffer.loose.add(reaction);
+  }
+
+  private withChange(line: Line, { emoji, nick, on }: Reaction): Line {
+    return (on ? withReaction : withoutReaction)(line, emoji, nick, (n) => this.client.fold(n));
   }
 
   /** Whether the echo of a reaction set (`on`) or taken back answers the
@@ -904,8 +1149,10 @@ export class Chat {
     // 422 (no MOTD) is routine, and so is 433 (nick in use) while
     // connecting, where the client picks another nick by itself.
     if (code === 433 && this.client.state.peek() !== 'connected') return;
-    if (code >= 400 && code < 600 && code !== 422) {
-      this.toast(msg.params.at(-1) ?? text, 'error');
+    if (code >= 400 && code < 600) {
+      // (A channel that will not have us is not asked for again.)
+      if (JOIN_REFUSED.has(code) && this.joining.delete(this.key(msg.params[1] ?? ''))) this.saveChannels();
+      this.toast(plainError(msg), 'error');
       this.info(text, 'error');
     } else if (!QUIET_NUMERICS.has(code) && !(code >= 760 && code <= 775)) {
       // (760–775: metadata replies, which the profile store reads.)
@@ -918,12 +1165,27 @@ export class Chat {
     return prefix.split(')')[1] ?? '@+';
   }
 
-  private applyPrefixModes(buffer: Buffer, args: string[]): void {
+  /** Whether I am an operator of `buffer` (reactive). */
+  operates(buffer: Buffer): boolean {
+    const mine = buffer.members.value.get(this.client.fold(this.client.nick.value))?.prefix ?? '';
+    return buffer.kind === 'channel' && buffer.joined.value && this.isOperator(mine);
+  }
+
+  /** Whether `prefix` is that of an operator, or a higher one. */
+  isOperator(prefix: string): boolean {
+    const [modes = 'ov', chars = '@+'] = (this.client.isupport.get('PREFIX') ?? '(ov)@+').replace('(', '').split(')');
+    const operator = modes.indexOf('o');
+    return [...prefix].some((c) => chars.includes(c) && chars.indexOf(c) <= operator);
+  }
+
+  /** What a change of modes means for the members and the channel. */
+  private applyModes(buffer: Buffer, args: string[]): void {
     const prefix = this.client.isupport.get('PREFIX') ?? '(ov)@+';
     const [modes = 'ov', chars = '@+'] = prefix.replace('(', '').split(')');
     const [listModes = '', alwaysArg = '', setArg = ''] = (this.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',');
     let adding = true;
     let argIndex = 1;
+    const set = new Map(buffer.modes.peek());
     for (const c of args[0] ?? '') {
       if (c === '+' || c === '-') {
         adding = c === '+';
@@ -932,6 +1194,11 @@ export class Chat {
       const needs = modes.includes(c) || listModes.includes(c) || alwaysArg.includes(c) || (adding && setArg.includes(c));
       const arg = needs ? args[argIndex++] : undefined;
       const idx = modes.indexOf(c);
+      if (idx === -1 && !listModes.includes(c)) {
+        if (adding) set.set(c, arg ?? '');
+        else set.delete(c);
+        if (c === 'k') this.keyChanged(buffer, adding ? arg : undefined);
+      }
       if (idx === -1 || !arg) continue;
       const folded = this.client.fold(arg);
       const member = buffer.members.peek().get(folded);
@@ -941,6 +1208,17 @@ export class Chat {
       if (adding) next = [...chars].filter((ch) => ch === char || next.includes(ch)).join('');
       buffer.setMembers((m) => m.set(folded, { ...member, prefix: next }));
     }
+    buffer.modes.value = set;
+  }
+
+  /** The channel has another key, or none any more. */
+  private keyChanged(buffer: Buffer, key: string | undefined): void {
+    const name = this.key(buffer.name.peek());
+    // (Some servers show `*` for it.)
+    if (key === '*' || this.keys.get(name) === key) return;
+    if (key) this.keys.set(name, key);
+    else this.keys.delete(name);
+    saveKeys(this.keys);
   }
 
   /** The chat lines of stored messages (a history page, search results),
@@ -955,37 +1233,131 @@ export class Chat {
     return lines;
   }
 
+  /** What a page of history contains: its lines, and the reactions to them
+   * and to others. */
+  private readPage(buffer: Buffer, messages: readonly Message[]): Line[] {
+    const lines: Line[] = [];
+    const reactions: Reaction[] = [];
+    for (const m of messages) {
+      if (this.ignored.has(m.source?.name, m.tags.account)) continue;
+      const line = this.storedLine(m);
+      if (line) lines.push(line);
+      const reaction = m.command === 'TAGMSG' ? reactionOf(m) : null;
+      if (reaction && buffer.loose.first(m.tags.msgid)) reactions.push(reaction);
+    }
+    const loaded = new Map(lines.flatMap((l, i) => (l.msgid && !buffer.holds(l.msgid) ? [[l.msgid, i] as const] : [])));
+    const change = (at: number, reaction: Reaction) => (lines[at] = this.withChange(lines[at]!, reaction));
+    // What was known of them before, then this page's, then what newer
+    // pages (or live messages) said.
+    const known = [...loaded].flatMap(([msgid, at]) => {
+      const loose = buffer.loose.take(msgid);
+      if (loose) lines[at] = { ...lines[at]!, reactions: loose.reactions };
+      return loose ? [[at, loose.later] as const] : [];
+    });
+    for (const reaction of reactions) {
+      const at = loaded.get(reaction.target);
+      if (at === undefined) this.reacted(buffer, reaction);
+      else change(at, reaction);
+    }
+    for (const [at, later] of known) for (const reaction of later) change(at, reaction);
+    return lines;
+  }
+
+  /** The line of a stored message or event. */
+  private storedLine(m: Message): Line | null {
+    const [first = '', second = '', third = ''] = m.params;
+    const event = (kind: LineKind, text: string) => (this.me(m.source?.name) && kind !== 'topic' && kind !== 'mode' && kind !== 'nick' && kind !== 'kick' ? null : this.line(m, kind, text));
+    switch (m.command) {
+      case 'PRIVMSG':
+      case 'NOTICE':
+        return this.lineOf(m);
+      case 'JOIN':
+        return event('join', '');
+      case 'PART':
+        return event('part', second);
+      case 'QUIT':
+        return event('quit', first);
+      case 'NICK':
+        return event('nick', first);
+      case 'KICK':
+        return event('kick', kickText(second, third));
+      case 'TOPIC':
+        return event('topic', second);
+      case 'MODE':
+        return event('mode', m.params.slice(1).join(' '));
+      default:
+        return null;
+    }
+  }
+
   private handleBatch(b: Batch): void {
     if (b.type !== 'chathistory') {
-      for (const m of b.messages) this.handle(m);
+      // (The label of an answer in several lines is the batch's.)
+      const { label } = b.tags;
+      for (const m of b.messages) this.handle(label && !m.tags.label ? { ...m, tags: { ...m.tags, label } } : m);
       return;
     }
     const target = b.params[0] ?? '';
     const buffer = this.find(target) ?? (this.client.isChannel(target) ? this.buffer(target, 'channel') : this.buffer(target, 'query'));
-    const lines = this.historyLines(b.messages);
-    const full = b.messages.length >= HISTORY_PAGE;
-    // After a reconnect: everything missed, not only the newest page.
+    const page = b.messages.map(cursorOf);
+    const ended = HISTORY_END in b.tags;
     const { gap } = buffer;
-    const place = buffer.request && !buffer.request.before ? 'latest' : 'before';
+    const { kind, from } = buffer.request ?? { kind: 'before' as const, from: null };
     buffer.gap = null;
     buffer.request = null;
     const known = new Set(buffer.lines.peek().map((l) => l.msgid));
     batch(() => {
-      buffer.add(lines, false, place);
-      buffer.setLoading(false);
+      const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0);
+      for (const id of deletedIn(buffer.lines.peek(), page, until)) buffer.update(id, redacted);
+      const lines = this.readPage(buffer, b.messages);
+      this.placePage(buffer, { kind, lines, page, gap, full: page.length >= HISTORY_PAGE && !ended, lost: kind === 'after' && !page.length && !ended });
       this.dropConfirmed(buffer, lines.filter((l) => !l.msgid || !known.has(l.msgid)));
-      if (gap && full && open(gap, lines)) {
-        this.requestBefore(buffer, lines[0]!, { ...gap, pages: gap.pages - 1 });
-      } else if (!full && !gap) buffer.historyDone.value = true;
-      const marker = buffer.readMarker.peek();
-      const unread = buffer.lines.peek().filter((l) => !l.self && isMessage(l.kind) && l.time > marker);
-      if (!this.visible(buffer)) {
-        buffer.unread.value = unread.length;
-        buffer.highlights.value = unread.filter((l) => l.highlight).length;
-      }
+      if (!buffer.request) buffer.setLoading(false);
+      if (!buffer.newer.peek() && !this.visible(buffer)) this.recount(buffer);
     });
     // Shown already, the missed messages of a reconnect included.
     if (this.visible(buffer) && !buffer.gap) this.markRead(buffer);
+  }
+
+  /** Put a page of history where it belongs, and ask for the next one if
+   * messages are still missing in between. */
+  private placePage(
+    buffer: Buffer,
+    { kind, lines, page, gap, full, lost }: { kind: HistoryRequest['kind']; lines: Line[]; page: readonly Cursor[]; gap: Gap | null; full: boolean; lost: boolean },
+  ): void {
+    const [oldest] = page;
+    if (kind === 'restart') {
+      buffer.restart(lines);
+      buffer.start = oldest ?? null;
+      buffer.historyDone.value = !full;
+    } else if (kind === 'after') {
+      if (lost) {
+        // The server no longer knows the message to go on from.
+        this.toLatest(buffer);
+        return;
+      }
+      buffer.add(lines, false, 'latest');
+      buffer.end = page.at(-1) ?? buffer.end;
+      if (!full) buffer.attach();
+    } else {
+      // After a reconnect: everything missed, not only the newest page.
+      const older = kind === 'before' && !gap;
+      buffer.add(lines, false, kind === 'latest' ? 'latest' : 'before', older ? 'oldest' : 'newest');
+      if (older) buffer.start = oldest ?? buffer.start;
+      if (gap && full && oldest && leavesOpen(gap, page)) {
+        if (gap.pages > 0) this.askHistory(buffer, { kind: 'before', from: oldest, gap: { ...gap, pages: gap.pages - 1 } });
+        // Too much was missed: go on from here, without a hole.
+        else buffer.dropBefore(oldest.time);
+      } else if (!full && !gap) buffer.historyDone.value = true;
+    }
+  }
+
+  /** Count what is unread from the lines that are there. */
+  private recount(buffer: Buffer): void {
+    const marker = buffer.readMarker.peek();
+    const unread = buffer.lines.peek().filter((l) => !l.self && isMessage(l.kind) && l.time > marker);
+    buffer.unread.value = unread.length;
+    buffer.highlights.value = unread.filter((l) => l.highlight).length;
   }
 
   /** Unconfirmed messages of ours that turned up in the history were sent
@@ -1014,38 +1386,67 @@ export class Chat {
     const name = buffer.name.peek();
     if (this.client.has('draft/read-marker')) this.client.send('MARKREAD', [name]);
     if (!this.client.has('draft/chathistory')) return;
+    if (buffer.newer.peek()) {
+      // Further up in the history: what was missed is loaded on the way
+      // down, unless nobody is reading there.
+      if (!this.visible(buffer)) this.toLatest(buffer);
+      return;
+    }
     const newest = buffer.lines.peek().findLast((l) => isMessage(l.kind));
     // A gap that was still being closed stays one.
     const before = buffer.request?.gap;
     const gap = newest && { until: newest.time, msgid: newest.msgid, pages: GAP_PAGES };
-    this.askHistory(buffer, null, gap && before && before.until <= gap.until ? { ...before, pages: GAP_PAGES } : (gap ?? null));
+    this.askHistory(buffer, {
+      kind: 'latest',
+      from: newest ? cursorAt(newest) : null,
+      gap: gap && before && before.until <= gap.until ? { ...before, pages: GAP_PAGES } : (gap ?? null),
+    });
   }
 
-  private askHistory(buffer: Buffer, before: string | null, gap: Gap | null): void {
+  private askHistory(buffer: Buffer, request: HistoryRequest): void {
+    const { kind, from, gap } = request;
     buffer.gap = gap;
-    buffer.request = { before, gap };
+    buffer.request = request;
     buffer.setLoading(true);
-    this.client.send('CHATHISTORY', [before ? 'BEFORE' : 'LATEST', buffer.name.peek(), before ?? '*', String(HISTORY_PAGE)]);
+    const [sub, at] = kind === 'before' || kind === 'after' ? [kind.toUpperCase(), from ? selector(from) : '*'] : ['LATEST', '*'];
+    this.client.send('CHATHISTORY', [sub, buffer.name.peek(), at, String(HISTORY_PAGE)]);
   }
 
-  private requestBefore(buffer: Buffer, line: Line, gap: Gap | null = null): void {
-    this.askHistory(buffer, line.msgid ? `msgid=${line.msgid}` : `timestamp=${formatTime(line.time)}`, gap);
+  /** Whether history can be asked for now; repeats what failed instead. */
+  private mayLoad(buffer: Buffer): boolean {
+    if (!this.client.has('draft/chathistory') || buffer.loadingHistory.peek()) return false;
+    if (!buffer.historyFailed.peek() || !buffer.request) return true;
+    this.askHistory(buffer, buffer.request);
+    return false;
   }
 
   /** Load the page before the oldest line we have, or what failed to load. */
   loadOlder(buffer: Buffer): void {
-    if (!this.client.has('draft/chathistory') || buffer.loadingHistory.peek()) return;
-    if (buffer.historyFailed.peek() && buffer.request) {
-      this.askHistory(buffer, buffer.request.before, buffer.request.gap);
-      return;
-    }
-    if (buffer.historyDone.peek()) return;
-    const oldest = buffer.lines.peek().find((l) => isMessage(l.kind));
-    if (oldest) this.requestBefore(buffer, oldest);
-    else this.askHistory(buffer, null, null);
+    if (!this.mayLoad(buffer) || buffer.historyDone.peek()) return;
+    const lines = buffer.lines.peek();
+    const oldest = lines.find((l) => l.msgid) ?? lines.find((l) => isMessage(l.kind));
+    const from = buffer.start ?? (oldest ? cursorAt(oldest) : null);
+    this.askHistory(buffer, { kind: from ? 'before' : 'latest', from, gap: null });
+  }
+
+  /** Load the page after the newest line we have, when that is not the
+   * newest there is. */
+  loadNewer(buffer: Buffer): void {
+    if (!buffer.newer.peek() || !this.mayLoad(buffer)) return;
+    const newest = buffer.lines.peek().findLast((l) => l.msgid);
+    const from = buffer.end ?? (newest ? cursorAt(newest) : null);
+    if (from) this.askHistory(buffer, { kind: 'after', from, gap: null });
+    else this.toLatest(buffer);
+  }
+
+  /** Leave the place in the history for the newest messages. */
+  toLatest(buffer: Buffer): void {
+    if (this.client.has('draft/chathistory')) this.askHistory(buffer, { kind: 'restart', from: null, gap: null });
   }
 
   markRead(buffer: Buffer): void {
+    // (The newest messages are not even loaded.)
+    if (buffer.newer.peek()) return;
     const last = buffer.lines.peek().findLast((l) => isMessage(l.kind));
     const time = last?.time ?? Date.now();
     const had = buffer.unread.peek() > 0 || time > buffer.readMarker.peek();
@@ -1058,11 +1459,16 @@ export class Chat {
   select(key: string): void {
     this.active.value = key;
     const buffer = this.byKey.get(key);
-    if (buffer) this.markRead(buffer);
+    if (!buffer) return;
+    // Restored from the last visit: its messages are loaded when needed.
+    if (buffer.kind === 'query' && !buffer.lines.peek().length && !buffer.historyDone.peek() && !buffer.loadingHistory.peek()) this.requestHistory(buffer);
+    this.markRead(buffer);
+    this.presence.look(buffer);
   }
 
   join(channel: string, key?: string): void {
     this.pendingFocus = this.key(channel);
+    if (key) this.triedKeys.set(this.key(channel), key);
     // Too early (the chat shows while it still connects): not lost.
     if (['connecting', 'registering'].includes(this.client.state.peek()) || !this.client.send('JOIN', key ? [channel, key] : [channel])) this.waitingJoins.set(channel, key);
   }
@@ -1072,12 +1478,12 @@ export class Chat {
       this.client.send('PART', reason ? [buffer.name.peek(), reason] : [buffer.name.peek()]);
     }
     this.remove(buffer.name.peek());
+    this.joining.delete(this.key(buffer.name.peek()));
     this.saveChannels();
   }
 
   openQuery(nick: string): void {
-    const buffer = this.buffer(nick, 'query');
-    if (!buffer.lines.peek().length) this.requestHistory(buffer);
+    this.buffer(nick, 'query');
     this.select(this.key(nick));
   }
 
@@ -1138,7 +1544,8 @@ export class Chat {
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     this.sendText(target, text, action, send, (piece) => labelled(tags, piece));
     if (tracked) buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, missing: parts } : o));
-    if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
+    if (this.typingIn === buffer) this.client.send('TAGMSG', [target], { '+typing': 'done' });
+    this.typingIn = null;
     if (!this.client.has('echo-message')) this.deliver(buffer, this.ownLine(text, action, replyTo, decodeVoice(extraTags[VOICE_TAG])));
   }
 
@@ -1267,48 +1674,161 @@ export class Chat {
   }
 
   private lastTyping = 0;
-  typing(buffer: Buffer): void {
+  /** Where others have been told that I am typing. */
+  private typingIn: Buffer | null = null;
+  /** The user is writing `text`: tell the others, unless that is switched
+   * off, or the text is a command and not for them. */
+  typing(buffer: Buffer, text: string): void {
+    if (!sendTyping.peek() || !text || text.startsWith('/')) return;
     if (!this.client.has('message-tags') || buffer.kind === 'server') return;
     const now = Date.now();
-    if (now - this.lastTyping < 3000) return;
+    if (this.typingIn === buffer && now - this.lastTyping < 3000) return;
     this.lastTyping = now;
+    this.typingIn = buffer;
     this.client.send('TAGMSG', [buffer.name.peek()], { '+typing': 'active' });
   }
 
-  // ----- persistence of joined channels -----------------------------------
+  /** Hide `nick` (`hide`), or hear from them again. */
+  ignore(nick: string, account = this.accountOf(nick), hide = true): void {
+    if (hide) this.ignored.add(nick, account);
+    else this.ignored.remove(nick, account);
+    for (const buffer of this.buffers.peek()) {
+      if (buffer.kind === 'server') continue;
+      if (hide) this.dropIgnored(buffer);
+      // What was left out before is only on the server.
+      else if (buffer.lines.peek().length) this.toLatest(buffer);
+    }
+  }
+
+  /** Take what ignored people wrote out of a conversation. */
+  private dropIgnored(buffer: Buffer): void {
+    const hidden = (nick: string) => this.ignored.has(nick);
+    batch(() => {
+      buffer.lines.value = buffer.lines.peek().flatMap((l) => {
+        if (isMessage(l.kind) && this.ignored.has(l.nick, l.account)) return [];
+        if (!Object.values(l.reactions).some((who) => who.some(hidden))) return [l];
+        const reactions = Object.entries(l.reactions).map(([emoji, who]) => [emoji, who.filter((n) => !hidden(n))] as const);
+        return [{ ...l, reactions: Object.fromEntries(reactions.filter(([, who]) => who.length)) }];
+      });
+      for (const nick of buffer.typing.peek()) if (hidden(nick)) buffer.setTyping(nick, false);
+      if (!this.visible(buffer) && !buffer.newer.peek()) this.recount(buffer);
+    });
+  }
+
+  // ----- coming back to where one was --------------------------------------
 
   private saveChannels(): void {
-    try {
-      localStorage.setItem('ferrix.channels', JSON.stringify(this.joinedChannels()));
-    } catch {
-      /* storage unavailable: nothing to remember */
-    }
+    saveChannels([...new Set([...this.joinedChannels(), ...this.joining.values()])]);
   }
 
   private rejoin(): void {
-    let saved: string[] = [];
-    try {
-      saved = JSON.parse(localStorage.getItem('ferrix.channels') ?? '[]') as string[];
-    } catch {
-      saved = [];
-    }
-    const channels = new Set([...this.joinedChannels(), ...saved]);
+    const channels = [...new Set([...this.joinedChannels(), ...savedChannels()])];
+    const keyOf = (channel: string) => this.keys.get(this.key(channel));
+    // Keys are matched to channels by their place, so those come first.
+    channels.sort((a, b) => Number(!keyOf(a)) - Number(!keyOf(b)));
     // Comma-separated JOINs: one line per ~400 bytes instead of one per
     // channel, so reconnecting with many channels is not slowed by pacing.
     const utf8 = new TextEncoder();
-    let batch: string[] = [];
+    const paramsFor = (some: readonly string[]) => {
+      const keys = some.map(keyOf).filter(Boolean);
+      return [some.join(','), ...(keys.length ? [keys.join(',')] : [])];
+    };
+    let some: string[] = [];
     for (const channel of channels) {
+      this.joining.set(this.key(channel), channel);
       // Bytes, not characters: channel names may be non-ASCII.
-      if (batch.length && utf8.encode(`JOIN ${[...batch, channel].join(',')}`).length > 400) {
-        this.client.send('JOIN', [batch.join(',')]);
-        batch = [];
+      if (some.length && utf8.encode(`JOIN ${paramsFor([...some, channel]).join(' ')}`).length > 400) {
+        this.client.send('JOIN', paramsFor(some));
+        some = [];
       }
-      batch.push(channel);
+      some.push(channel);
     }
-    if (batch.length) this.client.send('JOIN', [batch.join(',')]);
+    if (some.length) this.client.send('JOIN', paramsFor(some));
     for (const [channel, key] of this.waitingJoins) this.client.send('JOIN', key ? [channel, key] : [channel]);
     this.waitingJoins.clear();
   }
+
+  private owner(account: string | null): string {
+    return account ? this.client.fold(account) : '';
+  }
+
+  private saveQueries(): void {
+    if (!this.queries) return;
+    this.queries.open = this.buffers.peek().filter((b) => b.kind === 'query').map((b) => b.name.peek());
+    saveQueries(this.queries);
+  }
+
+  /** Show the direct conversations of the last visit again. */
+  private restoreQueries(): void {
+    if (this.queries) return;
+    const saved = savedQueries(this.owner(this.client.account.peek()));
+    for (const name of saved.open) this.buffer(name, 'query');
+    this.queries = saved;
+  }
+
+  /** Find the direct conversations in which something happened while this
+   * client was away (with an account: a guest has no other visit). */
+  private async catchUp(): Promise<void> {
+    const { client, queries } = this;
+    if (!queries) return;
+    if (!client.account.peek() || !['labeled-response', 'batch', 'draft/chathistory'].every((cap) => client.has(cap))) {
+      this.caughtUp = true;
+      return;
+    }
+    const news = new Map<string, number>();
+    // Oldest first, at most a page at a time.
+    let since = queries.seen || Date.now() - FIRST_LOOK_MS;
+    for (;;) {
+      let lost = false;
+      // (A server whose clock is ahead has messages from tomorrow.)
+      const until = formatTime(Date.now() + 24 * 60 * 60 * 1000);
+      const answer = await client.request('CHATHISTORY', ['TARGETS', `timestamp=${formatTime(since)}`, `timestamp=${until}`, String(TARGETS_PAGE)], {}, { quiet: true, lost: () => (lost = true) });
+      if (lost || answer.some((m) => m.command === 'FAIL')) return;
+      const targets = answer.filter((m) => m.command === 'CHATHISTORY' && m.params[0] === 'TARGETS');
+      for (const { params } of targets) news.set(params[1] ?? '', parseTime(params[2]));
+      const last = Math.max(since, ...targets.map((m) => parseTime(m.params[2])));
+      if (targets.length < TARGETS_PAGE || last === since) break;
+      since = last;
+    }
+    this.showNews(queries, [...news].filter(([name]) => name && !client.isChannel(name)));
+    this.caughtUp = true;
+  }
+
+  private showNews(queries: SavedQueries, news: [string, number][]): void {
+    const { closed } = queries;
+    const found = news.filter(([name, time]) => (closed.get(this.key(name)) ?? 0) < time && !this.ignored.has(name));
+    found.sort((a, b) => b[1] - a[1]);
+    for (const [i, [name, time]] of found.entries()) {
+      const buffer = this.buffer(name, 'query');
+      if (i < NEWS_LOADED && !buffer.loadingHistory.peek() && lastTime(buffer) < time) this.requestHistory(buffer);
+    }
+    queries.seen = Math.max(queries.seen, ...found.map(([, time]) => time));
+    this.saveQueries();
+  }
+}
+
+/** Commands an ignored person is not heard with. */
+const HIDEABLE = new Set(['PRIVMSG', 'NOTICE', 'TAGMSG', 'INVITE']);
+/** Answers that mean a channel cannot be joined (now). */
+const JOIN_REFUSED = new Set([403, 405, 407, 437, 471, 473, 474, 476, 477]);
+
+/** Whether `label` is one the client itself put on a question (see
+ * `IrcClient.request`). */
+const asked = (label: string | undefined): boolean => /^l\d/.test(label ?? '');
+
+const redacted = (line: Line): Line => ({ ...line, redacted: true, text: '' });
+
+/** The time of the newest message in `buffer`. */
+const lastTime = (buffer: Buffer): number => buffer.lines.peek().findLast((l) => isMessage(l.kind))?.time ?? 0;
+
+const kickText = (nick: string, reason: string): string => `${nick}${reason ? `: ${reason}` : ''}`;
+
+/** The reaction a `TAGMSG` sets or takes back. */
+function reactionOf(msg: Message): Reaction | null {
+  const on = msg.tags['+draft/react'];
+  const emoji = on || msg.tags['+draft/unreact'];
+  const target = replyTag(msg.tags);
+  return emoji && target ? { target, emoji, nick: msg.source?.name ?? '', on: Boolean(on) } : null;
 }
 
 function sortBuffers(buffers: Buffer[]): Buffer[] {

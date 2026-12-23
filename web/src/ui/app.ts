@@ -11,10 +11,14 @@ import { computed, persistedSignal, signal } from '@bquery/bquery/reactive';
 
 import type { CallManager } from '../calls/manager';
 import { t } from '../i18n';
-import type { Buffer, Chat, Member } from '../state';
+import type { Buffer, Chat } from '../state';
 import { callButtons, callPanel, ringingView } from './call';
 import { Scope, h, icon } from './dom';
-import { messagePane, nickColour } from './messages';
+import type { AccountEvents } from './account-settings';
+import { askForKey, openChannelSettings } from './channel-settings';
+import { openChannels } from './channels';
+import { memberList } from './members';
+import { messagePane } from './messages';
 import { openSearch } from './search';
 import { commandKey, openShortcuts } from './shortcuts';
 import { openSwitcher } from './switcher';
@@ -32,6 +36,10 @@ export interface AppOptions {
   logout: () => void;
   /** Ways to an account for a session without one (see `AccountOffer`). */
   accountOffer?: AccountOffer;
+  /** What follows a change to the account in the settings. */
+  accountEvents?: AccountEvents;
+  /** Show a conversation (a notification was clicked). */
+  open?: (target: string) => void;
   /** Build the app again (in a newly chosen language). */
   relocalize?: () => void;
   /** Open the settings on this tab once shown. */
@@ -72,12 +80,6 @@ export function applyTheme(value: Theme): void {
   }
 }
 
-function prefixRank(member: Member, prefixes: string): number {
-  const first = member.prefix[0];
-  const idx = first ? prefixes.indexOf(first) : -1;
-  return idx === -1 ? prefixes.length : idx;
-}
-
 export function appView(scope: Scope, options: AppOptions): HTMLElement {
   const { chat } = options;
   const client = chat.client;
@@ -113,6 +115,10 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   });
   const search = (text = '') => openSearch(chat, active.peek(), scope, text);
   const help = () => openShortcuts(scope);
+  const channels = (text = '') => openChannels(chat, scope, () => {
+    sidebarOpen.value = false;
+    focusConversation();
+  }, text);
 
   const bufferButton = (buffer: Buffer) => {
     const key = () => chat.key(buffer.name.value);
@@ -200,7 +206,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     h('header', {}, h('strong', { class: 'network' }, options.network), stateBadge),
     h('button', { type: 'button', class: 'find', 'aria-keyshortcuts': 'Control+K', onclick: switcher }, icon('search'), h('span', {}, t('switcher.open')), h('kbd', { 'aria-hidden': 'true' }, 'Ctrl+K')),
     serverList,
-    h('h2', {}, t('nav.channels')),
+    h('div', { class: 'nav-head' }, h('h2', {}, t('nav.channels')), h('button', { type: 'button', class: 'icon-button', title: t('channels.open'), 'aria-label': t('channels.open'), onclick: () => channels() }, icon('search'))),
     channelsList,
     noChannels,
     quickForm(t('nav.join'), t('nav.joinPlaceholder'), (v) => chat.join(client.isChannel(v) ? v : `#${v}`)),
@@ -276,6 +282,10 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     leaveButton.title = buf.kind === 'channel' ? t('chat.part') : t('chat.closeQuery');
     leaveButton.setAttribute('aria-label', leaveButton.title);
   });
+  const manageButton = h('button', { type: 'button', class: 'icon-button', 'aria-label': t('channel.settings'), title: t('channel.settings'), onclick: () => void openChannelSettings(chat, active.peek(), scope) }, icon('sliders'));
+  scope.effect(() => {
+    manageButton.hidden = !chat.operates(active.value);
+  });
   const reconnect = h('button', { type: 'button', class: 'link', onclick: () => client.kick() }, t('state.reconnect'));
   // Why the connection ended, when the client waits for "Reconnect".
   const reason = h('span', { class: 'muted state-error', role: 'status' });
@@ -297,56 +307,14 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     offline.hidden = state === 'connected' || !wasConnected;
     offline.lastElementChild!.textContent = t(state === 'disconnected' ? 'state.offline' : 'state.recovering');
   });
-  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reason, reconnect, calling, searchButton, membersButton, leaveButton);
+  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reason, reconnect, calling, searchButton, manageButton, membersButton, leaveButton);
 
   // ----- members ------------------------------------------------------------
 
-  const membersList = h('ul', { class: 'members-list' });
-  let memberScopes: Scope[] = [];
-  scope.onCleanup(() => memberScopes.forEach((s) => s.dispose()));
-  const membersCount = h('h2', {});
-  scope.effect(() => {
-    const buf = active.value;
-    const members = [...buf.members.value.values()];
-    memberScopes.forEach((s) => s.dispose());
-    memberScopes = [];
-    const prefixes = (client.isupport.get('PREFIX') ?? '(ov)@+').split(')')[1] ?? '@+';
-    members.sort((a, b) => prefixRank(a, prefixes) - prefixRank(b, prefixes) || a.nick.localeCompare(b.nick, undefined, { sensitivity: 'base' }));
-    membersCount.textContent = `${t('nav.members')} (${members.length})`;
-    const profiles = chat.profiles.all.value;
-    membersList.replaceChildren(
-      ...members.slice(0, 500).map((m) => {
-        const p = profiles.get(client.fold(m.nick)) ?? {};
-        const display = p['display-name']?.trim() || m.nick;
-        const memberScope = new Scope();
-        memberScopes.push(memberScope);
-        return h(
-          'li',
-          { class: m.away ? 'away' : '' },
-          h(
-            'button',
-            {
-              type: 'button',
-              class: `member c${nickColour(m.nick)}`,
-              title: m.away ? `${m.nick} (${t('chat.away')})` : m.nick,
-              onclick: () => {
-                if (narrow.peek()) membersOpen.value = false;
-                openProfileCard(chat, m.nick, { message: () => chat.openQuery(m.nick) });
-              },
-            },
-            h('span', { class: 'presence' }, avatar(memberScope, chat, m.nick, 'sm')),
-            h(
-              'span',
-              { class: 'member-text' },
-              h('span', { class: 'member-name' }, m.prefix ? h('span', { class: 'prefix', title: m.prefix }, m.prefix.slice(0, 1)) : null, display),
-              p.status ? h('span', { class: 'member-status' }, p.status) : null,
-            ),
-          ),
-        );
-      }),
-    );
+  const membersPanel = memberList(scope, chat, () => active.value, (nick, channel) => {
+    if (narrow.peek()) membersOpen.value = false;
+    openProfileCard(chat, nick, { message: () => chat.openQuery(nick), channel });
   });
-  const membersPanel = h('aside', { class: 'members', id: 'members', 'aria-label': t('nav.members') }, membersCount, membersList);
 
   // ----- main pane ------------------------------------------------------------
 
@@ -360,7 +328,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     paneScope = new Scope();
     paneFor = buf;
     paneHost.replaceChildren(
-      messagePane(paneScope, { chat, showEvents: () => showEvents.value, markdown: () => markdown.value, canUpload: options.canUpload, uploadTarget: options.uploadTarget, search, help }, buf),
+      messagePane(paneScope, { chat, showEvents: () => showEvents.value, markdown: () => markdown.value, canUpload: options.canUpload, uploadTarget: options.uploadTarget, search, help, channels }, buf),
     );
     chat.markRead(buf);
   });
@@ -383,10 +351,33 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     }
     for (const toast of wanted) {
       if (shown.has(toast.id)) continue;
-      const el = h('div', { class: `toast ${toast.kind}` }, h('span', {}, toast.text), h('button', { type: 'button', class: 'icon-button', 'aria-label': t('nav.dismiss'), title: t('nav.dismiss'), onclick: () => chat.dismissToast(toast.id) }, icon('close')));
+      const { action } = toast;
+      const el = h('div', { class: `toast ${toast.kind}` }, h('span', {}, toast.text), action ? h('button', { type: 'button', class: 'link', onclick: () => {
+        chat.dismissToast(toast.id);
+        action.run();
+      } }, action.label) : null, h('button', { type: 'button', class: 'icon-button', 'aria-label': t('nav.dismiss'), title: t('nav.dismiss'), onclick: () => chat.dismissToast(toast.id) }, icon('close')));
       shown.set(toast.id, el);
       (toast.kind === 'error' ? errorToasts : politeToasts).append(el);
     }
+  });
+
+  // ----- keys of channels ----------------------------------------------------
+
+  // One question at a time; the next once this one is answered.
+  let asking = '';
+  scope.effect(() => {
+    const [channel] = chat.keyWanted.value;
+    if (!channel || channel === asking) return;
+    asking = channel;
+    // (Not from within the effect: the answer changes what it reads. And
+    // the app may just be being built.)
+    queueMicrotask(() => {
+      if (!shell.isConnected) return;
+      askForKey(channel, (key) => {
+        asking = '';
+        if (shell.isConnected) chat.answerKey(channel, key);
+      }, scope);
+    });
   });
 
   // ----- first steps --------------------------------------------------------
@@ -422,7 +413,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     settings.replaceChildren(
       settingsView(
         settingsScope,
-        { chat, calls: options.calls, shortcuts: help, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.accountOffer ? { accountOffer: options.accountOffer } : {}), ...(options.relocalize ? { relocalize: options.relocalize } : {}) },
+        { chat, calls: options.calls, shortcuts: help, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.accountEvents ? { accountEvents: options.accountEvents } : {}), ...(options.accountOffer ? { accountOffer: options.accountOffer } : {}), ...(options.relocalize ? { relocalize: options.relocalize } : {}) },
         () => settings.close(),
         tab,
       ),
@@ -462,7 +453,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     main,
     membersPanel,
     scrim,
-    ringingView(scope, options.calls),
+    ringingView(scope, options.calls, options.open),
     toasts,
     settings,
   );

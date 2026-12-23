@@ -1,0 +1,139 @@
+/** What an operator can set for a channel: its topic, who gets in and who
+ * may write, and the bans. */
+
+import { formatDate } from '../dates';
+import { t } from '../i18n';
+import { type Ban, ban, bans, lift, loadModes } from '../moderation';
+import type { Buffer, Chat } from '../state';
+import { openSheet } from './dialog';
+import { type Scope, h, icon } from './dom';
+
+/** The switches, in this order (`docs/reference/modes.md`). */
+const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C'] as const;
+
+export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Scope): Promise<void> {
+  await loadModes(chat, buffer);
+  const { client } = chat;
+  const name = buffer.name.peek();
+  const modes = buffer.modes.peek();
+  const max = Number(client.isupport.get('TOPICLEN')) || undefined;
+
+  const topic = h('textarea', { id: 'channel-topic', rows: 2, ...(max ? { maxlength: max } : {}) });
+  topic.value = buffer.topic.peek();
+  const switches = new Map<string, HTMLInputElement>(SWITCHES.map((mode) => [mode, h('input', { id: `channel-mode-${mode}`, type: 'checkbox', role: 'switch', checked: modes.has(mode) })]));
+  const key = h('input', { id: 'channel-key', value: modes.get('k') ?? '', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', pattern: '[^\\s,:][^\\s,]*', title: t('channel.keyHelp') });
+  const limit = h('input', { id: 'channel-limit', type: 'number', min: 1, step: 1, value: modes.get('l') ?? '' });
+
+  const save = () => {
+    const text = topic.value.replace(/\s*\n\s*/g, ' ').trim();
+    if (text !== buffer.topic.peek()) client.send('TOPIC', [name, text]);
+    const now = buffer.modes.peek();
+    const on: string[] = [];
+    const off: string[] = [];
+    const args: string[] = [];
+    for (const [mode, input] of switches) if (input.checked !== now.has(mode)) (input.checked ? on : off).push(mode);
+    const wantedLimit = limit.value.trim();
+    if (wantedLimit !== (now.get('l') ?? '')) {
+      if (wantedLimit) {
+        on.push('l');
+        args.push(wantedLimit);
+      } else off.push('l');
+    }
+    const newKey = key.value.trim();
+    const oldKey = now.get('k');
+    // (The old key goes first: a server may refuse a second one.)
+    if (newKey !== (oldKey ?? '') && oldKey !== undefined) client.send('MODE', [name, '-k', oldKey || '*']);
+    if (newKey && newKey !== oldKey) {
+      on.push('k');
+      args.push(newKey);
+    }
+    const change = `${on.length ? `+${on.join('')}` : ''}${off.length ? `-${off.join('')}` : ''}`;
+    if (change) client.send('MODE', [name, change, ...args]);
+  };
+
+  const list = h('ul', { class: 'ban-list', 'aria-label': t('channel.bans') });
+  const status = h('p', { class: 'muted small', role: 'status' });
+  const entry = (b: Ban) => {
+    const label = t('channel.liftBan', { who: b.who });
+    const set = [t(b.mute ? 'channel.muted' : 'channel.banned'), b.by ? t('channel.bannedBy', { nick: b.by }) : '', b.at ? formatDate(b.at) : ''].filter(Boolean).join(' · ');
+    return h('li', {}, h('span', { class: 'ban-text' }, h('code', {}, b.who), h('span', { class: 'muted small' }, set)), h('button', { type: 'button', class: 'icon-button danger', title: label, 'aria-label': label, onclick: () => {
+      lift(chat, buffer, [b]);
+      void refresh();
+    } }, icon('trash')));
+  };
+
+  const who = h('input', { id: 'channel-ban', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', required: true, 'aria-describedby': 'channel-ban-help' });
+  const add = async (mute: boolean) => {
+    if (!who.reportValidity()) return;
+    await ban(chat, buffer, who.value.trim().replace(/\s.*$/, ''), mute);
+    who.value = '';
+    await refresh();
+  };
+
+  const field = (input: HTMLInputElement, label: string, help?: string) => h('div', { class: 'field' }, h('label', { for: input.id }, label), input, help ? h('p', { class: 'muted small' }, help) : null);
+  const form = h(
+    'form',
+    {
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        save();
+        sheet.close();
+      },
+    },
+    h('div', { class: 'field' }, h('label', { for: 'channel-topic' }, t('channel.topic')), topic),
+    ...[...switches].map(([mode, input]) => h('div', { class: 'field switch' }, input, h('label', { for: input.id }, t(`channel.mode_${mode}`), ' ', h('span', { class: 'muted small' }, `+${mode}`)))),
+    field(key, t('channel.key'), t('channel.keyHelp')),
+    field(limit, t('channel.limit')),
+    h('div', { class: 'row end' }, h('button', { type: 'submit', class: 'primary' }, icon('check'), t('channel.save'))),
+  );
+  const banSection = h(
+    'section',
+    { 'aria-labelledby': 'channel-bans' },
+    h('h3', { id: 'channel-bans' }, t('channel.bans')),
+    status,
+    list,
+    h('form', { onsubmit: (e: Event) => {
+      e.preventDefault();
+      void add(false);
+    } }, h('div', { class: 'field' }, h('label', { for: 'channel-ban' }, t('channel.addBan')), h('div', { class: 'row' }, who, h('button', { type: 'submit' }, t('moderation.ban')), h('button', { type: 'button', onclick: () => void add(true) }, t('moderation.mute'))), h('p', { class: 'muted small', id: 'channel-ban-help' }, t('channel.banHelp')))),
+  );
+  const sheet = openSheet(t('channel.heading', { channel: name }), 'channel-settings', () => [form, banSection], owner);
+  let open = true;
+  sheet.scope.onCleanup(() => (open = false));
+
+  async function refresh(): Promise<void> {
+    if (!list.childElementCount) status.textContent = t('channels.loading');
+    const found = await bans(chat, buffer);
+    if (!open) return;
+    list.replaceChildren(...found.map(entry));
+    status.textContent = found.length ? '' : t('channel.noBans');
+  }
+  void refresh();
+}
+
+/** Ask for the key of `channel`; `answer` gets it, or null. */
+export function askForKey(channel: string, answer: (key: string | null) => void, owner: Scope): void {
+  const input = h('input', { id: 'join-key', required: true, autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', autofocus: true });
+  let given: string | null = null;
+  const sheet = openSheet(
+    t('channel.keyHeading', { channel }),
+    'ask-key',
+    ({ close }) => [
+      h('p', {}, t('channel.keyWanted', { channel })),
+      h(
+        'form',
+        {
+          onsubmit: (e: Event) => {
+            e.preventDefault();
+            given = input.value.trim() || null;
+            close();
+          },
+        },
+        h('div', { class: 'field' }, h('label', { for: 'join-key' }, t('channel.key')), input),
+        h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, t('channel.keyGiveUp')), h('button', { type: 'submit', class: 'primary' }, t('channel.keyJoin'))),
+      ),
+    ],
+    owner,
+  );
+  sheet.scope.onCleanup(() => answer(given));
+}

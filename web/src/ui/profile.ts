@@ -7,10 +7,11 @@ import { mayAutoload } from '../trust';
 import { openEncrypted, parseEncryptedLink } from '../filecrypt';
 import { t } from '../i18n';
 import { PROFILE_KEYS, PROFILE_LIMITS, type Profile, type ProfileKey, type SaveResult, initials, localTime, validateProfile } from '../profiles';
-import type { Chat } from '../state';
+import { ban, kick, setStatus } from '../moderation';
+import type { Buffer, Chat } from '../state';
 import { UploadError, type UploadTarget, upload } from '../upload';
 import { Scope, h, icon } from './dom';
-import { nickColour } from './messages';
+import { ignorePerson, nickColour } from './messages';
 
 /** Black or white, whichever reads better on the colour `#rrggbb` (always
  * at least 4.5:1). */
@@ -71,7 +72,7 @@ export function avatar(scope: Scope, chat: Chat, nick: string | (() => string), 
 }
 
 /** The profile card for `nick`, in a modal dialog. */
-export function openProfileCard(chat: Chat, nick: string, actions: { message?: () => void; account?: string } = {}): void {
+export function openProfileCard(chat: Chat, nick: string, actions: { message?: () => void; account?: string; channel?: Buffer } = {}): void {
   const scope = new Scope();
   const client = chat.client;
   const me = client.fold(nick) === client.fold(client.nick.peek());
@@ -85,10 +86,8 @@ export function openProfileCard(chat: Chat, nick: string, actions: { message?: (
   const bio = h('p', { class: 'bio' });
   const facts = h('dl', { class: 'facts' });
   const account = (): string | undefined => {
-    for (const b of chat.buffers.peek()) {
-      const m = b.members.peek().get(client.fold(nick));
-      if (m?.account) return m.account;
-    }
+    const known = chat.accountOf(nick);
+    if (known) return known;
     return me ? (client.account.peek() ?? undefined) : actions.account;
   };
 
@@ -118,6 +117,13 @@ export function openProfileCard(chat: Chat, nick: string, actions: { message?: (
 
   const close = () => dialog.close();
   const buttons = h('div', { class: 'row end' });
+  if (!me) {
+    const ignored = chat.ignored.has(nick, account());
+    buttons.append(h('button', { type: 'button', class: 'ghost', onclick: () => {
+      close();
+      ignorePerson(chat, nick, account(), !ignored);
+    } }, t(ignored ? 'ignore.remove' : 'ignore.add')));
+  }
   if (!me && actions.message) {
     buttons.append(h('button', { type: 'button', class: 'primary', onclick: () => { close(); actions.message?.(); } }, icon('at'), t('profile.message')));
   }
@@ -125,7 +131,7 @@ export function openProfileCard(chat: Chat, nick: string, actions: { message?: (
 
   dialog.append(
     banner,
-    h('div', { class: 'card-body' }, avatar(scope, chat, nick, 'xl'), name, handle, status, bio, facts, buttons),
+    h('div', { class: 'card-body' }, avatar(scope, chat, nick, 'xl'), name, handle, status, bio, facts, me || !actions.channel ? null : moderationButtons(scope, chat, nick, actions.channel, close), buttons),
   );
   dialog.addEventListener('click', (e) => {
     if (e.target === dialog) close();
@@ -136,6 +142,47 @@ export function openProfileCard(chat: Chat, nick: string, actions: { message?: (
   });
   document.body.append(dialog);
   dialog.showModal();
+}
+
+/** What an operator of `channel` can do about `nick`. */
+function moderationButtons(scope: Scope, chat: Chat, nick: string, channel: Buffer, close: () => void): HTMLElement {
+  const name = channel.name.peek();
+  const row = h('div', { class: 'row' });
+  const button = (label: string, act: () => void, cls = '') => h('button', { type: 'button', class: `small-button ${cls}`.trim(), onclick: act }, t(`moderation.${label}`));
+  const section = h('section', { class: 'moderation', 'aria-label': t('moderation.heading', { channel: name }) }, h('h3', {}, t('moderation.heading', { channel: name })), row);
+  scope.effect(() => {
+    const member = channel.members.value.get(chat.client.fold(nick));
+    section.hidden = !chat.operates(channel);
+    if (section.hidden) return;
+    const ask = (question: string, act: () => void) => () => {
+      if (!confirm(t(`moderation.${question}`, { nick, channel: name }))) return;
+      close();
+      act();
+    };
+    const status = (mode: 'o' | 'v', on: boolean) => () => setStatus(chat, channel, [nick], mode, on);
+    const op = chat.isOperator(member?.prefix ?? '');
+    const voice = member?.prefix.includes('+') ?? false;
+    row.replaceChildren(
+      ...(member
+        ? [
+            op ? button('deop', status('o', false)) : button('op', status('o', true)),
+            voice ? button('devoice', status('v', false)) : button('voice', status('v', true)),
+            button('kick', () => {
+              const reason = prompt(t('moderation.kickReason', { nick, channel: name }));
+              if (reason === null) return;
+              close();
+              kick(chat, channel, nick, reason.trim());
+            }, 'danger'),
+          ]
+        : []),
+      button('mute', ask('muteConfirm', () => void ban(chat, channel, nick, true)), 'danger'),
+      // (The ban first: whoever is kicked could be back before it.)
+      button('ban', ask('banConfirm', () => void ban(chat, channel, nick).then(() => {
+        if (channel.members.peek().has(chat.client.fold(nick))) kick(chat, channel, nick);
+      })), 'danger'),
+    );
+  });
+  return section;
 }
 
 const FIELD_ICONS: Record<ProfileKey, string> = {

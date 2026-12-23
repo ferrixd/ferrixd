@@ -1,0 +1,30 @@
+/** What the server's error numerics mean, in the user's language. */
+
+import { t } from './i18n';
+import type { Message } from './irc/message';
+
+/** The numerics with a text of ours, and what their parameters are. */
+const KNOWN: Record<string, readonly string[]> = {
+  '401': ['name'],
+  '403': ['name'],
+  '404': ['name'],
+  '432': ['name'],
+  '433': ['name'],
+  '441': ['nick', 'name'],
+  '442': ['name'],
+  '443': ['nick', 'name'],
+  '471': ['name'],
+  '473': ['name'],
+  '474': ['name'],
+  '475': ['name'],
+  '478': ['name'],
+  '482': ['name'],
+};
+
+/** An error numeric in plain words, or in the server's. */
+export function plainError(msg: Message): string {
+  const names = KNOWN[msg.command];
+  if (!names) return msg.params.at(-1) ?? '';
+  const values = Object.fromEntries(names.map((name, i) => [name, msg.params[i + 1] ?? '']));
+  return t(`serverErrors.e${msg.command}`, values);
+}
