@@ -49,8 +49,8 @@ gh release create vX.Y.Z --title "ferrixd vX.Y.Z" --generate-notes
 #   what starts release.yml. (You can also do it from the GitHub UI.)
 ```
 
-A `workflow_dispatch` run of the release workflow builds every target **without
-publishing** — use it to smoke-test a change to the build matrix before releasing.
+A `workflow_dispatch` run of the release workflow builds every target and smoke-tests those
+[marked as tested](/guide/installation) **without publishing** — use it to smoke-test a change to the build matrix before releasing.
 
 ## What the workflow produces
 
@@ -60,6 +60,12 @@ release along with a `SHA256SUMS` file. The names carry no version so that
 `releases/latest/download/…` stays a stable URL — which is exactly what
 [`scripts/install.sh`](https://github.com/ferrixd/ferrixd/blob/main/scripts/install.sh)
 downloads and verifies.
+
+Before anything is attached or pushed, `ci/smoke/smoke.py` runs each archive
+on its platform (the [platform table](/guide/installation) says which).
+
+At the end the workflow starts `docs.yml` on `main`, which publishes the
+[documentation](#documentation) of the new version.
 
 A separate job runs irctest against the tagged source and attaches the
 results (`irctest-results.xml`, `.json` and `.md`; see
@@ -74,6 +80,25 @@ release page before announcing.
 container job tags its image `latest` and with the major version, whether or
 not a newer release exists, so an old run completed late moves both tags
 back. If that has happened, re-run the container job of the newest release.
+
+## Documentation
+
+The site is built from git by `docs/scripts/build-site.mjs`; nothing has to
+be copied or tagged by hand.
+
+| Address | Content |
+| --- | --- |
+| `/ferrixd/` | the latest release: `main` while its version is the released one (so corrections appear without a release), otherwise the newest tag |
+| `/ferrixd/dev/` | the `dev` branch, marked as development version |
+| `/ferrixd/vX.Y/` | older minor lines since 1.9, each from its last tag, marked as outdated with the end of support |
+| `/ferrixd/releases.json` | the manifest for the [update check](/guide/updates), made from the tags whose release has its downloads: date and `### Security` heading from each tag's `CHANGELOG.md`, the plugin ABI, and the support windows of the [policy](/internals/release-policy#supported-versions) |
+
+A `### Security` section in the changelog therefore makes servers announce
+the release as a security release: use it for fixes of vulnerabilities, and
+always for them.
+
+To see the whole site locally: `cd docs && npm run build:site` (needs the
+tags; the development version is your last commit).
 
 ## Publishing to crates.io (optional)
 

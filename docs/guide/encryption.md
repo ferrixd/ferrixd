@@ -72,7 +72,7 @@ The status column refers to [Feature Maturity](/reference/maturity).
   decrypting with a future quantum computer. The default policy falls back
   to classical ECDHE when a peer offers no hybrid group, and
   `post_quantum = "off"` disables them; those sessions do not get this
-  protection — use `"require"` to rule them out. It it does not
+  protection — use `"require"` to rule them out. It does not
   change who can read messages at the endpoints.
 - **Server ↔ server.** Mutual TLS with pinned certificate fingerprints and a
   shared password; no plaintext link mode. TLS ends at each server: a
@@ -176,6 +176,20 @@ Operators of **linked servers** see the same for everything that is routed
 through or to their server: messages to channels with members there, direct
 messages to their users, and the network-wide user and account state
 (accounts and the key directory are synced across links).
+
+## What the server sends to others about itself
+
+By default nothing. Two optional features make requests on the server's own
+account; neither ever sends messages, names, addresses of users or channels:
+
+- the [update check](/guide/updates#update-check) (`[updates]`) fetches a
+  public file. The request is identical from every server. Like any request
+  it shows the host's IP address to the web server that has the file: GitHub
+  Pages, unless you use a mirror;
+- [reporting](/guide/reporting) (`[reporting]`) sends an anonymous heartbeat,
+  a public listing, or both, to a service you name. The two use separate
+  random identities, but both come from the same IP address, which the
+  service can see.
 
 ## Experimental and evolving parts
 

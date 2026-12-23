@@ -89,9 +89,279 @@ pub struct Config {
     /// Nick protection: hold delay and account nick reservation.
     #[serde(default)]
     pub nicks: NickConfig,
+    /// The check for newer releases. Off without this section.
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+    /// Reports to a directory service: a heartbeat for statistics and a
+    /// public listing, each off unless enabled.
+    #[serde(default)]
+    pub reporting: ReportingConfig,
     /// Log output settings. The `--log` / `--log-format` flags override these.
     #[serde(default)]
     pub logging: LoggingConfig,
+}
+
+/// A validated `interval_hours` setting as a duration.
+fn hours(hours: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(hours.max(1) * 3600)
+}
+
+/// The update check (`[updates]`), see [`crate::update`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// Ask the release source for newer versions. `false` by default: the
+    /// server makes no request nobody configured. (`ferrixd gen-config`
+    /// writes `true` into new configurations, where it can be seen.)
+    #[serde(default)]
+    pub enabled: bool,
+    /// Hours between checks (1–720).
+    #[serde(default = "default_update_interval")]
+    pub interval_hours: u64,
+    /// Where the release manifest is, for a mirror of one's own.
+    #[serde(default = "default_update_source")]
+    pub source: String,
+    /// Announce pre-releases too.
+    #[serde(default)]
+    pub include_prereleases: bool,
+    /// Tell IRC operators: once when a release is found, and when they log
+    /// in with `OPER`.
+    #[serde(default = "default_true")]
+    pub notify_operators: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: default_update_interval(),
+            source: default_update_source(),
+            include_prereleases: false,
+            notify_operators: true,
+        }
+    }
+}
+
+impl UpdatesConfig {
+    /// The time between two checks.
+    #[must_use]
+    pub fn interval(&self) -> std::time::Duration {
+        hours(self.interval_hours)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=720).contains(&self.interval_hours) {
+            return Err(ConfigError::Invalid(
+                "[updates] interval_hours must be between 1 and 720".to_owned(),
+            ));
+        }
+        crate::netclient::Url::parse(&self.source)
+            .map_err(|e| ConfigError::Invalid(format!("[updates] source: {e}")))?;
+        Ok(())
+    }
+}
+
+fn default_update_interval() -> u64 {
+    24
+}
+fn default_update_source() -> String {
+    crate::update::DEFAULT_SOURCE.to_owned()
+}
+
+/// Reports to a directory service (`[reporting]`), see
+/// [`crate::reporting`]. There is no default service: `url` must be set
+/// before either report can be enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportingConfig {
+    /// Base URL of the service (`https://…`).
+    #[serde(default)]
+    pub url: String,
+    /// Where the random instance keys are kept (created on first use).
+    #[serde(default)]
+    pub state_file: Option<PathBuf>,
+    /// Hours between reports (1–168).
+    #[serde(default = "default_report_interval")]
+    pub interval_hours: u64,
+    /// Name of the environment variable with a registration token, if the
+    /// service asks for one.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// The anonymous "I am alive" signal.
+    #[serde(default)]
+    pub heartbeat: HeartbeatConfig,
+    /// The public listing.
+    #[serde(default)]
+    pub listing: ListingConfig,
+}
+
+impl Default for ReportingConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            state_file: None,
+            interval_hours: default_report_interval(),
+            token_env: None,
+            heartbeat: HeartbeatConfig::default(),
+            listing: ListingConfig::default(),
+        }
+    }
+}
+
+/// `[reporting.heartbeat]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatConfig {
+    /// Send the heartbeat.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// `[reporting.listing]`: everything here is published as written.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingConfig {
+    /// Advertise this server.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The name shown in the list.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about the server.
+    #[serde(default)]
+    pub description: String,
+    /// The public `host:port` clients connect to. The service connects to
+    /// it to verify that this server answers there.
+    #[serde(default)]
+    pub address: String,
+    /// Whether that port speaks TLS.
+    #[serde(default = "default_true")]
+    pub tls: bool,
+    /// An optional website (`https://…`).
+    #[serde(default)]
+    pub website: Option<String>,
+    /// An optional public contact.
+    #[serde(default)]
+    pub contact: Option<String>,
+    /// Up to 8 tags (lowercase letters, digits, `-`).
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl Default for ListingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: String::new(),
+            description: String::new(),
+            address: String::new(),
+            tls: true,
+            website: None,
+            contact: None,
+            tags: Vec::new(),
+        }
+    }
+}
+
+impl ReportingConfig {
+    /// The time between two reports.
+    #[must_use]
+    pub fn interval(&self) -> std::time::Duration {
+        hours(self.interval_hours)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |what: &str| Err(ConfigError::Invalid(format!("[reporting] {what}")));
+        if !(1..=168).contains(&self.interval_hours) {
+            return bad("interval_hours must be between 1 and 168");
+        }
+        if !self.url.is_empty() {
+            let url = crate::netclient::Url::parse(&self.url)
+                .map_err(|e| ConfigError::Invalid(format!("[reporting] url: {e}")))?;
+            let loopback = url
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+            if !url.tls && !loopback {
+                return bad("url must be https:// (http:// only to a loopback address)");
+            }
+            if url.path.contains(['?', '#']) {
+                return bad("url must not have a query or fragment");
+            }
+        }
+        if !self.heartbeat.enabled && !self.listing.enabled {
+            return Ok(());
+        }
+        if self.url.is_empty() {
+            return bad("needs a url: there is no default service");
+        }
+        if self.state_file.is_none() {
+            return bad("needs a state_file for the random instance keys");
+        }
+        if self.listing.enabled {
+            self.listing.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl ListingConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |what: &str| Err(ConfigError::Invalid(format!("[reporting.listing] {what}")));
+        let fits = |text: &str, max: usize| {
+            text.chars().count() <= max && !text.chars().any(char::is_control)
+        };
+        if self.name.trim().is_empty() || !fits(&self.name, 64) {
+            return bad("name must be 1 to 64 characters");
+        }
+        if !fits(&self.description, 300) {
+            return bad("description must be at most 300 characters");
+        }
+        let host_and_port = crate::netclient::Url::parse(&format!("https://{}", self.address))
+            .ok()
+            .filter(|u| {
+                // A port is required, so nobody has to guess the default.
+                let port = self.address.rsplit_once(':').map(|(_, p)| p);
+                port.and_then(|p| p.parse::<u16>().ok())
+                    .is_some_and(|p| p > 0)
+                    && u.path == "/"
+                    && !self.address.ends_with('/')
+                    && !u.host.is_empty()
+                    && self.address.len() <= 260
+            });
+        let Some(target) = host_and_port else {
+            return bad("address must be the public host:port of this server");
+        };
+        if target
+            .host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| !crate::dnsbl::is_public(ip))
+            || target.host.eq_ignore_ascii_case("localhost")
+        {
+            return bad("address must be publicly reachable");
+        }
+        if let Some(website) = &self.website
+            && !(website.starts_with("https://") && fits(website, 200))
+        {
+            return bad("website must be an https:// URL of at most 200 characters");
+        }
+        if self.contact.as_deref().is_some_and(|c| !fits(c, 200)) {
+            return bad("contact must be at most 200 characters");
+        }
+        let tag_ok = |t: &String| {
+            (1..=24).contains(&t.len())
+                && t.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if self.tags.len() > 8 || !self.tags.iter().all(tag_ok) {
+            return bad("tags: at most 8, each 1 to 24 lowercase letters, digits or -");
+        }
+        Ok(())
+    }
+}
+
+fn default_report_interval() -> u64 {
+    6
 }
 
 /// Log output settings (`[logging]`).
@@ -1975,6 +2245,8 @@ impl Config {
             )));
         }
         self.calls.validate()?;
+        self.updates.validate()?;
+        self.reporting.validate()?;
         self.relying_party()?;
         if let Some(subject) = &self.webpush.subject
             && !(subject.starts_with("mailto:") || subject.starts_with("https://"))

@@ -183,6 +183,13 @@ holding the 1.x stability promise:
   against solanum, and published [server](/reference/server-compatibility),
   [client](/reference/client-compatibility) and
   [conformance](/reference/conformance) results.
+- **1.13 — production readiness.** A complete
+  [production guide](/guide/deployment) with
+  [capacity planning](/guide/capacity-planning), a
+  [monitoring bundle](/guide/monitoring), an [update check](/guide/updates),
+  opt-in [reporting](/guide/reporting) to a directory service, documentation
+  per version, functional tests of the release archives, and a
+  [prepared security assessment](/internals/security-assessment).
 
 ## Horizon
 

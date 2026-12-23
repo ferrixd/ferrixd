@@ -1,29 +1,70 @@
 name: docs
 
+# The published site holds the latest release, the development version and
+# older minor lines (docs/scripts/build-site.mjs). It is always built as a
+# whole and deployed from main:
+#   - a push to main builds and deploys it;
+#   - a push to dev and a published release (release.yml) start a run on main;
+#   - once a week, so that support windows end without another change;
+#   - a pull request only builds its own documentation.
+
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - "docs/**"
       - "ferrixd.example.toml"
       - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 1"
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # One Pages deployment at a time; don't cancel a deploy already in flight.
 concurrency:
-  group: pages
+  group: pages-${{ github.event_name == 'pull_request' && github.ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  build:
+  check:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - name: Build (also checks the links) and test the site scripts
+        working-directory: docs
+        run: npm ci && npm test && npm run build
+
+  # The deployment environment accepts main only.
+  forward:
+    if: github.event_name != 'pull_request' && github.ref_name == 'dev'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  build:
+    if: github.event_name != 'pull_request' && github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      # All tags and the development branch: every version is built from git.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v7
         with:
@@ -35,20 +76,32 @@ jobs:
         working-directory: docs
         run: npm ci
 
-      - name: Build with VitePress
+      - name: Build all versions
         working-directory: docs
-        run: npm run build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm test
+          # SHA256SUMS is attached with the downloads (release.yml).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(any(.assets[]; .name == "SHA256SUMS" and .state == "uploaded")) | .tag_name' > "$RUNNER_TEMP/ready"
+          dev=HEAD
+          if git rev-parse --verify --quiet origin/dev >/dev/null; then dev=origin/dev; fi
+          npm run build:site -- --main HEAD --dev "$dev" --ready "$RUNNER_TEMP/ready"
 
       - uses: actions/upload-pages-artifact@v5
         with:
           path: docs/.vitepress/dist
 
   # Requires GitHub Pages to be available for this repository (public repo,
-  # or a plan with private Pages). Until then the build job above still
-  # validates the docs on every push; only this deploy step fails.
+  # or a plan with private Pages).
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

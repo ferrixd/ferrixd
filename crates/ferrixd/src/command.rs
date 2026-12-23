@@ -93,6 +93,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "CALL" => "CALL",
         "KEYS" => "KEYS",
         "WEBPUSH" => "WEBPUSH",
+        "LISTING" => "LISTING",
         "ACCOUNT" => "ACCOUNT",
         "JOIN" => "JOIN",
         "PART" => "PART",
@@ -221,6 +222,11 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         // registration and verification work during the handshake.
         Some("REGISTER") => return session.cmd_register(params),
         Some("VERIFY") => return session.cmd_verify(params),
+        // A directory service verifying that this server answers at the
+        // address it is listed under. Unknown unless listing is enabled.
+        Some("LISTING") if session.server.reporting.config().listing.enabled => {
+            return session.cmd_listing(params);
+        }
         // draft/pre-away: a client that negotiated the cap may set its AWAY
         // status before registration completes (bouncers/multi-connection).
         Some("AWAY") if session.entry.caps().has(Cap::PreAway) => {
@@ -5871,6 +5877,32 @@ impl Session {
         // The whole network must know: remote WHOIS shows 313, and oper-only
         // checks elsewhere depend on it.
         self.server.propagate_umodes(self.entry.id, "+o");
+        if let Some(text) = self.server.updates.operator_notice() {
+            self.notice(&text);
+        }
+    }
+
+    /// `LISTING CHALLENGE <nonce>` → `LISTING PROOF <instance> <key>
+    /// <signature>`, see [`crate::reporting::Reporting::prove`].
+    fn cmd_listing(&mut self, params: &[&str]) {
+        let proof = match params {
+            [sub, nonce] if sub.eq_ignore_ascii_case("CHALLENGE") => {
+                self.server.reporting.prove(nonce)
+            }
+            _ => None,
+        };
+        let Some((instance, key, signature)) = proof else {
+            self.fail("LISTING", "INVALID_CHALLENGE", &[], "No proof for that");
+            return;
+        };
+        self.send(
+            Line::server(self.server_name())
+                .command("LISTING")
+                .param("PROOF")
+                .param(&instance)
+                .param(&key)
+                .param(&signature),
+        );
     }
 
     /// `WALLOPS :message` — operator broadcast to every user with umode `+w`.

@@ -191,6 +191,10 @@ pub struct Metrics {
     pub commands_total: AtomicU64,
     /// Total channel/direct messages relayed.
     pub messages_total: AtomicU64,
+    /// Lines written to local clients' sockets.
+    pub lines_sent_total: AtomicU64,
+    /// Bytes of those lines (before TLS and WebSocket framing).
+    pub bytes_sent_total: AtomicU64,
     /// Connections closed for SendQ overflow.
     pub sendq_drops_total: AtomicU64,
     /// Connections closed for inbound flooding.
@@ -211,6 +215,12 @@ impl Metrics {
     /// Increment a counter by one.
     pub fn incr(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one line of `len` bytes written to a client.
+    pub fn note_line_sent(&self, len: u64) {
+        self.lines_sent_total.fetch_add(1, Ordering::Relaxed);
+        self.bytes_sent_total.fetch_add(len, Ordering::Relaxed);
     }
 }
 
@@ -243,6 +253,18 @@ pub fn render(server: &Server) -> String {
         "Messages relayed",
         "counter",
         load(&m.messages_total),
+    );
+    metric(
+        "lines_sent_total",
+        "Lines written to local clients (each recipient of a message counts)",
+        "counter",
+        load(&m.lines_sent_total),
+    );
+    metric(
+        "bytes_sent_total",
+        "Bytes of those lines, before TLS and WebSocket framing",
+        "counter",
+        load(&m.bytes_sent_total),
     );
     metric(
         "sendq_drops_total",
@@ -280,6 +302,49 @@ pub fn render(server: &Server) -> String {
         "gauge",
         u64::from(server.is_draining()),
     );
+    metric(
+        "links",
+        "Directly linked servers",
+        "gauge",
+        server.link_count() as u64,
+    );
+    metric(
+        "remote_servers",
+        "Servers reachable behind the direct links",
+        "gauge",
+        server.remote_server_count() as u64,
+    );
+    metric(
+        "remote_users",
+        "Users on linked servers",
+        "gauge",
+        server.remote_user_count() as u64,
+    );
+    metric(
+        "start_time_seconds",
+        "When the server started (Unix time)",
+        "gauge",
+        server.started_at(),
+    );
+    if let Some(path) = server.persistence_path() {
+        // The write-ahead log is reported apart: it growing without bound
+        // means a reader is holding back the checkpoints.
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        let size = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        metric(
+            "database_bytes",
+            "Size of the SQLite database file",
+            "gauge",
+            size(path),
+        );
+        metric(
+            "database_wal_bytes",
+            "Size of the SQLite write-ahead log",
+            "gauge",
+            size(std::path::Path::new(&wal)),
+        );
+    }
     if let Some(progress) = server.history.persist_progress() {
         metric(
             "persist_enqueued_total",
@@ -317,6 +382,19 @@ pub fn render(server: &Server) -> String {
         let _ = writeln!(out, "ferrixd_tls_cert_not_after_seconds {not_after}");
     }
 
+    let _ = writeln!(
+        out,
+        "# HELP ferrixd_build_info The running version (always 1)"
+    );
+    let _ = writeln!(out, "# TYPE ferrixd_build_info gauge");
+    let _ = writeln!(
+        out,
+        "ferrixd_build_info{{version=\"{}\"}} 1",
+        env!("CARGO_PKG_VERSION")
+    );
+    render_updates(&mut out, server);
+    render_links(&mut out, server);
+    render_process(&mut out);
     render_command_histogram(&mut out, &m.commands);
     render_plugin_stats(&mut out, server);
     m.labelled.render(&mut out);
@@ -341,6 +419,166 @@ pub fn render(server: &Server) -> String {
         }
     }
     out
+}
+
+/// Append the update check's result and the reports' last successes; each
+/// only once there is something to say.
+fn render_updates(out: &mut String, server: &Server) {
+    if let Some(failures) = server.updates.failures() {
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_update_check_failures Failed update checks since the last success (0 = none)"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_update_check_failures gauge");
+        let _ = writeln!(out, "ferrixd_update_check_failures {failures}");
+    }
+    if let (Some(found), Some(at)) = (server.updates.findings(), server.updates.last_success()) {
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_update_available 1 while a newer release exists (label: the newest one)"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_update_available gauge");
+        let _ = writeln!(
+            out,
+            "ferrixd_update_available{{latest=\"{}\",security=\"{}\"}} {}",
+            found.latest,
+            found.security,
+            u8::from(found.available)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_update_last_check_seconds Last successful update check (Unix time)"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_update_last_check_seconds gauge");
+        let _ = writeln!(out, "ferrixd_update_last_check_seconds {at}");
+    }
+    let reports = server.reporting.last_success();
+    if !reports.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_report_last_success_seconds Last report the directory service accepted (Unix time, 0 = none yet)"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_report_last_success_seconds gauge");
+        for (kind, at) in reports {
+            let _ = writeln!(
+                out,
+                "ferrixd_report_last_success_seconds{{kind=\"{kind}\"}} {at}"
+            );
+        }
+    }
+}
+
+/// Append `ferrixd_link_up{peer}`: one series per configured link, so a link
+/// that is down is a `0` to alert on and not a series that went missing.
+fn render_links(out: &mut String, server: &Server) {
+    let up = server.links_snapshot();
+    let mut peers = server.configured_link_names();
+    if peers.is_empty() {
+        return;
+    }
+    peers.sort_unstable();
+    peers.dedup();
+    let _ = writeln!(
+        out,
+        "# HELP ferrixd_link_up 1 while the configured link is established"
+    );
+    let _ = writeln!(out, "# TYPE ferrixd_link_up gauge");
+    for peer in peers {
+        let linked = up.iter().any(|l| l.name.eq_ignore_ascii_case(&peer));
+        let _ = writeln!(
+            out,
+            "ferrixd_link_up{{peer=\"{}\"}} {}",
+            escape_label(&peer),
+            u8::from(linked)
+        );
+    }
+}
+
+/// What the process uses, under the names Prometheus client libraries share.
+#[derive(Debug, Default, PartialEq)]
+struct ProcessUsage {
+    cpu_seconds: f64,
+    resident_bytes: u64,
+    open_fds: Option<u64>,
+    max_fds: Option<u64>,
+}
+
+impl ProcessUsage {
+    /// Read from `/proc` (Linux and Android; `None` elsewhere).
+    fn read() -> Option<Self> {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let limits = std::fs::read_to_string("/proc/self/limits").unwrap_or_default();
+        let mut usage = Self::parse(&stat, &status, &limits)?;
+        usage.open_fds = std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map(|entries| entries.count() as u64);
+        Some(usage)
+    }
+
+    fn parse(stat: &str, status: &str, limits: &str) -> Option<Self> {
+        /// `USER_HZ`: fixed at 100 in the kernel's interface to user space on
+        /// every architecture ferrixd is released for.
+        const TICKS_PER_SECOND: f64 = 100.0;
+        // The second field is the command name in parentheses and may contain
+        // spaces: count from the last `)`. utime and stime are fields 14, 15.
+        let (_, after) = stat.rsplit_once(')')?;
+        let mut fields = after.split_ascii_whitespace().skip(11);
+        let utime: u64 = fields.next()?.parse().ok()?;
+        let stime: u64 = fields.next()?.parse().ok()?;
+        let resident_kib: u64 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))?
+            .split_ascii_whitespace()
+            .next()?
+            .parse()
+            .ok()?;
+        let max_fds = limits
+            .lines()
+            .find_map(|l| l.strip_prefix("Max open files"))
+            .and_then(|l| l.split_ascii_whitespace().next()?.parse().ok());
+        Some(Self {
+            cpu_seconds: (utime + stime) as f64 / TICKS_PER_SECOND,
+            resident_bytes: resident_kib * 1024,
+            open_fds: None,
+            max_fds,
+        })
+    }
+}
+
+/// Append the process's own CPU, memory and descriptor use.
+fn render_process(out: &mut String) {
+    let Some(usage) = ProcessUsage::read() else {
+        return;
+    };
+    let mut line = |name: &str, help: &str, kind: &str, value: String| {
+        let _ = writeln!(out, "# HELP process_{name} {help}");
+        let _ = writeln!(out, "# TYPE process_{name} {kind}");
+        let _ = writeln!(out, "process_{name} {value}");
+    };
+    line(
+        "cpu_seconds_total",
+        "User and system CPU time spent",
+        "counter",
+        format!("{:.2}", usage.cpu_seconds),
+    );
+    line(
+        "resident_memory_bytes",
+        "Resident memory",
+        "gauge",
+        usage.resident_bytes.to_string(),
+    );
+    if let Some(open) = usage.open_fds {
+        line(
+            "open_fds",
+            "Open file descriptors",
+            "gauge",
+            open.to_string(),
+        );
+    }
+    if let Some(max) = usage.max_fds {
+        line("max_fds", "File descriptor limit", "gauge", max.to_string());
+    }
 }
 
 /// Append the per-plugin counters. Operators who grant a plugin `kick` or
@@ -587,6 +825,76 @@ mod tests {
         assert!(text.contains("ferrixd_connections_total 1"));
         assert!(text.contains("# TYPE ferrixd_clients gauge"));
         assert!(text.contains("ferrixd_channels 0"));
+    }
+
+    #[test]
+    fn process_usage_is_parsed_past_a_command_name_with_spaces() {
+        let stat = "42 (my (odd) name) S 1 42 42 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 5 0 9 1 2";
+        let status = "Name:\tferrixd\nVmPeak:\t  900 kB\nVmRSS:\t   512 kB\n";
+        let limits = "Limit  Soft Limit  Hard Limit  Units\nMax open files            1024                 4096                 files\n";
+        let usage = ProcessUsage::parse(stat, status, limits).unwrap();
+        assert!((usage.cpu_seconds - 3.0).abs() < 1e-9);
+        assert_eq!(usage.resident_bytes, 512 * 1024);
+        assert_eq!(usage.max_fds, Some(1024));
+        assert_eq!(ProcessUsage::parse("garbage", status, limits), None);
+    }
+
+    #[test]
+    fn a_configured_link_that_is_down_reads_zero() {
+        let server = test_server();
+        assert!(!render(&server).contains("ferrixd_link_up"));
+        server.set_link_configs(vec![crate::config::LinkConfig {
+            name: "hub.example".into(),
+            ..Default::default()
+        }]);
+        let text = render(&server);
+        assert!(
+            text.contains("ferrixd_link_up{peer=\"hub.example\"} 0"),
+            "{text}"
+        );
+        assert!(text.contains("ferrixd_links 0"));
+    }
+
+    /// The dashboard and the alert rules may only use metrics this server
+    /// can emit: a renamed metric would leave an empty panel nobody notices.
+    #[test]
+    fn dashboard_and_alerts_use_only_metrics_that_exist() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../monitoring");
+        let reference = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/reference/metrics.md"),
+        )
+        .unwrap();
+        let source = include_str!("metrics.rs");
+        let mut seen = std::collections::BTreeSet::new();
+        for file in ["grafana/ferrixd.json", "prometheus/alerts.yml"] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if (word.starts_with("ferrixd_") || word.starts_with("process_")) && word.len() > 8
+                {
+                    let base = ["_bucket", "_sum", "_count"]
+                        .iter()
+                        .find_map(|s| word.strip_suffix(s))
+                        .unwrap_or(word);
+                    seen.insert(base.to_owned());
+                }
+            }
+        }
+        assert!(seen.len() > 20, "{seen:?}");
+        for name in seen {
+            assert!(
+                reference.contains(&format!("`{name}")),
+                "{name} is not in docs/reference/metrics.md"
+            );
+            let short = name
+                .trim_start_matches("ferrixd_")
+                .trim_start_matches("process_");
+            let elsewhere = ["dnsbl_", "webpush_"].iter().any(|p| short.starts_with(p));
+            assert!(
+                elsewhere || source.contains(short),
+                "{name} is not rendered by metrics.rs"
+            );
+        }
     }
 
     #[test]

@@ -68,7 +68,8 @@ anyhow.workspace = true
 
 [dev-dependencies]
 ferrix-protocol.workspace = true
-tokio.workspace = true
+# `test-util`: timeouts are tested on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true
 rustls.workspace = true
 base64.workspace = true

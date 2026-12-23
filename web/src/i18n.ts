@@ -65,6 +65,7 @@ const en = {
     noAccountTitle: 'Not logged in.',
     noAccountText: 'Your nickname is not registered: it is free again once you leave.',
   },
+  update: { available: 'A new version of this app is ready.', reload: 'Reload', later: 'Later' },
   upgrade: {
     heading: 'Keep your nickname',
     intro: 'Create an account for “{nick}” without leaving: your nickname, profile and settings stay yours, and you can upload files and use push notifications.',
@@ -483,6 +484,7 @@ const de: typeof en = {
     noAccountTitle: 'Nicht angemeldet.',
     noAccountText: 'Dein Nickname ist nicht registriert: Er wird wieder frei, sobald du gehst.',
   },
+  update: { available: 'Eine neue Version dieser App ist bereit.', reload: 'Neu laden', later: 'Später' },
   upgrade: {
     heading: 'Nickname behalten',
     intro: 'Leg ein Konto für „{nick}“ an, ohne die Sitzung zu verlassen: Nickname, Profil und Einstellungen bleiben dir, und du kannst Dateien hochladen und Push-Benachrichtigungen nutzen.',
