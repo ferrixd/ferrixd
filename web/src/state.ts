@@ -123,8 +123,9 @@ export class Buffer {
     this.name = signal(name);
   }
 
-  /** Merge lines in, deduplicating by msgid and keeping time order. */
-  add(lines: Line[], countUnread: boolean): void {
+  /** Merge lines in, deduplicating by msgid and keeping time order. `page`:
+   * they are a page of history, not something that just happened. */
+  add(lines: Line[], countUnread: boolean, page = false): void {
     if (!lines.length) return;
     const current = this.lines.peek();
     const known = new Set(current.map((l) => l.msgid).filter(Boolean));
@@ -132,7 +133,7 @@ export class Buffer {
     if (!fresh.length) return;
     // An older page goes before what is there: sorting alone would put it
     // after messages of the very same millisecond.
-    const first = countUnread ? undefined : current.find((l) => isMessage(l.kind));
+    const first = page ? current.find((l) => isMessage(l.kind)) : undefined;
     const older = !!first && fresh.at(-1)!.time <= first.time;
     const merged = older ? [...fresh, ...current] : [...current, ...fresh];
     const needsSort = older ? merged.some((l, i) => i > 0 && merged[i - 1]!.time > l.time) : fresh.some((l, i) => (i === 0 ? (current.at(-1)?.time ?? 0) : (fresh[i - 1]?.time ?? 0)) > l.time);
@@ -920,7 +921,7 @@ export class Chat {
     const oldest = lines[0];
     buffer.gap = null;
     batch(() => {
-      buffer.add(lines, false);
+      buffer.add(lines, false, true);
       buffer.setLoading(false);
       this.dropConfirmed(buffer, lines);
       if (gap && full && oldest && oldest.time > gap.until && gap.pages > 0) {

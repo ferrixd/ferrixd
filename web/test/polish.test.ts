@@ -373,6 +373,14 @@ describe('history pages', () => {
     const texts = chat.find('#c')!.lines.peek().filter((l) => isMessage(l.kind)).map((l) => l.text);
     expect(texts).toEqual(Array.from({ length: 150 }, (_, i) => `straw ${i}`));
   });
+
+  it('keeps new messages of the same millisecond in order while they are being read', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c');
+    chat.select('#c');
+    for (const text of ['one', 'two', 'three']) feed(`@time=2026-01-01T00:00:00.000Z;msgid=${text} :bob!u@h PRIVMSG #c :${text}`);
+    expect(chat.find('#c')!.lines.peek().filter((l) => isMessage(l.kind)).map((l) => l.text)).toEqual(['one', 'two', 'three']);
+  });
 });
 
 describe('joining', () => {
