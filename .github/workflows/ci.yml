@@ -189,13 +189,18 @@ jobs:
           name: browser-tests-${{ matrix.browser }}
           path: web/playwright-report
 
-  # The irctest conformance suite (progval/irctest) against a release build.
+  # The irctest conformance suite (progval/irctest) against a release build,
+  # with each of ferrixd's case mappings.
   # Fails on failures not in ci/irctest/expected-failures.txt; see
   # ci/irctest/README.md.
   irctest:
-    name: irctest conformance
+    name: irctest conformance (${{ matrix.casemapping }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        casemapping: [ascii, rfc1459]
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -209,13 +214,15 @@ jobs:
       - name: Install faketime
         run: sudo apt-get install -y --no-install-recommends faketime
       - name: Run irctest and compare with the expected failures
+        env:
+          FERRIXD_CASEMAPPING: ${{ matrix.casemapping }}
         run: ci/irctest/run.sh target/release/ferrixd irctest-run
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: irctest-report
+          name: irctest-report-${{ matrix.casemapping }}
           path: |
-            irctest-run/irctest-results.*
+            irctest-run/irctest-results*
             irctest-run/pytest.log
 
   # Active message load with end-to-end latency (loadtest/README.md). The

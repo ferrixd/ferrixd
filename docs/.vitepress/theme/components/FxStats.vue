@@ -28,7 +28,7 @@ const STATS: Stat[] = [
     detail: 'resident, in that benchmark (TLS adds more)',
   },
   {
-    value: 34,
+    value: 35,
     format: (n) => `${Math.round(n)}`,
     label: 'IRCv3 capabilities',
     detail: 'negotiable via CAP',
