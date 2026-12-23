@@ -127,6 +127,9 @@ histories.
   (#190), refused `MONITOR` targets (#192), `RENAME` for older clients (#193),
   targets with spaces (#194), a network name with spaces (#195), `WEBIRC` flags
   (#196).
+- **Joining right after a `KICK`** could stay without any answer, because the
+  client was told before it was out of the channel. The same went for a `PART`
+  from another device.
 - **Remote users** in `WHOIS` and `USERHOST` (#173). `STATS g` (#201). G-Lines of
   plugins (#230).
 - **Message IDs** are not repeated after a restart without `[persistence]` (#174).

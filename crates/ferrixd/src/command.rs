@@ -4018,7 +4018,8 @@ impl Session {
             line = line.trailing(reason);
         }
         let event = self.event(line.body());
-        // Broadcast to everyone (including the parting client) before removal.
+        // The others are told before the removal, the user after it: another
+        // of its devices may join again as soon as it hears of this.
         self.deliver_membership(&channel, &event, || {
             let (n, u, h) = state::ANONYMOUS;
             let mut anon = Line::user(n, u, h).command("PART").param(&display);
@@ -4027,7 +4028,6 @@ impl Session {
             }
             Event::new(anon.body()).with_time(self.now_time())
         });
-        self.deliver_self(&event);
         self.server.record_channel_event(
             &folded,
             &display,
@@ -4041,6 +4041,7 @@ impl Session {
         self.server
             .propagate_spart(self.entry.id, &display, reason.unwrap_or("Leaving"));
         self.server.reap_channel(&folded);
+        self.deliver_self(&event);
     }
 
     fn cmd_topic(&mut self, params: &[&str]) {
@@ -6226,28 +6227,34 @@ impl Session {
         let event = self.event(body);
         // On a quiet (`+q`) channel only the victim is told it was kicked;
         // the rest of the membership learns nothing (RFC 2811).
-        let quiet = channel.data.lock().modes.quiet;
-        if quiet {
-            if let Some(target) = &local_target
-                && target.id != self.entry.id
-            {
-                deliver::to_client(target, &event);
-            }
+        let (quiet, anonymous) = {
+            let d = channel.data.lock();
+            (d.modes.quiet, d.modes.anonymous)
+        };
+        let shown = if anonymous && !quiet {
+            let (n, u, h) = state::ANONYMOUS;
+            Event::new(
+                Line::user(n, u, h)
+                    .command("KICK")
+                    .param(&display)
+                    .param(n)
+                    .trailing(reason)
+                    .body(),
+            )
+            .with_time(self.now_time())
         } else {
-            self.deliver_membership(&channel, &event, || {
-                let (n, u, h) = state::ANONYMOUS;
-                Event::new(
-                    Line::user(n, u, h)
-                        .command("KICK")
-                        .param(&display)
-                        .param(n)
-                        .trailing(reason)
-                        .body(),
-                )
-                .with_time(self.now_time())
-            });
+            event.clone()
+        };
+        // The victim hears of it once it is out: a client that joins again
+        // at once would otherwise still count as a member, and get no answer.
+        let victim = local_target
+            .as_ref()
+            .filter(|target| target.id != self.entry.id);
+        if !quiet {
+            let mut except = vec![self.entry.id];
+            except.extend(victim.map(|target| target.id));
+            deliver::to_channel_except(&channel, &shown, &except);
         }
-        self.deliver_self(&event);
         self.server.record_channel_event(
             &self.server.fold(chan),
             &display,
@@ -6280,6 +6287,10 @@ impl Session {
             self.server
                 .propagate_kick(self.entry.id, &display, &target_uid, reason);
         });
+        self.deliver_self(&event);
+        if let Some(target) = victim {
+            deliver::to_client(target, &shown);
+        }
     }
 
     fn cmd_invite(&mut self, params: &[&str]) {

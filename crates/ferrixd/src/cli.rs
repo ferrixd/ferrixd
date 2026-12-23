@@ -780,29 +780,8 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
 
     info!("ferrixd is running; press Ctrl-C to stop");
 
-    // SIGHUP reloads the configuration, as REHASH does.
     #[cfg(unix)]
-    {
-        let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            .context("listening for SIGHUP")?;
-        let server = params.server.clone();
-        tokio::spawn(async move {
-            while sighup.recv().await.is_some() {
-                match server.rehash() {
-                    Ok(()) => {
-                        info!(
-                            event = "server.rehash",
-                            cause = "sighup",
-                            "configuration reloaded"
-                        );
-                    }
-                    Err(err) => {
-                        error!(event = "server.rehash_failed", cause = "sighup", %err, "configuration not reloaded; the running one stays");
-                    }
-                }
-            }
-        });
-    }
+    reload_on_sighup(params.server.clone())?;
 
     // Run until a listener fails fatally or the operator interrupts.
     tokio::select! {
@@ -844,13 +823,35 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         .close_connections(reason, SHUTDOWN_CLOSE_GRACE)
         .await;
 
+    // After the last quit hooks.
+    flush_plugin_stores(&params.server, true).await;
     // The history writer runs write-behind on its own thread; give whatever it
     // has already accepted a bounded window to reach disk before the process
     // (and with it that thread) goes away.
-    // After the last quit hooks.
-    flush_plugin_stores(&params.server, true).await;
     drain_persistence(&params.server).await;
     Ok(params.server.restart_requested())
+}
+
+/// Reload the configuration on SIGHUP, as `REHASH` does.
+#[cfg(unix)]
+fn reload_on_sighup(server: Arc<Server>) -> Result<()> {
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("listening for SIGHUP")?;
+    tokio::spawn(async move {
+        while sighup.recv().await.is_some() {
+            match server.rehash() {
+                Ok(()) => info!(
+                    event = "server.rehash",
+                    cause = "sighup",
+                    "configuration reloaded"
+                ),
+                Err(err) => {
+                    error!(event = "server.rehash_failed", cause = "sighup", %err, "configuration not reloaded; the running one stays");
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 /// How long a shutdown waits for clients and peers to take their last line.

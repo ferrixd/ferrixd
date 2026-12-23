@@ -615,6 +615,53 @@ async fn kick_removes_member_and_broadcasts() {
     assert!(denied.contains("404"), "bob still in channel: {denied}");
 }
 
+/// A client that joins again as soon as it sees the KICK must not be taken
+/// for a member still, whose JOIN needs no answer.
+#[tokio::test]
+async fn a_kicked_client_hears_of_it_once_it_is_out() {
+    let ctx = test_context();
+    // Alice's connection is held up below, which must not stop the others'.
+    let own = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut a = {
+        let _own = own.enter();
+        Conn::spawn(ctx.clone(), 8003)
+    };
+    let mut b = Conn::spawn(ctx.clone(), 8004);
+    let mut c = Conn::spawn(ctx.clone(), 8005);
+    for (conn, nick) in [(&mut a, "alice"), (&mut b, "bob"), (&mut c, "carol")] {
+        conn.register(nick).await;
+        conn.send("JOIN #r").await;
+        conn.expect("End of /NAMES").await;
+    }
+
+    // Hold the KICK up just before it takes the member out.
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let server = ctx.server.clone();
+    let holder = std::thread::spawn(move || {
+        server.relay_ordered(|| {
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+    });
+    is_held.recv().unwrap();
+    a.send("KICK #r bob").await;
+    c.expect("KICK #r bob").await;
+    let early = b.sync().await;
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(!early.contains("KICK"), "told too early: {early}");
+
+    b.expect("KICK #r bob").await;
+    b.send("JOIN #r").await;
+    b.expect("End of /NAMES").await;
+    own.shutdown_background();
+}
+
 #[tokio::test]
 async fn invite_bypasses_invite_only() {
     let ctx = test_context();

@@ -9908,8 +9908,7 @@ impl Server {
                     .trailing(reason)
                     .body(),
             );
-            // The target is still a member: it sees the kick.
-            crate::deliver::to_channel(&channel, &kick, None);
+            crate::deliver::to_channel(&channel, &kick, Some(id));
             self.record_channel_event(
                 &folded,
                 &display,
@@ -9919,6 +9918,8 @@ impl Server {
             );
             channel.data.lock().members.remove(&id);
             target.data.lock().channels.remove(&folded);
+            // Once it is out: it may join again at once.
+            crate::deliver::to_client(&target, &kick);
         } else {
             let (removed, display) = {
                 let mut d = channel.data.lock();
