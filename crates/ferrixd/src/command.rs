@@ -4934,7 +4934,9 @@ impl Session {
         let is_self = entry.id == self.entry.id;
         let (target_bot, target_kx, target_meta) = {
             let d = entry.data.lock();
-            (d.bot, d.tls_kx.clone(), d.metadata.clone())
+            // Before registration a connection shows nobody its metadata.
+            let metadata = d.registered.then(|| d.metadata.clone());
+            (d.bot, d.tls_kx.clone(), metadata.unwrap_or_default())
         };
 
         self.numeric(RPL_WHOISUSER, &[&nick, &user, &host, "*"], Some(&realname));
@@ -7013,7 +7015,7 @@ impl Session {
                     self.fail("METADATA", "INVALID_PARAMS", &["SUB"], "Missing keys");
                     return;
                 }
-                let mut added = false;
+                let mut owed = false;
                 for &key in &params[2..] {
                     if !valid_metadata_key(key) {
                         self.metadata_invalid_key(key, true);
@@ -7033,14 +7035,17 @@ impl Session {
                         );
                         break;
                     }
-                    added |= d.metadata_subs.insert(key.to_owned());
+                    owed |= d.metadata_subs.insert(key.to_owned());
                     drop(d);
+                    // Another connection of the user may have subscribed
+                    // first; this one still lacks the values.
+                    owed |= self.metadata_offered.insert(key.to_owned());
                     self.numeric(RPL_METADATASUBOK, &[key], None);
                 }
                 // The values these keys have now: the client asks for them
                 // when it has sent all its SUBs and JOINs, once for
                 // everything it sees, and `SYNC` streams them.
-                if added && self.registered && self.caps().metadata_sync() {
+                if owed && self.registered && self.caps().metadata_sync() {
                     let server = self.server_name();
                     self.send_bytes(metadata::sync_later(server, &nick, "*ALL", 0));
                 }
@@ -7182,7 +7187,9 @@ impl Session {
                 .map(|c| c.data.lock().metadata.clone());
         }
         if let Some(client) = self.server.find_client(&self.server.fold(target)) {
-            return Some(client.data.lock().metadata.clone());
+            // A connection that has not registered is nobody yet.
+            let data = client.data.lock();
+            return data.registered.then(|| data.metadata.clone());
         }
         // A user on a linked server: its account's profile (synced with the
         // account record) stands in for its connection metadata.
@@ -7235,6 +7242,7 @@ impl Session {
             return false;
         };
         {
+            let before = self.server.accounts.profile(&account);
             let Some((synced, writes)) = self.server.accounts.update_profile(
                 &account,
                 Some(login),
@@ -7256,6 +7264,8 @@ impl Session {
                 self.server.announce_account(&account);
             }
             self.mirror_profile(&account, login, changes);
+            // Its sessions on linked servers have the new profile, too.
+            self.server.announce_remote_profile(&account, &before);
         }
         true
     }
@@ -7414,9 +7424,10 @@ impl Session {
             metadata::all_rows(&self.server, &self.entry, &subs)
         } else if let Some(channel) = channel {
             metadata::channel_rows(&self.server, self.entry.id, &channel, &subs)
+        } else if own {
+            metadata::own_rows(&self.entry, &subs)
         } else {
-            let who = if own { &nick } else { target };
-            metadata::user_rows(&self.server, &self.server.fold(who), &subs)
+            metadata::user_rows(&self.server, &self.server.fold(target), &subs)
         };
         let lines: Vec<Bytes> = rows
             .iter()

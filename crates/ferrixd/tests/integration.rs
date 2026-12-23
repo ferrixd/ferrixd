@@ -9906,6 +9906,92 @@ async fn metadata_3_can_be_set_before_registration() {
     b.expect(" 451 ").await;
 }
 
+/// A nick alone gives no voice: password and K-Lines are checked later.
+#[tokio::test]
+async fn metadata_set_before_registration_stays_unheard_until_then() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12412);
+    a.register_caps("alice", "draft/metadata-3 batch").await;
+    metadata_sub(&mut a, "status").await;
+    a.send("MONITOR + bob").await;
+    a.expect(" 731 ").await;
+
+    let mut b = Conn::spawn(ctx, 12413);
+    b.send("CAP REQ :draft/metadata-3 batch").await;
+    b.send("NICK bob").await;
+    b.send("METADATA * SET status :early").await;
+    b.expect(" 761 bob bob status * :early").await;
+    b.send("METADATA * SUB status").await;
+    b.send("METADATA * SYNC").await;
+    b.expect(" 761 bob bob status * :early").await;
+    let heard = a.sync().await;
+    assert!(!heard.contains("early"), "{heard}");
+    for sub in ["GET status", "LIST", "SYNC"] {
+        a.send(&format!("METADATA bob {sub}")).await;
+        let reply = a.expect("INVALID_TARGET bob").await;
+        assert!(!reply.contains("early"), "{reply}");
+    }
+    a.send("WHOIS bob").await;
+    let whois = a.expect(" 318 ").await;
+    assert!(!whois.contains("early"), "{whois}");
+    a.send("METADATA *ALL SYNC").await;
+    let all = a.expect("BATCH -").await;
+    assert!(!all.contains("early"), "{all}");
+
+    b.send("USER bob 0 * :B").await;
+    b.send("CAP END").await;
+    let online = a.expect("BATCH -").await;
+    assert!(online.contains(" 730 "), "{online}");
+    assert!(
+        online.contains(" 761 alice bob status * :early"),
+        "{online}"
+    );
+}
+
+/// Subscriptions belong to the user, but each device needs the values.
+#[tokio::test]
+async fn a_second_device_is_told_to_synchronize_metadata() {
+    let ctx = multiclient_context(false, false);
+    let mut bob = Conn::spawn(ctx.clone(), 12414);
+    bob.register("bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect(" 366 ").await;
+    bob.send("METADATA * SET status :busy").await;
+    bob.sync().await;
+
+    let caps = "draft/metadata-3 batch";
+    let mut a = Conn::spawn(ctx.clone(), 12415);
+    sasl_register_caps(&mut a, "alice", "pw", caps).await;
+    a.send("JOIN #room").await;
+    a.expect(" 366 ").await;
+    metadata_sub(&mut a, "status").await;
+
+    // At once for what the user has subscribed to, not again when the
+    // device asks for the same.
+    let mut b = Conn::spawn(ctx.clone(), 12416);
+    sasl_register_caps(&mut b, "alice", "pw", caps).await;
+    let attached = b.expect(" 774 alice *ALL 0 :").await;
+    assert!(attached.contains("JOIN #room"), "{attached}");
+    b.send("METADATA * SUB status").await;
+    assert!(!b.sync().await.contains(" 774 "));
+    b.send("METADATA *ALL SYNC").await;
+    b.expect(" 761 alice bob status * :busy").await;
+
+    // A key the other device adds is new to this one.
+    metadata_sub(&mut b, "url").await;
+    metadata_sub(&mut a, "url").await;
+    a.send("METADATA * SUB url").await;
+    assert!(!a.sync().await.contains(" 774 "));
+
+    // A device that asks for the capability later has heard nothing either.
+    let mut c = Conn::spawn(ctx, 12417);
+    sasl_register(&mut c, "alice", "pw", "alice").await;
+    c.sync().await;
+    c.send(&format!("CAP REQ :{caps}")).await;
+    c.expect(" ACK ").await;
+    metadata_sub(&mut c, "status").await;
+}
+
 #[tokio::test]
 async fn metadata_3_errors_name_what_was_wrong() {
     let mut a = Conn::spawn(test_context(), 12403);

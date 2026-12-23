@@ -69,7 +69,8 @@ new menu, search and design.
 - **Channel mode `+C`** refuses CTCP requests, except `/me` (#165).
 - **`draft/metadata-3`** (#161): setting metadata before the connection is
   complete, notifications for members of a channel and for watched nicks, also
-  across linked servers, and metadata in `WHOIS`. `draft/metadata-2` stays for
+  across linked servers, and metadata in `WHOIS`. A second device of the same
+  user is told to fetch what the first one has. `draft/metadata-2` stays for
   older clients.
 - **`HELPOP`**, another name for `HELP` (#166).
 - **[Rules for writing documentation](https://ferrixd.github.io/ferrixd/internals/docs-style)**

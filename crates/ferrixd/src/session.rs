@@ -83,6 +83,10 @@ pub struct Session {
     /// incarnation): a later account registered under the same name is
     /// another account, which this login does not speak for.
     pub account_created_ms: Option<u64>,
+    /// The subscribed metadata keys this connection knows the values of, or
+    /// was told to ask for. The subscriptions are the user's, so another
+    /// connection may have added some.
+    pub(crate) metadata_offered: std::collections::HashSet<String>,
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
@@ -353,6 +357,7 @@ impl Session {
             password_failures: 0,
             passkey_reg: None,
             account_created_ms: None,
+            metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
             setname_times: Vec::new(),
             quit: None,
@@ -1400,6 +1405,15 @@ impl Session {
             self.server.set_away(&user, None);
         } else if away.is_some() {
             self.numeric(RPL_NOWAWAY, &[], Some("You have been marked as being away"));
+        }
+        // The user's other connections have the metadata of everyone in these
+        // channels; this one can ask for it now.
+        let subs = user.data.lock().metadata_subs.clone();
+        self.metadata_offered.clear();
+        if self.caps().metadata_sync() && !subs.is_empty() {
+            self.metadata_offered = subs;
+            let server = self.server_name();
+            self.send_bytes(crate::metadata::sync_later(server, &nick, "*ALL", 0));
         }
     }
 

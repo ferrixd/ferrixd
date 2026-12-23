@@ -13,6 +13,7 @@ use bytes::Bytes;
 
 use crate::cap::{Cap, CapSet};
 use crate::command::channel_hides_members;
+use crate::deliver::NetBatch;
 use crate::numeric::{ERR_METADATASYNCLATER, RPL_KEYNOTSET, RPL_KEYVALUE};
 use crate::session::prepend_tag;
 use crate::state::{ChannelEntry, ClientEntry, Server};
@@ -65,6 +66,20 @@ fn notify(
     value: Option<&str>,
     origin: Option<u64>,
 ) {
+    notify_if(server, entry, target, key, value, |id, caps| {
+        caps.has(Cap::Metadata2) || caps.has(Cap::Metadata3) && Some(id) != origin
+    });
+}
+
+/// [`notify`] on the connections (ID and capabilities) that `wanted` accepts.
+fn notify_if(
+    server: &Server,
+    entry: &ClientEntry,
+    target: &str,
+    key: &str,
+    value: Option<&str>,
+    wanted: impl Fn(u64, CapSet) -> bool,
+) {
     let nick = {
         let data = entry.data.lock();
         // Before registration it has no nick to be addressed by; the
@@ -76,7 +91,7 @@ fn notify(
     };
     entry.for_each_connection(|conn| {
         let caps = conn.own_caps();
-        if caps.has(Cap::Metadata2) || caps.has(Cap::Metadata3) && Some(conn.id) != origin {
+        if caps.metadata() && wanted(conn.id, caps) {
             conn.send_direct(line(&server.info.name, &nick, caps, target, key, value));
         }
     });
@@ -112,7 +127,44 @@ pub(crate) fn announce_join(
     }
 }
 
+/// Tell the members of `channel` about the profile of `nick`, a user on a
+/// linked server logged in to `account`, who just came in.
+///
+/// While that server's burst brings its users in, `batch` holds the JOINs.
+/// Then a client that can synchronize is told to do so once, when the batch
+/// ends: everybody's keys at once could overflow its queue.
+pub(crate) fn announce_remote_join(
+    server: &Server,
+    channel: &ChannelEntry,
+    nick: &str,
+    account: &str,
+    batch: Option<&NetBatch>,
+) {
+    let profile = server.accounts.profile(account);
+    if profile.is_empty() || channel_hides_members(channel) {
+        return;
+    }
+    for (entry, _) in channel.member_snapshot() {
+        let subscribed = {
+            let data = entry.data.lock();
+            profile.keys().any(|key| data.metadata_subs.contains(key))
+        };
+        if !subscribed {
+            continue;
+        }
+        let later = batch.is_some_and(|batch| batch.sync_at_end(&entry));
+        for (key, value) in &profile {
+            notify_if(server, &entry, nick, key, Some(value), |_, caps| {
+                !(later && caps.metadata_sync())
+            });
+        }
+    }
+}
+
 /// Tell everyone who can see `owner` that their `key` changed, and `owner`.
+/// Before registration nobody can: a nick alone, without password and K-Line
+/// check, does not speak to others. They learn the keys when `owner` comes
+/// online or joins.
 pub(crate) fn announce_user(
     server: &Server,
     owner: &Arc<ClientEntry>,
@@ -122,6 +174,9 @@ pub(crate) fn announce_user(
 ) {
     let (nick, channels) = {
         let data = owner.data.lock();
+        if !data.registered {
+            return;
+        }
         (data.nick.clone(), data.channels.clone())
     };
     let channels = channels.iter().filter_map(|c| server.find_channel(c));
@@ -188,7 +243,16 @@ fn add(
     );
 }
 
-/// The subscribed keys of the user `folded`, here or on a linked server.
+/// The subscribed keys of `entry` itself, registered or not.
+pub(crate) fn own_rows(entry: &ClientEntry, subs: &HashSet<String>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let data = entry.data.lock();
+    add(&mut rows, &data.nick, &data.metadata, subs);
+    rows
+}
+
+/// The subscribed keys of the user `folded`, here or on a linked server. A
+/// connection that has not registered is nobody yet.
 pub(crate) fn user_rows(server: &Server, folded: &str, subs: &HashSet<String>) -> Vec<Row> {
     let mut rows = Vec::new();
     if subs.is_empty() {
@@ -196,7 +260,9 @@ pub(crate) fn user_rows(server: &Server, folded: &str, subs: &HashSet<String>) -
     }
     if let Some(client) = server.find_client(folded) {
         let data = client.data.lock();
-        add(&mut rows, &data.nick, &data.metadata, subs);
+        if data.registered {
+            add(&mut rows, &data.nick, &data.metadata, subs);
+        }
     } else if let Some(user) = server.find_remote_user(folded)
         && let Some(account) = &user.account
     {

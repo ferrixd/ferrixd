@@ -6804,9 +6804,9 @@ impl Server {
         true
     }
 
-    /// The profile of `account` changed on a linked server: tell those who
-    /// see its users there and subscribed to the keys.
-    fn announce_remote_profile(
+    /// The profile of `account` changed: tell those who see its users on
+    /// linked servers and subscribed to the keys.
+    pub(crate) fn announce_remote_profile(
         &self,
         account: &str,
         before: &std::collections::BTreeMap<String, String>,
@@ -6823,13 +6823,25 @@ impl Server {
             .map(|u| (u.uid.clone(), u.nick.clone()))
             .collect();
         for (uid, nick) in users {
-            for key in crate::command::profile::KEYS {
-                let new = after.get(*key);
-                if before.get(*key) != new {
-                    let channels = self.remote_membership_channels(&uid);
-                    let new = new.map(String::as_str);
-                    crate::metadata::announce_remote_user(self, channels, &nick, key, new);
-                }
+            self.announce_remote_user_profile(&uid, &nick, before, &after);
+        }
+    }
+
+    /// The profile of one user on a linked server is `after`, no longer
+    /// `before`: tell those who see them about each key that differs.
+    fn announce_remote_user_profile(
+        &self,
+        uid: &str,
+        nick: &str,
+        before: &std::collections::BTreeMap<String, String>,
+        after: &std::collections::BTreeMap<String, String>,
+    ) {
+        for key in crate::command::profile::KEYS {
+            let new = after.get(*key);
+            if before.get(*key) != new {
+                let channels = self.remote_membership_channels(uid);
+                let new = new.map(String::as_str);
+                crate::metadata::announce_remote_user(self, channels, nick, key, new);
             }
         }
     }
@@ -9062,13 +9074,23 @@ impl Server {
         // During the peer's burst the JOINs travel in its `netjoin` batch:
         // opened and delivered in one pass over the members, so nobody gets
         // the tagged JOIN without the batch's start.
-        match self.netjoin_for(&user.server_sid) {
+        let batch = self.netjoin_for(&user.server_sid);
+        match &batch {
             Some(batch) => {
                 for (entry, _) in channel.member_snapshot() {
                     batch.deliver(&entry, &join);
                 }
             }
             None => crate::deliver::to_channel(&channel, &join, None), // local members only
+        }
+        if let Some(account) = &user.account {
+            crate::metadata::announce_remote_join(
+                self,
+                &channel,
+                &user.nick,
+                account,
+                batch.as_deref(),
+            );
         }
         self.record_channel_event(
             &self.fold(&display),
@@ -9835,12 +9857,12 @@ impl Server {
         let Some(folded) = self.remote_by_uid.get(uid).map(|f| f.clone()) else {
             return;
         };
-        let user = {
+        let (user, before) = {
             let Some(mut user) = self.remote_users.get_mut(&folded) else {
                 return;
             };
-            user.account = account.map(str::to_owned);
-            user.clone()
+            let before = std::mem::replace(&mut user.account, account.map(str::to_owned));
+            (user.clone(), before)
         };
         let line = self.remote_user_event(
             &user,
@@ -9850,6 +9872,16 @@ impl Server {
                 .body(),
         );
         self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::AccountNotify);
+        // Their metadata is the account's profile, so it changed as well.
+        let profile = |account: Option<&str>| {
+            account.map_or_else(Default::default, |a| self.accounts.profile(a))
+        };
+        self.announce_remote_user_profile(
+            uid,
+            &user.nick,
+            &profile(before.as_deref()),
+            &profile(account),
+        );
     }
 
     /// Send `bytes` to every local client that shares a channel with the remote

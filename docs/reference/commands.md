@@ -121,8 +121,11 @@ keys in the registration burst; what `SYNC` would answer after you join a
 channel, and with every `730` for a user you monitor. If that is too much for
 your connection's queue, and after every `SUB` that adds a key, you get
 `774 <target> <seconds>` instead: send `SYNC` for that target when it suits
-you. ferrixd accepts `METADATA *` before registration, too
-(`before-connect`).
+you. A device that joins a user who is online already
+([multiclient](/guide/accounts#several-devices-one-user-multiclient)) gets `774 *ALL` for the user's subscriptions,
+and so does a client once a new link has brought users with a profile into its
+channels. ferrixd accepts `METADATA *` before registration, too
+(`before-connect`); others see those keys when the registration is complete.
 
 The [limits](/reference/limits#metadata-draft-metadata-3) are 20 keys per
 target, 32 bytes per key, 300 bytes per value and 20 subscriptions; the

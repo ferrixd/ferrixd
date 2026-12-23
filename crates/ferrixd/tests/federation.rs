@@ -582,6 +582,71 @@ async fn profile_changes_are_announced_across_links() {
     bob.expect(" 766 bob zoe display-name :").await;
 }
 
+/// Log a registered connection in to `account`.
+async fn log_in(conn: &mut Conn, account: &str, password: &str) {
+    conn.run("CAP REQ :sasl").await;
+    conn.send("AUTHENTICATE PLAIN").await;
+    conn.expect("AUTHENTICATE +").await;
+    let payload =
+        base64::engine::general_purpose::STANDARD.encode(format!("\0{account}\0{password}"));
+    conn.send(&format!("AUTHENTICATE {payload}")).await;
+    conn.expect(" 903 ").await;
+}
+
+/// A profile comes and goes with its user on another server: at a join, a
+/// login, a logout, and when a link brings many users at once.
+#[tokio::test]
+async fn profiles_follow_remote_joins_logins_and_bursts() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut zoe = net.client(0, "zoe").await;
+    zoe.run("CAP REQ :draft/metadata-3 batch").await;
+    zoe.run("REGISTER zoe * secret-pass-1").await;
+    zoe.run("METADATA * SET display-name :Zoe").await;
+    let mut bob = net.client(1, "bob").await;
+    bob.run("CAP REQ :draft/metadata-3 batch").await;
+    bob.run("METADATA * SUB display-name").await;
+    bob.run("JOIN #hall").await;
+    net.converged().await;
+
+    zoe.run("JOIN #hall").await;
+    let joined = bob.expect(" 761 bob zoe display-name * :Zoe").await;
+    assert!(joined.contains("JOIN #hall"), "{joined}");
+
+    // Another session of the account, a guest until it logs in.
+    let mut lola = net.client(0, "lola").await;
+    lola.run("JOIN #hall").await;
+    net.converged().await;
+    assert!(!bob.run("PING x").await.contains("display-name"));
+    log_in(&mut lola, "zoe", "secret-pass-1").await;
+    bob.expect(" 761 bob lola display-name * :Zoe").await;
+
+    // A session on bob's own server changes the profile of the others.
+    let mut here = net.client(1, "here").await;
+    log_in(&mut here, "zoe", "secret-pass-1").await;
+    here.run("METADATA * SET display-name :Zed").await;
+    let changed = bob.run("PING x").await;
+    for nick in ["zoe", "lola"] {
+        let row = format!(" 761 bob {nick} display-name * :Zed");
+        assert_eq!(changed.matches(&row).count(), 1, "{changed}");
+    }
+    net.converged().await;
+
+    // A new link brings both back: one request for everything at the end.
+    net.cut(0, 1).await;
+    net.converged_in(&[1]).await;
+    bob.run("PING x").await;
+    net.link(0, 1).await;
+    net.converged().await;
+    let burst = bob.expect(" 774 bob *ALL 0 :").await;
+    assert!(burst.contains("JOIN #hall"), "{burst}");
+    assert!(!burst.contains(" 761 "), "{burst}");
+    assert!(!bob.run("PING y").await.contains(" 774 "));
+
+    net.nodes[0].server.logout_local_sessions("zoe");
+    bob.expect(" 766 bob lola display-name :").await;
+}
+
 /// `WHOIS` and `WHO` name a remote user's server, however far away it is, and
 /// `WHO` marks a remote operator.
 #[tokio::test]
