@@ -69,6 +69,8 @@ itself is the same as in 1.13.
   same moment could appear in the wrong order.
 - After a long disconnection only the newest messages were fetched, leaving a
   gap.
+- The background of the login screen moved without end, which kept the
+  processor busy, most of all in Safari's engine.
 
 ## [1.13.0] — 2026-12-22
 

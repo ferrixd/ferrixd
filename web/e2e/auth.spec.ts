@@ -54,3 +54,14 @@ test('leads a newcomer to a channel', async ({ page, server }) => {
   await expect(page.getByRole('heading', { name: `#${nick}` }).first()).toBeVisible();
   await expect(page.getByRole('heading', { name: /^Welcome to/ })).toBeHidden();
 });
+
+test('nothing keeps moving while nothing happens', async ({ page, server }) => {
+  // Endless decoration costs battery (the login screen once kept WebKit at
+  // three full cores) and has no way to be paused (WCAG 2.2.2).
+  const endless = () => page.evaluate(() => document.getAnimations().filter((a) => a.effect?.getTiming().iterations === Infinity).map((a) => (a as CSSAnimation).animationName));
+  await page.goto(server.url);
+  await expect(page.locator('#login-nick')).toBeVisible();
+  expect(await endless()).toEqual([]);
+  await connect(page, server, unique('ann'));
+  expect(await endless()).toEqual([]);
+});

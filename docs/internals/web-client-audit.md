@@ -32,6 +32,7 @@ task slow or confusing, **P3** is polish.
 | P2 | Loading, empty and failed looked alike | Each has its own text, failures a *Try again* |
 | P2 | Very long messages filled several screens | Folded, with *Show more* |
 | P2 | Message actions only appeared under a mouse | Also on focus and on a tap |
+| P2 | The login screen's background moved without end: three processor cores in WebKit, and no way to stop it | Stands still |
 | P2 | Settings had to be browsed | A search field; subheadings |
 | P3 | Colours written into the styles in several places, slightly different between themes | Tokens only, both themes from the same list, checked against AA |
 | P3 | Error messages disappeared after a few seconds and mixed languages | Errors stay longer, can be dismissed, and are translated |

@@ -264,9 +264,7 @@ input[role='switch']:checked::after { transform: translateX(16px); }
     radial-gradient(40% 35% at 20% 25%, color-mix(in srgb, var(--accent) 45%, transparent), transparent 70%),
     radial-gradient(35% 30% at 80% 20%, color-mix(in srgb, var(--c8) 35%, transparent), transparent 70%),
     radial-gradient(45% 40% at 70% 85%, color-mix(in srgb, var(--c5) 30%, transparent), transparent 70%);
-  animation: drift 24s ease-in-out infinite alternate;
 }
-@keyframes drift { to { transform: translate3d(3%, -2%, 0) rotate(4deg); } }
 .login { width: min(440px, 100%); box-shadow: var(--shadow-3); border-radius: 22px; padding: var(--sp-6) var(--sp-5); animation: rise var(--normal) var(--ease); background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(12px); }
 @keyframes rise { from { transform: translateY(8px); opacity: 0; } }
 .brand { display: flex; gap: var(--sp-3); align-items: center; margin-bottom: var(--sp-4); }
