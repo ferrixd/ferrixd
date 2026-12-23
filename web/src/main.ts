@@ -8,8 +8,10 @@ import { effect, signal } from '@bquery/bquery/reactive';
 
 import './styles.css';
 import { loadConfig } from './config';
+import { clearDrafts } from './drafts';
 import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
+import { watchInstall } from './install';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import type { Message } from './irc/message';
@@ -324,6 +326,9 @@ async function main(): Promise<void> {
       abandon();
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
+      // Ends the view first: what is still in a composer is not kept.
+      screen.dispose();
+      clearDrafts();
       location.reload();
     };
 
@@ -558,7 +563,7 @@ async function main(): Promise<void> {
         client.setCredentials({ account: login.account, password: login.password });
         client.account.value = msg.params[1] ?? login.account;
         requestLoginToken();
-        chat.toast(msg.params.at(-1) ?? 'Registered');
+        chat.toast(msg.params.at(-1) ?? t('login.registered'));
       }
       verifying.answer(msg, login.account);
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
@@ -567,7 +572,7 @@ async function main(): Promise<void> {
         // from the reply, as for REGISTER SUCCESS, before asking for a token.
         client.account.value = msg.params[1] ?? login.account;
         requestLoginToken();
-        chat.toast(msg.params.at(-1) ?? 'Verified');
+        chat.toast(msg.params.at(-1) ?? t('login.verified'));
       }
     });
 
@@ -681,6 +686,7 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   });
 }
 
+watchInstall();
 updates.start();
 updatePrompt(updates, busyNow);
 

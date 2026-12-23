@@ -18,8 +18,8 @@ import { batch, persistedSignal, signal } from '@bquery/bquery/reactive';
 import type { IrcClient } from '../irc/client';
 import { CALL_FAIL_CODES } from './codes';
 import type { Message, Tags } from '../irc/message';
-import { CALL_TAG, MEDIA_TAG, REASON_TAG, type Frame, Reassembler, frameTags, newCallId, parseFlags, readFrame } from './frames';
-import { type DeviceChoice, MediaError, SpeakingDetector, capture, stopStream } from './media';
+import { CALL_ID_TAG, CALL_TAG, HAND_TAG, MEDIA_TAG, REASON_TAG, type Frame, Reassembler, frameTags, newCallId, parseFlags, readFrame } from './frames';
+import { type DeviceChoice, type Devices, type Facing, MediaError, SpeakingDetector, capture, listDevices, stopStream } from './media';
 import { CallKeys, FrameCrypto, type KemMessage, isKemMessage, isWrappedKey, mediaE2eeSupported, newMediaKey, safetyCode, validPublicKey } from './e2ee';
 import { type IceConfig, type LinkCrypto, PeerLink, type PeerOptions, type PeerState, type SessionDescription } from './peer';
 import { SFU_KEYRING, type SfuEvents, SfuSession } from './sfu';
@@ -138,6 +138,8 @@ export interface CallDeps {
   /** Whether this browser can encrypt media end to end. */
   e2eeSupported: () => boolean;
   frameCrypto: () => Promise<FrameCrypto | null>;
+  /** The devices there are now. */
+  listDevices?: () => Promise<Devices>;
 }
 
 /**
@@ -178,6 +180,7 @@ const defaultDeps: CallDeps = {
       : null,
   e2eeSupported: mediaE2eeSupported,
   frameCrypto: () => FrameCrypto.create(),
+  listDevices,
 };
 
 
@@ -198,6 +201,13 @@ export class CallManager {
   readonly preferE2ee = persistedSignal<boolean>('ferrix.callE2ee', true);
   /** The current call's safety code, while it is end-to-end encrypted. */
   readonly safety = signal<string | null>(null);
+
+  /** Who raised a hand in the channel call (folded nicks; ours too). */
+  readonly hands = signal<ReadonlySet<string>>(new Set());
+  /** Which way our camera looks, once switched on a phone. */
+  readonly facing = signal<Facing | null>(null);
+  /** The devices there are, kept current while something shows them. */
+  readonly present = signal<Devices>({ audioInput: [], videoInput: [], audioOutput: [] });
 
   private readonly frames = new Reassembler();
   private readonly peers = new Map<string, PeerLink>();
@@ -272,6 +282,33 @@ export class CallManager {
     client.onBatch((b) => {
       for (const m of b.messages) if (m.command === 'CALL') this.handle(m);
     });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('offline', () => {
+        if (this.call.peek()) this.problem.value = 'offline';
+      });
+      window.addEventListener('online', () => this.networkChanged());
+      (navigator as Navigator & { connection?: EventTarget }).connection?.addEventListener?.('change', () => this.networkChanged());
+      navigator.mediaDevices?.addEventListener?.('devicechange', () => void this.refreshDevices());
+    }
+  }
+
+  private networkTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Another network (Wi-Fi to mobile, say): look for a new path at once,
+   * rather than when the old one has timed out. (The SFU client watches the
+   * network itself.) */
+  private networkChanged(): void {
+    if (!this.call.peek()) return;
+    // Both events often come together, and more than once.
+    clearTimeout(this.networkTimer);
+    this.networkTimer = setTimeout(() => {
+      for (const peer of this.peers.values()) peer.restart();
+    }, 500);
+  }
+
+  async refreshDevices(): Promise<void> {
+    const devices = await (this.deps.listDevices ?? listDevices)().catch(() => null);
+    if (devices) this.present.value = devices;
   }
 
   /** Whether the server offers calls on this connection. */
@@ -293,7 +330,8 @@ export class CallManager {
   private handle(msg: Message): void {
     switch (msg.command) {
       case 'TAGMSG': {
-        if (!(CALL_TAG in msg.tags)) return;
+        if (!(CALL_TAG in msg.tags) && !(HAND_TAG in msg.tags)) return;
+        if (HAND_TAG in msg.tags) this.handFrame(msg);
         const frame = readFrame(msg.tags, msg.source?.name ?? '');
         if (!frame) return;
         // Server-generated frames (no user part) are authoritative.
@@ -409,6 +447,36 @@ export class CallManager {
     if (i < 0) return false;
     this.abandoned.splice(i, 1);
     return true;
+  }
+
+  /** Raise our hand in the channel call, or lower it. */
+  toggleHand(): void {
+    const call = this.call.peek();
+    if (call?.kind !== 'group' || !call.id) return;
+    const raised = !this.raised(this.client.nick.peek());
+    this.setHand(this.client.nick.peek(), raised);
+    this.client.send('TAGMSG', [call.peer], { [HAND_TAG]: raised ? 'raised' : 'lowered', [CALL_ID_TAG]: call.id });
+  }
+
+  raised(nick: string): boolean {
+    return this.hands.value.has(this.client.fold(nick));
+  }
+
+  private setHand(nick: string, raised: boolean): void {
+    const key = this.client.fold(nick);
+    if (this.hands.peek().has(key) === raised) return;
+    const next = new Set(this.hands.peek());
+    if (raised) next.add(key);
+    else next.delete(key);
+    this.hands.value = next;
+  }
+
+  private handFrame(msg: Message): void {
+    const call = this.call.peek();
+    const nick = msg.source?.name ?? '';
+    // Only of someone in this very call.
+    if (call?.kind !== 'group' || msg.tags[CALL_ID_TAG] !== call.id || (!this.me(nick) && !this.tileByNick(nick))) return;
+    this.setHand(nick, msg.tags[HAND_TAG] === 'raised');
   }
 
   private serverFrame(frame: Frame): void {
@@ -596,7 +664,11 @@ export class CallManager {
     if (call?.kind === 'group' && call.id === id) {
       const f = parseFlags(flags);
       const sid = f.sid ?? nick;
+      if (event === 'JOIN' && !this.me(nick) && this.raised(this.client.nick.peek())) {
+        this.client.send('TAGMSG', [nick], { [HAND_TAG]: 'raised', [CALL_ID_TAG]: call.id });
+      }
       if (event === 'LEAVE') {
+        this.setHand(nick, false);
         if (this.dropParticipant(sid)) {
           // Whoever left must not follow the rest of the call.
           if (call.mode === 'sfu' && call.e2ee) this.rotateMediaKey();
@@ -1519,7 +1591,7 @@ export class CallManager {
       return true;
     };
     try {
-      return install(await this.deps.capture(audio, video, this.devices.peek()));
+      return install(await this.deps.capture(audio, video, this.choice()));
     } catch (err) {
       if (epoch !== this.epoch) return false;
       this.problem.value = err instanceof MediaError ? err.kind : 'media';
@@ -1528,7 +1600,7 @@ export class CallManager {
       if (audio && video) {
         for (const [a, v] of [[true, false], [false, true]] as const) {
           try {
-            return install(await this.deps.capture(a, v, this.devices.peek()));
+            return install(await this.deps.capture(a, v, this.choice()));
           } catch {
             if (epoch !== this.epoch) return false;
           }
@@ -1538,7 +1610,61 @@ export class CallManager {
     }
   }
 
+  private choice(): DeviceChoice {
+    const facing = this.facing.peek();
+    return facing ? { ...this.devices.peek(), facing } : this.devices.peek();
+  }
+
+  /** Notice when a device goes away under a call (unplugged, a headset out
+   * of range, access withdrawn): go on with another one if there is one. */
+  private readonly watched = new WeakSet<MediaStreamTrack>();
+  private watch(stream: MediaStream | null): void {
+    for (const track of stream?.getTracks() ?? []) {
+      if (this.watched.has(track)) continue;
+      this.watched.add(track);
+      track.addEventListener('ended', () => void this.deviceLost(track));
+    }
+  }
+
+  private async deviceLost(track: MediaStreamTrack): Promise<void> {
+    const { stream } = this.local.peek();
+    if (!this.call.peek() || !stream?.getTracks().includes(track)) return;
+    const kind = track.kind as 'audio' | 'video';
+    const on = kind === 'audio' ? this.local.peek().audio : true;
+    this.problem.value = null;
+    await this.addTrack(kind, () => on);
+    const replaced = this.local.peek().stream?.getTracks().some((t) => t.kind === kind && t.readyState === 'live') ?? false;
+    if (!replaced) {
+      // addTrack said why nothing else could be opened.
+      if (this.call.peek()) this.local.value = { ...this.local.peek(), [kind]: false };
+      if (this.problem.peek() === null || this.problem.peek() === 'noDevice') this.problem.value = kind === 'audio' ? 'microphoneLost' : 'cameraLost';
+    } else {
+      this.problem.value = kind === 'audio' ? 'microphoneSwitched' : 'cameraSwitched';
+    }
+    this.setSelfTile();
+    this.sendMedia();
+    void this.refreshDevices();
+  }
+
+  /** Between the front and the rear camera of a phone or tablet. */
+  async flipCamera(): Promise<void> {
+    const before = this.facing.peek();
+    this.facing.value = before === 'environment' ? 'user' : 'environment';
+    const live = this.local.peek().stream?.getVideoTracks().find((t) => t.readyState === 'live');
+    if (!this.call.peek() || !live) return;
+    // Phones open one camera at a time.
+    live.stop();
+    await this.addTrack('video');
+    if (this.call.peek() && !this.local.peek().stream?.getVideoTracks().some((t) => t.readyState === 'live')) {
+      this.facing.value = before;
+      await this.addTrack('video');
+    }
+    this.setSelfTile();
+    this.sendMedia();
+  }
+
   private setLocal(stream: MediaStream | null): void {
+    this.watch(stream);
     const muted = this.local.peek().muted;
     if (muted) for (const t of stream?.getAudioTracks() ?? []) t.enabled = false;
     this.local.value = {
@@ -1622,7 +1748,7 @@ export class CallManager {
     const call = this.call.peek();
     let fresh: MediaStream;
     try {
-      fresh = await this.deps.capture(kind === 'audio', kind === 'video', this.devices.peek());
+      fresh = await this.deps.capture(kind === 'audio', kind === 'video', this.choice());
     } catch (err) {
       if (epoch === this.epoch) this.problem.value = err instanceof MediaError ? err.kind : 'media';
       return;
@@ -1647,6 +1773,7 @@ export class CallManager {
       stream.removeTrack(old);
     }
     stream.addTrack(track);
+    this.watch(stream);
     // Owned by the call from here on: a hangup during publication stops it.
     if (!local.stream) this.setLocal(stream);
     // Not (or no longer) the call's: nobody else would stop it.
@@ -1680,6 +1807,7 @@ export class CallManager {
   /** Switch the microphone, camera or speaker during a call (or before). */
   async useDevice(kind: 'audioInput' | 'videoInput' | 'audioOutput', deviceId: string): Promise<void> {
     this.devices.value = { ...this.devices.peek(), [kind]: deviceId };
+    if (kind === 'videoInput') this.facing.value = null;
     if (kind === 'audioOutput') {
       await this.sfu?.setOutput(deviceId);
       return;
@@ -1822,6 +1950,7 @@ export class CallManager {
     this.screenAudio?.stop();
     this.screenAudio = null;
     this.screenStream = null;
+    clearTimeout(this.networkTimer);
     this.remoteStreams.clear();
     this.remoteScreenIds.clear();
     this.keys = null;
@@ -1840,6 +1969,8 @@ export class CallManager {
       this.tiles.value = new Map();
       this.local.value = { stream: null, audio: false, video: false, muted: false, screen: false };
       this.localSpeaking.value = false;
+      this.hands.value = new Set();
+      this.facing.value = null;
       this.safety.value = null;
       if (call && record) this.ended.value = { peer: call.peer, reason, at: Date.now() };
     });

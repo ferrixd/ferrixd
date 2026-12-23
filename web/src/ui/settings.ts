@@ -5,15 +5,20 @@
 
 import { signal } from '@bquery/bquery/reactive';
 
+import { formatDate } from '../dates';
 import { LOCALES, type Locale, i18n, setLocale, t } from '../i18n';
+import { install, installWay } from '../install';
 import { type PasskeyInfo, cancelled, defaultPasskeyName, listPasskeys, passkeySupported, registerPasskey, removePasskey, renamePasskey } from '../passkey';
 import type { Chat } from '../state';
 import type { UploadTarget } from '../upload';
 import type { CallManager } from '../calls/manager';
 import { disablePush, enablePush, pushRevokePending, pushSupported, pushWanted, serverVapidKey } from '../webpush';
 import { externalMedia } from '../trust';
+import { canChooseOutput } from '../calls/media';
 import { privacyField } from './call';
+import { deviceSelects } from './call-preview';
 import { Scope, h, icon } from './dom';
+import { type Option, optionList } from './listbox';
 import { validNick } from './login';
 import { profileEditor } from './profile';
 import type { AccountOffer } from './app';
@@ -31,6 +36,8 @@ export interface SettingsOptions {
   showEvents: { value: boolean; peek(): boolean };
   markdown: { value: boolean; peek(): boolean };
   logout: () => void;
+  /** Show the keyboard shortcuts. */
+  shortcuts?: () => void;
   accountOffer?: AccountOffer;
   /** Show the app again in the current language (after a switch). */
   relocalize?: () => void;
@@ -44,6 +51,67 @@ const TABS: { id: SettingsTab; icon: string }[] = [
   { id: 'calls', icon: 'phone' },
   { id: 'security', icon: 'shield' },
 ];
+
+/** What the settings search finds: a control, the tab it is on and the
+ * strings that name it. */
+const INDEX: { tab: SettingsTab; id: string; text: string; also?: string[] }[] = [
+  { tab: 'profile', id: 'set-nick', text: 'settings.nick' },
+  { tab: 'profile', id: 'set-away', text: 'settings.away', also: ['settings.setAway'] },
+  ...(['display-name', 'pronouns', 'status', 'bio', 'homepage', 'location', 'timezone', 'avatar', 'color'] as const).map((key) => ({ tab: 'profile' as const, id: `profile-${key}`, text: `profile.keys.${key}` })),
+  { tab: 'appearance', id: 'theme-system', text: 'settings.theme', also: ['settings.themeDark', 'settings.themeLight'] },
+  { tab: 'appearance', id: 'density-comfortable', text: 'settings.density', also: ['settings.compact'] },
+  { tab: 'appearance', id: 'set-lang', text: 'settings.language' },
+  { tab: 'appearance', id: 'set-events', text: 'settings.showEvents' },
+  { tab: 'appearance', id: 'set-markdown', text: 'settings.markdown' },
+  { tab: 'appearance', id: 'set-external-media', text: 'settings.externalMedia', also: ['settings.externalMediaHelp'] },
+  { tab: 'appearance', id: 'install-heading', text: 'install.heading' },
+  { tab: 'notifications', id: 'settings-panel', text: 'settings.notifications' },
+  { tab: 'notifications', id: 'set-push', text: 'settings.push', also: ['settings.pushHelp'] },
+  { tab: 'calls', id: 'set-call-privacy', text: 'call.privacy' },
+  { tab: 'calls', id: 'set-audio', text: 'call.microphone', also: ['call.devices'] },
+  { tab: 'calls', id: 'set-video', text: 'call.camera', also: ['call.devices'] },
+  { tab: 'security', id: 'settings-panel', text: 'security.connection', also: ['security.tls'] },
+  { tab: 'security', id: 'passkey-label', text: 'passkey.heading', also: ['passkey.add'] },
+];
+
+/** A field that finds a setting by its name and goes to it. */
+function settingsSearch(go: (tab: SettingsTab, id: string) => void): HTMLElement {
+  const input = h('input', { type: 'search', id: 'settings-search', placeholder: t('settings.search'), 'aria-label': t('settings.search'), autocomplete: 'off', spellcheck: 'false' });
+  const { list, show } = optionList(input, 'settings-found', t('settings.search'));
+  const none = h('p', { class: 'muted small', role: 'status' });
+  list.hidden = true;
+  const close = () => {
+    input.value = '';
+    none.textContent = '';
+    list.hidden = true;
+    show([]);
+  };
+  input.addEventListener('input', () => {
+    const words = input.value.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const found = words.length ? INDEX.filter((entry) => {
+      const hay = [entry.text, ...(entry.also ?? []), `settings.tabs.${entry.tab}`].map((key) => t(key)).join(' ').toLocaleLowerCase();
+      return words.every((word) => hay.includes(word));
+    }) : [];
+    show(found.map((entry): Option => ({
+      id: entry.id,
+      content: [h('span', { class: 'option-name' }, t(entry.text)), h('span', { class: 'muted small' }, t(`settings.tabs.${entry.tab}`))],
+      pick: () => {
+        close();
+        go(entry.tab, entry.id);
+      },
+    })));
+    list.hidden = !found.length;
+    none.textContent = words.length && !found.length ? t('settings.searchNone') : '';
+  });
+  input.addEventListener('keydown', (e) => {
+    // The first Escape clears the search, the next one closes the dialog.
+    if (e.key !== 'Escape' || !input.value) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  });
+  return h('div', { class: 'settings-search' }, input, list, none);
+}
 
 export function settingsView(scope: Scope, options: SettingsOptions, close: () => void, initial: SettingsTab = 'profile'): HTMLElement {
   const tab = signal<SettingsTab>(initial);
@@ -78,6 +146,15 @@ export function settingsView(scope: Scope, options: SettingsOptions, close: () =
     panel.replaceChildren(section(panelScope, options, current));
   });
 
+  const go = (to: SettingsTab, id: string) => {
+    tab.value = to;
+    const target = document.getElementById(id) ?? panel;
+    target.scrollIntoView({ block: 'center' });
+    // (A radio button group is entered at the chosen one.)
+    const chosen = target instanceof HTMLInputElement && target.type === 'radio' ? panel.querySelector<HTMLElement>(`input[name="${target.name}"]:checked`) : null;
+    (chosen ?? target).focus();
+  };
+
   return h(
     'div',
     { class: 'settings-shell' },
@@ -87,7 +164,7 @@ export function settingsView(scope: Scope, options: SettingsOptions, close: () =
       h('h2', { id: 'settings-title' }, t('settings.heading')),
       h('button', { type: 'button', class: 'icon-button', 'aria-label': t('nav.close'), title: t('nav.close'), onclick: close }, icon('close')),
     ),
-    h('div', { class: 'settings-body' }, h('nav', { class: 'settings-nav' }, tabList, logoutButton(scope, options, close)), panel),
+    h('div', { class: 'settings-body' }, h('div', { class: 'settings-nav' }, settingsSearch(go), tabList, options.shortcuts ? h('button', { type: 'button', class: 'ghost shortcuts-button', onclick: () => { close(); options.shortcuts?.(); } }, icon('keyboard'), h('span', {}, t('shortcuts.heading'))) : null, logoutButton(scope, options, close)), panel),
   );
 }
 
@@ -106,14 +183,24 @@ function section(scope: Scope, options: SettingsOptions, tab: SettingsTab): HTML
     case 'profile':
       return h('div', {}, accountSection(scope, options), accountOfferSection(scope, options), profileEditor(scope, options.chat, options.uploadTarget));
     case 'appearance':
-      return appearanceSection(options);
+      return appearanceSection(scope, options);
     case 'notifications':
       return notificationsSection(options);
     case 'calls':
-      return h('section', { class: 'settings-section' }, h('h3', {}, t('settings.tabs.calls')), privacyField(options.calls) ?? h('p', { class: 'muted' }, t('settings.noCalls')));
+      return callsSection(scope, options.calls);
     case 'security':
       return h('div', {}, connectionSection(scope, options), passkeySection(scope, options));
   }
+}
+
+function callsSection(scope: Scope, calls: CallManager): HTMLElement {
+  const privacy = privacyField(calls);
+  const section = h('section', { class: 'settings-section' }, h('h3', {}, t('settings.tabs.calls')), privacy ?? h('p', { class: 'muted' }, t('settings.noCalls')));
+  if (privacy) {
+    section.append(h('h3', {}, t('call.devices')), ...deviceSelects(scope, calls, (kind, id) => calls.useDevice(kind, id), 'set').fields);
+    if (!canChooseOutput()) section.append(h('p', { class: 'muted small' }, t('call.outputBySystem')));
+  }
+  return section;
 }
 
 function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
@@ -286,7 +373,20 @@ function choice<T extends string>(name: string, value: T, items: readonly (reado
   return group;
 }
 
-function appearanceSection(options: SettingsOptions): HTMLElement {
+/** Installing the client as an app: a button where the browser offers it,
+ * the way through its menu elsewhere. */
+function installField(scope: Scope): HTMLElement {
+  const text = h('p', { class: 'muted', role: 'status' });
+  const button = h('button', { type: 'button', id: 'set-install', onclick: () => void install() }, icon('download'), t('install.action'));
+  scope.effect(() => {
+    const way = installWay();
+    button.hidden = way !== 'prompt';
+    text.textContent = t(`install.${way}`);
+  });
+  return h('div', { class: 'field' }, h('h3', { id: 'install-heading', tabindex: '-1' }, t('install.heading')), text, button);
+}
+
+function appearanceSection(scope: Scope, options: SettingsOptions): HTMLElement {
   const langSelect = h('select', { id: 'set-lang' });
   for (const [value, label] of Object.entries(LOCALES)) {
     langSelect.append(h('option', { value, selected: i18n.$locale.peek() === value }, label));
@@ -307,7 +407,7 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
   return h(
     'section',
     { class: 'settings-section' },
-    h('h3', {}, t('settings.tabs.appearance')),
+    h('h3', {}, t('settings.look')),
     h(
       'div',
       { class: 'field' },
@@ -327,11 +427,13 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
       }),
     ),
     h('div', { class: 'field' }, h('label', { for: 'set-lang' }, t('settings.language')), langSelect),
+    h('h3', {}, t('settings.messages')),
     h('div', { class: 'field switch' }, events, h('label', { for: 'set-events' }, t('settings.showEvents'))),
     h('div', { class: 'field switch' }, markdown, h('label', { for: 'set-markdown' }, t('settings.markdown'))),
     h('p', { class: 'muted small', id: 'set-markdown-help' }, t('settings.markdownHelp')),
     h('div', { class: 'field switch' }, external, h('label', { for: 'set-external-media' }, t('settings.externalMedia'))),
     h('p', { class: 'muted small', id: 'set-external-media-help' }, t('settings.externalMediaHelp')),
+    installField(scope),
   );
 }
 
@@ -343,7 +445,7 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
     const supported = 'Notification' in window;
     const permission = supported ? Notification.permission : 'denied';
     button.hidden = !supported || permission !== 'default';
-    state.textContent = !supported ? t('settings.notifyUnsupported') : permission === 'granted' ? t('settings.notifyOn') : permission === 'denied' ? t('settings.notifyBlocked') : t('settings.notifyOff');
+    state.textContent = !supported ? (installWay() === 'ios' ? t('install.iosNotify') : t('settings.notifyUnsupported')) : permission === 'granted' ? t('settings.notifyOn') : permission === 'denied' ? t('settings.notifyBlocked') : t('settings.notifyOff');
   };
   button.addEventListener('click', async () => {
     if ('Notification' in window) await Notification.requestPermission();
@@ -455,7 +557,7 @@ function passkeySection(scope: Scope, options: SettingsOptions): HTMLElement {
   };
   void load();
 
-  const date = (ms: number) => (ms ? new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : t('passkey.never'));
+  const date = (ms: number) => (ms ? formatDate(ms) : t('passkey.never'));
   scope.effect(() => {
     const items = keys.value;
     if (items === null) {

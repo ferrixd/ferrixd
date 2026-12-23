@@ -1,0 +1,171 @@
+/**
+ * Completion in the composer: nicks (`@al`, or Tab after `al`), channels
+ * (`#ru`), emoji (`:smi`) and slash commands. {@link completionsAt} finds
+ * them, {@link attachCompletion} shows them above the text field.
+ */
+
+import { i18n, t } from '../i18n';
+import type { Buffer, Chat } from '../state';
+import { type Scope, h } from './dom';
+import { searchEmoji } from './emoji-data';
+
+export interface Completion {
+  /** What goes into the text. */
+  value: string;
+  label: string;
+  hint?: string;
+}
+
+export interface Completions {
+  /** The part of the text a completion replaces. */
+  start: number;
+  end: number;
+  items: Completion[];
+}
+
+/** The slash commands, with what they take. */
+export const COMMANDS: { name: string; args: string }[] = [
+  { name: 'join', args: '#channel [key]' },
+  { name: 'part', args: '[reason]' },
+  { name: 'msg', args: 'nick text' },
+  { name: 'me', args: 'text' },
+  { name: 'topic', args: '[text]' },
+  { name: 'nick', args: 'nick' },
+  { name: 'away', args: '[text]' },
+  { name: 'back', args: '' },
+  { name: 'search', args: '[text]' },
+  { name: 'quote', args: 'line' },
+  { name: 'help', args: '' },
+];
+
+const MAX = 8;
+
+export function completionsAt(chat: Chat, buffer: Buffer, text: string, caret: number, tab = false): Completions | null {
+  const before = text.slice(0, caret);
+  const word = /\S*$/.exec(before)?.[0] ?? '';
+  const start = caret - word.length;
+  const result = (items: Completion[]): Completions | null => (items.length ? { start, end: caret, items: items.slice(0, MAX) } : null);
+
+  if (start === 0 && /^\/[a-z]*$/i.test(word)) {
+    const typed = word.slice(1).toLowerCase();
+    return result(
+      COMMANDS.filter((c) => c.name.startsWith(typed)).map((c) => ({ value: `/${c.name}${c.args ? ' ' : ''}`, label: `/${c.name} ${c.args}`.trim(), hint: t(`commands.${c.name}`) })),
+    );
+  }
+  if (/^:[^\s:]{2,}$/.test(word)) {
+    return result(searchEmoji(word.slice(1).replaceAll('_', ' '), MAX).map((e) => ({ value: `${e.char} `, label: `${e.char} ${i18n.$locale.peek() === 'de' ? e.de : e.en}` })));
+  }
+  if (word.length > 1 && chat.client.isChannel(word)) {
+    const typed = word.toLocaleLowerCase();
+    return result(chat.buffers.peek().filter((b) => b.kind === 'channel' && b.name.peek().toLocaleLowerCase().startsWith(typed)).map((b) => ({ value: `${b.name.peek()} `, label: b.name.peek() })));
+  }
+  const at = word.startsWith('@');
+  if (!at && !(tab && word)) return null;
+  const typed = word.slice(at ? 1 : 0).toLocaleLowerCase();
+  const me = chat.client.fold(chat.client.nick.peek());
+  // Whoever spoke last comes first.
+  const spoke = new Map<string, number>();
+  for (const line of buffer.lines.peek()) if (line.nick) spoke.set(chat.client.fold(line.nick), line.time);
+  const nicks = buffer.kind === 'query' ? [buffer.name.peek()] : [...buffer.members.peek().values()].map((m) => m.nick);
+  const named = nicks
+    .filter((nick) => chat.client.fold(nick) !== me)
+    .map((nick) => ({ nick, name: chat.profiles.displayName(nick), last: spoke.get(chat.client.fold(nick)) ?? 0 }))
+    .filter((m) => m.nick.toLocaleLowerCase().startsWith(typed) || (at && m.name.toLocaleLowerCase().startsWith(typed)))
+    .sort((a, b) => b.last - a.last || a.nick.localeCompare(b.nick, undefined, { sensitivity: 'base' }));
+  return result(named.map(({ nick, name }) => ({ value: start === 0 ? `${nick}: ` : `${nick} `, label: nick, ...(name !== nick ? { hint: name } : {}) })));
+}
+
+let popups = 0;
+
+/** Offer completions while typing in `input`. The returned handler gets
+ * each key first and says whether it used it. */
+export function attachCompletion(scope: Scope, chat: Chat, buffer: Buffer, input: HTMLTextAreaElement): { popup: HTMLElement; status: HTMLElement; key: (e: KeyboardEvent) => boolean } {
+  const id = `complete-${++popups}`;
+  const popup = h('ul', { class: 'options complete', id, role: 'listbox', 'aria-label': t('chat.suggestions'), hidden: true });
+  const status = h('span', { class: 'sr-only', role: 'status' });
+  input.setAttribute('aria-autocomplete', 'list');
+  let open: Completions | null = null;
+  let current = 0;
+
+  const close = () => {
+    if (!open) return;
+    open = null;
+    popup.hidden = true;
+    status.textContent = '';
+    input.removeAttribute('aria-activedescendant');
+    input.removeAttribute('aria-controls');
+  };
+  const mark = () => {
+    [...popup.children].forEach((row, i) => row.setAttribute('aria-selected', String(i === current)));
+    input.setAttribute('aria-activedescendant', `${id}-${current}`);
+  };
+  const take = (completions: Completions, item: Completion) => {
+    close();
+    input.setRangeText(item.value, completions.start, completions.end, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.focus();
+  };
+  const show = (completions: Completions | null) => {
+    if (!completions) return close();
+    open = completions;
+    current = 0;
+    popup.replaceChildren(
+      ...completions.items.map((item, i) =>
+        h(
+          'li',
+          // Not the focus from the text field.
+          { class: 'option', role: 'option', id: `${id}-${i}`, onpointerdown: (e: Event) => e.preventDefault(), onclick: () => take(completions, item) },
+          h('span', { class: 'option-name' }, item.label),
+          item.hint ? h('span', { class: 'muted small' }, item.hint) : null,
+        ),
+      ),
+    );
+    popup.hidden = false;
+    status.textContent = t('chat.suggestionCount', { count: completions.items.length });
+    input.setAttribute('aria-controls', id);
+    mark();
+  };
+  input.addEventListener('input', () => {
+    const caret = input.selectionStart ?? input.value.length;
+    show(caret === input.selectionEnd ? completionsAt(chat, buffer, input.value, caret) : null);
+  });
+  const blur = () => close();
+  input.addEventListener('blur', blur);
+  scope.onCleanup(close);
+
+  const key = (e: KeyboardEvent): boolean => {
+    if (e.isComposing) return false;
+    if (!open) {
+      if (e.key !== 'Tab' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return false;
+      const found = completionsAt(chat, buffer, input.value, input.selectionStart ?? 0, true);
+      // Nothing to complete: Tab moves on, as everywhere.
+      if (!found) return false;
+      e.preventDefault();
+      const [only] = found.items;
+      if (found.items.length === 1 && only) take(found, only);
+      else show(found);
+      return true;
+    }
+    const { items } = open;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      current = (current + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+      mark();
+    } else if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
+      const item = items[current];
+      // A command typed out in full is sent, not completed.
+      if (e.key === 'Enter' && item && open.start === 0 && input.value.trim() === item.value.trim()) {
+        close();
+        return false;
+      }
+      if (item) take(open, item);
+    } else if (e.key === 'Escape') {
+      close();
+    } else {
+      return false;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    return true;
+  };
+  return { popup, status, key };
+}

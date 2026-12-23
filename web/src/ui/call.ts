@@ -1,19 +1,26 @@
 /**
- * The call UI: header buttons, the call panel (video tiles, controls,
- * participants and moderation), incoming calls, the pre-join preview with
- * device selection and the in-call device dialog. Text chat stays usable
- * beside it; every control is a labelled button reachable by keyboard.
+ * The call UI: header buttons and the call panel (tiles, controls,
+ * participants and moderation). The panel sits above the messages, fills
+ * the conversation, or shrinks to a small window, so the text chat stays
+ * usable. The preview is in `call-preview.ts`, incoming calls in
+ * `call-ringing.ts`, the tiles in `call-stage.ts`.
  */
 
-import { trapFocus, releaseFocus } from '@bquery/bquery/a11y';
-import { computed, signal } from '@bquery/bquery/reactive';
+import { computed, persistedSignal, signal } from '@bquery/bquery/reactive';
 
 import type { ActiveCall, CallManager, Privacy, Tile } from '../calls/manager';
-import { MediaError, canChooseOutput, capture, listDevices, mediaSupported, setOutput, stopStream } from '../calls/media';
+import { hasRearCamera, setOutput } from '../calls/media';
+import { CallPlatform } from '../calls/platform';
 import { t } from '../i18n';
 import type { Buffer, Chat } from '../state';
-import { Scope, h, icon } from './dom';
+import { devicesDialog, previewDialog } from './call-preview';
+import { RINGBACK, ringTone } from './call-ringing';
+import { CORNERS, type Corner, type TileView, bestColumns, draggable, screenView, tileView } from './call-stage';
+import { type Scope, h, icon } from './dom';
 import { nickColour } from './messages';
+
+export { previewDialog } from './call-preview';
+export { ringingView } from './call-ringing';
 
 /** A translation with a fallback when the key is unknown. */
 function tr(key: string, params: Record<string, string | number> = {}, fallback = 'call.ended.error'): string {
@@ -77,408 +84,84 @@ export function callButtons(scope: Scope, calls: CallManager, active: () => Buff
   return wrap;
 }
 
-// ----- pre-join preview ----------------------------------------------------
-
-export type PreviewTarget =
-  | { kind: 'direct'; target: string; video: boolean }
-  | { kind: 'start'; target: string; video: boolean }
-  | { kind: 'join'; target: string; label: string; video: boolean };
-
-/** The preview before calling, starting or joining: camera preview, device
- * choice, microphone/camera switches. Media is only opened here, by the
- * user's click that opened the dialog. */
-export function previewDialog(calls: CallManager, target: PreviewTarget): void {
-  const scope = new Scope();
-  const dialog = h('dialog', { class: 'sheet call-preview', 'aria-labelledby': 'call-preview-title' });
-  const withVideo = signal(target.video);
-  const withAudio = signal(true);
-  const preview = h('video', { autoplay: true, playsinline: true, class: 'preview-video', 'aria-hidden': 'true' });
-  preview.muted = true;
-  const placeholder = h('div', { class: 'preview-off' }, t('call.noPreview'));
-  const error = h('p', { class: 'error', role: 'alert' });
-  let stream: MediaStream | null = null;
-  let handedOver = false;
-  let closed = false;
-  // Each refresh supersedes the one before: a capture that resolves after a
-  // newer refresh started, or after the dialog closed, is stopped at once.
-  let generation = 0;
-
-  const mediaMessage = (err: unknown) => t(`call.errors.${err instanceof MediaError ? err.kind : 'media'}`);
-  const refresh = async () => {
-    const mine = ++generation;
-    stopStream(stream);
-    stream = null;
-    preview.srcObject = null;
-    error.textContent = '';
-    const audio = withAudio.peek();
-    const video = withVideo.peek();
-    if (closed || (!video && !audio)) return;
-    // As asked, then each device alone: a refused microphone need not cost
-    // the camera, nor a refused camera the microphone.
-    const attempts: [boolean, boolean][] = audio && video ? [[true, true], [true, false], [false, true]] : [[audio, video]];
-    let failure: unknown;
-    for (const [a, v] of attempts) {
-      let captured: MediaStream;
-      try {
-        captured = await capture(a, v, calls.devices.peek());
-      } catch (err) {
-        if (closed || mine !== generation) return;
-        failure ??= err;
-        continue;
-      }
-      if (closed || mine !== generation) {
-        stopStream(captured);
-        return;
-      }
-      stream = captured;
-      preview.srcObject = stream;
-      if (failure !== undefined) {
-        withAudio.value = a;
-        withVideo.value = v;
-        error.textContent = mediaMessage(failure);
-      }
-      await fillDevices(selects, calls);
-      return;
-    }
-    // Nothing to capture: the call goes ahead listening only, and is not
-    // asked for again (the browser would only refuse once more).
-    withAudio.value = false;
-    withVideo.value = false;
-    error.textContent = `${mediaMessage(failure)} ${t('call.listenOnly')}`;
-  };
-
-  const selects = deviceSelects(calls, async () => refresh());
-  // Starting a channel call: encrypt it end to end (when the server leaves
-  // the choice to us and this browser can).
-  const e2eeToggle = h('input', { type: 'checkbox', id: 'pv-e2ee', checked: calls.preferE2ee.peek() });
-  e2eeToggle.addEventListener('change', () => (calls.preferE2ee.value = e2eeToggle.checked));
-  const e2eeField =
-    target.kind === 'start' && calls.e2eeAvailable() && calls.info.peek()?.e2ee !== 'required'
-      ? h('div', { class: 'field inline' }, e2eeToggle, h('label', { for: 'pv-e2ee' }, t('call.e2eeStart')))
-      : null;
-  const camToggle = h('input', { type: 'checkbox', id: 'pv-cam', checked: target.video });
-  const micToggle = h('input', { type: 'checkbox', id: 'pv-mic', checked: true });
-  camToggle.addEventListener('change', () => {
-    withVideo.value = camToggle.checked;
-    void refresh();
-  });
-  micToggle.addEventListener('change', () => {
-    withAudio.value = micToggle.checked;
-    void refresh();
-  });
-  scope.effect(() => {
-    micToggle.checked = withAudio.value;
-  });
-  scope.effect(() => {
-    const on = withVideo.value;
-    camToggle.checked = on;
-    preview.hidden = !on;
-    placeholder.hidden = on;
-  });
-
-  const heading =
-    target.kind === 'direct' ? t('call.previewCall', { peer: target.target }) : target.kind === 'start' ? t('call.startChannel') : t('call.previewHeading');
-  const go = h('button', { type: 'submit', class: 'primary' }, target.kind === 'join' ? t('call.previewJoin') : target.kind === 'start' ? t('call.previewStart') : t('call.previewCall', { peer: target.target }));
-  const form = h(
-    'form',
-    {
-      method: 'dialog',
-      class: 'card',
-      onsubmit: (e: Event) => {
-        e.preventDefault();
-        handedOver = true;
-        calls.adoptStream(stream, withAudio.peek(), withVideo.peek());
-        const video = withVideo.peek();
-        dialog.close();
-        if (target.kind === 'direct') void calls.startDirect(target.target, video);
-        else if (target.kind === 'start') void calls.startGroup(target.target, video);
-        else void calls.joinGroup(target.target, video);
-      },
-    },
-    h('h2', { id: 'call-preview-title' }, heading),
-    target.kind === 'join' ? h('p', { class: 'muted' }, target.label) : null,
-    h('div', { class: 'preview-frame' }, preview, placeholder),
-    error,
-    h('div', { class: 'field inline' }, micToggle, h('label', { for: 'pv-mic' }, t('call.withMicrophone'))),
-    h('div', { class: 'field inline' }, camToggle, h('label', { for: 'pv-cam' }, t('call.withCamera'))),
-    ...selects.fields,
-    e2eeField,
-    h('p', { class: 'muted small' }, t(calls.e2eeAvailable() ? 'call.encryption' : 'call.encryptionTransport')),
-    h('div', { class: 'row end' }, h('button', { type: 'button', onclick: () => dialog.close() }, t('chat.cancel')), go),
-  );
-  dialog.append(form);
-  document.body.append(dialog);
-  const trap = trapFocus(dialog);
-  dialog.addEventListener('close', () => {
-    closed = true;
-    releaseFocus(trap);
-    scope.dispose();
-    if (!handedOver) stopStream(stream);
-    dialog.remove();
-  });
-  dialog.showModal();
-  // Start at the top (the focus trap may have scrolled to a later control).
-  form.scrollTop = 0;
-  if (!mediaSupported()) {
-    error.textContent = t('call.errors.unsupported');
-    go.disabled = true;
-    return;
-  }
-  void refresh();
-}
-
-interface Selects {
-  fields: HTMLElement[];
-  mic: HTMLSelectElement;
-  cam: HTMLSelectElement;
-  out: HTMLSelectElement;
-}
-
-function deviceSelects(calls: CallManager, changed: (kind: 'audioInput' | 'videoInput' | 'audioOutput') => void | Promise<void>): Selects {
-  const mic = h('select', { id: 'dev-mic' });
-  const cam = h('select', { id: 'dev-cam' });
-  const out = h('select', { id: 'dev-out' });
-  const bind = (el: HTMLSelectElement, kind: 'audioInput' | 'videoInput' | 'audioOutput') =>
-    el.addEventListener('change', () => {
-      calls.devices.value = { ...calls.devices.peek(), [kind]: el.value || undefined };
-      void changed(kind);
-    });
-  bind(mic, 'audioInput');
-  bind(cam, 'videoInput');
-  bind(out, 'audioOutput');
-  const fields = [
-    h('div', { class: 'field' }, h('label', { for: 'dev-mic' }, t('call.microphone')), mic),
-    h('div', { class: 'field' }, h('label', { for: 'dev-cam' }, t('call.camera')), cam),
-  ];
-  if (canChooseOutput()) fields.push(h('div', { class: 'field' }, h('label', { for: 'dev-out' }, t('call.speaker')), out));
-  void fillDevices({ fields, mic, cam, out }, calls);
-  return { fields, mic, cam, out };
-}
-
-async function fillDevices(selects: Selects, calls: CallManager): Promise<void> {
-  const devices = await listDevices().catch(() => null);
-  if (!devices) return;
-  const choice = calls.devices.peek();
-  const fill = (el: HTMLSelectElement, list: MediaDeviceInfo[], chosen: string | undefined, fallback: string) => {
-    el.replaceChildren(
-      h('option', { value: '' }, t('call.defaultDevice')),
-      ...list.filter((d) => d.deviceId && d.deviceId !== 'default').map((d, i) => h('option', { value: d.deviceId, selected: d.deviceId === chosen }, d.label || `${fallback} ${i + 1}`)),
-    );
-  };
-  fill(selects.mic, devices.audioInput, choice.audioInput, t('call.microphone'));
-  fill(selects.cam, devices.videoInput, choice.videoInput, t('call.camera'));
-  fill(selects.out, devices.audioOutput, choice.audioOutput, t('call.speaker'));
-}
-
-/** Switch devices during a call. */
-function devicesDialog(calls: CallManager): void {
-  const dialog = h('dialog', { class: 'sheet', 'aria-labelledby': 'call-devices-title' });
-  const selects = deviceSelects(calls, (kind) => {
-    const value = (kind === 'audioInput' ? selects.mic : kind === 'videoInput' ? selects.cam : selects.out).value;
-    return calls.useDevice(kind, value);
-  });
-  dialog.append(
-    h(
-      'form',
-      { method: 'dialog', class: 'card' },
-      h('h2', { id: 'call-devices-title' }, t('call.devices')),
-      ...selects.fields,
-      h('div', { class: 'row end' }, h('button', { type: 'submit', class: 'primary' }, t('nav.close'))),
-    ),
-  );
-  document.body.append(dialog);
-  const trap = trapFocus(dialog);
-  dialog.addEventListener('close', () => {
-    releaseFocus(trap);
-    dialog.remove();
-  });
-  dialog.showModal();
-}
-
-// ----- incoming calls --------------------------------------------------------
-
-/** Ringing calls and invitations, with an accessible accept/decline card
- * and a soft ring tone. */
-export function ringingView(scope: Scope, calls: CallManager): HTMLElement {
-  const host = h('div', { class: 'ringing-host' });
-  let tone: { stop(): void } | null = null;
-  const notified = new Set<string>();
-  // Cards are kept per call id and only added or removed, never rebuilt or
-  // moved: another call ending must not take the focus from this card's
-  // buttons.
-  const cards = new Map<string, HTMLElement>();
-  const makeCard = (ring: (typeof calls.ringing.value)[number]): HTMLElement => {
-    const text =
-      ring.kind === 'group'
-        ? t('call.invited', { nick: ring.from, channel: ring.channel ?? '' })
-        : t(ring.video ? 'call.incomingVideo' : 'call.incoming', { nick: ring.from });
-    const accept = h('button', { type: 'button', class: 'accept', onclick: () => void calls.accept(ring.id, false) }, icon('phone'), t('call.accept'));
-    const card = h(
-      'div',
-      { class: 'ringing card', role: 'alertdialog', 'aria-live': 'assertive', 'aria-label': text },
-      h('span', { class: `avatar c${nickColour(ring.from)}`, 'aria-hidden': 'true' }, ring.from.slice(0, 1).toUpperCase()),
-      h('p', {}, text),
-      h(
-        'div',
-        { class: 'row' },
-        accept,
-        h('button', { type: 'button', class: 'accept', onclick: () => void calls.accept(ring.id, true) }, icon('video'), t('call.acceptVideo')),
-        h('button', { type: 'button', class: 'decline', onclick: () => calls.reject(ring.id) }, icon('phone'), t('call.decline')),
-      ),
-    );
-    if (!notified.has(ring.id)) {
-      notified.add(ring.id);
-      queueMicrotask(() => accept.focus());
-      notify(text, ring.id);
-    }
-    return card;
-  };
-  scope.effect(() => {
-    const list = calls.ringing.value;
-    const live = new Set(list.map((r) => r.id));
-    for (const [id, card] of cards) {
-      if (!live.has(id)) {
-        card.remove();
-        cards.delete(id);
-      }
-    }
-    list.forEach((ring, index) => {
-      let card = cards.get(ring.id);
-      if (!card) {
-        card = makeCard(ring);
-        cards.set(ring.id, card);
-      }
-      const at = host.children[index] ?? null;
-      if (at !== card) host.insertBefore(card, at);
-    });
-    if (list.length && !tone) tone = ringTone();
-    if (!list.length && tone) {
-      tone.stop();
-      tone = null;
-    }
-  });
-  scope.onCleanup(() => tone?.stop());
-  return host;
-}
-
-function notify(text: string, tag: string): void {
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
-  const n = new Notification(text, { tag, icon: '/icon.svg', requireInteraction: true });
-  n.onclick = () => {
-    window.focus();
-    n.close();
-  };
-}
-
-/** A quiet two-tone ring (no audio asset needed). */
-function ringTone(): { stop(): void } {
-  const Ctx = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext;
-  if (!Ctx) return { stop: () => undefined };
-  let ctx: AudioContext | null = null;
-  try {
-    ctx = new Ctx();
-  } catch {
-    return { stop: () => undefined };
-  }
-  const beep = () => {
-    if (!ctx || ctx.state === 'closed') return;
-    for (const [freq, at] of [[480, 0], [620, 0.25]] as const) {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.frequency.value = freq;
-      gain.gain.value = 0.05;
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(ctx.currentTime + at);
-      osc.stop(ctx.currentTime + at + 0.2);
-    }
-  };
-  beep();
-  const timer = setInterval(beep, 2500);
-  return {
-    stop: () => {
-      clearInterval(timer);
-      void ctx?.close().catch(() => undefined);
-      ctx = null;
-    },
-  };
-}
-
 // ----- the call panel ---------------------------------------------------------
 
-interface TileView {
-  root: HTMLElement;
-  video: HTMLVideoElement;
-  label: HTMLElement;
-  state: HTMLElement;
-  avatar: HTMLElement;
-}
+/** How much room the call takes: above the messages, all of the
+ * conversation's, or a small window over it. */
+export type CallView = 'docked' | 'full' | 'mini';
 
-/** A shared screen, shown whole (not cropped) above the people, with its
- * sound (a speaker toggle mutes it locally). Our own share stays silent
- * here: we already hear what we share. */
-function screenView(self: boolean): TileView & { sound: HTMLButtonElement; moderate: (muted: boolean) => void } {
-  const video = h('video', { autoplay: true, playsinline: true });
-  video.muted = true;
-  const label = h('span', { class: 'tile-name' });
-  const state = h('span', { class: 'tile-state' });
-  const avatar = h('span', { hidden: true });
-  const sound = h('button', { type: 'button', class: 'icon-button tile-sound', hidden: true });
-  let silenced = false;
-  // A moderator's mute silences the sharer's screen sound too.
-  let moderated = false;
-  const paint = () => {
-    sound.replaceChildren(icon(silenced ? 'volumeOff' : 'volume'));
-    sound.title = silenced ? t('call.screenSoundOn') : t('call.screenSoundOff');
-    sound.setAttribute('aria-label', sound.title);
-    sound.setAttribute('aria-pressed', String(silenced));
-    video.muted = self || silenced || moderated;
-  };
-  sound.addEventListener('click', () => {
-    silenced = !silenced;
-    paint();
-  });
-  paint();
-  const root = h('li', { class: 'tile screen has-video' }, video, h('div', { class: 'tile-caption' }, label, state, sound));
-  const moderate = (muted: boolean) => {
-    if (moderated === muted) return;
-    moderated = muted;
-    paint();
-  };
-  return { root, video, label, state, avatar, sound, moderate };
-}
+const selfCorner = persistedSignal<Corner>('ferrix.callSelfCorner', 'top-right');
+const layout = persistedSignal<'grid' | 'speaker'>('ferrix.callLayout', 'grid');
 
-function tileView(tile: Tile): TileView {
-  const video = h('video', { autoplay: true, playsinline: true });
-  video.muted = tile.self;
-  const avatar = h('span', { class: `avatar c${nickColour(tile.nick)}`, 'aria-hidden': 'true' }, tile.nick.slice(0, 1).toUpperCase());
-  const label = h('span', { class: 'tile-name' });
-  const state = h('span', { class: 'tile-state' });
-  const root = h('li', { class: 'tile' }, video, avatar, h('div', { class: 'tile-caption' }, label, state));
-  return { root, video, label, state, avatar };
-}
-
-/** The panel shown while in a call (above the messages: chat stays usable). */
+/** The panel shown while in a call. */
 export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLElement {
-  const minimized = signal(false);
+  const phone = () => matchMedia('(max-width: 899px), (max-height: 500px)').matches;
+  const view = signal<CallView>('docked');
   const showPeople = signal(false);
+  const showSelf = signal(true);
+  /** What is shown large: a tile's id, or `screen ` and one. */
+  const pinned = signal<string | null>(null);
   const now = signal(Date.now());
   const clock = setInterval(() => (now.value = Date.now()), 1000);
   scope.onCleanup(() => clearInterval(clock));
+  const platform = new CallPlatform();
+  scope.onCleanup(() => platform.stop());
+  const call = computed<ActiveCall | null>(() => calls.call.value);
 
   const title = h('h2', { class: 'call-title' });
-  const status = h('span', { class: 'call-status', role: 'status' });
-  const grid = h('ul', { class: 'tiles', 'aria-label': t('nav.members') });
+  const status = h('span', { class: 'call-status' });
+  const spoken = h('span', { class: 'sr-only', role: 'status' });
+  const grid = h('ul', { class: 'tiles', 'aria-label': t('call.people') });
+  const waiting = h('div', { class: 'call-waiting', hidden: true }, h('span', { class: 'avatar', 'aria-hidden': 'true' }), h('p', {}));
+  const showSelfButton = h('button', { type: 'button', class: 'call-chip show-self', hidden: true, onclick: () => {
+    showSelf.value = true;
+    selfTools.querySelector('button')?.focus();
+  } }, icon('user'), t('call.selfShow'));
+  const stage = h('div', { class: 'call-stage' }, grid, waiting, showSelfButton);
   const views = new Map<string, TileView>();
   const screens = new Map<string, ReturnType<typeof screenView>>();
   const lock = h('span', { class: 'call-lock', role: 'img' });
 
-  const mic = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.mute'), 'aria-keyshortcuts': 'Alt+M', onclick: () => void calls.toggleAudio() });
-  const cam = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.camOn'), 'aria-keyshortcuts': 'Alt+V', onclick: () => void calls.toggleVideo() });
-  const screen = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.screenShare'), onclick: () => void calls.toggleScreen() }, icon('monitor'));
-  const devices = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.devices'), title: t('call.devices'), onclick: () => devicesDialog(calls) }, icon('sliders'));
-  const people = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.participants', { count: 0 }), 'aria-controls': 'call-people', onclick: () => (showPeople.value = !showPeople.peek()) }, icon('users'));
-  const hangup = h('button', { type: 'button', class: 'icon-button ctl hangup', 'aria-label': t('call.hangup'), onclick: () => calls.hangup() }, icon('phone'));
-  const shrink = h('button', { type: 'button', class: 'icon-button', 'aria-label': t('call.minimize'), onclick: () => (minimized.value = !minimized.peek()) });
+  // ----- controls -----
+
+  /** A large button with its name below. `label` is the full name for
+   * screen readers and the tooltip; it contains the visible one. */
+  const control = (cls: string, act: () => void, shortcut?: string) => {
+    const face = h('span', { class: 'ctl-face' });
+    const caption = h('span', { class: 'ctl-label', 'aria-hidden': 'true' });
+    const button = h('button', { type: 'button', class: `ctl ${cls}`, onclick: act, ...(shortcut ? { 'aria-keyshortcuts': shortcut } : {}) }, face, caption);
+    const paint = (iconName: string, short: string, label: string) => {
+      face.replaceChildren(icon(iconName));
+      caption.textContent = short;
+      button.setAttribute('aria-label', label);
+      button.title = shortcut ? `${label} (${shortcut})` : label;
+    };
+    return { button, paint };
+  };
+  const mic = control('ctl-mic', () => void calls.toggleAudio(), 'Alt+M');
+  const cam = control('ctl-cam', () => void calls.toggleVideo(), 'Alt+V');
+  const flip = control('ctl-flip', () => void calls.flipCamera());
+  const screen = control('ctl-screen', () => void calls.toggleScreen(), 'Alt+S');
+  const hand = control('ctl-hand', () => calls.toggleHand(), 'Alt+H');
+  const people = control('ctl-people', () => (showPeople.value = !showPeople.peek()), 'Alt+P');
+  const devices = control('ctl-devices', () => devicesDialog(calls, scope));
+  const hangup = control('hangup', () => calls.hangup());
+  hangup.paint('phone', t('call.hangup'), t('call.hangup'));
+  people.button.setAttribute('aria-controls', 'call-people');
+  flip.paint('flip', t('call.flipShort'), t('call.flip'));
+  devices.paint('sliders', t('call.devices'), t('call.devices'));
+
+  const headButton = (iconName: string, label: string, act: () => void) =>
+    h('button', { type: 'button', class: 'icon-button', 'aria-label': label, title: label, onclick: act }, icon(iconName));
+  const layoutButton = headButton('grid', '', () => {
+    pinned.value = null;
+    layout.value = layout.peek() === 'grid' ? 'speaker' : 'grid';
+  });
+  const pipButton = headButton('pip', t('call.pip'), () => void togglePip());
+  const fullscreenButton = headButton('expand', '', () => void toggleFullscreen());
+  const fillButton = headButton('maximize', '', () => (view.value = view.peek() === 'full' ? 'docked' : 'full'));
+  const shrink = headButton('minimize', '', () => (view.value = view.peek() === 'mini' ? (phone() ? 'full' : 'docked') : 'mini'));
+
   const peopleList = h('ul', { class: 'call-people', id: 'call-people' });
   const inviteInput = h('input', { placeholder: t('call.invitePlaceholder'), 'aria-label': t('call.invite'), autocapitalize: 'off', spellcheck: 'false' });
   const inviteForm = h(
@@ -495,36 +178,98 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
     inviteInput,
     h('button', { type: 'submit', class: 'icon-button', 'aria-label': t('call.invite'), title: t('call.invite') }, icon('userPlus')),
   );
-  const endAll = h('button', { type: 'button', class: 'link danger', onclick: () => calls.moderate('END') }, t('call.endForAll'));
+  const endAll = h('button', { type: 'button', class: 'link danger', onclick: () => {
+    if (confirm(t('call.endForAllConfirm'))) calls.moderate('END');
+  } }, t('call.endForAll'));
   const peoplePanel = h('div', { class: 'call-people-panel' }, peopleList, inviteForm, endAll);
 
   const panel = h(
     'section',
-    { class: 'call-panel', 'aria-label': t('call.connected') },
-    h('header', { class: 'call-head' }, h('div', { class: 'titles' }, title, h('span', { class: 'call-sub' }, lock, status)), shrink),
-    grid,
+    { class: 'call-panel', 'aria-label': t('call.region') },
+    h('header', { class: 'call-head' }, h('div', { class: 'titles' }, title, h('span', { class: 'call-sub' }, lock, status)), layoutButton, pipButton, fullscreenButton, fillButton, shrink),
+    stage,
     peoplePanel,
-    h('div', { class: 'call-controls', role: 'toolbar', 'aria-label': t('call.devices') }, mic, cam, screen, devices, people, hangup),
+    // Hanging up is set apart from the rest: not to be hit by accident.
+    h('div', { class: 'call-controls', role: 'toolbar', 'aria-label': t('call.controls') }, h('div', { class: 'call-controls-main' }, mic.button, cam.button, flip.button, screen.button, hand.button, people.button, devices.button), hangup.button),
+    spoken,
   );
+  // One Tab stop for the toolbar, the arrow keys move within it.
+  const toolbar = panel.querySelector<HTMLElement>('.call-controls')!;
+  toolbar.addEventListener('keydown', (e) => {
+    const buttons = [...toolbar.querySelectorAll<HTMLButtonElement>('button:not([hidden]):not(:disabled)')];
+    const at = buttons.indexOf(e.target as HTMLButtonElement);
+    const next = e.key === 'ArrowRight' ? at + 1 : e.key === 'ArrowLeft' ? at - 1 + buttons.length : e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 : -1;
+    if (at < 0 || next < 0) return;
+    e.preventDefault();
+    buttons[next % buttons.length]?.focus();
+  });
+  const rove = () => {
+    const buttons = [...toolbar.querySelectorAll<HTMLButtonElement>('button')];
+    const usable = buttons.filter((b) => !b.hidden && !b.disabled);
+    const current = usable.find((b) => b === document.activeElement) ?? usable.find((b) => b.tabIndex === 0) ?? usable[0];
+    for (const b of buttons) b.tabIndex = b === current ? 0 : -1;
+  };
+  toolbar.addEventListener('focusin', rove);
 
-  const call = computed<ActiveCall | null>(() => calls.call.value);
+  // ----- state of the call -----
+
+  let shownCall: string | null = null;
+  let ringback: { stop(): void } | null = null;
+  scope.onCleanup(() => ringback?.stop());
   scope.effect(() => {
     const c = call.value;
     panel.hidden = !c;
-    if (!c) return;
+    const outgoing = c?.status === 'outgoing';
+    if (outgoing && !ringback) ringback = ringTone(RINGBACK, 4000);
+    if (!outgoing && ringback) {
+      ringback.stop();
+      ringback = null;
+    }
+    if (!c) {
+      if (shownCall !== null) {
+        platform.stop();
+        if (document.fullscreenElement === panel) void document.exitFullscreen();
+        if (document.pictureInPictureElement && panel.contains(document.pictureInPictureElement)) void document.exitPictureInPicture();
+        // The focus was on a button that is gone.
+        if (panel.contains(document.activeElement) || document.activeElement === document.body) document.getElementById('messages')?.focus({ preventScroll: true });
+      }
+      shownCall = null;
+      return;
+    }
+    if (shownCall === null) {
+      // A phone has no room for a call and the messages.
+      view.value = phone() ? 'full' : 'docked';
+      pinned.value = null;
+      showPeople.value = false;
+      showSelf.value = true;
+      if (!document.activeElement || document.activeElement === document.body) queueMicrotask(() => mic.button.focus({ preventScroll: true }));
+    }
+    shownCall = c.id;
+    platform.start(c.peer, { hangup: () => calls.hangup(), toggleMicrophone: () => void calls.toggleAudio(), toggleCamera: () => void calls.toggleVideo() });
     title.textContent = c.peer;
-    const label =
-      c.status === 'outgoing'
-        ? t('call.outgoing', { peer: c.peer })
-        : c.status === 'connected'
-          ? `${t('call.connected')} · ${duration(now.value - c.since)}`
-          : t(`call.${c.status}`);
-    status.textContent = label;
-    hangup.setAttribute('aria-label', c.kind === 'group' ? t('call.leave') : t('call.hangup'));
-    hangup.title = hangup.getAttribute('aria-label') ?? '';
-    people.hidden = c.kind !== 'group';
-    inviteForm.hidden = c.kind !== 'group';
-    screen.hidden = !calls.screenAvailable();
+    waiting.hidden = !outgoing;
+    waiting.querySelector('.avatar')!.textContent = c.peer.slice(0, 1).toUpperCase();
+    waiting.querySelector('.avatar')!.className = `avatar c${nickColour(c.peer)}`;
+    waiting.querySelector('p')!.textContent = t('call.outgoing', { peer: c.peer });
+    stage.classList.toggle('waiting', outgoing);
+    const leave = c.kind === 'group' ? t('call.leave') : t('call.hangup');
+    hangup.paint('phone', c.kind === 'group' ? t('call.leaveShort') : t('call.hangup'), leave);
+    people.button.hidden = hand.button.hidden = inviteForm.hidden = c.kind !== 'group';
+    screen.button.hidden = !calls.screenAvailable();
+    rove();
+  });
+  // Read out as it changes; the running time is not.
+  scope.effect(() => {
+    const c = call.value;
+    if (!c) return;
+    const label = c.status === 'outgoing' ? t('call.outgoing', { peer: c.peer }) : t(`call.${c.status}`);
+    spoken.textContent = label;
+    panel.dataset.status = c.status;
+  });
+  scope.effect(() => {
+    const c = call.value;
+    if (!c) return;
+    status.textContent = c.status === 'outgoing' ? t('call.outgoing', { peer: c.peer }) : c.status === 'connected' ? duration(now.value - c.since) : t(`call.${c.status}`);
   });
   // End-to-end encryption: a lock, and the safety code to compare.
   scope.effect(() => {
@@ -539,134 +284,309 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   });
   scope.effect(() => {
     const local = calls.local.value;
-    mic.replaceChildren(icon(local.audio ? 'mic' : 'micOff'));
-    mic.setAttribute('aria-pressed', String(!local.audio));
-    mic.setAttribute('aria-label', local.audio ? t('call.mute') : t('call.unmute'));
-    mic.title = `${mic.getAttribute('aria-label')} (Alt+M)`;
-    mic.classList.toggle('off', !local.audio);
-    mic.disabled = local.muted;
-    cam.replaceChildren(icon(local.video ? 'video' : 'videoOff'));
-    cam.setAttribute('aria-pressed', String(local.video));
-    cam.setAttribute('aria-label', local.video ? t('call.camOff') : t('call.camOn'));
-    cam.title = `${cam.getAttribute('aria-label')} (Alt+V)`;
-    cam.classList.toggle('off', !local.video);
-    screen.setAttribute('aria-pressed', String(local.screen));
-    screen.setAttribute('aria-label', local.screen ? t('call.screenStop') : t('call.screenShare'));
-    screen.title = screen.getAttribute('aria-label') ?? '';
-    screen.classList.toggle('active', local.screen);
+    mic.paint(local.audio ? 'mic' : 'micOff', t(local.audio ? 'call.muteShort' : 'call.unmuteShort'), t(local.audio ? 'call.mute' : 'call.unmute'));
+    mic.button.classList.toggle('off', !local.audio);
+    mic.button.disabled = local.muted;
+    if (local.muted) mic.button.title = t('call.errors.mutedByModerator');
+    cam.paint(local.video ? 'video' : 'videoOff', t('call.camShort'), t(local.video ? 'call.camOff' : 'call.camOn'));
+    cam.button.classList.toggle('off', !local.video);
+    flip.button.hidden = !local.video || !hasRearCamera(calls.present.value);
+    screen.paint('monitor', t(local.screen ? 'call.screenStopShort' : 'call.screenShareShort'), t(local.screen ? 'call.screenStop' : 'call.screenShare'));
+    screen.button.classList.toggle('active', local.screen);
+    platform.state(local.audio, local.video);
+    rove();
   });
   scope.effect(() => {
-    const small = minimized.value;
-    panel.classList.toggle('minimized', small);
-    shrink.replaceChildren(icon(small ? 'maximize' : 'minimize'));
-    shrink.setAttribute('aria-label', small ? t('call.expand') : t('call.minimize'));
-    shrink.title = shrink.getAttribute('aria-label') ?? '';
-    peoplePanel.hidden = !showPeople.value || small;
-    people.setAttribute('aria-expanded', String(showPeople.value));
+    const up = calls.raised(chat.client.nick.value);
+    hand.paint('hand', t(up ? 'call.handDownShort' : 'call.handShort'), t(up ? 'call.handDown' : 'call.hand'));
+    hand.button.classList.toggle('active', up);
+  });
+  scope.effect(() => {
+    const size = view.value;
+    const inCall = !!call.value;
+    const mini = size === 'mini';
+    panel.classList.toggle('minimized', mini);
+    panel.classList.toggle('full', size === 'full');
+    // (The panel is put into the page after this first runs.)
+    panel.closest('.main')?.classList.toggle('call-full', inCall && size === 'full');
+    const label = (button: HTMLButtonElement, iconName: string, text: string) => {
+      button.replaceChildren(icon(iconName));
+      button.setAttribute('aria-label', text);
+      button.title = text;
+    };
+    label(shrink, mini ? 'maximize' : 'minimize', t(mini ? 'call.expand' : 'call.minimize'));
+    label(fillButton, size === 'full' ? 'reply' : 'maximize', t(size === 'full' ? 'call.showChat' : 'call.fill'));
+    fillButton.hidden = mini || phone();
+    label(layoutButton, layout.value === 'grid' ? 'user' : 'grid', t(layout.value === 'grid' ? 'call.layoutSpeaker' : 'call.layoutGrid'));
+    layoutButton.hidden = mini;
+    peoplePanel.hidden = !showPeople.value || mini;
+    people.button.setAttribute('aria-expanded', String(showPeople.value && !mini));
+  });
+  // Off to another conversation: the call makes room for it.
+  let conversation = chat.active.peek();
+  scope.effect(() => {
+    const active = chat.active.value;
+    if (active === conversation) return;
+    conversation = active;
+    if (view.peek() === 'full') view.value = phone() ? 'mini' : 'docked';
   });
 
-  // Tiles: updated in place, so video elements keep playing.
+  // ----- full screen and picture in picture -----
+
+  const canFullscreen = typeof panel.requestFullscreen === 'function' && document.fullscreenEnabled;
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await panel.requestFullscreen();
+    } catch {
+      // The browser refused: the call stays as it is.
+    }
+  };
+  const paintFullscreen = () => {
+    const on = document.fullscreenElement === panel;
+    panel.classList.toggle('fullscreen', on);
+    fullscreenButton.replaceChildren(icon('expand'));
+    const text = t(on ? 'call.fullscreenEnd' : 'call.fullscreen');
+    fullscreenButton.setAttribute('aria-label', text);
+    fullscreenButton.title = `${text} (Alt+F)`;
+    fullscreenButton.setAttribute('aria-keyshortcuts', 'Alt+F');
+    fullscreenButton.hidden = !canFullscreen;
+  };
+  paintFullscreen();
+  document.addEventListener('fullscreenchange', paintFullscreen);
+  scope.onCleanup(() => document.removeEventListener('fullscreenchange', paintFullscreen));
+
+  /** The picture to float over other windows: the large one, else whoever
+   * speaks or simply has a camera on. */
+  const pipSource = (): HTMLVideoElement | null => {
+    const with_ = [...panel.querySelectorAll<HTMLElement>('.tile.has-video')];
+    const tile = with_.find((x) => x.classList.contains('focused')) ?? with_.find((x) => x.classList.contains('speaking') && !x.classList.contains('self')) ?? with_.find((x) => !x.classList.contains('self'));
+    return tile?.querySelector('video') ?? null;
+  };
+  const togglePip = async () => {
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else await pipSource()?.requestPictureInPicture();
+    } catch {
+      calls.problem.value = 'pip';
+    }
+  };
+
+  // ----- tiles -----
+
+  const selfTools = h(
+    'span',
+    { class: 'self-tools' },
+    h('button', { type: 'button', class: 'icon-button tile-button', 'aria-label': t('call.selfMove'), title: t('call.selfMove'), onclick: () => (selfCorner.value = CORNERS[(CORNERS.indexOf(selfCorner.peek()) + 1) % CORNERS.length] ?? 'top-right') }, icon('retry')),
+    h('button', { type: 'button', class: 'icon-button tile-button', 'aria-label': t('call.selfHide'), title: t('call.selfHide'), onclick: () => {
+      showSelf.value = false;
+      showSelfButton.focus();
+    } }, icon('minimize')),
+  );
+  const togglePin = (key: string) => (pinned.value = pinned.peek() === key ? null : key);
+  const play = (video: HTMLVideoElement, stream: MediaStream | null) => {
+    if (video.srcObject === stream) return;
+    try {
+      video.srcObject = stream;
+    } catch {
+      /* not a real MediaStream (tests) */
+    }
+  };
+  /** Who spoke last (not us): the large picture in the speaker layout. */
+  let speaker = '';
+  const known = new Map<string, string>();
+  const names = new Map<string, string>();
+
+  // Updated in place, so video elements keep playing.
   scope.effect(() => {
     const tiles = calls.tiles.value;
-    const output = calls.devices.value.audioOutput;
     const speaking = calls.localSpeaking.value;
-    for (const [sid, view] of views) {
-      if (!tiles.has(sid)) {
-        view.root.remove();
-        views.delete(sid);
-      }
+    const hands = calls.hands.value;
+    for (const [sid, tile] of views) {
+      if (tiles.has(sid)) continue;
+      tile.root.remove();
+      views.delete(sid);
     }
     for (const tile of tiles.values()) {
-      let view = views.get(tile.sid);
-      if (!view) {
-        view = tileView(tile);
-        views.set(tile.sid, view);
-        grid.append(view.root);
-        if (!tile.self) void setOutput(view.video, output);
+      let shown = views.get(tile.sid);
+      if (!shown) {
+        shown = tileView(tile);
+        views.set(tile.sid, shown);
+        grid.append(shown.root);
+        const { sid } = tile;
+        shown.pin.addEventListener('click', () => togglePin(sid));
+        if (tile.self) {
+          const { root } = shown;
+          root.append(selfTools);
+          draggable(root, () => stage, (corner) => (selfCorner.value = corner), () => root.classList.contains('floating'));
+        } else void setOutput(shown.video, calls.devices.peek().audioOutput);
       }
-      if (view.video.srcObject !== tile.stream) {
-        try {
-          view.video.srcObject = tile.stream;
-        } catch {
-          /* not a real MediaStream (tests) */
-        }
-      }
+      play(shown.video, tile.stream);
       // A participant a moderator muted is not played (mesh calls have no
       // server in the media path to enforce it).
-      if (!tile.self) view.video.muted = tile.muted;
+      if (!tile.self) shown.video.muted = tile.muted;
       const hasVideo = tile.video && !!tile.stream?.getVideoTracks().some((tr) => tr.readyState === 'live');
-      view.root.classList.toggle('has-video', hasVideo);
-      view.root.classList.toggle('self', tile.self);
       const isSpeaking = tile.self ? speaking && tile.audio : tile.speaking && tile.audio && !tile.muted;
-      view.root.classList.toggle('speaking', isSpeaking);
-      view.root.classList.toggle('poor', tile.conn !== 'ok' && tile.conn !== 'connected');
-      view.label.textContent = tile.self ? t('call.you', { nick: tile.nick }) : tile.nick;
+      if (isSpeaking && !tile.self) speaker = tile.sid;
+      const raised = hands.has(chat.client.fold(tile.nick));
+      const { classList } = shown.root;
+      classList.toggle('has-video', hasVideo);
+      classList.toggle('self', tile.self);
+      classList.toggle('mirrored', tile.self && calls.facing.value !== 'environment');
+      classList.toggle('speaking', isSpeaking);
+      classList.toggle('poor', tile.conn !== 'ok' && tile.conn !== 'connected');
+      classList.toggle('raised', raised);
+      shown.label.textContent = tile.self ? t('call.you', { nick: tile.nick }) : tile.nick;
       const flags = [
+        raised ? t('call.handRaised') : '',
         !tile.audio ? t('call.micOff') : '',
         !tile.video ? t('call.camOffState') : '',
         tile.muted ? t('call.mutedByModerator') : '',
         tile.conn === 'poor' ? t('call.poor') : tile.conn === 'lost' || tile.conn === 'reconnecting' ? t('call.lost') : '',
         isSpeaking ? t('call.speaking') : '',
       ].filter(Boolean);
-      view.state.replaceChildren(...(tile.audio && !tile.muted ? [] : [icon('micOff')]), ...(tile.conn === 'ok' || tile.conn === 'connected' ? [] : [icon('alert')]));
-      view.root.setAttribute('aria-label', [view.label.textContent, ...flags].join(', '));
+      shown.state.replaceChildren(...(raised ? [icon('hand')] : []), ...(tile.audio && !tile.muted ? [] : [icon('micOff')]), ...(tile.conn === 'ok' || tile.conn === 'connected' ? [] : [icon('alert')]));
+      shown.root.setAttribute('aria-label', [shown.label.textContent, ...flags].join(', '));
     }
     // Shared screens, ahead of the people.
-    for (const [sid, view] of screens) {
-      if (!tiles.get(sid)?.screen) {
-        view.root.remove();
-        screens.delete(sid);
-      }
+    for (const [sid, shown] of screens) {
+      if (tiles.get(sid)?.screen) continue;
+      shown.root.remove();
+      screens.delete(sid);
     }
     let at = 0;
     for (const tile of tiles.values()) {
       if (!tile.screen) continue;
-      let view = screens.get(tile.sid);
-      if (!view) {
-        view = screenView(tile.self);
-        screens.set(tile.sid, view);
-        if (!tile.self) void setOutput(view.video, calls.devices.peek().audioOutput);
+      let shown = screens.get(tile.sid);
+      if (!shown) {
+        shown = screenView(tile.self);
+        screens.set(tile.sid, shown);
+        const key = `screen ${tile.sid}`;
+        shown.pin.addEventListener('click', () => togglePin(key));
+        if (!tile.self) void setOutput(shown.video, calls.devices.peek().audioOutput);
       }
       const hasSound = !tile.self && (tile.screen.getAudioTracks?.().length ?? 0) > 0;
-      view.sound.hidden = !hasSound;
-      view.moderate(tile.muted);
-      view.state.replaceChildren(...(tile.self && !calls.local.peek().screenAudio ? [h('span', { class: 'tile-hint' }, t('call.screenNoSound'))] : []));
-      if (view.video.srcObject !== tile.screen) {
-        try {
-          view.video.srcObject = tile.screen;
-        } catch {
-          /* not a real MediaStream (tests) */
-        }
-      }
-      view.label.textContent = tile.self ? t('call.screenYours') : t('call.screenOf', { nick: tile.nick });
-      view.root.setAttribute('aria-label', view.label.textContent);
+      shown.sound.hidden = !hasSound;
+      shown.moderate(tile.muted);
+      shown.state.replaceChildren(...(tile.self && !calls.local.peek().screenAudio ? [h('span', { class: 'tile-hint' }, t('call.screenNoSound'))] : []));
+      play(shown.video, tile.screen);
+      shown.label.textContent = tile.self ? t('call.screenYours') : t('call.screenOf', { nick: tile.nick });
+      shown.root.setAttribute('aria-label', shown.label.textContent);
       // In a stable order, so videos are not moved on every update.
-      if (grid.children[at] !== view.root) grid.insertBefore(view.root, grid.children[at] ?? null);
+      if (grid.children[at] !== shown.root) grid.insertBefore(shown.root, grid.children[at] ?? null);
       at++;
     }
-    grid.dataset.count = String(Math.min(tiles.size, 9));
-    grid.classList.toggle('sharing', screens.size > 0);
+    arrange(tiles, pinned.value, layout.value, showSelf.value, view.value);
   });
+
+  /** Which tile is large, whether our own floats, and how the rest is laid out. */
+  function arrange(tiles: ReadonlyMap<string, Tile>, pin: string | null, mode: 'grid' | 'speaker', self: boolean, size: CallView): void {
+    const all = new Map<string, TileView>([...views].map(([sid, tile]) => [sid, tile]));
+    for (const [sid, tile] of screens) all.set(`screen ${sid}`, tile);
+    const others = [...tiles.values()].filter((tile) => !tile.self);
+    const sharedBy = [...tiles.values()].filter((tile) => tile.screen).sort((a, b) => Number(a.self) - Number(b.self))[0];
+    const talking = others.find((tile) => tile.sid === speaker) ?? others[0];
+    const large =
+      pin !== null && all.has(pin)
+        ? pin
+        : sharedBy
+          ? `screen ${sharedBy.sid}`
+          : (mode === 'speaker' && others.length > 1) || size === 'mini'
+            ? (talking?.sid ?? [...views.keys()][0] ?? null)
+            : null;
+    let inGrid = 0;
+    for (const [key, tile] of all) {
+      const { classList } = tile.root;
+      const isSelf = !key.startsWith('screen ') && classList.contains('self');
+      const focused = key === large;
+      const floating = isSelf && !focused && (others.length > 0 || stage.classList.contains('waiting'));
+      classList.toggle('focused', focused);
+      classList.toggle('floating', floating);
+      tile.root.hidden = floating && !self;
+      if (isSelf) tile.root.dataset.corner = selfCorner.value;
+      if (!focused && !floating) inGrid++;
+      const name = tile.label.textContent ?? '';
+      const isPinned = key === pin;
+      const text = t(isPinned ? 'call.unpin' : 'call.pin', { name });
+      tile.pin.setAttribute('aria-label', text);
+      tile.pin.title = text;
+      tile.pin.classList.toggle('on', isPinned);
+      // Alone, there is nothing to choose from.
+      tile.pin.hidden = floating || (all.size < 2 && !isPinned) || (inGridOf(all) < 2 && !isPinned && !large);
+    }
+    selfTools.hidden = !all.size || !([...views.values()].some((tile) => tile.root.classList.contains('floating')));
+    showSelfButton.hidden = self || others.length === 0 || size === 'mini';
+    showSelfButton.dataset.corner = selfCorner.value;
+    stage.classList.toggle('spotlight', large !== null);
+    stage.classList.toggle('alone', large !== null && inGrid === 0);
+    grid.classList.toggle('sharing', screens.size > 0);
+    grid.dataset.count = String(inGrid);
+    pipButton.hidden = !document.pictureInPictureEnabled || size === 'mini' || !pipSource();
+    fit();
+  }
+  function inGridOf(all: ReadonlyMap<string, TileView>): number {
+    return [...all.values()].filter((tile) => !tile.root.classList.contains('floating')).length;
+  }
+  function fit(): void {
+    const { clientWidth, clientHeight } = stage;
+    if (!clientWidth || !clientHeight) return;
+    stage.classList.toggle('wide', clientWidth > clientHeight * 1.2);
+    // Upright pictures on an upright phone, wide ones else.
+    grid.style.setProperty('--columns', String(bestColumns(Number(grid.dataset.count) || 1, clientWidth, clientHeight, 8, clientWidth > clientHeight ? 16 / 9 : 1)));
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    const resized = new ResizeObserver(fit);
+    resized.observe(stage);
+    scope.onCleanup(() => resized.disconnect());
+  }
+
   scope.effect(() => {
     const output = calls.devices.value.audioOutput;
-    for (const view of views.values()) if (!view.root.classList.contains('self')) void setOutput(view.video, output);
-    for (const view of screens.values()) void setOutput(view.video, output);
+    for (const tile of views.values()) if (!tile.root.classList.contains('self')) void setOutput(tile.video, output);
+    for (const tile of screens.values()) void setOutput(tile.video, output);
+  });
+
+  // Who comes, goes, shares and raises a hand, for screen readers.
+  scope.effect(() => {
+    const tiles = calls.tiles.value;
+    const hands = calls.hands.value;
+    const news: string[] = [];
+    const seen = new Set<string>();
+    for (const tile of tiles.values()) {
+      if (tile.self) continue;
+      seen.add(tile.sid);
+      const state = `${tile.screen ? 's' : ''}${hands.has(chat.client.fold(tile.nick)) ? 'h' : ''}`;
+      const before = known.get(tile.sid);
+      if (before === undefined) news.push(t('call.personJoined', { nick: tile.nick }));
+      if (state.includes('s') && !before?.includes('s')) news.push(t('call.personShares', { nick: tile.nick }));
+      if (state.includes('h') && !before?.includes('h')) news.push(t('call.personHand', { nick: tile.nick }));
+      known.set(tile.sid, state);
+      names.set(tile.sid, tile.nick);
+    }
+    for (const sid of [...known.keys()]) {
+      if (seen.has(sid)) continue;
+      known.delete(sid);
+      if (call.peek()) news.push(t('call.personLeft', { nick: names.get(sid) ?? '' }));
+    }
+    if (news.length) spoken.textContent = news.join('. ');
   });
 
   // Participants and moderation.
   scope.effect(() => {
     const c = call.value;
     const tiles = [...calls.tiles.value.values()];
-    people.setAttribute('aria-label', t('call.participants', { count: tiles.length }));
-    people.title = people.getAttribute('aria-label') ?? '';
+    const hands = calls.hands.value;
+    people.paint('users', t('call.people'), t('call.participants', { count: tiles.length }));
+    people.button.dataset.count = String(tiles.length);
     const channel = c?.kind === 'group' ? chat.find(c.peer) : undefined;
     const mine = channel?.members.value.get(chat.client.fold(chat.client.nick.value));
     const level = calls.info.value?.moderateLevel ?? 'op';
     const canModerate = !!mine && (mine.prefix.includes('@') || (level === 'voice' && mine.prefix.includes('+')) || level === 'member');
     endAll.hidden = !canModerate;
+    const act = (label: string, cls: string, nick: string, run: () => void) => h('button', { type: 'button', class: cls, 'aria-label': `${label}: ${nick}`, onclick: run }, label);
     peopleList.replaceChildren(
       ...tiles.map((tile) => {
-        const flags = [!tile.audio ? t('call.micOff') : '', !tile.video ? t('call.camOffState') : '', tile.muted ? t('call.mutedByModerator') : '', tile.conn === 'lost' ? t('call.lost') : '']
+        const flags = [hands.has(chat.client.fold(tile.nick)) ? t('call.handRaised') : '', !tile.audio ? t('call.micOff') : '', !tile.video ? t('call.camOffState') : '', tile.muted ? t('call.mutedByModerator') : '', tile.conn === 'lost' ? t('call.lost') : '']
           .filter(Boolean)
           .join(', ');
         const actions =
@@ -674,27 +594,32 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
             ? h(
                 'span',
                 { class: 'mod-actions' },
-                h('button', { type: 'button', class: 'link', onclick: () => calls.moderate(tile.muted ? 'UNMUTE' : 'MUTE', tile.nick) }, tile.muted ? t('call.modUnmute') : t('call.modMute')),
-                h('button', { type: 'button', class: 'link danger', onclick: () => calls.moderate('KICK', tile.nick) }, t('call.kick')),
-                h('button', { type: 'button', class: 'link danger', onclick: () => calls.moderate('BAN', tile.nick) }, t('call.ban')),
+                act(tile.muted ? t('call.modUnmute') : t('call.modMute'), 'link', tile.nick, () => calls.moderate(tile.muted ? 'UNMUTE' : 'MUTE', tile.nick)),
+                act(t('call.kick'), 'link danger', tile.nick, () => calls.moderate('KICK', tile.nick)),
+                act(t('call.ban'), 'link danger', tile.nick, () => calls.moderate('BAN', tile.nick)),
               )
             : null;
-        return h('li', {}, h('span', { class: `c${nickColour(tile.nick)}` }, tile.self ? t('call.you', { nick: tile.nick }) : tile.nick), flags ? h('span', { class: 'muted small' }, ` · ${flags}`) : null, actions);
+        return h('li', {}, h('span', {}, tile.self ? t('call.you', { nick: tile.nick }) : tile.nick), flags ? h('span', { class: 'muted small' }, ` · ${flags}`) : null, actions);
       }),
     );
   });
 
-  // Keyboard shortcuts while in a call.
+  // Keyboard shortcuts while in a call. (By the key's place too: with Alt
+  // a Mac types a special character.)
+  const shortcuts: Record<string, () => void> = {
+    m: () => void calls.toggleAudio(),
+    v: () => void calls.toggleVideo(),
+    s: () => void (calls.screenAvailable() && calls.toggleScreen()),
+    h: () => calls.toggleHand(),
+    f: () => void (canFullscreen && toggleFullscreen()),
+    p: () => void (call.peek()?.kind === 'group' && (showPeople.value = !showPeople.peek())),
+  };
   const onKey = (e: KeyboardEvent) => {
-    if (!calls.call.peek() || !e.altKey || e.ctrlKey || e.metaKey) return;
-    const key = e.key.toLowerCase();
-    if (key === 'm') {
-      e.preventDefault();
-      void calls.toggleAudio();
-    } else if (key === 'v') {
-      e.preventDefault();
-      void calls.toggleVideo();
-    }
+    if (!calls.call.peek() || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.repeat) return;
+    const act = shortcuts[e.key.toLowerCase()] ?? (/^[a-z]$/i.test(e.key) ? undefined : shortcuts[e.code.replace('Key', '').toLowerCase()]);
+    if (!act) return;
+    e.preventDefault();
+    act();
   };
   document.addEventListener('keydown', onKey);
   scope.onCleanup(() => document.removeEventListener('keydown', onKey));
@@ -707,7 +632,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   scope.effect(() => {
     const problem = calls.problem.value;
     if (problem) {
-      chat.toast(tr(`call.errors.${problem}`, {}, 'call.errors.media'), problem === 'unmutedByModerator' || problem === 'alreadyActive' ? 'info' : 'error');
+      chat.toast(tr(`call.errors.${problem}`, {}, 'call.errors.media'), ['unmutedByModerator', 'alreadyActive', 'microphoneSwitched', 'cameraSwitched'].includes(problem) ? 'info' : 'error');
       calls.problem.value = null;
     }
   });
@@ -727,5 +652,5 @@ export function privacyField(calls: CallManager): HTMLElement | null {
     select.append(h('option', { value, selected: calls.privacy.peek() === value }, label));
   }
   select.addEventListener('change', () => calls.setPrivacy(select.value as Privacy));
-  return h('div', { class: 'field' }, h('label', { for: 'set-call-privacy' }, t('call.privacy')), select, h('span', { class: 'muted small' }, t('call.shortcuts')));
+  return h('div', { class: 'field' }, h('label', { for: 'set-call-privacy' }, t('call.privacy')), select);
 }

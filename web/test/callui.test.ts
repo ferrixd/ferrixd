@@ -1,0 +1,217 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { Devices } from '../src/calls/media';
+import { parse } from '../src/irc/message';
+import { callPanel } from '../src/ui/call';
+import { bestColumns, nearestCorner } from '../src/ui/call-stage';
+import { Scope } from '../src/ui/dom';
+import { fakeCalls, fakeStream } from './helpers';
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const one = (sid: string, nick: string, video = true) => `{"nick":"${nick}","sid":"${sid}","audio":true,"video":${video},"muted":false,"conn":"ok"}`;
+const joined = (...others: string[]) =>
+  `:srv CALL JOINED g1 #c :{"channel":"#c","media":"video","mode":"mesh","self":${one('me~1', 'me')},"participants":[${others.join(',')}],"ice":{"iceServers":[]}}`;
+
+/** Tracks that can end by themselves, as a device that is unplugged does. */
+function endable(audio: boolean, video: boolean): MediaStream {
+  const stream = fakeStream(audio, video);
+  for (const track of stream.getTracks()) {
+    const target = new EventTarget();
+    track.addEventListener = target.addEventListener.bind(target) as typeof track.addEventListener;
+    (track as unknown as { lose(): void }).lose = () => {
+      (track as unknown as { readyState: string }).readyState = 'ended';
+      target.dispatchEvent(new Event('ended'));
+    };
+  }
+  return stream;
+}
+const lose = (track: MediaStreamTrack | undefined) => (track as unknown as { lose(): void }).lose();
+
+describe('call layout', () => {
+  it('fits the tiles into the space there is', () => {
+    expect(bestColumns(1, 800, 600)).toBe(1);
+    expect(bestColumns(2, 1200, 400)).toBe(2);
+    expect(bestColumns(2, 390, 700, 8, 1)).toBe(1);
+    expect(bestColumns(4, 1200, 700)).toBe(2);
+    expect(bestColumns(9, 1200, 700)).toBe(3);
+  });
+
+  it('snaps to the nearest corner', () => {
+    expect(nearestCorner(10, 10, 100, 100)).toBe('top-left');
+    expect(nearestCorner(90, 60, 100, 100)).toBe('bottom-right');
+  });
+});
+
+describe('call panel', () => {
+  let scope: Scope;
+  beforeEach(() => {
+    scope = new Scope();
+    localStorage.clear();
+    vi.stubGlobal('MediaStream', function () {
+      return endable(false, false);
+    });
+  });
+  afterEach(() => {
+    scope.dispose();
+    document.body.replaceChildren();
+    vi.unstubAllGlobals();
+  });
+
+  async function inCall(overrides: Parameters<typeof fakeCalls>[1] = {}) {
+    const all = fakeCalls('me', { capture: async (a, v) => endable(a, v), ...overrides });
+    const panel = callPanel(scope, all.calls, all.chat);
+    document.body.append(panel);
+    all.feed(':me!u@h JOIN #c');
+    await all.calls.joinGroup('#c', true);
+    all.feed(joined(one('alice~2', 'alice'), one('bob~3', 'bob')));
+    await flush();
+    const button = (name: string) => [...panel.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.getAttribute('aria-label') === name);
+    return { ...all, panel, button };
+  }
+
+  it('shows someone large when pinned, and everyone again after', async () => {
+    const { panel, button } = await inCall();
+    expect(panel.querySelector('.tile.focused')).toBeNull();
+    expect(panel.querySelectorAll('.tile.floating')).toHaveLength(1);
+    button('Show alice large')!.click();
+    expect(panel.querySelector('.tile.focused .tile-name')?.textContent).toBe('alice');
+    button('Stop showing alice large')!.click();
+    expect(panel.querySelector('.tile.focused')).toBeNull();
+  });
+
+  it('hides and moves one\'s own picture', async () => {
+    const { panel, button } = await inCall();
+    const self = panel.querySelector<HTMLElement>('.tile.self')!;
+    const before = self.dataset.corner;
+    button('Move your picture to the next corner')!.click();
+    expect(self.dataset.corner).not.toBe(before);
+    button('Hide your picture')!.click();
+    expect(self.hidden).toBe(true);
+    const back = panel.querySelector<HTMLButtonElement>('.show-self')!;
+    expect(document.activeElement).toBe(back);
+    back.click();
+    expect(self.hidden).toBe(false);
+  });
+
+  it('raises a hand, tells newcomers, and shows the hands of others', async () => {
+    const { panel, button, feed, sent, calls } = await inCall();
+    button('Raise your hand')!.click();
+    const hand = (line: string | undefined) => line && parse(line)!;
+    const raised = hand(sent.at(-1));
+    expect(raised).toMatchObject({ command: 'TAGMSG', params: ['#c'], tags: { '+ferrix.chat/call-hand': 'raised', '+ferrix.chat/call-id': 'g1' } });
+    feed(':srv CALL PARTICIPANT g1 cleo JOIN audio=on,video=off,muted=no,conn=ok,sid=cleo~4');
+    expect(hand(sent.at(-1))).toMatchObject({ params: ['cleo'], tags: { '+ferrix.chat/call-hand': 'raised' } });
+
+    feed('@+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=g1 :alice!u@h TAGMSG #c');
+    expect(calls.hands.peek().has('alice')).toBe(true);
+    expect(panel.querySelector('[role="status"].sr-only')?.textContent).toContain('alice raised a hand');
+    // Of another call, or of someone who is not in this one: not shown.
+    feed('@+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=other :bob!u@h TAGMSG #c', '@+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=g1 :mallory!u@h TAGMSG #c');
+    expect([...calls.hands.peek()].sort()).toEqual(['alice', 'me']);
+    feed(':srv CALL PARTICIPANT g1 alice LEAVE reason=left,sid=alice~2');
+    expect(calls.hands.peek().has('alice')).toBe(false);
+  });
+
+  it('answers the call shortcuts, also where Alt types a special character', async () => {
+    const { calls, panel } = await inCall();
+    const press = (key: string, code: string) => document.dispatchEvent(new KeyboardEvent('keydown', { key, code, altKey: true, cancelable: true }));
+    press('m', 'KeyM');
+    await flush();
+    expect(calls.local.peek().audio).toBe(false);
+    press('µ', 'KeyM');
+    await flush();
+    expect(calls.local.peek().audio).toBe(true);
+    press('p', 'KeyP');
+    expect(panel.querySelector<HTMLElement>('.call-people-panel')!.hidden).toBe(false);
+  });
+
+  it('asks before ending the call for everyone', async () => {
+    const { panel, feed, sent } = await inCall();
+    feed(':srv 353 me = #c :@me alice bob', ':srv 366 me #c :End');
+    const ask = vi.fn(() => false);
+    vi.stubGlobal('confirm', ask);
+    const end = [...panel.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === 'End for everyone')!;
+    end.click();
+    expect(ask).toHaveBeenCalled();
+    expect(sent.some((l) => l.startsWith('CALL END'))).toBe(false);
+  });
+
+  it('makes room when another conversation is opened', async () => {
+    const { chat, panel, button } = await inCall();
+    button('Hide the messages')!.click();
+    expect(panel.classList.contains('full')).toBe(true);
+    chat.active.value = 'alice';
+    expect(panel.classList.contains('full')).toBe(false);
+  });
+
+  it('goes on with another microphone when one is unplugged', async () => {
+    const { calls, chat } = await inCall();
+    const first = calls.local.peek().stream!.getAudioTracks()[0];
+    lose(first);
+    await flush();
+    await flush();
+    const now = calls.local.peek().stream!.getAudioTracks().find((x) => x.readyState === 'live');
+    expect(now).toBeDefined();
+    expect(now).not.toBe(first);
+    expect(chat.toasts.peek().at(-1)?.text).toContain('Another one is used now');
+  });
+
+  it('says so when no other microphone is there', async () => {
+    let gone = false;
+    const { calls, chat } = await inCall({ capture: async (a, v) => (gone ? Promise.reject(new Error('none')) : endable(a, v)) });
+    gone = true;
+    lose(calls.local.peek().stream!.getAudioTracks()[0]);
+    await flush();
+    await flush();
+    expect(calls.local.peek().audio).toBe(false);
+    expect(calls.call.peek()).not.toBeNull();
+    expect(chat.toasts.peek().at(-1)?.kind).toBe('error');
+  });
+
+  it('switches between front and rear camera, one open at a time', async () => {
+    const asked: unknown[] = [];
+    const open: MediaStreamTrack[] = [];
+    let most = 0;
+    const { calls } = await inCall({
+      capture: async (a, v, choice) => {
+        const stream = endable(a, v);
+        open.push(...stream.getVideoTracks());
+        most = Math.max(most, open.filter((x) => x.readyState === 'live').length);
+        if (v) asked.push(choice?.facing);
+        return stream;
+      },
+    });
+    await calls.flipCamera();
+    expect(asked.at(-1)).toBe('environment');
+    expect(most).toBe(1);
+    await calls.flipCamera();
+    expect(asked.at(-1)).toBe('user');
+    calls.hangup();
+    expect(calls.facing.peek()).toBeNull();
+  });
+
+  it('looks for a new path after a network change', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const all = fakeCalls();
+      let restarts = 0;
+      all.feed(':srv CALL ICE :{"iceServers":[],"ttl":600}');
+      await all.calls.startDirect('bob', false);
+      const links = (all.calls as unknown as { peers: Map<string, { restart(): void }> }).peers;
+      for (const link of links.values()) link.restart = () => restarts++;
+      window.dispatchEvent(new Event('online'));
+      window.dispatchEvent(new Event('online'));
+      vi.advanceTimersByTime(600);
+      expect(restarts).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('follows the devices that are plugged in', async () => {
+    const devices: Devices = { audioInput: [], videoInput: [], audioOutput: [] };
+    const { calls } = fakeCalls('me', { listDevices: async () => ({ ...devices, audioInput: [{ deviceId: 'a', label: 'Headset' } as MediaDeviceInfo] }) });
+    await calls.refreshDevices();
+    expect(calls.present.peek().audioInput[0]?.label).toBe('Headset');
+  });
+});

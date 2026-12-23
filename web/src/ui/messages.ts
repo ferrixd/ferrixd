@@ -6,12 +6,15 @@
 
 import { signal } from '@bquery/bquery/reactive';
 
+import { dayOf, formatDateTime, formatDay, formatTime } from '../dates';
+import { saveDraft, savedDraft } from '../drafts';
 import { t } from '../i18n';
-import type { Buffer, Chat, Line } from '../state';
+import type { Buffer, Chat, Line, Outgoing } from '../state';
 import { isMessage } from '../state';
 import { externalMedia } from '../trust';
 import { UploadError, upload, type UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
+import { COMMANDS, attachCompletion } from './complete';
 import { Scope, h, icon } from './dom';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
 import { previewText, previews, previewsOf, renderText } from './format';
@@ -34,7 +37,7 @@ export function hasUnsent(buffers: readonly Buffer[]): boolean {
 }
 /** The open composer of each buffer, to give it a message back that did
  * not go out (the one it was typed in may have closed since). */
-const composers = new WeakMap<Buffer, (text: string) => void>();
+const composers = new WeakMap<Buffer, { restore: (text: string) => boolean; add: (text: string) => void }>();
 
 /** A stable colour slot (0–11) for a nick. */
 export function nickColour(nick: string): number {
@@ -43,12 +46,26 @@ export function nickColour(nick: string): number {
   return hash % 12;
 }
 
-function time(ms: number): string {
-  return new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-}
+/** A message longer than this (or of more lines) starts folded. */
+const FOLD_CHARS = 3000;
+const FOLD_LINES = 25;
+/** New messages read out one by one; more of them only as a number. */
+const ANNOUNCE_MAX = 3;
 
-function day(ms: number): string {
-  return new Date(ms).toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+/** Where each conversation was scrolled to when it was left: the message at
+ * the top of the view and how far it was scrolled past. */
+const positions = new WeakMap<Buffer, { key: string; offset: number }>();
+
+/** Make `parent`'s children `wanted`, moving and inserting only what
+ * differs: rows that stay keep their focus, players and layout. */
+function reconcile(parent: HTMLElement, wanted: readonly HTMLElement[]): void {
+  const keep = new Set<Node>(wanted);
+  for (const child of [...parent.childNodes]) if (!keep.has(child)) child.remove();
+  let at = parent.firstChild;
+  for (const node of wanted) {
+    if (node === at) at = at.nextSibling;
+    else parent.insertBefore(node, at);
+  }
 }
 
 export interface ComposerState {
@@ -62,6 +79,9 @@ export interface MessageContext {
   markdown: () => boolean;
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
+  /** Open the message search (`/search`) or the list of shortcuts (`/help`). */
+  search?: (text: string) => void;
+  help?: () => void;
 }
 
 function eventText(line: Line): string {
@@ -90,23 +110,42 @@ function eventText(line: Line): string {
 export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): HTMLElement {
   const { chat } = ctx;
   const replyTo = signal<Line | null>(null);
-  const list = h('ol', { class: 'lines', 'aria-live': 'polite', 'aria-relevant': 'additions' });
-  const scroller = h('div', { class: 'scroller', id: 'messages', tabindex: '-1' });
+  // Not a live region itself (loading history would be read out): new
+  // messages are announced on their own, below.
+  const list = h('ol', { class: 'lines', 'aria-label': t('chat.messages') });
+  const announcer = h('div', { class: 'sr-only', 'aria-live': 'polite' });
+  const scroller = h('div', { class: 'scroller', id: 'messages', tabindex: '0' });
   const older = h('button', { class: 'link', type: 'button', onclick: () => chat.loadOlder(buffer) }, t('chat.loadOlder'));
   const top = h('div', { class: 'history-top' });
   scroller.append(top, list);
 
+  // One place for what the history is up to: loading, failed, more, none.
   scope.effect(() => {
-    const done = buffer.historyDone.value || buffer.kind === 'server';
-    top.replaceChildren(done ? h('p', { class: 'muted' }, t('chat.noMore')) : buffer.loadingHistory.value ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : older);
+    const empty = !buffer.lines.value.some((l) => isMessage(l.kind));
+    if (buffer.loadingHistory.value) {
+      top.replaceChildren(h('p', { class: 'muted loading-note', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), t('chat.loadingHistory')));
+    } else if (buffer.historyFailed.value) {
+      top.replaceChildren(h('p', { class: 'loading-note', role: 'status' }, icon('alert'), t('chat.historyFailed'), h('button', { class: 'link', type: 'button', onclick: () => chat.loadOlder(buffer) }, t('chat.tryAgain'))));
+    } else if (buffer.historyDone.value || buffer.kind === 'server' || !chat.client.has('draft/chathistory')) {
+      top.replaceChildren(empty && buffer.kind !== 'server' ? emptyState(buffer) : h('p', { class: 'muted' }, t('chat.noMore')));
+    } else {
+      top.replaceChildren(older);
+    }
   });
 
   // Infinite scroll: load older history when the top comes into view.
   if (typeof IntersectionObserver !== 'undefined') {
     const io = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting) && list.childElementCount > 0) chat.loadOlder(buffer);
+      if (entries.some((e) => e.isIntersecting) && list.childElementCount > 0 && !buffer.historyFailed.peek()) chat.loadOlder(buffer);
     }, { root: scroller, rootMargin: '200px 0px 0px 0px' });
     io.observe(top);
+    // An observer only reports changes: look again after each page, in case
+    // the top is still in view (a page of a few short messages).
+    scope.effect(() => {
+      if (buffer.loadingHistory.value) return;
+      io.unobserve(top);
+      io.observe(top);
+    });
     scope.onCleanup(() => io.disconnect());
   }
 
@@ -121,15 +160,17 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   // External previews a reader asked to load, by message (or row) and URL,
   // for the pane's lifetime: a row rebuilt for a reaction keeps them.
   const loadedExternal = new Set<string>();
+  // Folded messages a reader unfolded.
+  const unfolded = new Set<string>();
   // The message the open reaction picker reacts to.
   let pickerTarget: { msgid: string; close: () => void } | null = null;
 
   const renderLine = (line: Line, continuation: boolean, markdown: boolean, rowScope: Scope): HTMLElement => {
     if (!isMessage(line.kind)) {
-      return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, time(line.time)), h('span', { class: 'text' }, eventText(line)));
+      return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, formatTime(line.time)), h('span', { class: 'text' }, eventText(line)));
     }
     const classes = ['line', line.kind, continuation ? 'cont' : '', line.self ? 'self' : '', line.highlight ? 'highlight' : '', line.voice ? 'voice' : ''].filter(Boolean).join(' ');
-    const li = h('li', { class: classes, 'data-key': line.key });
+    const li = h('li', { class: classes, 'data-key': line.key, tabindex: '-1' });
     const gutter = h('div', { class: 'gutter' });
     const content = h('div', { class: 'content' });
     li.append(gutter, content);
@@ -137,21 +178,17 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     if (line.replyTo) {
       const parent = byMsgid(line.replyTo);
       const jump = () => {
-        if (!parent) return;
-        const target = list.querySelector<HTMLElement>(`[data-key="${CSS.escape(parent.key)}"]`);
-        target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        target?.classList.add('flash');
-        setTimeout(() => target?.classList.remove('flash'), 1600);
+        if (parent) goTo(parent.key);
       };
       const quoteName = h('strong', { class: parent ? `nick c${nickColour(parent.nick)}` : 'nick' });
       if (parent) rowScope.text(quoteName, () => chat.profiles.displayName(parent.nick));
       content.append(
-        h('button', { type: 'button', class: 'quote', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : previewText(parent.text, markdown)) : '…')),
+        h('button', { type: 'button', class: 'quote', title: t('chat.goToOriginal'), 'data-rove': true, tabindex: '-1', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : previewText(parent.text, markdown)) : '…')),
       );
     }
     if (!continuation || line.replyTo) {
       gutter.append(h('button', { type: 'button', class: 'avatar-button', tabindex: '-1', 'aria-hidden': 'true', onclick: showProfile }, avatar(rowScope, chat, line.nick, 'md')));
-      const name = h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', onclick: showProfile });
+      const name = h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', 'data-rove': true, tabindex: '-1', onclick: showProfile });
       const handle = h('span', { class: 'handle' });
       rowScope.effect(() => {
         const p = chat.profiles.get(line.nick);
@@ -169,20 +206,11 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
           name,
           handle,
           line.account && !line.self ? h('span', { class: 'verified', title: t('profile.loggedInAs', { account: line.account }) }, icon('check')) : null,
-          h('time', { datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString() }, time(line.time)),
+          h('time', { datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)),
         ),
       );
     } else {
-      // Focusable where the row has actions: a continuation row has no
-      // other control outside its toolbar, which shows on focus-within.
-      const reachable = !!line.msgid && !line.redacted && buffer.kind !== 'server';
-      gutter.append(
-        h(
-          'time',
-          { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString(), ...(reachable ? { tabindex: '0' } : {}) },
-          time(line.time),
-        ),
-      );
+      gutter.append(h('time', { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)));
     }
     const body = h('div', { class: 'body' });
     if (line.redacted) {
@@ -192,6 +220,21 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       body.append(...renderText(line.text, markdown));
     }
     content.append(body);
+    if (!line.redacted && (line.text.length > FOLD_CHARS || line.text.split('\n', FOLD_LINES + 1).length > FOLD_LINES)) {
+      const toggle = h('button', { type: 'button', class: 'link fold', 'data-rove': true, tabindex: '-1' });
+      const paint = () => {
+        const open = unfolded.has(line.key);
+        body.classList.toggle('folded', !open);
+        toggle.setAttribute('aria-expanded', String(open));
+        toggle.textContent = t(open ? 'chat.showLess' : 'chat.showMore');
+      };
+      toggle.addEventListener('click', () => {
+        if (!unfolded.delete(line.key)) unfolded.add(line.key);
+        paint();
+      });
+      paint();
+      content.append(toggle);
+    }
     if (!line.redacted) {
       const consentKey = (url: string) => `${line.msgid ?? line.key}\0${url}`;
       const consent = {
@@ -213,35 +256,44 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         h(
           'div',
           { class: 'reactions' },
-          ...reactions.map(([emoji, who]) =>
-            h(
+          ...reactions.map(([emoji, who]) => {
+            const mine = who.some((n) => chat.client.fold(n) === chat.client.fold(chat.client.nick.peek()));
+            return h(
               'button',
               {
                 type: 'button',
-                class: `reaction${who.some((n) => chat.client.fold(n) === chat.client.fold(chat.client.nick.peek())) ? ' mine' : ''}`,
+                class: `reaction${mine ? ' mine' : ''}`,
                 title: who.join(', '),
+                'aria-label': t('chat.reactedBy', { emoji, names: who.join(', ') }),
+                'aria-pressed': String(mine),
+                'data-rove': true,
+                tabindex: '-1',
                 onclick: () => line.msgid && chat.react(buffer, line.msgid, emoji),
               },
               h('span', { class: 'emoji' }, emoji),
               h('span', { class: 'count' }, String(who.length)),
-            ),
-          ),
+            );
+          }),
         ),
       );
     }
     if (line.msgid && !line.redacted && buffer.kind !== 'server') {
       const msgid = line.msgid;
-      const actions = h('div', { class: 'actions', role: 'toolbar', 'aria-label': t('chat.react') });
+      const actions = h('div', { class: 'actions', role: 'toolbar', 'aria-label': t('chat.actions') });
       actions.append(
         h('button', { type: 'button', title: t('chat.reply'), 'aria-label': t('chat.reply'), onclick: () => (replyTo.value = line) }, icon('reply')),
       );
       if (chat.client.has('message-tags')) {
-        const palette = h('div', { class: 'palette', hidden: true });
-        const toggle = h('button', { type: 'button', class: 'react-toggle', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile'));
+        const palette = h('div', { class: 'palette', role: 'group', 'aria-label': t('chat.react'), hidden: true });
+        const toggle = h('button', { type: 'button', class: 'react-toggle', title: t('chat.react'), 'aria-label': t('chat.react'), 'aria-expanded': 'false', onclick: () => {
+          palette.hidden = !palette.hidden;
+          toggle.setAttribute('aria-expanded', String(!palette.hidden));
+        } }, icon('smile'));
         // Done reacting: close the palette and leave focus on a control that
         // is still visible.
         const done = () => {
           palette.hidden = true;
+          toggle.setAttribute('aria-expanded', 'false');
           focusReactToggle(line.key);
         };
         for (const emoji of QUICK_REACTIONS) {
@@ -266,7 +318,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         actions.append(toggle, palette);
       }
       if (line.self && chat.client.has('draft/message-redaction')) {
-        actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => chat.redact(buffer, msgid) }, icon('trash')));
+        actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => { if (confirm(t('chat.deleteConfirm'))) chat.redact(buffer, msgid); } }, icon('trash')));
       }
       li.append(actions);
     }
@@ -306,6 +358,119 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   };
   const toBottom = () => setTop(scroller.scrollHeight);
 
+  const rowOf = (key: string) => list.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);
+  /** Show the message `key` in the middle of the view, and point at it. */
+  function goTo(key: string): boolean {
+    const row = rowOf(key);
+    if (!row) return false;
+    pinned = false;
+    row.scrollIntoView({ block: 'center' });
+    row.classList.add('flash');
+    setTimeout(() => row.classList.remove('flash'), 1600);
+    setCurrent(row);
+    row.focus({ preventScroll: true });
+    return true;
+  }
+
+  // One stop for the Tab key: the arrow keys move between messages, and Tab
+  // goes on to what the current one offers (links, reactions, actions).
+  let current: HTMLElement | null = null;
+  function setCurrent(row: HTMLElement | null): void {
+    if (current === row) return;
+    for (const [el, index] of [[current, '-1'], [row, '0']] as const) {
+      if (!el) continue;
+      el.setAttribute('tabindex', index);
+      for (const inner of el.querySelectorAll('[data-rove]')) inner.setAttribute('tabindex', index);
+    }
+    current = row;
+    // Without a message to stop at, the view itself can be scrolled by key.
+    scroller.setAttribute('tabindex', row ? '-1' : '0');
+  }
+  list.addEventListener('focusin', (e) => {
+    const row = (e.target as Element).closest<HTMLElement>('li[data-key]');
+    if (row) setCurrent(row);
+  });
+  list.addEventListener('keydown', (e) => {
+    if (e.target !== current || !current || e.altKey || e.ctrlKey || e.metaKey) return;
+    const rows = [...list.querySelectorAll<HTMLElement>('li[data-key]')];
+    const at = rows.indexOf(current);
+    const next = e.key === 'ArrowUp' ? rows[at - 1] : e.key === 'ArrowDown' ? rows[at + 1] : e.key === 'Home' ? rows[0] : e.key === 'End' ? rows.at(-1) : undefined;
+    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    if (next) {
+      next.focus({ preventScroll: true });
+      next.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'ArrowUp') chat.loadOlder(buffer);
+  });
+
+  // Messages that arrived below the view while it was scrolled up, and the
+  // way there; the first unread message, and the way back to it.
+  const below = signal(0);
+  const latest = h('button', { type: 'button', class: 'jump jump-latest', onclick: () => {
+    toBottom();
+    pinned = true;
+    away.value = false;
+    below.value = 0;
+    chat.markRead(buffer);
+    // The button goes: the focus stays in the conversation.
+    scroller.focus({ preventScroll: true });
+  } });
+  const away = signal(false);
+  scope.effect(() => {
+    const count = below.value;
+    latest.hidden = !away.value;
+    latest.replaceChildren(icon('arrowDown'), count ? t(count === 1 ? 'chat.oneBelow' : 'chat.newBelow', { count }) : t('chat.toLatest'));
+  });
+  const firstUnread = h('button', { type: 'button', class: 'jump jump-unread', hidden: true, onclick: () => {
+    const row = separators.get('unread')?.nextElementSibling;
+    firstUnread.hidden = true;
+    if (row instanceof HTMLElement && row.dataset.key) goTo(row.dataset.key);
+  } }, icon('arrowUp'), t('chat.toUnread'));
+  /** Offer the way to the first unread message while it is above the view. */
+  const checkUnread = () => {
+    const mark = separators.get('unread');
+    firstUnread.hidden = !mark?.isConnected || scroller.clientHeight === 0 || mark.getBoundingClientRect().bottom >= scroller.getBoundingClientRect().top;
+  };
+
+  // Day and unread separators, kept like the rows.
+  const separators = new Map<string, HTMLElement>();
+  const separator = (key: string, cls: string, text: string): HTMLElement => {
+    let el = separators.get(key);
+    if (!el) {
+      el = h('li', { class: cls }, h('span', {}, text));
+      separators.set(key, el);
+    }
+    return el;
+  };
+  // Up to where the conversation was read when it was opened: the line
+  // stays where it is while one reads on.
+  let marker = 0;
+  let unreadBefore = 0;
+  let restored = positions.get(buffer);
+  positions.delete(buffer);
+  scope.onCleanup(() => {
+    if (pinned || scroller.clientHeight === 0) return;
+    const top = scroller.getBoundingClientRect().top;
+    const row = [...list.querySelectorAll<HTMLElement>('li[data-key]')].find((el) => el.getBoundingClientRect().bottom > top);
+    if (row?.dataset.key) positions.set(buffer, { key: row.dataset.key, offset: top - row.getBoundingClientRect().top });
+  });
+
+  let newest: Line | undefined;
+  /** Read new messages out: who said what, or only how many. */
+  const announce = (lines: readonly Line[]) => {
+    const last = lines.at(-1);
+    const before = newest;
+    newest = last;
+    if (!before || !last || last.key === before.key || buffer.loadingHistory.peek()) return;
+    const from = lines.findLastIndex((l) => l.key === before.key);
+    const fresh = lines.slice(from + 1).filter((l) => isMessage(l.kind) && !l.self && l.time >= before.time);
+    if (!fresh.length) return;
+    announcer.textContent =
+      fresh.length > ANNOUNCE_MAX
+        ? t('chat.newBelow', { count: fresh.length })
+        : fresh.map((l) => `${chat.profiles.displayName(l.nick)}: ${l.voice ? t('voice.message') : previewText(l.text, ctx.markdown(), 200)}`).join('. ');
+  };
+
   scope.effect(() => {
     const lines = buffer.lines.value;
     // The reaction picker's message was redacted or left the buffer: a
@@ -323,14 +488,18 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     // Rows are rebuilt when the external-media setting changes, so a switch
     // turned off stops previews that have not been fetched yet.
     const external = externalMedia.value;
-    const marker = buffer.readMarker.peek();
+    const unread = buffer.unread.peek();
+    if (!marker || (unread > 0 && !unreadBefore)) marker = buffer.readMarker.peek();
+    unreadBefore = unread;
     const last = lines.at(-1);
     // Sending a message brings the view back to the newest one. Compared by
     // key: a reaction or edit replaces the line object, not the message.
     const ownNew = !!last?.self && last.key !== lastKey;
+    const arrived = last && lastKey !== undefined && last.key !== lastKey ? lines.slice(lines.findLastIndex((l) => l.key === lastKey) + 1).filter((l) => isMessage(l.kind)).length : 0;
     lastKey = last?.key;
     const stick = pinned || ownNew || list.childElementCount === 0;
-    const firstBefore = list.firstElementChild;
+    const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
+    const firstBefore = firstKey();
     const prevHeight = scroller.scrollHeight;
     const prevTop = scroller.scrollTop;
 
@@ -339,9 +508,10 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     let markerShown = false;
     for (const line of lines) {
       if (!showEvents && ['join', 'part', 'quit', 'nick'].includes(line.kind)) continue;
-      if (!prev || day(prev.time) !== day(line.time)) nodes.push(h('li', { class: 'day', role: 'separator' }, day(line.time)));
+      const today = dayOf(line.time);
+      if (!prev || dayOf(prev.time) !== today) nodes.push(separator(`day ${today}`, 'day', formatDay(line.time)));
       if (!markerShown && marker && prev && prev.time <= marker && line.time > marker && !line.self && isMessage(line.kind)) {
-        nodes.push(h('li', { class: 'unread-marker', role: 'separator' }, t('chat.newMessages')));
+        nodes.push(separator('unread', 'unread-marker', t('chat.newMessages')));
         markerShown = true;
       }
       const cont = Boolean(prev && isMessage(prev.kind) && isMessage(line.kind) && prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo);
@@ -368,18 +538,86 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     // arrives) keeps the focus on the new row, unless the user moved on.
     const focused = document.activeElement;
     const focusedKey = focused instanceof HTMLElement && focused.classList.contains('react-toggle') && list.contains(focused) ? focused.closest<HTMLElement>('li[data-key]')?.dataset.key : undefined;
-    list.replaceChildren(...nodes);
+    const currentKey = current?.dataset.key;
+    const rowFocused = focused !== null && focused === current;
+    reconcile(list, nodes);
+    // A rebuilt row stays the current one; without one it is the newest.
+    if (!current?.isConnected || !currentKey) {
+      const row = (currentKey ? rowOf(currentKey) : null) ?? list.querySelector<HTMLElement>('li[data-key]:last-of-type') ?? [...list.querySelectorAll<HTMLElement>('li[data-key]')].at(-1) ?? null;
+      setCurrent(row);
+      if (rowFocused && document.activeElement !== focused) row?.focus({ preventScroll: true });
+    }
     // The focus is lost when the old row left the list (focus fell back
     // to the body); a focus still on the same node needs no restore.
     if (focusedKey && document.activeElement !== focused) focusReactToggle(focusedKey);
-    if (stick) {
+    announce(lines);
+    if (restored && rowOf(restored.key)) {
+      // Back where the conversation was left.
+      const { key, offset } = restored;
+      restored = undefined;
+      pinned = false;
+      away.value = true;
+      requestAnimationFrame(() => {
+        const row = rowOf(key);
+        if (row && !pinned) setTop(scroller.scrollTop + row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + offset);
+      });
+    } else if (stick) {
       pinned = true;
       toBottom();
-    } else if (firstBefore && list.firstElementChild !== firstBefore) {
+    } else if (firstBefore && firstKey() !== firstBefore) {
       // History was prepended: keep the visible messages in place.
       setTop(prevTop + (scroller.scrollHeight - prevHeight));
     }
+    if (!pinned && arrived && !ownNew) below.value += arrived;
+    requestAnimationFrame(checkUnread);
   });
+
+  // A search result or a reply asked for elsewhere.
+  scope.effect(() => {
+    const msgid = buffer.jump.value;
+    if (!msgid) return;
+    const line = byMsgid(msgid);
+    buffer.jump.value = null;
+    // Once the pane (built for this) is in the page.
+    if (line) requestAnimationFrame(() => goTo(line.key));
+  });
+
+  // Our messages on their way, and those that did not make it.
+  const outgoing = h('ol', { class: 'lines outgoing-list', 'aria-label': t('chat.sending') });
+  scope.effect(() => {
+    const waiting = buffer.outgoing.value;
+    outgoing.hidden = !waiting.length;
+    outgoing.replaceChildren(...waiting.map(outgoingRow));
+    if (waiting.length && pinned) toBottom();
+  });
+  scroller.append(outgoing);
+
+  function outgoingRow(message: Outgoing): HTMLElement {
+    const failed = message.state === 'failed';
+    return h(
+      'li',
+      { class: `line outgoing ${message.state}` },
+      h('div', { class: 'gutter' }, failed ? icon('alert') : h('span', { class: 'spinner', 'aria-hidden': 'true' })),
+      h(
+        'div',
+        { class: 'content' },
+        h('div', { class: 'body' }, ...renderText(message.text.startsWith('/me ') ? message.text.slice(4) : message.text, ctx.markdown())),
+        failed
+          ? h(
+              'p',
+              { class: 'outgoing-note', role: 'alert' },
+              h('span', {}, message.reason),
+              h('button', { type: 'button', class: 'link', onclick: () => chat.retry(buffer, message.id) }, t('chat.tryAgain')),
+              h('button', { type: 'button', class: 'link', onclick: () => {
+                chat.discard(buffer, message.id);
+                giveBack(buffer, message.text);
+              } }, t('chat.editUnsent')),
+              h('button', { type: 'button', class: 'link danger', onclick: () => chat.discard(buffer, message.id) }, t('chat.discard')),
+            )
+          : h('span', { class: 'sr-only' }, t('chat.sending')),
+      ),
+    );
+  }
 
   // Rows that change size, and the pane entering the layout, keep a pinned
   // view at the bottom.
@@ -407,6 +645,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       pinned = false;
     }
     lastTop = top;
+    away.value = !pinned && !atBottom();
+    if (atBottom()) below.value = 0;
+    checkUnread();
     if (atBottom() && buffer.unread.peek() > 0) chat.markRead(buffer);
   });
 
@@ -420,35 +661,63 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     return t('chat.typingMany');
   });
 
-  const pane = h('section', { class: 'pane', 'aria-label': buffer.name.peek() }, scroller, typing);
-  if (buffer.kind !== 'server') pane.append(composer(scope, ctx, buffer, replyTo));
+  const view = h('div', { class: 'view' }, firstUnread, scroller, latest);
+  const pane = h('section', { class: 'pane', 'aria-label': buffer.kind === 'server' ? t('nav.server') : buffer.name.peek() }, view, announcer, typing);
+  if (buffer.kind !== 'server') pane.append(composer(scope, ctx, buffer, replyTo, pane));
   return pane;
 }
 
-function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: ReturnType<typeof signal<Line | null>>): HTMLElement {
+/** A conversation without messages: what it is, and what to do. */
+function emptyState(buffer: Buffer): HTMLElement {
+  const name = buffer.name.peek();
+  return h('div', { class: 'empty-state' }, icon(buffer.kind === 'channel' ? 'hash' : 'at'), h('h2', {}, name), h('p', { class: 'muted' }, t(buffer.kind === 'channel' ? 'chat.emptyChannel' : 'chat.emptyQuery', { name })));
+}
+
+/** `text` back into the composer of `buffer` (after what is there). */
+function giveBack(buffer: Buffer, text: string): void {
+  composers.get(buffer)?.add(text);
+}
+
+function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: ReturnType<typeof signal<Line | null>>, pane: HTMLElement): HTMLElement {
   const { chat } = ctx;
   const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
   scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
-  input.value = drafts.get(buffer) ?? '';
+  const draftKey = () => chat.key(buffer.name.peek());
+  input.value = drafts.get(buffer) ?? savedDraft(draftKey());
   // This composer holds it from now on.
   drafts.delete(buffer);
   let closed = false;
   // A message that did not go out (the connection closed while it waited):
   // its text back into this buffer's composer, unless something new is there.
-  const restore = (text: string) => {
-    if (input.value) return;
+  const fill = (text: string) => {
     input.value = text;
     form.classList.add('has-text');
+    saveDraft(draftKey(), text);
     resize();
   };
-  composers.set(buffer, restore);
+  const own = {
+    restore: (text: string) => {
+      if (input.value) return false;
+      fill(text);
+      return true;
+    },
+    add: (text: string) => {
+      fill(input.value ? `${input.value}\n${text}` : text);
+      input.focus();
+    },
+  };
+  composers.set(buffer, own);
   scope.onCleanup(() => {
     closed = true;
-    if (composers.get(buffer) === restore) composers.delete(buffer);
+    clearTimeout(saving);
+    saveDraft(draftKey(), input.value);
+    if (composers.get(buffer) === own) composers.delete(buffer);
     if (input.value) drafts.set(buffer, input.value);
     else drafts.delete(buffer);
   });
   const busy = signal('');
+  // Kept across a reload, too; written once the typing pauses.
+  let saving: ReturnType<typeof setTimeout> | undefined;
 
   const resize = () => {
     input.style.height = 'auto';
@@ -458,9 +727,13 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   // since), else as its draft.
   const unsent = (text: string) => () => {
     const open = composers.get(buffer);
-    if (open) open(text);
-    else if (!drafts.get(buffer)) drafts.set(buffer, text);
     chat.toast(t('chat.notSent'), 'error');
+    if (open) return open.restore(text);
+    // Something new is in the way: it stays with the unsent messages.
+    if (drafts.get(buffer)) return false;
+    drafts.set(buffer, text);
+    saveDraft(draftKey(), text);
+    return true;
   };
   const send = () => {
     const text = input.value.replace(/\s+$/, '');
@@ -470,12 +743,14 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     // Cleared first: a command may switch buffers (`/query`, `/msg`), and
     // the composer saves what it still holds as this buffer's draft.
     input.value = '';
+    clearTimeout(saving);
+    saveDraft(draftKey(), '');
     replyTo.value = null;
     form.classList.remove('has-text');
     resize();
     try {
       if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
-        command(chat, buffer, text.slice(1));
+        command(chat, buffer, text.slice(1), ctx);
       } else {
         chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, parent, {}, unsent(text));
       }
@@ -483,14 +758,14 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
       // Not sent (a line break in a command, say): give the text back, as
       // this buffer's draft if the command switched away from it already.
       if (closed) drafts.set(buffer, text);
-      input.value = text;
+      fill(text);
       replyTo.value = reply;
-      form.classList.add('has-text');
-      resize();
       chat.toast(err instanceof Error ? err.message : String(err), 'error');
     }
   };
+  const completion = attachCompletion(scope, chat, buffer, input);
   input.addEventListener('keydown', (e) => {
+    if (completion.key(e)) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       send();
@@ -502,6 +777,8 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     form.classList.toggle('has-text', input.value.trim().length > 0);
     resize();
     if (input.value) chat.typing(buffer);
+    clearTimeout(saving);
+    saving = setTimeout(() => saveDraft(draftKey(), input.value), 400);
   });
 
   const doUpload = async (file: Blob, name: string, tags: Record<string, string> = {}) => {
@@ -511,7 +788,10 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     uploads += 1;
     try {
       const url = await upload(target.endpoint, target.auth, file, name);
-      chat.say(buffer, url, replyTo.peek()?.msgid, tags, () => chat.toast(t('chat.notSent'), 'error'));
+      chat.say(buffer, url, replyTo.peek()?.msgid, tags, () => {
+        chat.toast(t('chat.notSent'), 'error');
+        return false;
+      });
       replyTo.value = null;
     } catch (err) {
       chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
@@ -636,17 +916,29 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const status = h('div', { class: 'upload-status', 'aria-live': 'polite' });
   scope.text(status, () => busy.value);
 
-  // Drag and drop onto the composer.
   const row = h('div', { class: 'composer-row' }, attach, input, emojiButton, mic, sendButton);
-  const form = h('div', { class: 'composer' }, replyBanner, status, row, fileInput);
+  const form = h('div', { class: 'composer' }, completion.popup, completion.status, replyBanner, status, row, fileInput);
   form.classList.toggle('has-text', input.value.trim().length > 0);
   // A restored draft of several lines: sized once the composer is laid out.
   if (input.value) requestAnimationFrame(resize);
-  form.addEventListener('dragover', (e) => {
-    if (ctx.canUpload()) e.preventDefault();
+  // Files dropped anywhere on the conversation.
+  const dropHint = h('div', { class: 'drop-hint', hidden: true, 'aria-hidden': 'true' }, icon('upload'), t('chat.dropFiles'));
+  pane.append(dropHint);
+  let over = 0;
+  const hasFiles = (e: DragEvent) => ctx.canUpload() && [...(e.dataTransfer?.types ?? [])].includes('Files');
+  pane.addEventListener('dragenter', (e) => {
+    if (hasFiles(e)) dropHint.hidden = ++over <= 0;
   });
-  form.addEventListener('drop', (e) => {
-    if (!ctx.canUpload()) return;
+  pane.addEventListener('dragleave', (e) => {
+    if (hasFiles(e)) dropHint.hidden = (over = Math.max(0, over - 1)) === 0;
+  });
+  pane.addEventListener('dragover', (e) => {
+    if (hasFiles(e)) e.preventDefault();
+  });
+  pane.addEventListener('drop', (e) => {
+    over = 0;
+    dropHint.hidden = true;
+    if (!hasFiles(e)) return;
     e.preventDefault();
     for (const file of e.dataTransfer?.files ?? []) void doUpload(file, file.name);
   });
@@ -654,9 +946,13 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
 }
 
 /** Slash commands typed into the composer. */
-export function command(chat: Chat, buffer: Buffer, line: string): void {
+export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help'> = {}): void {
   const [verb = '', ...rest] = line.split(' ');
   const arg = rest.join(' ');
+  const keepUnsent = () => {
+    chat.toast(t('chat.notSent'), 'error');
+    return false;
+  };
   switch (verb.toLowerCase()) {
     case 'join':
     case 'j':
@@ -671,7 +967,7 @@ export function command(chat: Chat, buffer: Buffer, line: string): void {
       if (rest[0]) {
         chat.openQuery(rest[0]);
         const text = rest.slice(1).join(' ');
-        if (text) chat.say(chat.buffer(rest[0], 'query'), text, undefined, {}, () => chat.toast(t('chat.notSent'), 'error'));
+        if (text) chat.say(chat.buffer(rest[0], 'query'), text, undefined, {}, keepUnsent);
       }
       break;
     case 'nick':
@@ -687,7 +983,7 @@ export function command(chat: Chat, buffer: Buffer, line: string): void {
       chat.client.send('TOPIC', arg ? [buffer.name.peek(), arg] : [buffer.name.peek()]);
       break;
     case 'me':
-      chat.say(buffer, `/me ${arg}`, undefined, {}, () => chat.toast(t('chat.notSent'), 'error'));
+      chat.say(buffer, `/me ${arg}`, undefined, {}, keepUnsent);
       break;
     case 'quote':
     case 'raw':
@@ -702,7 +998,14 @@ export function command(chat: Chat, buffer: Buffer, line: string): void {
         }
       }
       break;
+    case 'search':
+      ctx.search?.(arg);
+      break;
+    case 'help':
+      ctx.help?.();
+      break;
     default:
-      chat.toast(`/${verb}?`, 'error');
+      // The text is given back (see the composer).
+      throw new Error(t('chat.unknownCommand', { command: `/${verb}`, known: COMMANDS.map((c) => `/${c.name}`).join(' ') }));
   }
 }

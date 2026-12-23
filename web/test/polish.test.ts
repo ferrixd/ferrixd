@@ -1,0 +1,391 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { savedDraft } from '../src/drafts';
+import { parseSearch, searchAttributes } from '../src/search';
+import { isMessage } from '../src/state';
+import { type AppOptions, appView } from '../src/ui/app';
+import { completionsAt } from '../src/ui/complete';
+import { Scope } from '../src/ui/dom';
+import { matchRank } from '../src/ui/switcher';
+import { fakeCalls, fakeChat } from './helpers';
+
+const JOIN = [':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me alice albert', ':srv 366 me #rust :End'];
+let scope: Scope | undefined;
+
+function open(extra: Partial<AppOptions> = {}) {
+  scope?.dispose();
+  const fake = fakeCalls();
+  fake.chat.client.state.value = 'connected';
+  const raw = fake.chat.client as unknown as { caps: Set<string> };
+  raw.caps.add('soju.im/search');
+  fake.feed(...JOIN);
+  fake.chat.select('#rust');
+  const buffer = fake.chat.active.peek() ? fake.chat.find('#rust')! : fake.chat.server;
+  scope = new Scope();
+  document.body.replaceChildren(appView(scope, { chat: fake.chat, calls: fake.calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined, ...extra }));
+  const input = () => document.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+  const type = (text: string) => {
+    input().value = text;
+    input().setSelectionRange(text.length, text.length);
+    input().dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const key = (name: string, init: KeyboardEventInit = {}, on: EventTarget = input()) => on.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true, ...init }));
+  return { ...fake, buffer, input, type, key };
+}
+const label = (line: string | undefined) => /label=([^; ]+)/.exec(line ?? '')?.[1];
+
+afterEach(() => {
+  scope?.dispose();
+  scope = undefined;
+  sessionStorage.clear();
+  document.body.replaceChildren();
+  vi.useRealTimers();
+});
+
+describe('messages on their way', () => {
+  const failed = () => document.querySelector('.line.outgoing.failed');
+
+  it('shows a message as being sent until its echo arrives', () => {
+    const { sent, feed, type, key, buffer } = open();
+    type('hello');
+    key('Enter');
+    expect(document.querySelector('.line.outgoing.sending .body')?.textContent).toBe('hello');
+    const line = sent.find((l) => l.includes('PRIVMSG #rust'));
+    feed(`@label=${label(line)};msgid=1 :me!u@h PRIVMSG #rust :hello`);
+    expect(document.querySelector('.line.outgoing')).toBeNull();
+    expect(buffer.lines.peek().at(-1)?.text).toBe('hello');
+  });
+
+  it('keeps a refused message with the reason, to try again, edit or discard', () => {
+    const { sent, feed, type, key, input, chat } = open();
+    type('hello');
+    key('Enter');
+    feed(`@label=${label(sent.find((l) => l.includes('PRIVMSG #rust')))} :srv 404 me #rust :Cannot send to channel`);
+    expect(failed()?.textContent).toContain('Cannot send to channel');
+    // Where it stands, not in a toast as well.
+    expect(chat.toasts.peek()).toHaveLength(0);
+    const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>('.outgoing-note button')].find((b) => b.textContent === text)!;
+    button('Try again').click();
+    expect(sent.filter((l) => l.includes('PRIVMSG #rust'))).toHaveLength(2);
+    expect(failed()).toBeNull();
+    feed(`@label=${label(sent.findLast((l) => l.includes('PRIVMSG #rust')))} :srv 404 me #rust :No`);
+    button('Edit').click();
+    expect(input().value).toBe('hello');
+    expect(document.querySelector('.line.outgoing')).toBeNull();
+  });
+
+  it('marks a message unconfirmed when the connection closes, and drops it when the history has it', () => {
+    const { chat, feed, type, key, buffer } = open();
+    type('did it go out?');
+    key('Enter');
+    chat.client.disconnect();
+    expect(failed()?.textContent).toContain('may not have been sent');
+    expect(buffer.outgoing.peek()[0]?.unconfirmed).toBe(true);
+    const time = new Date().toISOString();
+    feed(':srv BATCH +h chathistory #rust', `@batch=h;msgid=9;time=${time} :me!u@h PRIVMSG #rust :did it go out?`, ':srv BATCH -h');
+    expect(failed()).toBeNull();
+    expect(buffer.lines.peek().filter((l) => l.text === 'did it go out?')).toHaveLength(1);
+  });
+
+  it('gives up waiting for an answer that never comes', () => {
+    vi.useFakeTimers();
+    const { type, key } = open();
+    type('hello');
+    key('Enter');
+    vi.advanceTimersByTime(31_000);
+    expect(failed()).not.toBeNull();
+  });
+});
+
+describe('drafts', () => {
+  it('come back after a reload of the tab', () => {
+    vi.useFakeTimers();
+    const first = open();
+    first.type('half a thought');
+    vi.advanceTimersByTime(500);
+    expect(savedDraft('#rust')).toBe('half a thought');
+    // Another page: nothing but the storage is left.
+    const second = open();
+    expect(second.input().value).toBe('half a thought');
+    second.key('Enter');
+    expect(savedDraft('#rust')).toBe('');
+  });
+});
+
+describe('completion', () => {
+  it('offers nicks, commands, channels and emoji', () => {
+    const { chat, buffer } = open();
+    const at = (text: string, tab = false) => completionsAt(chat, buffer, text, text.length, tab)?.items.map((i) => i.value);
+    expect(at('@al')).toEqual(['albert: ', 'alice: ']);
+    expect(at('hi @ali')).toEqual(['alice ']);
+    // Without @ only when asked for with Tab; never oneself.
+    expect(at('ali')).toBeUndefined();
+    expect(at('ali', true)).toEqual(['alice: ']);
+    expect(at('me', true)).toBeUndefined();
+    expect(at('/jo')).toEqual(['/join ']);
+    expect(at('see #ru')).toEqual(['#rust ']);
+    expect(at('nice :rocket')?.[0]).toBe('🚀 ');
+    // A time or an address is no emoji.
+    expect(at('at 10:30')).toBeUndefined();
+  });
+
+  it('puts who spoke last first', () => {
+    const { chat, buffer, feed } = open();
+    feed('@msgid=1 :alice!u@h PRIVMSG #rust :hi');
+    expect(completionsAt(chat, buffer, '@al', 3)?.items[0]?.label).toBe('alice');
+  });
+
+  it('is chosen with the keyboard and announced', () => {
+    const { input, type, key, sent } = open();
+    type('@al');
+    const popup = document.querySelector<HTMLElement>('.complete')!;
+    expect(popup.hidden).toBe(false);
+    expect(input().getAttribute('aria-activedescendant')).toBe(popup.children[0]?.id);
+    key('ArrowDown');
+    key('Enter');
+    expect(input().value).toBe('alice: ');
+    expect(popup.hidden).toBe(true);
+    // Nothing was sent by that Enter.
+    expect(sent.some((l) => l.includes('PRIVMSG'))).toBe(false);
+    type('@al');
+    key('Escape');
+    expect(popup.hidden).toBe(true);
+    expect(input().value).toBe('@al');
+  });
+
+  it('lets Tab move on when there is nothing to complete', () => {
+    const { type, key } = open();
+    type('');
+    expect(key('Tab')).toBe(true);
+    type('zzz');
+    expect(key('Tab')).toBe(true);
+    type('ali');
+    expect(key('Tab')).toBe(false);
+  });
+});
+
+describe('switcher', () => {
+  it('ranks names', () => {
+    expect(matchRank('#rust', 'rust')).toBe(0);
+    expect(matchRank('#rust-lang', 'rust')).toBe(1);
+    expect(matchRank('#trust', '#rust')).toBe(2);
+    expect(matchRank('#general', 'gnrl')).toBe(3);
+    expect(matchRank('#rust', 'go')).toBeNull();
+  });
+
+  it('opens on Ctrl+K, unread first, and goes to the choice', () => {
+    const { chat, feed, key } = open();
+    feed(':me!u@h JOIN #go', '@msgid=1 :bob!u@h PRIVMSG me :psst');
+    chat.select('#rust');
+    key('k', { ctrlKey: true }, document);
+    const input = document.querySelector<HTMLInputElement>('.switcher-input')!;
+    const names = () => [...document.querySelectorAll('.switcher .option-name')].map((e) => e.textContent);
+    expect(names()[0]).toBe('bob');
+    input.value = 'go';
+    input.dispatchEvent(new Event('input'));
+    expect(names()).toContain('#go');
+    key('Enter', {}, input);
+    expect(chat.active.peek()).toBe('#go');
+    expect(document.querySelector('.switcher')).toBeNull();
+  });
+
+  it('joins a channel that is not open', () => {
+    const { sent, key } = open();
+    key('k', { ctrlKey: true }, document);
+    const input = document.querySelector<HTMLInputElement>('.switcher-input')!;
+    input.value = 'lobby';
+    input.dispatchEvent(new Event('input'));
+    key('Enter', {}, input);
+    expect(sent.some((l) => l.includes('JOIN #lobby'))).toBe(true);
+  });
+});
+
+describe('search', () => {
+  it('reads filters out of the text and escapes attributes', () => {
+    expect(parseSearch('hello from:alice in:#rust world')).toEqual({ text: 'hello world', from: 'alice', in: '#rust' });
+    expect(searchAttributes({ text: 'a b;c', in: '#rust' }, 5)).toBe('in=#rust;text=a\\sb\\:c;limit=5');
+  });
+
+  it('shows the matches, not as new messages, and jumps to one', async () => {
+    const { sent, feed, key, buffer } = open();
+    feed('@msgid=m1;time=2026-01-01T10:00:00.000Z :alice!u@h PRIVMSG #rust :the borrow checker', '@msgid=m2 :alice!u@h PRIVMSG #rust :other');
+    const before = buffer.lines.peek().length;
+    key('f', { ctrlKey: true, shiftKey: true }, document);
+    const field = document.querySelector<HTMLInputElement>('#search-text')!;
+    field.value = 'borrow';
+    document.querySelector<HTMLFormElement>('.search form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    const line = sent.findLast((l) => l.includes('SEARCH'));
+    expect(line).toContain('in=#rust;text=borrow;limit=50');
+    feed(`@label=${label(line)} :srv BATCH +s soju.im/search`, '@batch=s;msgid=m1;time=2026-01-01T10:00:00.000Z :alice!u@h PRIVMSG #rust :the borrow checker', ':srv BATCH -s');
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r));
+    expect(document.querySelector('.search mark')?.textContent).toBe('borrow');
+    expect(buffer.lines.peek()).toHaveLength(before);
+    document.querySelector<HTMLButtonElement>('.search .result')!.click();
+    expect(document.querySelector('dialog.search')).toBeNull();
+  });
+
+  it('says so when the server cannot search', () => {
+    const { chat, key } = open();
+    (chat.client as unknown as { caps: Set<string> }).caps.delete('soju.im/search');
+    key('f', { ctrlKey: true, shiftKey: true }, document);
+    expect(document.querySelector('dialog.search')?.textContent).toContain('does not offer message search');
+  });
+});
+
+describe('message list', () => {
+  it('keeps the rows that stay when a message arrives', () => {
+    const { feed } = open();
+    feed('@msgid=1 :alice!u@h PRIVMSG #rust :one', '@msgid=2 :alice!u@h PRIVMSG #rust :two');
+    const list = document.querySelector('.lines')!;
+    const removed = vi.spyOn(list, 'replaceChildren');
+    const rows = [...list.children];
+    feed('@msgid=3 :alice!u@h PRIVMSG #rust :three');
+    expect([...list.children].slice(0, rows.length)).toEqual(rows);
+    expect(removed).not.toHaveBeenCalled();
+  });
+
+  it('is one Tab stop, with the arrow keys moving between messages', () => {
+    const { feed, key } = open();
+    feed('@msgid=1 :alice!u@h PRIVMSG #rust :one', '@msgid=2 :alice!u@h PRIVMSG #rust :two');
+    const rows = () => [...document.querySelectorAll<HTMLElement>('.lines li[data-key]')];
+    expect(rows().filter((r) => r.getAttribute('tabindex') === '0')).toHaveLength(1);
+    rows().at(-1)!.focus();
+    key('ArrowUp', {}, rows().at(-1)!);
+    expect(document.activeElement).toBe(rows().at(-2));
+    expect(rows().filter((r) => r.getAttribute('tabindex') === '0')).toEqual([rows().at(-2)]);
+  });
+
+  it('announces new messages, but not the history', () => {
+    const { feed } = open();
+    feed(':srv BATCH +x chathistory #rust', ':srv BATCH -x');
+    const said = () => document.querySelector('.pane > [aria-live]')?.textContent;
+    feed('@msgid=1 :alice!u@h PRIVMSG #rust :one');
+    feed('@msgid=2 :alice!u@h PRIVMSG #rust :two');
+    expect(said()).toBe('alice: two');
+    feed(':srv BATCH +h chathistory #rust', '@batch=h;msgid=0;time=2020-01-01T00:00:00.000Z :alice!u@h PRIVMSG #rust :old', ':srv BATCH -h');
+    expect(said()).toBe('alice: two');
+  });
+
+  it('folds a long message', () => {
+    const { feed } = open();
+    feed(`@msgid=1 :alice!u@h PRIVMSG #rust :${'word '.repeat(700)}`);
+    const toggle = document.querySelector<HTMLButtonElement>('.fold')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    toggle.click();
+    expect(document.querySelector('.body.folded')).toBeNull();
+    expect(toggle.textContent).toBe('Show less');
+  });
+
+  it('says what an empty conversation is', () => {
+    const { feed } = open();
+    feed(':srv BATCH +h chathistory #rust', ':srv BATCH -h');
+    expect(document.querySelector('.empty-state')?.textContent).toContain('Nobody has written in #rust yet');
+  });
+});
+
+describe('after a reconnect', () => {
+  it('fetches page after page until the messages from before are reached', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed(...JOIN, '@msgid=old;time=2026-01-01T00:00:00.000Z :alice!u@h PRIVMSG #rust :old');
+    chat.find('#rust')!.setLoading(false);
+    feed(':me!u@h JOIN #rust');
+    const page = (id: string, hour: number) => {
+      feed(`:srv BATCH +${id} chathistory #rust`);
+      for (let i = 0; i < 50; i++) feed(`@batch=${id};msgid=${id}${i};time=2026-01-01T${String(hour).padStart(2, '0')}:${String(i).padStart(2, '0')}:00.000Z :alice!u@h PRIVMSG #rust :${id} ${i}`);
+      feed(`:srv BATCH -${id}`);
+    };
+    page('b', 5);
+    expect(sent.at(-1)).toContain('CHATHISTORY BEFORE #rust msgid=b0');
+    page('a', 0);
+    // Reached (its first message is at 00:00): no more.
+    expect(sent.filter((l) => l.includes('CHATHISTORY BEFORE'))).toHaveLength(1);
+  });
+
+  it('does not load for ever', () => {
+    const { chat, feed } = fakeChat();
+    chat.client.state.value = 'connected';
+    feed(...JOIN);
+    const buffer = chat.find('#rust')!;
+    buffer.setLoading(true);
+    chat.client.disconnect();
+    expect(buffer.loadingHistory.peek()).toBe(false);
+  });
+});
+
+describe('shell', () => {
+  it('lists the shortcuts and finds a setting', () => {
+    const { key } = open();
+    key('/', { ctrlKey: true }, document);
+    expect(document.querySelectorAll('.shortcuts dt').length).toBeGreaterThan(10);
+    document.querySelector<HTMLButtonElement>('.shortcuts .icon-button')!.click();
+    key(',', { ctrlKey: true }, document);
+    const field = document.querySelector<HTMLInputElement>('#settings-search')!;
+    field.value = 'theme';
+    field.dispatchEvent(new Event('input'));
+    key('Enter', {}, field);
+    expect(document.querySelector('#settings-tab-appearance')?.getAttribute('aria-selected')).toBe('true');
+    expect((document.activeElement as HTMLInputElement | null)?.name).toBe('theme');
+  });
+
+  it('greets a newcomer until they are somewhere', () => {
+    const { chat, calls, feed } = fakeCalls();
+    scope = new Scope();
+    document.body.replaceChildren(appView(scope, { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined }));
+    const welcome = document.querySelector<HTMLElement>('.welcome')!;
+    expect(welcome.hidden).toBe(false);
+    feed(...JOIN);
+    chat.select('#rust');
+    expect(welcome.hidden).toBe(true);
+  });
+
+  it('names unread counts for screen readers', () => {
+    const { feed, chat } = open();
+    feed(':me!u@h JOIN #go');
+    chat.select('#rust');
+    feed('@msgid=1 :bob!u@h PRIVMSG #go :me: look');
+    const button = [...document.querySelectorAll('.buffer')].find((b) => b.textContent?.includes('#go'));
+    expect(button?.querySelector('.sr-only')?.textContent).toBe(', 1 unread, 1 mentioning you');
+  });
+
+  it('keeps errors apart from notices and lets both be closed', () => {
+    const { chat } = open();
+    chat.toast('fine');
+    chat.toast('broken', 'error');
+    expect(document.querySelector('.toasts [role=alert]')?.textContent).toBe('broken');
+    document.querySelector<HTMLButtonElement>('.toast.error button')!.click();
+    expect(chat.toasts.peek().map((x) => x.text)).toEqual(['fine']);
+  });
+});
+
+describe('history pages', () => {
+  it('puts an older page first, even when everything was said in the same millisecond', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c');
+    const page = (from: number) => {
+      feed(':srv BATCH +h chathistory #c');
+      for (let i = from; i < from + 50; i++) feed(`@batch=h;time=2026-01-01T00:00:00.000Z;msgid=m${i} :bob!u@h PRIVMSG #c :straw ${i}`);
+      feed(':srv BATCH -h');
+    };
+    page(100);
+    page(50);
+    page(0);
+    const texts = chat.find('#c')!.lines.peek().filter((l) => isMessage(l.kind)).map((l) => l.text);
+    expect(texts).toEqual(Array.from({ length: 150 }, (_, i) => `straw ${i}`));
+  });
+});
+
+describe('joining', () => {
+  it('keeps a channel asked for while still connecting', () => {
+    const { chat, feed, sent } = fakeChat();
+    chat.client.state.value = 'connecting';
+    chat.join('#early', 'key');
+    expect(sent.some((l) => l.startsWith('JOIN'))).toBe(false);
+    chat.client.state.value = 'connected';
+    feed(':srv 001 me :Welcome');
+    expect(sent).toContain('JOIN #early key');
+    sent.length = 0;
+    feed(':srv 001 me :Welcome');
+    expect(sent.some((l) => l.includes('#early'))).toBe(false);
+  });
+});

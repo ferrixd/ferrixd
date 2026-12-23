@@ -7,6 +7,7 @@
 import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
 
 import { CALL_FAIL_CODES } from './calls/codes';
+import { t } from './i18n';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
 import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone } from './irc/split';
@@ -52,6 +53,21 @@ export interface Line {
   voice?: VoiceMeta;
 }
 
+/** A message of ours on its way: shown below the conversation until the
+ * server has it, and kept there, to try again, when it does not. */
+export interface Outgoing {
+  id: number;
+  text: string;
+  time: number;
+  replyTo?: string;
+  tags: Record<string, string>;
+  state: 'sending' | 'failed';
+  /** Why it failed. */
+  reason: string;
+  /** It went out, but its answer never came: the server may have it. */
+  unconfirmed: boolean;
+}
+
 export interface Member {
   nick: string;
   prefix: string;
@@ -66,6 +82,12 @@ export const MAX_LINES = 1000;
 /** Lines asked for per history request. */
 export const HISTORY_PAGE = 50;
 const TYPING_MS = 6000;
+/** How long a sent message may wait for the server's answer. */
+const SEND_TIMEOUT_MS = 30_000;
+/** How long a history request may take. */
+const HISTORY_TIMEOUT_MS = 20_000;
+/** Pages fetched at most to close a gap after a reconnect. */
+const GAP_PAGES = 10;
 
 let localSeq = 0;
 const localKey = () => `local-${++localSeq}`;
@@ -81,6 +103,16 @@ export class Buffer {
   readonly joined = signal(false);
   readonly historyDone = signal(false);
   readonly loadingHistory = signal(false);
+  /** The last history request got no answer, or a refusal. */
+  readonly historyFailed = signal(false);
+  /** Our messages the server has not confirmed (yet). */
+  readonly outgoing = signal<Outgoing[]>([]);
+  /** The message (by ID) the view should go to. */
+  readonly jump = signal<string | null>(null);
+  /** While a reconnect's history is fetched: the newest message we had
+   * before it, and the pages left to reach it. */
+  gap: { until: number; pages: number } | null = null;
+  private historyTimer: ReturnType<typeof setTimeout> | undefined;
   readonly readMarker = signal(0);
   private readonly typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -98,8 +130,12 @@ export class Buffer {
     const known = new Set(current.map((l) => l.msgid).filter(Boolean));
     const fresh = lines.filter((l) => !l.msgid || !known.has(l.msgid));
     if (!fresh.length) return;
-    const merged = [...current, ...fresh];
-    const needsSort = fresh.some((l, i) => (i === 0 ? (current.at(-1)?.time ?? 0) : (fresh[i - 1]?.time ?? 0)) > l.time);
+    // An older page goes before what is there: sorting alone would put it
+    // after messages of the very same millisecond.
+    const first = countUnread ? undefined : current.find((l) => isMessage(l.kind));
+    const older = !!first && fresh.at(-1)!.time <= first.time;
+    const merged = older ? [...fresh, ...current] : [...current, ...fresh];
+    const needsSort = older ? merged.some((l, i) => i > 0 && merged[i - 1]!.time > l.time) : fresh.some((l, i) => (i === 0 ? (current.at(-1)?.time ?? 0) : (fresh[i - 1]?.time ?? 0)) > l.time);
     if (needsSort) merged.sort((a, b) => a.time - b.time);
     batch(() => {
       this.lines.value = merged.slice(-MAX_LINES);
@@ -109,6 +145,17 @@ export class Buffer {
         this.unread.value += counted.length;
         this.highlights.value += counted.filter((l) => l.highlight).length;
       }
+    });
+  }
+
+  /** A history request is out (`true`), answered (`false`) or failed. */
+  setLoading(state: boolean | 'failed'): void {
+    clearTimeout(this.historyTimer);
+    if (state === true) this.historyTimer = setTimeout(() => this.setLoading('failed'), HISTORY_TIMEOUT_MS);
+    if (state !== true && state !== false) this.gap = null;
+    batch(() => {
+      this.loadingHistory.value = state === true;
+      this.historyFailed.value = state === 'failed';
     });
   }
 
@@ -164,6 +211,10 @@ export class Chat {
   private readonly byKey = new Map<string, Buffer>();
   /** A channel we asked to join and should focus once joined. */
   private pendingFocus: string | null = null;
+  /** Counts the conversations opened because the user asked to join them. */
+  readonly opened = signal(0);
+  /** Channels asked for before the connection was ready, with their keys. */
+  private readonly waitingJoins = new Map<string, string | undefined>();
   private pendingNames = new Map<string, Map<string, Member>>();
   private toastSeq = 0;
   readonly server: Buffer;
@@ -179,6 +230,9 @@ export class Chat {
   private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
   private nextReactId = 0;
   private nextBatchRef = 0;
+  private nextOutgoing = 0;
+  /** Labels of messages sent and not answered yet, with what they belong to. */
+  private readonly sending = new Map<string, { buffer: Buffer; id: number }>();
   /** Reactions this client knows to be its own (acknowledged by the
    * server), by buffer, message and emoji: an anonymous channel's echo does
    * not name me, so my nick in the list cannot tell. */
@@ -202,8 +256,54 @@ export class Chat {
       if (client.state.value !== 'connected') {
         this.clearPendingReact();
         this.ownReacts.clear();
+        this.connectionGone();
       }
     });
+  }
+
+  /** The connection closed: nothing asked on it is answered any more. */
+  private connectionGone(): void {
+    const sent = [...this.sending.values()];
+    this.sending.clear();
+    for (const { buffer, id } of sent) this.outgoingFailed(buffer, id, t('chat.unconfirmed'), true);
+    for (const buffer of this.buffers.peek()) {
+      if (buffer.loadingHistory.peek()) buffer.setLoading(false);
+      buffer.gap = null;
+    }
+  }
+
+  private outgoingFailed(buffer: Buffer, id: number, reason: string, unconfirmed = false): void {
+    buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, state: 'failed', reason, unconfirmed } : o));
+  }
+
+  /** Forget an unsent message. */
+  discard(buffer: Buffer, id: number): void {
+    for (const [label, sent] of this.sending) if (sent.id === id) this.sending.delete(label);
+    buffer.outgoing.value = buffer.outgoing.peek().filter((o) => o.id !== id);
+  }
+
+  /** Send a message that failed once more. */
+  retry(buffer: Buffer, id: number): void {
+    const message = buffer.outgoing.peek().find((o) => o.id === id);
+    if (!message || message.state !== 'failed') return;
+    this.discard(buffer, id);
+    this.say(buffer, message.text, message.replyTo, message.tags, () => false);
+  }
+
+  /** The server's answer to a message of ours: its echo, or a refusal. */
+  private answered(msg: Message, label: string): boolean {
+    const sent = this.sending.get(label);
+    if (!sent) return false;
+    this.sending.delete(label);
+    const refused = msg.command === 'FAIL' || /^[45]\d\d$/.test(msg.command);
+    if (refused) {
+      // The other parts of the same message change nothing any more.
+      for (const [other, s] of this.sending) if (s.id === sent.id) this.sending.delete(other);
+      this.outgoingFailed(sent.buffer, sent.id, msg.params.at(-1) ?? '');
+    } else if (![...this.sending.values()].some((s) => s.id === sent.id)) {
+      sent.buffer.outgoing.value = sent.buffer.outgoing.peek().filter((o) => o.id !== sent.id || o.state === 'failed');
+    }
+    return refused;
   }
 
   private clearPendingReact(key?: string): void {
@@ -284,12 +384,15 @@ export class Chat {
     return this.byKey.get(this.active.value) ?? this.server;
   }
 
+  /** Show a notice for a moment; errors stay longer (both can be closed). */
   toast(text: string, kind: Toast['kind'] = 'info'): void {
     const id = ++this.toastSeq;
     this.toasts.value = [...this.toasts.peek(), { id, kind, text }].slice(-4);
-    setTimeout(() => {
-      this.toasts.value = this.toasts.peek().filter((t) => t.id !== id);
-    }, 6000);
+    setTimeout(() => this.dismissToast(id), kind === 'error' ? 12_000 : 6000);
+  }
+
+  dismissToast(id: number): void {
+    this.toasts.value = this.toasts.peek().filter((toast) => toast.id !== id);
   }
 
   /** Channels we are (or were, before a disconnect) in. */
@@ -344,6 +447,11 @@ export class Chat {
   }
 
   private messageLine(msg: Message): { buffer: Buffer; line: Line } | null {
+    const line = this.lineOf(msg);
+    return line && { buffer: this.targetBuffer(msg), line };
+  }
+
+  private lineOf(msg: Message): Line | null {
     const notice = msg.command === 'NOTICE';
     let text = msg.params[1] ?? '';
     let kind: LineKind = notice ? 'notice' : 'privmsg';
@@ -353,8 +461,7 @@ export class Chat {
       kind = 'action';
       text = body.slice(7);
     }
-    const buffer = this.targetBuffer(msg);
-    return { buffer, line: this.line(msg, kind, text) };
+    return this.line(msg, kind, text);
   }
 
   private info(text: string, kind: LineKind = 'info', buffer: Buffer = this.server): void {
@@ -394,6 +501,8 @@ export class Chat {
 
   private handle(msg: Message): void {
     const p = msg.params;
+    // A refused message says so itself, where it stands.
+    if (msg.tags.label && this.answered(msg, msg.tags.label)) return;
     switch (msg.command) {
       case 'PRIVMSG':
       case 'NOTICE': {
@@ -460,6 +569,7 @@ export class Chat {
           this.requestHistory(buffer);
           if (this.active.peek() === '*' || this.pendingFocus === this.key(channel)) {
             this.active.value = this.key(channel);
+            if (this.pendingFocus !== null) this.opened.value++;
             this.pendingFocus = null;
           }
         } else {
@@ -486,7 +596,7 @@ export class Chat {
           buffer.joined.value = false;
           buffer.setMembers((m) => m.clear());
           this.saveChannels();
-          if (msg.command === 'KICK') this.toast(`${msg.source?.name} kicked you from ${channel}: ${reason}`, 'error');
+          if (msg.command === 'KICK') this.toast(t('chat.kickedYou', { nick: msg.source?.name ?? '', channel, reason: reason ? `: ${reason}` : '' }), 'error');
         } else {
           buffer.setMembers((m) => m.delete(this.client.fold(gone)));
         }
@@ -656,21 +766,26 @@ export class Chat {
         }
         break;
       }
-      case 'INVITE':
-        this.toast(`${msg.source?.name} invited you to ${p[1]}`);
-        this.info(`${msg.source?.name} invited you to ${p[1]}`);
+      case 'INVITE': {
+        const text = t('chat.invited', { nick: msg.source?.name ?? '', channel: p[1] ?? '' });
+        this.toast(text);
+        this.info(text);
         break;
+      }
       case 'FAIL':
         // Call failures are reported by the call UI.
         if (p[0] === 'CALL' || (p[0] === 'TAGMSG' && CALL_FAIL_CODES.has(p[1] ?? ''))) break;
         // An unset profile key is an empty field, not an error: the
         // profile store clears it (see `Profiles`).
         if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET') break;
-        this.toast(p.at(-1) ?? 'Error', 'error');
+        if (p[0] === 'CHATHISTORY') {
+          for (const b of this.buffers.peek()) if (b.loadingHistory.peek() && p.some((x) => this.key(x) === this.key(b.name.peek()))) b.setLoading('failed');
+        }
+        this.toast(p.at(-1) ?? t('errors.generic'), 'error');
         this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
         break;
       case 'ERROR':
-        this.info(p[0] ?? 'Disconnected', 'error');
+        this.info(p[0] ?? t('state.disconnected'), 'error');
         break;
       case '001':
         this.rejoin();
@@ -733,6 +848,18 @@ export class Chat {
     }
   }
 
+  /** The chat lines of stored messages (a history page, search results),
+   * without adding them to a conversation. */
+  historyLines(messages: readonly Message[]): Line[] {
+    const lines: Line[] = [];
+    for (const m of messages) {
+      if (m.command !== 'PRIVMSG' && m.command !== 'NOTICE') continue;
+      const line = this.lineOf(m);
+      if (line) lines.push(line);
+    }
+    return lines;
+  }
+
   private handleBatch(b: Batch): void {
     if (b.type !== 'chathistory') {
       for (const m of b.messages) this.handle(m);
@@ -740,22 +867,44 @@ export class Chat {
     }
     const target = b.params[0] ?? '';
     const buffer = this.find(target) ?? (this.client.isChannel(target) ? this.buffer(target, 'channel') : this.buffer(target, 'query'));
-    const lines: Line[] = [];
-    for (const m of b.messages) {
-      if (m.command !== 'PRIVMSG' && m.command !== 'NOTICE') continue;
-      const out = this.messageLine(m);
-      if (out) lines.push(out.line);
-    }
+    const lines = this.historyLines(b.messages);
+    const full = b.messages.length >= HISTORY_PAGE;
+    // After a reconnect: everything missed, not only the newest page.
+    const { gap } = buffer;
+    const oldest = lines[0];
+    buffer.gap = null;
     batch(() => {
       buffer.add(lines, false);
-      buffer.loadingHistory.value = false;
-      if (b.messages.length < HISTORY_PAGE) buffer.historyDone.value = true;
+      buffer.setLoading(false);
+      this.dropConfirmed(buffer, lines);
+      if (gap && full && oldest && oldest.time > gap.until && gap.pages > 0) {
+        buffer.gap = { until: gap.until, pages: gap.pages - 1 };
+        this.requestBefore(buffer, oldest);
+      } else if (!full && !gap) buffer.historyDone.value = true;
       const marker = buffer.readMarker.peek();
       const unread = buffer.lines.peek().filter((l) => !l.self && isMessage(l.kind) && l.time > marker);
       if (!this.visible(buffer)) {
         buffer.unread.value = unread.length;
         buffer.highlights.value = unread.filter((l) => l.highlight).length;
       }
+    });
+    // Shown already, the missed messages of a reconnect included.
+    if (this.visible(buffer) && !buffer.gap) this.markRead(buffer);
+  }
+
+  /** Unconfirmed messages of ours that turned up in the history were sent
+   * after all. */
+  private dropConfirmed(buffer: Buffer, lines: Line[]): void {
+    const own = lines.filter((l) => l.self);
+    const waiting = buffer.outgoing.peek();
+    if (!own.length || !waiting.some((o) => o.unconfirmed)) return;
+    buffer.outgoing.value = waiting.filter((o) => {
+      if (!o.unconfirmed) return true;
+      const text = o.text.startsWith('/me ') ? o.text.slice(4) : o.text;
+      // (A minute for a server whose clock is behind.)
+      const at = own.findIndex((l) => l.text === text && l.time > o.time - 60_000);
+      if (at >= 0) own.splice(at, 1);
+      return at < 0;
     });
   }
 
@@ -766,18 +915,27 @@ export class Chat {
     const name = buffer.name.peek();
     if (this.client.has('draft/read-marker')) this.client.send('MARKREAD', [name]);
     if (!this.client.has('draft/chathistory')) return;
-    buffer.loadingHistory.value = true;
+    const newest = buffer.lines.peek().findLast((l) => isMessage(l.kind));
+    buffer.gap = newest ? { until: newest.time, pages: GAP_PAGES } : null;
+    buffer.setLoading(true);
     this.client.send('CHATHISTORY', ['LATEST', name, '*', String(HISTORY_PAGE)]);
+  }
+
+  private requestBefore(buffer: Buffer, line: Line): void {
+    buffer.setLoading(true);
+    this.client.send('CHATHISTORY', ['BEFORE', buffer.name.peek(), line.msgid ? `msgid=${line.msgid}` : `timestamp=${formatTime(line.time)}`, String(HISTORY_PAGE)]);
   }
 
   /** Load the page before the oldest line we have. */
   loadOlder(buffer: Buffer): void {
     if (!this.client.has('draft/chathistory') || buffer.loadingHistory.peek() || buffer.historyDone.peek()) return;
     const oldest = buffer.lines.peek().find((l) => isMessage(l.kind));
-    const ref = oldest?.msgid ? `msgid=${oldest.msgid}` : oldest ? `timestamp=${formatTime(oldest.time)}` : '*';
-    buffer.loadingHistory.value = true;
-    if (ref === '*') this.client.send('CHATHISTORY', ['LATEST', buffer.name.peek(), '*', String(HISTORY_PAGE)]);
-    else this.client.send('CHATHISTORY', ['BEFORE', buffer.name.peek(), ref, String(HISTORY_PAGE)]);
+    if (oldest) {
+      this.requestBefore(buffer, oldest);
+      return;
+    }
+    buffer.setLoading(true);
+    this.client.send('CHATHISTORY', ['LATEST', buffer.name.peek(), '*', String(HISTORY_PAGE)]);
   }
 
   markRead(buffer: Buffer): void {
@@ -798,7 +956,8 @@ export class Chat {
 
   join(channel: string, key?: string): void {
     this.pendingFocus = this.key(channel);
-    this.client.send('JOIN', key ? [channel, key] : [channel]);
+    // Too early (the chat shows while it still connects): not lost.
+    if (['connecting', 'registering'].includes(this.client.state.peek()) || !this.client.send('JOIN', key ? [channel, key] : [channel])) this.waitingJoins.set(channel, key);
   }
 
   part(buffer: Buffer, reason = ''): void {
@@ -820,22 +979,37 @@ export class Chat {
    * Lines longer than an IRC line allows are cut: inside a batch the later
    * pieces are `draft/multiline-concat`, so they join back without a line
    * break; without multiline each piece is a message of its own.
+   *
+   * Until the server's echo arrives the message is shown as on its way
+   * (`Buffer.outgoing`), and stays there when it is refused or never
+   * confirmed. `unsent` runs (once) when it could not all go out: no
+   * connection, or the connection closed while its lines waited for the
+   * send bucket. The caller then has the text back, unless it returns
+   * false: it stays with the outgoing messages, to be tried again.
    */
-  /**
-   * Send `text` to `buffer`. `unsent` runs (once) when it could not all go
-   * out: no connection, or the connection closed while its lines waited
-   * for the send bucket.
-   */
-  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => void): void {
+  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => boolean | void): void {
     const target = buffer.name.peek();
+    const id = ++this.nextOutgoing;
+    const message: Outgoing = { id, text, time: Date.now(), tags: extraTags, state: 'sending', reason: '', unconfirmed: false, ...(replyTo ? { replyTo } : {}) };
+    const tracked = this.client.has('echo-message') && this.client.has('labeled-response');
+    if (tracked) buffer.outgoing.value = [...buffer.outgoing.peek(), message];
     let lost = false;
     const dropped = () => {
       if (lost) return;
       lost = true;
-      unsent?.();
+      this.discard(buffer, id);
+      if (unsent?.() === false) buffer.outgoing.value = [...buffer.outgoing.peek(), { ...message, state: 'failed', reason: t('chat.notSent') }];
     };
     const send = (command: string, params: string[], lineTags: Record<string, string> = {}) => {
       if (!this.client.send(command, params, lineTags, { dropped })) dropped();
+    };
+    // Each message (or batch) of the text has a label its answer repeats.
+    let part = 0;
+    const labelled = (lineTags: Record<string, string>): Record<string, string> => {
+      if (!tracked || lost) return lineTags;
+      const label = `m${id}.${++part}`;
+      this.sending.set(label, { buffer, id });
+      return { ...lineTags, label };
     };
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     const lines = text.replace(/\r/g, '').split('\n');
@@ -844,7 +1018,7 @@ export class Chat {
     if (action) {
       // Each piece a whole CTCP ACTION: a batch would split the CTCP.
       for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) {
-        send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags);
+        send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], labelled(tags));
       }
     } else if (this.client.has('draft/multiline') && this.client.has('batch')) {
       const limits = this.client.multilineLimits();
@@ -854,11 +1028,11 @@ export class Chat {
         // A run of one line (one too long for a batch) is a plain message:
         // the server counts it as a full command, and so does the bucket.
         if (chunk.length === 1) {
-          send('PRIVMSG', [target, chunk[0]!.text], tags);
+          send('PRIVMSG', [target, chunk[0]!.text], labelled(tags));
           continue;
         }
         const ref = `ml${Date.now().toString(36)}${(++this.nextBatchRef).toString(36)}`;
-        send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
+        send('BATCH', [`+${ref}`, 'draft/multiline', target], labelled(tags));
         for (const piece of chunk) {
           send('PRIVMSG', [target, piece.text], piece.concat ? { batch: ref, 'draft/multiline-concat': '' } : { batch: ref });
         }
@@ -867,7 +1041,14 @@ export class Chat {
     } else {
       // Each piece a message of its own, with the formatting the text
       // had where it starts.
-      for (const piece of multilinePieces(lines, budget)) send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], tags);
+      for (const piece of multilinePieces(lines, budget)) send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], labelled(tags));
+    }
+    if (tracked && !lost) {
+      setTimeout(() => {
+        const open = [...this.sending].filter(([, s]) => s.id === id);
+        for (const [label] of open) this.sending.delete(label);
+        if (open.length) this.outgoingFailed(buffer, id, t('chat.unconfirmed'), true);
+      }, SEND_TIMEOUT_MS);
     }
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
     if (!this.client.has('echo-message')) {
@@ -996,6 +1177,8 @@ export class Chat {
       batch.push(channel);
     }
     if (batch.length) this.client.send('JOIN', [batch.join(',')]);
+    for (const [channel, key] of this.waitingJoins) this.client.send('JOIN', key ? [channel, key] : [channel]);
+    this.waitingJoins.clear();
   }
 }
 

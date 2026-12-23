@@ -224,6 +224,7 @@ export class IrcClient {
   private readonly batchListeners = new Set<Listener<Batch>>();
   private readonly closeListeners = new Set<() => void>();
   private labelSeq = 0;
+  private readonly quietLabels = new Set<string>();
   private readonly pendingLabels = new Map<string, (messages: Message[]) => void>();
 
   constructor() {
@@ -557,17 +558,20 @@ export class IrcClient {
     command: string,
     params: readonly string[] = [],
     tags: Tags = {},
-    { first = false, timeoutMs = 15_000, sent }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void } = {},
+    { first = false, timeoutMs = 15_000, sent, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; quiet?: boolean } = {},
   ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
       this.enqueue(command, params, tags, sent ? { first, sent } : { first });
       return Promise.resolve([]);
     }
     const label = `l${++this.labelSeq}`;
+    // The answer is for the caller alone: not for the batch listeners too.
+    if (quiet) this.quietLabels.add(label);
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const give = () => {
         this.pendingLabels.delete(label);
+        this.quietLabels.delete(label);
         resolve([]);
       };
       this.pendingLabels.set(label, (messages) => {
@@ -665,7 +669,7 @@ export class IrcClient {
       this.scheduleReconnect();
     };
     ws.onerror = () => {
-      this.lastError.value ??= 'Connection failed';
+      this.lastError.value ??= t('errors.connection');
     };
   }
 
@@ -866,7 +870,7 @@ export class IrcClient {
         break;
       case 'FAIL':
         if (msg.params[0] === 'AUTHENTICATE' || (this.state.value === 'registering' && msg.params[0] === 'NICK')) {
-          throw new FatalError(msg.params.at(-1) ?? 'Login failed');
+          throw new FatalError(msg.params.at(-1) ?? t('errors.login'));
         }
         break;
     }
@@ -955,12 +959,13 @@ export class IrcClient {
     if (label && this.pendingLabels.has(label)) {
       this.pendingLabels.get(label)?.('command' in result ? [result] : batch.messages);
       this.pendingLabels.delete(label);
-      if (batch.type === 'labeled-response') return;
+      if (this.quietLabels.delete(label) || batch.type === 'labeled-response') return;
     }
     if ('command' in result) {
       this.emit(result);
     } else if (batch.type === 'labeled-response') {
-      for (const m of batch.messages) this.emit(m);
+      // Each line answers the labelled command: it carries the label, too.
+      for (const m of batch.messages) this.emit(label ? { ...m, tags: { ...m.tags, label } } : m);
     } else {
       for (const fn of this.batchListeners) fn(batch);
     }
@@ -1011,7 +1016,7 @@ export class IrcClient {
     if (creds && this.caps.has('sasl')) {
       const mechs = (this.available.get('sasl') ?? '').split(',');
       if (creds.passkey) {
-        if (!mechs.includes('WEBAUTHN')) throw new FatalError('This server does not offer passkey login');
+        if (!mechs.includes('WEBAUTHN')) throw new FatalError(t('errors.passkeyOff'));
         this.scram = null;
         this.passkeyStep = 0;
         this.send('AUTHENTICATE', ['WEBAUTHN']);
@@ -1046,7 +1051,7 @@ export class IrcClient {
       } else {
         try {
           const request = JSON.parse(new TextDecoder().decode(fromBase64(payload))) as import('../passkey').PasskeyRequest;
-          if (!this.passkeyAsserter) throw new Error('Passkeys are not available');
+          if (!this.passkeyAsserter) throw new Error(t('passkey.unsupported'));
           reply = toBase64(await this.passkeyAsserter(request));
         } catch (err) {
           this.send('AUTHENTICATE', ['*']);
@@ -1054,7 +1059,7 @@ export class IrcClient {
           // user clicks "Reconnect" to try again.
           if (this.welcomedOnce) this.needsGesture = true;
           else this.wantReconnect = false;
-          this.lastError.value = (err as { name?: string }).name === 'NotAllowedError' ? 'Passkey login was cancelled' : String((err as Error).message ?? err);
+          this.lastError.value = (err as { name?: string }).name === 'NotAllowedError' ? t('errors.passkeyCancelled') : String((err as Error).message ?? err);
           this.ws?.close();
           return;
         }
@@ -1068,7 +1073,7 @@ export class IrcClient {
       // "v=…": the server's final message.
       if (!this.scram.verify(payload)) {
         this.send('AUTHENTICATE', ['*']);
-        this.lastError.value = 'The server failed SCRAM verification';
+        this.lastError.value = t('errors.scram');
         return;
       }
       reply = '';
