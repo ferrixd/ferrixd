@@ -496,36 +496,38 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   // On phones the member drawer starts closed.
   if (narrow.peek()) membersOpen.value = false;
 
+  /** What Ctrl (or ⌘) with this key does. */
+  const shortcut = (e: KeyboardEvent): (() => void) | undefined => {
+    const key = `${e.shiftKey ? 'shift+' : ''}${e.key.toLowerCase()}`;
+    // On some keyboards `/` itself takes Shift.
+    if (e.key === '/') return help;
+    return new Map<string, () => void>([['k', switcher], ['shift+f', () => search()], [',', () => openSettings()]]).get(key);
+  };
+  /** Go `by` conversations on; with `unread`, only where something is. */
+  const goBy = (by: 1 | -1, unread: boolean) => {
+    const list = chat.buffers.peek();
+    const at = list.indexOf(active.peek());
+    const order = list.map((_, i) => list[(at + by * (i + 1) + 2 * list.length) % list.length]);
+    const next = order.find((b) => b && (!unread || b.unread.peek() > 0));
+    if (next) chat.select(chat.key(next.name.peek()));
+  };
+  const closePanels = () => {
+    // Focus can leave the dialog (e.g. after a passkey prompt).
+    if (settings.open) settings.close();
+    sidebarOpen.value = false;
+    if (narrow.peek()) membersOpen.value = false;
+  };
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      // Focus can leave the dialog (e.g. after a passkey prompt).
-      if (settings.open) settings.close();
-      sidebarOpen.value = false;
-      if (narrow.peek()) membersOpen.value = false;
-    }
+    if (e.key === 'Escape') closePanels();
     // An open dialog keeps the keyboard to itself.
     if (document.querySelector('dialog[open]')) return;
-    if (commandKey(e) && !e.altKey) {
-      const key = e.key.toLowerCase();
-      const act = key === 'k' && !e.shiftKey ? switcher : key === 'f' && e.shiftKey ? () => search() : key === '/' ? help : key === ',' && !e.shiftKey ? () => openSettings() : null;
-      if (act) {
-        e.preventDefault();
-        act();
-        return;
-      }
-    }
-    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    const act = commandKey(e) && !e.altKey ? shortcut(e) : undefined;
+    if (act) {
       e.preventDefault();
-      const list = chat.buffers.peek();
-      const idx = list.indexOf(active.peek());
-      const by = e.key === 'ArrowDown' ? 1 : list.length - 1;
-      // With Shift, only where something is unread.
-      for (let i = 1; i <= list.length; i++) {
-        const next = list[(idx + by * i) % list.length];
-        if (!next || (e.shiftKey && next.unread.peek() === 0)) continue;
-        chat.select(chat.key(next.name.peek()));
-        break;
-      }
+      act();
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      goBy(e.key === 'ArrowDown' ? 1 : -1, e.shiftKey);
     }
   };
   document.addEventListener('keydown', onKey);

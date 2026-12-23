@@ -60,12 +60,24 @@ const positions = new WeakMap<Buffer, { key: string; offset: number }>();
  * differs: rows that stay keep their focus, players and layout. */
 function reconcile(parent: HTMLElement, wanted: readonly HTMLElement[]): void {
   const keep = new Set<Node>(wanted);
-  for (const child of [...parent.childNodes]) if (!keep.has(child)) child.remove();
+  // (A copy: `childNodes` changes as children go.)
+  for (const child of Array.from(parent.childNodes)) if (!keep.has(child)) child.remove();
   let at = parent.firstChild;
   for (const node of wanted) {
     if (node === at) at = at.nextSibling;
     else parent.insertBefore(node, at);
   }
+}
+
+/** Whether `line` goes on with what `prev` said, without a head of its own. */
+function continues(prev: Line | undefined, line: Line): boolean {
+  if (!prev || !isMessage(prev.kind) || !isMessage(line.kind)) return false;
+  return prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo;
+}
+
+/** Whether `line`, after `prev`, is the first one not read up to `marker`. */
+function startsUnread(prev: Line, line: Line, marker: number): boolean {
+  return marker > 0 && prev.time <= marker && line.time > marker && !line.self && isMessage(line.kind);
 }
 
 export interface ComposerState {
@@ -165,163 +177,179 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   // The message the open reaction picker reacts to.
   let pickerTarget: { msgid: string; close: () => void } | null = null;
 
+  /** What `line` answers, as a way there. */
+  const quoteOf = (replyTo: string, markdown: boolean, rowScope: Scope): HTMLElement => {
+    const parent = byMsgid(replyTo);
+    const look = { type: 'button', class: 'quote', title: t('chat.goToOriginal'), 'data-rove': true, tabindex: '-1' } as const;
+    if (!parent) return h('button', look, icon('reply'), ' ', h('span', { class: 'quote-text' }, '…'));
+    const name = h('strong', { class: `nick c${nickColour(parent.nick)}` });
+    rowScope.text(name, () => chat.profiles.displayName(parent.nick));
+    const text = parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : previewText(parent.text, markdown);
+    return h('button', { ...look, onclick: () => goTo(parent.key) }, icon('reply'), name, ' ', h('span', { class: 'quote-text' }, text));
+  };
+
+  /** Who wrote `line`, and when. */
+  const headOf = (line: Line, showProfile: () => void, rowScope: Scope): HTMLElement => {
+    const name = h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', 'data-rove': true, tabindex: '-1', onclick: showProfile });
+    const handle = h('span', { class: 'handle' });
+    rowScope.effect(() => {
+      const p = chat.profiles.get(line.nick);
+      const display = p['display-name']?.trim();
+      name.textContent = display || line.nick;
+      if (p.color && /^#[0-9a-fA-F]{6}$/.test(p.color)) name.style.setProperty('--nick', p.color);
+      else name.style.removeProperty('--nick');
+      handle.textContent = display && display !== line.nick ? line.nick : '';
+      handle.hidden = !handle.textContent;
+    });
+    return h(
+      'div',
+      { class: 'head' },
+      name,
+      handle,
+      line.account && !line.self ? h('span', { class: 'verified', title: t('profile.loggedInAs', { account: line.account }) }, icon('check')) : null,
+      h('time', { datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)),
+    );
+  };
+
+  /** Unfolds (or folds) the long message shown in `body`. */
+  const foldToggle = (line: Line, body: HTMLElement): HTMLElement => {
+    const toggle = h('button', { type: 'button', class: 'link fold', 'data-rove': true, tabindex: '-1' });
+    const paint = () => {
+      const open = unfolded.has(line.key);
+      body.classList.toggle('folded', !open);
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.textContent = t(open ? 'chat.showLess' : 'chat.showMore');
+    };
+    toggle.addEventListener('click', () => {
+      if (!unfolded.delete(line.key)) unfolded.add(line.key);
+      paint();
+    });
+    paint();
+    return toggle;
+  };
+
+  /** The files and players `line` links to; `body` is its rendered text. */
+  const mediaOf = (line: Line, body: HTMLElement, markdown: boolean, rowScope: Scope): HTMLElement[] => {
+    const consentKey = (url: string) => `${line.msgid ?? line.key}\0${url}`;
+    const consent = {
+      has: (url: string) => loadedExternal.has(consentKey(url)),
+      add: (url: string) => { loadedExternal.add(consentKey(url)); },
+    };
+    // With Markdown the rendered links are the targets: formatting
+    // markers around a URL are not part of it.
+    return markdown
+      ? previewsOf(Array.from(body.querySelectorAll('a[href]'), (a) => a.getAttribute('href') ?? ''), line.voice ?? null, rowScope, consent)
+      : previews(line.text, line.voice ?? null, rowScope, consent);
+  };
+
+  /** The text of `line`, with what belongs to it. */
+  const bodyOf = (line: Line, markdown: boolean, rowScope: Scope): HTMLElement[] => {
+    const body = h('div', { class: 'body' });
+    if (line.redacted) {
+      body.append(h('em', { class: 'muted' }, t('chat.deleted')));
+      return [body];
+    }
+    if (line.kind === 'action') body.append(h('span', { class: 'muted' }, `* ${line.nick} `));
+    body.append(...renderText(line.text, markdown));
+    const parts: HTMLElement[] = [body];
+    if (line.text.length > FOLD_CHARS || line.text.split('\n', FOLD_LINES + 1).length > FOLD_LINES) parts.push(foldToggle(line, body));
+    const media = mediaOf(line, body, markdown, rowScope);
+    if (media.length) parts.push(h('div', { class: 'media' }, ...media));
+    // A voice message's URL is shown by its player.
+    if (line.voice && media.some((m) => m.classList.contains('voice-player'))) body.hidden = true;
+    return parts;
+  };
+
+  const reactionButton = (line: Line, emoji: string, who: readonly string[]): HTMLElement => {
+    const mine = who.some((n) => chat.client.fold(n) === chat.client.fold(chat.client.nick.peek()));
+    return h(
+      'button',
+      {
+        type: 'button',
+        class: `reaction${mine ? ' mine' : ''}`,
+        title: who.join(', '),
+        'aria-label': t('chat.reactedBy', { emoji, names: who.join(', ') }),
+        'aria-pressed': String(mine),
+        'data-rove': true,
+        tabindex: '-1',
+        onclick: () => line.msgid && chat.react(buffer, line.msgid, emoji),
+      },
+      h('span', { class: 'emoji' }, emoji),
+      h('span', { class: 'count' }, String(who.length)),
+    );
+  };
+
+  /** The button that opens the quick reactions, and those. */
+  const reactTools = (line: Line, msgid: string): HTMLElement[] => {
+    const palette = h('div', { class: 'palette', role: 'group', 'aria-label': t('chat.react'), hidden: true });
+    const toggle = h('button', { type: 'button', class: 'react-toggle', title: t('chat.react'), 'aria-label': t('chat.react'), 'aria-expanded': 'false', onclick: () => {
+      palette.hidden = !palette.hidden;
+      toggle.setAttribute('aria-expanded', String(!palette.hidden));
+    } }, icon('smile'));
+    // Done reacting: close the palette and leave focus on a control that
+    // is still visible.
+    const done = () => {
+      palette.hidden = true;
+      toggle.setAttribute('aria-expanded', 'false');
+      focusReactToggle(line.key);
+    };
+    for (const emoji of QUICK_REACTIONS) {
+      palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); done(); } }, emoji));
+    }
+    const more = h('button', { type: 'button', title: t('chat.moreReactions'), 'aria-label': t('chat.moreReactions'), 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon('plus'));
+    more.addEventListener('click', () => {
+      if (more.getAttribute('aria-expanded') === 'true') closeEmojiPicker();
+      else {
+        const close = openEmojiPicker(more, (emoji, keepOpen) => {
+          chat.react(buffer, msgid, emoji);
+          // Shift picks several: the palette (and the picker's anchor)
+          // stays until the last one.
+          if (!keepOpen) done();
+        }, scope, () => focusReactToggle(line.key));
+        // Bound to the message, not to this row (a reaction echo
+        // rebuilds the row): it closes once the message is gone.
+        pickerTarget = { msgid, close };
+      }
+    });
+    palette.append(more);
+    return [toggle, palette];
+  };
+
+  /** What can be done with `line`. */
+  const actionsOf = (line: Line, msgid: string): HTMLElement => {
+    const actions = h('div', { class: 'actions', role: 'toolbar', 'aria-label': t('chat.actions') });
+    actions.append(
+      h('button', { type: 'button', title: t('chat.reply'), 'aria-label': t('chat.reply'), onclick: () => (replyTo.value = line) }, icon('reply')),
+    );
+    if (chat.client.has('message-tags')) actions.append(...reactTools(line, msgid));
+    if (line.self && chat.client.has('draft/message-redaction')) {
+      actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => { if (confirm(t('chat.deleteConfirm'))) chat.redact(buffer, msgid); } }, icon('trash')));
+    }
+    return actions;
+  };
+
   const renderLine = (line: Line, continuation: boolean, markdown: boolean, rowScope: Scope): HTMLElement => {
     if (!isMessage(line.kind)) {
       return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, formatTime(line.time)), h('span', { class: 'text' }, eventText(line)));
     }
-    const classes = ['line', line.kind, continuation ? 'cont' : '', line.self ? 'self' : '', line.highlight ? 'highlight' : '', line.voice ? 'voice' : ''].filter(Boolean).join(' ');
+    const flags = { cont: continuation, self: line.self, highlight: line.highlight, voice: !!line.voice };
+    const classes = ['line', line.kind, ...Object.entries(flags).filter(([, on]) => on).map(([name]) => name)].join(' ');
     const li = h('li', { class: classes, 'data-key': line.key, tabindex: '-1' });
     const gutter = h('div', { class: 'gutter' });
     const content = h('div', { class: 'content' });
     li.append(gutter, content);
-    const showProfile = () => openProfileCard(chat, line.nick, { message: () => chat.openQuery(line.nick), ...(line.account ? { account: line.account } : {}) });
-    if (line.replyTo) {
-      const parent = byMsgid(line.replyTo);
-      const jump = () => {
-        if (parent) goTo(parent.key);
-      };
-      const quoteName = h('strong', { class: parent ? `nick c${nickColour(parent.nick)}` : 'nick' });
-      if (parent) rowScope.text(quoteName, () => chat.profiles.displayName(parent.nick));
-      content.append(
-        h('button', { type: 'button', class: 'quote', title: t('chat.goToOriginal'), 'data-rove': true, tabindex: '-1', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : previewText(parent.text, markdown)) : '…')),
-      );
-    }
+    if (line.replyTo) content.append(quoteOf(line.replyTo, markdown, rowScope));
     if (!continuation || line.replyTo) {
+      const showProfile = () => openProfileCard(chat, line.nick, { message: () => chat.openQuery(line.nick), ...(line.account ? { account: line.account } : {}) });
       gutter.append(h('button', { type: 'button', class: 'avatar-button', tabindex: '-1', 'aria-hidden': 'true', onclick: showProfile }, avatar(rowScope, chat, line.nick, 'md')));
-      const name = h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', 'data-rove': true, tabindex: '-1', onclick: showProfile });
-      const handle = h('span', { class: 'handle' });
-      rowScope.effect(() => {
-        const p = chat.profiles.get(line.nick);
-        const display = p['display-name']?.trim();
-        name.textContent = display || line.nick;
-        if (p.color && /^#[0-9a-fA-F]{6}$/.test(p.color)) name.style.setProperty('--nick', p.color);
-        else name.style.removeProperty('--nick');
-        handle.textContent = display && display !== line.nick ? line.nick : '';
-        handle.hidden = !handle.textContent;
-      });
-      content.append(
-        h(
-          'div',
-          { class: 'head' },
-          name,
-          handle,
-          line.account && !line.self ? h('span', { class: 'verified', title: t('profile.loggedInAs', { account: line.account }) }, icon('check')) : null,
-          h('time', { datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)),
-        ),
-      );
+      content.append(headOf(line, showProfile, rowScope));
     } else {
       gutter.append(h('time', { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)));
     }
-    const body = h('div', { class: 'body' });
-    if (line.redacted) {
-      body.append(h('em', { class: 'muted' }, t('chat.deleted')));
-    } else {
-      if (line.kind === 'action') body.append(h('span', { class: 'muted' }, `* ${line.nick} `));
-      body.append(...renderText(line.text, markdown));
-    }
-    content.append(body);
-    if (!line.redacted && (line.text.length > FOLD_CHARS || line.text.split('\n', FOLD_LINES + 1).length > FOLD_LINES)) {
-      const toggle = h('button', { type: 'button', class: 'link fold', 'data-rove': true, tabindex: '-1' });
-      const paint = () => {
-        const open = unfolded.has(line.key);
-        body.classList.toggle('folded', !open);
-        toggle.setAttribute('aria-expanded', String(open));
-        toggle.textContent = t(open ? 'chat.showLess' : 'chat.showMore');
-      };
-      toggle.addEventListener('click', () => {
-        if (!unfolded.delete(line.key)) unfolded.add(line.key);
-        paint();
-      });
-      paint();
-      content.append(toggle);
-    }
-    if (!line.redacted) {
-      const consentKey = (url: string) => `${line.msgid ?? line.key}\0${url}`;
-      const consent = {
-        has: (url: string) => loadedExternal.has(consentKey(url)),
-        add: (url: string) => { loadedExternal.add(consentKey(url)); },
-      };
-      // With Markdown the rendered links are the targets: formatting
-      // markers around a URL are not part of it.
-      const media = markdown
-        ? previewsOf(Array.from(body.querySelectorAll('a[href]'), (a) => a.getAttribute('href') ?? ''), line.voice ?? null, rowScope, consent)
-        : previews(line.text, line.voice ?? null, rowScope, consent);
-      if (media.length) content.append(h('div', { class: 'media' }, ...media));
-      // A voice message's URL is shown by its player.
-      if (line.voice && media.some((m) => m.classList.contains('voice-player'))) body.hidden = true;
-    }
+    content.append(...bodyOf(line, markdown, rowScope));
     const reactions = Object.entries(line.reactions);
-    if (reactions.length) {
-      content.append(
-        h(
-          'div',
-          { class: 'reactions' },
-          ...reactions.map(([emoji, who]) => {
-            const mine = who.some((n) => chat.client.fold(n) === chat.client.fold(chat.client.nick.peek()));
-            return h(
-              'button',
-              {
-                type: 'button',
-                class: `reaction${mine ? ' mine' : ''}`,
-                title: who.join(', '),
-                'aria-label': t('chat.reactedBy', { emoji, names: who.join(', ') }),
-                'aria-pressed': String(mine),
-                'data-rove': true,
-                tabindex: '-1',
-                onclick: () => line.msgid && chat.react(buffer, line.msgid, emoji),
-              },
-              h('span', { class: 'emoji' }, emoji),
-              h('span', { class: 'count' }, String(who.length)),
-            );
-          }),
-        ),
-      );
-    }
-    if (line.msgid && !line.redacted && buffer.kind !== 'server') {
-      const msgid = line.msgid;
-      const actions = h('div', { class: 'actions', role: 'toolbar', 'aria-label': t('chat.actions') });
-      actions.append(
-        h('button', { type: 'button', title: t('chat.reply'), 'aria-label': t('chat.reply'), onclick: () => (replyTo.value = line) }, icon('reply')),
-      );
-      if (chat.client.has('message-tags')) {
-        const palette = h('div', { class: 'palette', role: 'group', 'aria-label': t('chat.react'), hidden: true });
-        const toggle = h('button', { type: 'button', class: 'react-toggle', title: t('chat.react'), 'aria-label': t('chat.react'), 'aria-expanded': 'false', onclick: () => {
-          palette.hidden = !palette.hidden;
-          toggle.setAttribute('aria-expanded', String(!palette.hidden));
-        } }, icon('smile'));
-        // Done reacting: close the palette and leave focus on a control that
-        // is still visible.
-        const done = () => {
-          palette.hidden = true;
-          toggle.setAttribute('aria-expanded', 'false');
-          focusReactToggle(line.key);
-        };
-        for (const emoji of QUICK_REACTIONS) {
-          palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); done(); } }, emoji));
-        }
-        const more = h('button', { type: 'button', title: t('chat.moreReactions'), 'aria-label': t('chat.moreReactions'), 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon('plus'));
-        more.addEventListener('click', () => {
-          if (more.getAttribute('aria-expanded') === 'true') closeEmojiPicker();
-          else {
-            const close = openEmojiPicker(more, (emoji, keepOpen) => {
-              chat.react(buffer, msgid, emoji);
-              // Shift picks several: the palette (and the picker's anchor)
-              // stays until the last one.
-              if (!keepOpen) done();
-            }, scope, () => focusReactToggle(line.key));
-            // Bound to the message, not to this row (a reaction echo
-            // rebuilds the row): it closes once the message is gone.
-            pickerTarget = { msgid, close };
-          }
-        });
-        palette.append(more);
-        actions.append(toggle, palette);
-      }
-      if (line.self && chat.client.has('draft/message-redaction')) {
-        actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => { if (confirm(t('chat.deleteConfirm'))) chat.redact(buffer, msgid); } }, icon('trash')));
-      }
-      li.append(actions);
-    }
+    if (reactions.length) content.append(h('div', { class: 'reactions' }, ...reactions.map(([emoji, who]) => reactionButton(line, emoji, who))));
+    if (line.msgid && !line.redacted && buffer.kind !== 'server') li.append(actionsOf(line, line.msgid));
     return li;
   };
 
@@ -471,38 +499,44 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         : fresh.map((l) => `${chat.profiles.displayName(l.nick)}: ${l.voice ? t('voice.message') : previewText(l.text, ctx.markdown(), 200)}`).join('. ');
   };
 
-  scope.effect(() => {
-    const lines = buffer.lines.value;
-    // The reaction picker's message was redacted or left the buffer: a
-    // pick would react to something no longer shown.
-    if (pickerTarget) {
-      const { msgid, close } = pickerTarget;
-      const target = lines.find((l) => l.msgid === msgid);
-      if (!target || target.redacted) {
-        pickerTarget = null;
-        close();
-      }
-    }
-    const showEvents = ctx.showEvents();
-    const markdown = ctx.markdown();
-    // Rows are rebuilt when the external-media setting changes, so a switch
-    // turned off stops previews that have not been fetched yet.
-    const external = externalMedia.value;
+  /** Close the reaction picker when its message was redacted or left the
+   * buffer: a pick would react to something no longer shown. */
+  const checkPicker = (lines: readonly Line[]) => {
+    if (!pickerTarget) return;
+    const { msgid, close } = pickerTarget;
+    const target = lines.find((l) => l.msgid === msgid);
+    if (target && !target.redacted) return;
+    pickerTarget = null;
+    close();
+  };
+
+  /** The line between read and unread moves once something new is unread. */
+  const moveMarker = () => {
     const unread = buffer.unread.peek();
     if (!marker || (unread > 0 && !unreadBefore)) marker = buffer.readMarker.peek();
     unreadBefore = unread;
-    const last = lines.at(-1);
-    // Sending a message brings the view back to the newest one. Compared by
-    // key: a reaction or edit replaces the line object, not the message.
-    const ownNew = !!last?.self && last.key !== lastKey;
-    const arrived = last && lastKey !== undefined && last.key !== lastKey ? lines.slice(lines.findLastIndex((l) => l.key === lastKey) + 1).filter((l) => isMessage(l.kind)).length : 0;
-    lastKey = last?.key;
-    const stick = pinned || ownNew || list.childElementCount === 0;
-    const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
-    const firstBefore = firstKey();
-    const prevHeight = scroller.scrollHeight;
-    const prevTop = scroller.scrollTop;
+  };
 
+  /** How many messages came after the newest one of last time. */
+  const arrivedIn = (lines: readonly Line[]): number => {
+    if (!lines.length || lastKey === undefined || lines.at(-1)?.key === lastKey) return 0;
+    return lines.slice(lines.findLastIndex((l) => l.key === lastKey) + 1).filter((l) => isMessage(l.kind)).length;
+  };
+
+  /** The row of `line`: the one there is, unless it would look different. */
+  const rowFor = (line: Line, continuation: boolean, markdown: boolean, external: unknown): HTMLElement => {
+    const sig = `${continuation}|${markdown}|${external}`;
+    const cached = cache.get(line);
+    if (cached?.sig === sig) return cached.el;
+    cached?.scope.dispose();
+    const rowScope = new Scope();
+    const el = renderLine(line, continuation, markdown, rowScope);
+    cache.set(line, { el, sig, scope: rowScope });
+    return el;
+  };
+
+  /** The rows of `lines`, with the separators between them. */
+  const rowsFor = (lines: readonly Line[], showEvents: boolean, markdown: boolean, external: unknown): HTMLElement[] => {
     const nodes: HTMLElement[] = [];
     let prev: Line | undefined;
     let markerShown = false;
@@ -510,57 +544,96 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       if (!showEvents && ['join', 'part', 'quit', 'nick'].includes(line.kind)) continue;
       const today = dayOf(line.time);
       if (!prev || dayOf(prev.time) !== today) nodes.push(separator(`day ${today}`, 'day', formatDay(line.time)));
-      if (!markerShown && marker && prev && prev.time <= marker && line.time > marker && !line.self && isMessage(line.kind)) {
+      if (!markerShown && prev && startsUnread(prev, line, marker)) {
         nodes.push(separator('unread', 'unread-marker', t('chat.newMessages')));
         markerShown = true;
       }
-      const cont = Boolean(prev && isMessage(prev.kind) && isMessage(line.kind) && prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo);
-      const sig = `${cont}|${markdown}|${external}`;
-      let cached = cache.get(line);
-      if (!cached || cached.sig !== sig) {
-        cached?.scope.dispose();
-        const rowScope = new Scope();
-        cached = { el: renderLine(line, cont, markdown, rowScope), sig, scope: rowScope };
-        cache.set(line, cached);
-      }
-      nodes.push(cached.el);
+      nodes.push(rowFor(line, continues(prev, line), markdown, external));
       prev = line;
     }
-    // Rows of lines that left the buffer (replaced by an echo, trimmed).
+    return nodes;
+  };
+
+  /** Give up the rows of lines that left the buffer (replaced by an echo,
+   * trimmed). */
+  const dropRows = (lines: readonly Line[]) => {
     const present = new Set(lines);
     for (const [line, entry] of cache) {
-      if (!present.has(line)) {
-        entry.scope.dispose();
-        cache.delete(line);
-      }
+      if (present.has(line)) continue;
+      entry.scope.dispose();
+      cache.delete(line);
     }
+  };
+
+  const newestRow = (): HTMLElement | null =>
+    list.querySelector<HTMLElement>('li[data-key]:last-of-type') ?? [...list.querySelectorAll<HTMLElement>('li[data-key]')].at(-1) ?? null;
+
+  /** The line whose react button `el` is, if it is one. */
+  const reactToggleKey = (el: Element): string | undefined =>
+    el.classList.contains('react-toggle') && list.contains(el) ? el.closest<HTMLElement>('li[data-key]')?.dataset.key : undefined;
+
+  /** Show `nodes`, keeping the current row and the focus where they are. */
+  const place = (nodes: readonly HTMLElement[]) => {
     // A focused react button whose row is replaced (its reaction's echo
     // arrives) keeps the focus on the new row, unless the user moved on.
     const focused = document.activeElement;
-    const focusedKey = focused instanceof HTMLElement && focused.classList.contains('react-toggle') && list.contains(focused) ? focused.closest<HTMLElement>('li[data-key]')?.dataset.key : undefined;
-    const currentKey = current?.dataset.key;
+    const focusedKey = focused && reactToggleKey(focused);
     const rowFocused = focused !== null && focused === current;
     reconcile(list, nodes);
     // A rebuilt row stays the current one; without one it is the newest.
-    if (!current?.isConnected || !currentKey) {
-      const row = (currentKey ? rowOf(currentKey) : null) ?? list.querySelector<HTMLElement>('li[data-key]:last-of-type') ?? [...list.querySelectorAll<HTMLElement>('li[data-key]')].at(-1) ?? null;
+    const key = current?.dataset.key;
+    if (!current?.isConnected || !key) {
+      const row = (key ? rowOf(key) : null) ?? newestRow();
       setCurrent(row);
       if (rowFocused && document.activeElement !== focused) row?.focus({ preventScroll: true });
     }
     // The focus is lost when the old row left the list (focus fell back
     // to the body); a focus still on the same node needs no restore.
     if (focusedKey && document.activeElement !== focused) focusReactToggle(focusedKey);
+  };
+
+  /** Back to where the conversation was left, once that is there; whether
+   * it is. */
+  const restore = (): boolean => {
+    if (!restored || !rowOf(restored.key)) return false;
+    const { key, offset } = restored;
+    restored = undefined;
+    pinned = false;
+    away.value = true;
+    requestAnimationFrame(() => {
+      const row = rowOf(key);
+      if (row && !pinned) setTop(scroller.scrollTop + row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + offset);
+    });
+    return true;
+  };
+
+  scope.effect(() => {
+    const lines = buffer.lines.value;
+    checkPicker(lines);
+    const showEvents = ctx.showEvents();
+    const markdown = ctx.markdown();
+    // Rows are rebuilt when the external-media setting changes, so a switch
+    // turned off stops previews that have not been fetched yet.
+    const external = externalMedia.value;
+    moveMarker();
+    const last = lines.at(-1);
+    // Sending a message brings the view back to the newest one. Compared by
+    // key: a reaction or edit replaces the line object, not the message.
+    const ownNew = !!last?.self && last.key !== lastKey;
+    const arrived = arrivedIn(lines);
+    lastKey = last?.key;
+    const stick = pinned || ownNew || list.childElementCount === 0;
+    const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
+    const firstBefore = firstKey();
+    const prevHeight = scroller.scrollHeight;
+    const prevTop = scroller.scrollTop;
+
+    const nodes = rowsFor(lines, showEvents, markdown, external);
+    dropRows(lines);
+    place(nodes);
     announce(lines);
-    if (restored && rowOf(restored.key)) {
-      // Back where the conversation was left.
-      const { key, offset } = restored;
-      restored = undefined;
-      pinned = false;
-      away.value = true;
-      requestAnimationFrame(() => {
-        const row = rowOf(key);
-        if (row && !pinned) setTop(scroller.scrollTop + row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + offset);
-      });
+    if (restore()) {
+      // Where it was left, not at the newest message.
     } else if (stick) {
       pinned = true;
       toBottom();

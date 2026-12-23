@@ -216,6 +216,22 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   let shownCall: string | null = null;
   let ringback: { stop(): void } | null = null;
   scope.onCleanup(() => ringback?.stop());
+  const unfocused = () => !document.activeElement || document.activeElement === document.body;
+  const opened = () => {
+    // A phone has no room for a call and the messages.
+    view.value = phone() ? 'full' : 'docked';
+    pinned.value = null;
+    showPeople.value = false;
+    showSelf.value = true;
+    if (unfocused()) queueMicrotask(() => mic.button.focus({ preventScroll: true }));
+  };
+  const closed = () => {
+    platform.stop();
+    if (document.fullscreenElement === panel) void document.exitFullscreen();
+    if (document.pictureInPictureElement && panel.contains(document.pictureInPictureElement)) void document.exitPictureInPicture();
+    // The focus was on a button that is gone.
+    if (panel.contains(document.activeElement) || document.activeElement === document.body) document.getElementById('messages')?.focus({ preventScroll: true });
+  };
   scope.effect(() => {
     const c = call.value;
     panel.hidden = !c;
@@ -226,24 +242,11 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
       ringback = null;
     }
     if (!c) {
-      if (shownCall !== null) {
-        platform.stop();
-        if (document.fullscreenElement === panel) void document.exitFullscreen();
-        if (document.pictureInPictureElement && panel.contains(document.pictureInPictureElement)) void document.exitPictureInPicture();
-        // The focus was on a button that is gone.
-        if (panel.contains(document.activeElement) || document.activeElement === document.body) document.getElementById('messages')?.focus({ preventScroll: true });
-      }
+      if (shownCall !== null) closed();
       shownCall = null;
       return;
     }
-    if (shownCall === null) {
-      // A phone has no room for a call and the messages.
-      view.value = phone() ? 'full' : 'docked';
-      pinned.value = null;
-      showPeople.value = false;
-      showSelf.value = true;
-      if (!document.activeElement || document.activeElement === document.body) queueMicrotask(() => mic.button.focus({ preventScroll: true }));
-    }
+    if (shownCall === null) opened();
     shownCall = c.id;
     platform.start(c.peer, { hangup: () => calls.hangup(), toggleMicrophone: () => void calls.toggleAudio(), toggleCamera: () => void calls.toggleVideo() });
     title.textContent = c.peer;
@@ -397,125 +400,154 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   const known = new Map<string, string>();
   const names = new Map<string, string>();
 
+  /** The tile of a participant, made when there is none yet. */
+  const personTile = (tile: Tile): TileView => {
+    const existing = views.get(tile.sid);
+    if (existing) return existing;
+    const shown = tileView(tile);
+    const { sid } = tile;
+    const { root } = shown;
+    views.set(sid, shown);
+    grid.append(root);
+    shown.pin.addEventListener('click', () => togglePin(sid));
+    if (tile.self) {
+      root.append(selfTools);
+      draggable(root, () => stage, (corner) => (selfCorner.value = corner), () => root.classList.contains('floating'));
+    } else void setOutput(shown.video, calls.devices.peek().audioOutput);
+    return shown;
+  };
+  /** The state of a participant in words, for the tile's label. */
+  const stateOf = (tile: Tile, raised: boolean, isSpeaking: boolean): string[] => {
+    const lost = tile.conn === 'lost' || tile.conn === 'reconnecting';
+    return [
+      raised ? t('call.handRaised') : '',
+      !tile.audio ? t('call.micOff') : '',
+      !tile.video ? t('call.camOffState') : '',
+      tile.muted ? t('call.mutedByModerator') : '',
+      tile.conn === 'poor' ? t('call.poor') : lost ? t('call.lost') : '',
+      isSpeaking ? t('call.speaking') : '',
+    ].filter(Boolean);
+  };
+  const paintPerson = (tile: Tile, raised: boolean, isSpeaking: boolean) => {
+    const shown = personTile(tile);
+    play(shown.video, tile.stream);
+    // A participant a moderator muted is not played (mesh calls have no
+    // server in the media path to enforce it).
+    if (!tile.self) shown.video.muted = tile.muted;
+    const good = tile.conn === 'ok' || tile.conn === 'connected';
+    const { classList } = shown.root;
+    classList.toggle('has-video', tile.video && !!tile.stream?.getVideoTracks().some((tr) => tr.readyState === 'live'));
+    classList.toggle('self', tile.self);
+    classList.toggle('mirrored', tile.self && calls.facing.value !== 'environment');
+    classList.toggle('speaking', isSpeaking);
+    classList.toggle('poor', !good);
+    classList.toggle('raised', raised);
+    shown.label.textContent = tile.self ? t('call.you', { nick: tile.nick }) : tile.nick;
+    const marks = { hand: raised, micOff: !tile.audio || tile.muted, alert: !good };
+    shown.state.replaceChildren(...(['hand', 'micOff', 'alert'] as const).filter((name) => marks[name]).map((name) => icon(name)));
+    shown.root.setAttribute('aria-label', [shown.label.textContent, ...stateOf(tile, raised, isSpeaking)].join(', '));
+  };
+  const screenTile = (tile: Tile): ReturnType<typeof screenView> => {
+    const existing = screens.get(tile.sid);
+    if (existing) return existing;
+    const shown = screenView(tile.self);
+    screens.set(tile.sid, shown);
+    const key = `screen ${tile.sid}`;
+    shown.pin.addEventListener('click', () => togglePin(key));
+    if (!tile.self) void setOutput(shown.video, calls.devices.peek().audioOutput);
+    return shown;
+  };
+  const paintScreen = (tile: Tile, stream: MediaStream): HTMLElement => {
+    const shown = screenTile(tile);
+    const hasSound = !tile.self && (stream.getAudioTracks?.().length ?? 0) > 0;
+    shown.sound.hidden = !hasSound;
+    shown.moderate(tile.muted);
+    shown.state.replaceChildren(...(tile.self && !calls.local.peek().screenAudio ? [h('span', { class: 'tile-hint' }, t('call.screenNoSound'))] : []));
+    play(shown.video, stream);
+    shown.label.textContent = tile.self ? t('call.screenYours') : t('call.screenOf', { nick: tile.nick });
+    shown.root.setAttribute('aria-label', shown.label.textContent);
+    return shown.root;
+  };
+  /** Remove the tiles of `shown` that are not to `stay`. */
+  const dropTiles = (shown: Map<string, TileView>, stay: (sid: string) => boolean) => {
+    for (const [sid, { root }] of shown) {
+      if (stay(sid)) continue;
+      root.remove();
+      shown.delete(sid);
+    }
+  };
+
   // Updated in place, so video elements keep playing.
   scope.effect(() => {
     const tiles = calls.tiles.value;
     const speaking = calls.localSpeaking.value;
     const hands = calls.hands.value;
-    for (const [sid, tile] of views) {
-      if (tiles.has(sid)) continue;
-      tile.root.remove();
-      views.delete(sid);
-    }
+    dropTiles(views, (sid) => tiles.has(sid));
     for (const tile of tiles.values()) {
-      let shown = views.get(tile.sid);
-      if (!shown) {
-        shown = tileView(tile);
-        views.set(tile.sid, shown);
-        grid.append(shown.root);
-        const { sid } = tile;
-        shown.pin.addEventListener('click', () => togglePin(sid));
-        if (tile.self) {
-          const { root } = shown;
-          root.append(selfTools);
-          draggable(root, () => stage, (corner) => (selfCorner.value = corner), () => root.classList.contains('floating'));
-        } else void setOutput(shown.video, calls.devices.peek().audioOutput);
-      }
-      play(shown.video, tile.stream);
-      // A participant a moderator muted is not played (mesh calls have no
-      // server in the media path to enforce it).
-      if (!tile.self) shown.video.muted = tile.muted;
-      const hasVideo = tile.video && !!tile.stream?.getVideoTracks().some((tr) => tr.readyState === 'live');
-      const isSpeaking = tile.self ? speaking && tile.audio : tile.speaking && tile.audio && !tile.muted;
+      const isSpeaking = tile.audio && (tile.self ? speaking : tile.speaking && !tile.muted);
       if (isSpeaking && !tile.self) speaker = tile.sid;
-      const raised = hands.has(chat.client.fold(tile.nick));
-      const { classList } = shown.root;
-      classList.toggle('has-video', hasVideo);
-      classList.toggle('self', tile.self);
-      classList.toggle('mirrored', tile.self && calls.facing.value !== 'environment');
-      classList.toggle('speaking', isSpeaking);
-      classList.toggle('poor', tile.conn !== 'ok' && tile.conn !== 'connected');
-      classList.toggle('raised', raised);
-      shown.label.textContent = tile.self ? t('call.you', { nick: tile.nick }) : tile.nick;
-      const flags = [
-        raised ? t('call.handRaised') : '',
-        !tile.audio ? t('call.micOff') : '',
-        !tile.video ? t('call.camOffState') : '',
-        tile.muted ? t('call.mutedByModerator') : '',
-        tile.conn === 'poor' ? t('call.poor') : tile.conn === 'lost' || tile.conn === 'reconnecting' ? t('call.lost') : '',
-        isSpeaking ? t('call.speaking') : '',
-      ].filter(Boolean);
-      shown.state.replaceChildren(...(raised ? [icon('hand')] : []), ...(tile.audio && !tile.muted ? [] : [icon('micOff')]), ...(tile.conn === 'ok' || tile.conn === 'connected' ? [] : [icon('alert')]));
-      shown.root.setAttribute('aria-label', [shown.label.textContent, ...flags].join(', '));
+      paintPerson(tile, hands.has(chat.client.fold(tile.nick)), isSpeaking);
     }
     // Shared screens, ahead of the people.
-    for (const [sid, shown] of screens) {
-      if (tiles.get(sid)?.screen) continue;
-      shown.root.remove();
-      screens.delete(sid);
-    }
+    dropTiles(screens, (sid) => !!tiles.get(sid)?.screen);
     let at = 0;
     for (const tile of tiles.values()) {
       if (!tile.screen) continue;
-      let shown = screens.get(tile.sid);
-      if (!shown) {
-        shown = screenView(tile.self);
-        screens.set(tile.sid, shown);
-        const key = `screen ${tile.sid}`;
-        shown.pin.addEventListener('click', () => togglePin(key));
-        if (!tile.self) void setOutput(shown.video, calls.devices.peek().audioOutput);
-      }
-      const hasSound = !tile.self && (tile.screen.getAudioTracks?.().length ?? 0) > 0;
-      shown.sound.hidden = !hasSound;
-      shown.moderate(tile.muted);
-      shown.state.replaceChildren(...(tile.self && !calls.local.peek().screenAudio ? [h('span', { class: 'tile-hint' }, t('call.screenNoSound'))] : []));
-      play(shown.video, tile.screen);
-      shown.label.textContent = tile.self ? t('call.screenYours') : t('call.screenOf', { nick: tile.nick });
-      shown.root.setAttribute('aria-label', shown.label.textContent);
+      const root = paintScreen(tile, tile.screen);
       // In a stable order, so videos are not moved on every update.
-      if (grid.children[at] !== shown.root) grid.insertBefore(shown.root, grid.children[at] ?? null);
+      if (grid.children[at] !== root) grid.insertBefore(root, grid.children[at] ?? null);
       at++;
     }
     arrange(tiles, pinned.value, layout.value, showSelf.value, view.value);
   });
 
+  /** The key of the tile to show large: the pinned one, else a shared
+   * screen, else (in the speaker layout and the small window) who speaks. */
+  function largeTile(all: ReadonlyMap<string, TileView>, tiles: readonly Tile[], pin: string | null, mode: 'grid' | 'speaker', size: CallView): string | null {
+    if (pin !== null && all.has(pin)) return pin;
+    const sharedBy = tiles.filter((tile) => tile.screen).sort((a, b) => Number(a.self) - Number(b.self))[0];
+    if (sharedBy) return `screen ${sharedBy.sid}`;
+    const others = tiles.filter((tile) => !tile.self);
+    if (size !== 'mini' && (mode !== 'speaker' || others.length < 2)) return null;
+    const talking = others.find((tile) => tile.sid === speaker) ?? others[0];
+    return talking?.sid ?? [...views.keys()][0] ?? null;
+  }
+  /** Make a tile large, or let it float when it is our own; whether it
+   * takes a place in the grid. */
+  function place(key: string, tile: TileView, focused: boolean, alone: boolean, self: boolean): boolean {
+    const { classList, dataset } = tile.root;
+    const isSelf = !key.startsWith('screen ') && classList.contains('self');
+    const floating = isSelf && !focused && (!alone || stage.classList.contains('waiting'));
+    classList.toggle('focused', focused);
+    classList.toggle('floating', floating);
+    tile.root.hidden = floating && !self;
+    if (isSelf) dataset.corner = selfCorner.value;
+    return !focused && !floating;
+  }
+  /** `choice`: whether there is another tile to show large instead. */
+  function paintPin(tile: TileView, isPinned: boolean, choice: boolean): void {
+    const text = t(isPinned ? 'call.unpin' : 'call.pin', { name: tile.label.textContent ?? '' });
+    tile.pin.setAttribute('aria-label', text);
+    tile.pin.title = text;
+    tile.pin.classList.toggle('on', isPinned);
+    tile.pin.hidden = tile.root.classList.contains('floating') || !(isPinned || choice);
+  }
   /** Which tile is large, whether our own floats, and how the rest is laid out. */
   function arrange(tiles: ReadonlyMap<string, Tile>, pin: string | null, mode: 'grid' | 'speaker', self: boolean, size: CallView): void {
-    const all = new Map<string, TileView>([...views].map(([sid, tile]) => [sid, tile]));
+    const all = new Map<string, TileView>(views);
     for (const [sid, tile] of screens) all.set(`screen ${sid}`, tile);
-    const others = [...tiles.values()].filter((tile) => !tile.self);
-    const sharedBy = [...tiles.values()].filter((tile) => tile.screen).sort((a, b) => Number(a.self) - Number(b.self))[0];
-    const talking = others.find((tile) => tile.sid === speaker) ?? others[0];
-    const large =
-      pin !== null && all.has(pin)
-        ? pin
-        : sharedBy
-          ? `screen ${sharedBy.sid}`
-          : (mode === 'speaker' && others.length > 1) || size === 'mini'
-            ? (talking?.sid ?? [...views.keys()][0] ?? null)
-            : null;
+    const people = [...tiles.values()];
+    const alone = people.every((tile) => tile.self);
+    const large = largeTile(all, people, pin, mode, size);
     let inGrid = 0;
     for (const [key, tile] of all) {
-      const { classList } = tile.root;
-      const isSelf = !key.startsWith('screen ') && classList.contains('self');
-      const focused = key === large;
-      const floating = isSelf && !focused && (others.length > 0 || stage.classList.contains('waiting'));
-      classList.toggle('focused', focused);
-      classList.toggle('floating', floating);
-      tile.root.hidden = floating && !self;
-      if (isSelf) tile.root.dataset.corner = selfCorner.value;
-      if (!focused && !floating) inGrid++;
-      const name = tile.label.textContent ?? '';
-      const isPinned = key === pin;
-      const text = t(isPinned ? 'call.unpin' : 'call.pin', { name });
-      tile.pin.setAttribute('aria-label', text);
-      tile.pin.title = text;
-      tile.pin.classList.toggle('on', isPinned);
+      if (place(key, tile, key === large, alone, self)) inGrid++;
       // Alone, there is nothing to choose from.
-      tile.pin.hidden = floating || (all.size < 2 && !isPinned) || (inGridOf(all) < 2 && !isPinned && !large);
+      const choice = all.size > 1 && (large !== null || inGridOf(all) > 1);
+      paintPin(tile, key === pin, choice);
     }
-    selfTools.hidden = !all.size || !([...views.values()].some((tile) => tile.root.classList.contains('floating')));
-    showSelfButton.hidden = self || others.length === 0 || size === 'mini';
+    selfTools.hidden = ![...views.values()].some((tile) => tile.root.classList.contains('floating'));
+    showSelfButton.hidden = self || alone || size === 'mini';
     showSelfButton.dataset.corner = selfCorner.value;
     stage.classList.toggle('spotlight', large !== null);
     stage.classList.toggle('alone', large !== null && inGrid === 0);
@@ -563,7 +595,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
       known.set(tile.sid, state);
       names.set(tile.sid, tile.nick);
     }
-    for (const sid of [...known.keys()]) {
+    for (const sid of known.keys()) {
       if (seen.has(sid)) continue;
       known.delete(sid);
       if (call.peek()) news.push(t('call.personLeft', { nick: names.get(sid) ?? '' }));

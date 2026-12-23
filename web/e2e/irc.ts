@@ -24,7 +24,7 @@ export class IrcUser {
         if (ping) this.send(`PONG ${ping[1]}`);
         this.lines.push(line);
       }
-      for (const wake of [...this.waiting]) wake();
+      for (const wake of this.waiting) wake();
     });
   }
 

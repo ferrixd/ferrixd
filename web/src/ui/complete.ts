@@ -133,31 +133,38 @@ export function attachCompletion(scope: Scope, chat: Chat, buffer: Buffer, input
   input.addEventListener('blur', blur);
   scope.onCleanup(close);
 
+  /** Tab, while no list is open: complete, or offer what there is. */
+  const start = (e: KeyboardEvent): boolean => {
+    if (e.key !== 'Tab' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return false;
+    const found = completionsAt(chat, buffer, input.value, input.selectionStart ?? 0, true);
+    // Nothing to complete: Tab moves on, as everywhere.
+    if (!found) return false;
+    e.preventDefault();
+    const [only] = found.items;
+    if (found.items.length === 1 && only) take(found, only);
+    else show(found);
+    return true;
+  };
+  /** Enter or Tab in the open list; false when the key is not for it. */
+  const choose = (e: KeyboardEvent, list: Completions): boolean => {
+    const item = list.items[current];
+    // A command typed out in full is sent, not completed.
+    if (e.key === 'Enter' && item && list.start === 0 && input.value.trim() === item.value.trim()) {
+      close();
+      return false;
+    }
+    if (item) take(list, item);
+    return true;
+  };
   const key = (e: KeyboardEvent): boolean => {
     if (e.isComposing) return false;
-    if (!open) {
-      if (e.key !== 'Tab' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return false;
-      const found = completionsAt(chat, buffer, input.value, input.selectionStart ?? 0, true);
-      // Nothing to complete: Tab moves on, as everywhere.
-      if (!found) return false;
-      e.preventDefault();
-      const [only] = found.items;
-      if (found.items.length === 1 && only) take(found, only);
-      else show(found);
-      return true;
-    }
-    const { items } = open;
+    if (!open) return start(e);
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      current = (current + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+      const { length } = open.items;
+      current = (current + (e.key === 'ArrowDown' ? 1 : length - 1)) % length;
       mark();
-    } else if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
-      const item = items[current];
-      // A command typed out in full is sent, not completed.
-      if (e.key === 'Enter' && item && open.start === 0 && input.value.trim() === item.value.trim()) {
-        close();
-        return false;
-      }
-      if (item) take(open, item);
+    } else if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+      if (!choose(e, open)) return false;
     } else if (e.key === 'Escape') {
       close();
     } else {
