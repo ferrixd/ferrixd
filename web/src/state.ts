@@ -67,8 +67,21 @@ export interface Outgoing {
   /** It went out, but its answer never came: the server may have it. */
   unconfirmed: boolean;
   /** The parts of it (a long text goes out as several messages) without an
-   * answer, when `unconfirmed`. */
+   * answer yet; `text` is what they say together. */
   missing: string[];
+}
+
+/** What is left of a message of ours once its part `text` has arrived: null
+ * when that was all of it. */
+function without(message: Outgoing, text: string): Outgoing | null {
+  const at = message.missing.indexOf(text);
+  if (at < 0) return message;
+  const missing = message.missing.filter((_, i) => i !== at);
+  if (!missing.length) return null;
+  if (isAction(message.text)) return { ...message, missing, text: `/me ${missing.join('')}` };
+  const rest = missing.join('\n');
+  // A line of a longer text that begins like the command was not one.
+  return { ...message, missing, text: isAction(rest) ? ` ${rest}` : rest };
 }
 
 export interface Member {
@@ -95,6 +108,35 @@ const GAP_PAGES = 10;
 let localSeq = 0;
 const localKey = () => `local-${++localSeq}`;
 
+/** `current` with a page of history in it. Sorting by time alone cannot order
+ * messages of the very same millisecond: the page's own order does, around
+ * the messages both have. */
+function withPage(current: readonly Line[], page: readonly Line[], known: ReadonlySet<string | undefined>, place: 'latest' | 'before'): Line[] {
+  const ahead = new Map<string, Line[]>();
+  let run: Line[] = [];
+  let last: string | undefined;
+  for (const line of page) {
+    if (line.msgid && known.has(line.msgid)) {
+      ahead.set(line.msgid, run);
+      last = line.msgid;
+      run = [];
+    } else run.push(line);
+  }
+  const merged = place === 'before' && !last ? [...run] : [];
+  for (const line of current) {
+    if (line.msgid) merged.push(...(ahead.get(line.msgid) ?? []));
+    merged.push(line);
+    if (last && line.msgid === last) merged.push(...run);
+  }
+  if (place === 'latest' && !last) merged.push(...run);
+  return merged;
+}
+
+interface Gap {
+  until: number;
+  pages: number;
+}
+
 export class Buffer {
   readonly name: Signal<string>;
   readonly lines = signal<Line[]>([]);
@@ -114,7 +156,10 @@ export class Buffer {
   readonly jump = signal<string | null>(null);
   /** While a reconnect's history is fetched: the newest message we had
    * before it, and the pages left to reach it. */
-  gap: { until: number; pages: number } | null = null;
+  gap: Gap | null = null;
+  /** The history request that is out or failed: the page before a message
+   * (as the protocol names it), or the latest one. */
+  request: { before: string | null; gap: Gap | null } | null = null;
   private historyTimer: ReturnType<typeof setTimeout> | undefined;
   readonly readMarker = signal(0);
   private readonly typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -127,20 +172,17 @@ export class Buffer {
   }
 
   /** Merge lines in, deduplicating by msgid and keeping time order. `page`:
-   * they are a page of history, not something that just happened. */
-  add(lines: Line[], countUnread: boolean, page = false): void {
+   * they are a page of history (the latest, or one before what is there),
+   * not something that just happened. */
+  add(lines: Line[], countUnread: boolean, page?: 'latest' | 'before'): void {
     if (!lines.length) return;
     const current = this.lines.peek();
     const known = new Set(current.map((l) => l.msgid).filter(Boolean));
     const fresh = lines.filter((l) => !l.msgid || !known.has(l.msgid));
     if (!fresh.length) return;
-    // An older page goes before what is there: sorting alone would put it
-    // after messages of the very same millisecond.
-    const first = page ? current.find((l) => isMessage(l.kind)) : undefined;
-    const older = !!first && fresh.at(-1)!.time <= first.time;
-    const merged = older ? [...fresh, ...current] : [...current, ...fresh];
-    const needsSort = older ? merged.some((l, i) => i > 0 && merged[i - 1]!.time > l.time) : fresh.some((l, i) => (i === 0 ? (current.at(-1)?.time ?? 0) : (fresh[i - 1]?.time ?? 0)) > l.time);
-    if (needsSort) merged.sort((a, b) => a.time - b.time);
+    const merged = page ? withPage(current, lines, known, page) : [...current, ...fresh];
+    const first = page ? 1 : Math.max(1, current.length);
+    if (merged.some((l, i) => i >= first && merged[i - 1]!.time > l.time)) merged.sort((a, b) => a.time - b.time);
     batch(() => {
       this.lines.value = merged.slice(-MAX_LINES);
       if (countUnread) {
@@ -156,7 +198,6 @@ export class Buffer {
   setLoading(state: boolean | 'failed'): void {
     clearTimeout(this.historyTimer);
     if (state === true) this.historyTimer = setTimeout(() => this.setLoading('failed'), HISTORY_TIMEOUT_MS);
-    if (state !== true && state !== false) this.gap = null;
     batch(() => {
       this.loadingHistory.value = state === true;
       this.historyFailed.value = state === 'failed';
@@ -275,14 +316,13 @@ export class Chat {
     }
   }
 
-  private outgoingFailed(buffer: Buffer, id: number, reason: string, missing?: string[]): void {
-    buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, state: 'failed', reason, unconfirmed: !!missing, missing: missing ?? [] } : o));
+  private outgoingFailed(buffer: Buffer, id: number, reason: string, unconfirmed = false): void {
+    buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, state: 'failed', reason, unconfirmed } : o));
   }
 
   /** No answer to a message, or to parts of it. */
   private outgoingUnconfirmed(buffer: Buffer, id: number): void {
-    const missing = [...this.sending.values()].filter((s) => s.id === id).map((s) => s.text);
-    if (missing.length) this.outgoingFailed(buffer, id, t('chat.unconfirmed'), missing);
+    if (buffer.outgoing.peek().some((o) => o.id === id && o.state === 'sending')) this.outgoingFailed(buffer, id, t('chat.unconfirmed'), true);
   }
 
   /** Forget an unsent message. */
@@ -291,7 +331,7 @@ export class Chat {
     buffer.outgoing.value = buffer.outgoing.peek().filter((o) => o.id !== id);
   }
 
-  /** Send a message that failed once more. */
+  /** Send a message that failed (what is left of it) once more. */
   retry(buffer: Buffer, id: number): void {
     const message = buffer.outgoing.peek().find((o) => o.id === id);
     if (!message || message.state !== 'failed') return;
@@ -306,14 +346,11 @@ export class Chat {
     this.sending.delete(label);
     const refused = msg.command === 'FAIL' || /^[45]\d\d$/.test(msg.command);
     if (refused) {
-      // The other parts of the same message change nothing any more.
-      for (const [other, s] of this.sending) if (s.id === sent.id) this.sending.delete(other);
       this.outgoingFailed(sent.buffer, sent.id, msg.params.at(-1) ?? '');
-    } else if (![...this.sending.values()].some((s) => s.id === sent.id)) {
-      // (An answer that comes late still settles it.)
-      sent.buffer.outgoing.value = sent.buffer.outgoing.peek().filter((o) => o.id !== sent.id || (o.state === 'failed' && !o.unconfirmed));
-    } else if (sent.buffer.outgoing.peek().some((o) => o.id === sent.id && o.unconfirmed)) {
-      this.outgoingUnconfirmed(sent.buffer, sent.id);
+    } else {
+      // (Also late, or after another part was refused: only what is left is
+      // sent again.)
+      sent.buffer.outgoing.value = sent.buffer.outgoing.peek().flatMap((o) => (o.id === sent.id ? (without(o, sent.text) ?? []) : o));
     }
     return refused;
   }
@@ -918,15 +955,16 @@ export class Chat {
     // After a reconnect: everything missed, not only the newest page.
     const { gap } = buffer;
     const oldest = lines[0];
+    const place = buffer.request && !buffer.request.before ? 'latest' : 'before';
     buffer.gap = null;
+    buffer.request = null;
     const known = new Set(buffer.lines.peek().map((l) => l.msgid));
     batch(() => {
-      buffer.add(lines, false, true);
+      buffer.add(lines, false, place);
       buffer.setLoading(false);
       this.dropConfirmed(buffer, lines.filter((l) => !l.msgid || !known.has(l.msgid)));
       if (gap && full && oldest && oldest.time > gap.until && gap.pages > 0) {
-        buffer.gap = { until: gap.until, pages: gap.pages - 1 };
-        this.requestBefore(buffer, oldest);
+        this.requestBefore(buffer, oldest, { until: gap.until, pages: gap.pages - 1 });
       } else if (!full && !gap) buffer.historyDone.value = true;
       const marker = buffer.readMarker.peek();
       const unread = buffer.lines.peek().filter((l) => !l.self && isMessage(l.kind) && l.time > marker);
@@ -945,18 +983,17 @@ export class Chat {
     const own = lines.filter((l) => l.self);
     const waiting = buffer.outgoing.peek();
     if (!own.length || !waiting.some((o) => o.unconfirmed)) return;
-    buffer.outgoing.value = waiting
-      .map((o) => {
-        if (!o.unconfirmed) return o;
-        const missing = o.missing.filter((text) => {
-          // (A minute for a server whose clock is behind.)
-          const at = own.findIndex((l) => l.text === text && l.time > o.time - 60_000);
-          if (at >= 0) own.splice(at, 1);
-          return at < 0;
-        });
-        return { ...o, missing };
-      })
-      .filter((o) => !o.unconfirmed || o.missing.length);
+    buffer.outgoing.value = waiting.flatMap((o) => {
+      let left: Outgoing | null = o;
+      for (const text of o.unconfirmed ? o.missing : []) {
+        // (A minute for a server whose clock is behind.)
+        const at = own.findIndex((l) => l.text === text && l.time > o.time - 60_000);
+        if (at < 0) continue;
+        own.splice(at, 1);
+        left = left && without(left, text);
+      }
+      return left ?? [];
+    });
   }
 
   // ----- actions ---------------------------------------------------------
@@ -967,26 +1004,33 @@ export class Chat {
     if (this.client.has('draft/read-marker')) this.client.send('MARKREAD', [name]);
     if (!this.client.has('draft/chathistory')) return;
     const newest = buffer.lines.peek().findLast((l) => isMessage(l.kind));
-    buffer.gap = newest ? { until: newest.time, pages: GAP_PAGES } : null;
-    buffer.setLoading(true);
-    this.client.send('CHATHISTORY', ['LATEST', name, '*', String(HISTORY_PAGE)]);
+    // A gap that was still being closed stays one.
+    const until = Math.min(newest?.time ?? 0, buffer.request?.gap?.until ?? Infinity);
+    this.askHistory(buffer, null, newest ? { until, pages: GAP_PAGES } : null);
   }
 
-  private requestBefore(buffer: Buffer, line: Line): void {
+  private askHistory(buffer: Buffer, before: string | null, gap: Gap | null): void {
+    buffer.gap = gap;
+    buffer.request = { before, gap };
     buffer.setLoading(true);
-    this.client.send('CHATHISTORY', ['BEFORE', buffer.name.peek(), line.msgid ? `msgid=${line.msgid}` : `timestamp=${formatTime(line.time)}`, String(HISTORY_PAGE)]);
+    this.client.send('CHATHISTORY', [before ? 'BEFORE' : 'LATEST', buffer.name.peek(), before ?? '*', String(HISTORY_PAGE)]);
   }
 
-  /** Load the page before the oldest line we have. */
+  private requestBefore(buffer: Buffer, line: Line, gap: Gap | null = null): void {
+    this.askHistory(buffer, line.msgid ? `msgid=${line.msgid}` : `timestamp=${formatTime(line.time)}`, gap);
+  }
+
+  /** Load the page before the oldest line we have, or what failed to load. */
   loadOlder(buffer: Buffer): void {
-    if (!this.client.has('draft/chathistory') || buffer.loadingHistory.peek() || buffer.historyDone.peek()) return;
-    const oldest = buffer.lines.peek().find((l) => isMessage(l.kind));
-    if (oldest) {
-      this.requestBefore(buffer, oldest);
+    if (!this.client.has('draft/chathistory') || buffer.loadingHistory.peek()) return;
+    if (buffer.historyFailed.peek() && buffer.request) {
+      this.askHistory(buffer, buffer.request.before, buffer.request.gap);
       return;
     }
-    buffer.setLoading(true);
-    this.client.send('CHATHISTORY', ['LATEST', buffer.name.peek(), '*', String(HISTORY_PAGE)]);
+    if (buffer.historyDone.peek()) return;
+    const oldest = buffer.lines.peek().find((l) => isMessage(l.kind));
+    if (oldest) this.requestBefore(buffer, oldest);
+    else this.askHistory(buffer, null, null);
   }
 
   markRead(buffer: Buffer): void {
@@ -1044,33 +1088,44 @@ export class Chat {
     const message: Outgoing = { id, text, time: Date.now(), tags: extraTags, state: 'sending', reason: '', unconfirmed: false, missing: [], ...(replyTo ? { replyTo } : {}) };
     const tracked = this.client.has('echo-message') && this.client.has('labeled-response');
     if (tracked) buffer.outgoing.value = [...buffer.outgoing.peek(), message];
+    const parts: string[] = [];
     let lost = false;
+    let partly = false;
     const dropped = () => {
       if (lost) return;
       lost = true;
+      if (tracked && partly) {
+        // Some of it went out: what has no answer stays, to be sent again.
+        this.outgoingUnconfirmed(buffer, id);
+        return;
+      }
       this.discard(buffer, id);
-      if (unsent?.() === false) buffer.outgoing.value = [...buffer.outgoing.peek(), { ...message, state: 'failed', reason: t('chat.notSent') }];
+      if (unsent?.() === false) buffer.outgoing.value = [...buffer.outgoing.peek(), { ...message, missing: parts, state: 'failed', reason: t('chat.notSent') }];
     };
     // The wait for the answer starts when the last line has gone out, not
     // while it waits for the send bucket.
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const sent = () => {
+    const sent = (complete: boolean) => {
+      partly ||= complete;
       clearTimeout(timer);
       if (tracked && !lost) timer = setTimeout(() => this.outgoingUnconfirmed(buffer, id), SEND_TIMEOUT_MS);
     };
     const send = (command: string, params: string[], lineTags: Record<string, string> = {}) => {
-      if (!this.client.send(command, params, lineTags, { dropped, sent })) dropped();
+      // A batch counts once it is closed.
+      const complete = command === 'BATCH' ? !!params[0]?.startsWith('-') : !lineTags.batch;
+      if (!this.client.send(command, params, lineTags, { dropped, sent: () => sent(complete) })) dropped();
     };
     // Each message (or batch) of the text has a label its answer repeats.
-    let part = 0;
     const labelled = (lineTags: Record<string, string>, piece: string): Record<string, string> => {
-      if (!tracked || lost) return lineTags;
-      const label = `m${id}.${++part}`;
+      if (!tracked) return lineTags;
+      const label = `m${id}.${parts.push(piece)}`;
+      if (lost) return lineTags;
       this.sending.set(label, { buffer, id, text: piece });
       return { ...lineTags, label };
     };
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     this.sendText(target, text, send, (piece) => labelled(tags, piece));
+    if (tracked) buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, missing: parts } : o));
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
     if (!this.client.has('echo-message')) this.deliver(buffer, this.ownLine(text, replyTo, decodeVoice(extraTags[VOICE_TAG])));
   }

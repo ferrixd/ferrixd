@@ -74,7 +74,10 @@ itself is the same as in 1.13.
 - A message whose confirmation came late, or that went out in several parts,
   could stay marked as unconfirmed; and an earlier message with the same text
   could be taken for it.
+- Trying a partly delivered message again sends only the parts that are
+  missing, not the whole text.
 - Muting while a lost microphone was being replaced was undone.
+- Turning the camera off while it was being switched turned it on again.
 - The background of the login screen moved without end, which kept the
   processor busy, most of all in Safari's engine.
 

@@ -99,6 +99,48 @@ describe('messages on their way', () => {
   const history = (...lines: string[]) => [':srv BATCH +h chathistory #rust', ...lines.map((l) => `@batch=h;${l}`), ':srv BATCH -h'];
   const now = () => new Date().toISOString();
 
+  const parted = () => {
+    const all = open();
+    all.type(`/me ${'waves and '.repeat(120)}`.trim());
+    return all;
+  };
+  const actions = (sent: string[]) => sent.filter((l) => l.includes('ACTION'));
+  const body = (line: string) => line.slice(line.indexOf('\x01'));
+  const echo = (line: string) => `@label=${label(line)};msgid=${label(line)} :me!u@h PRIVMSG #rust :${body(line)}`;
+
+  it('sends only the parts again that got no answer', () => {
+    vi.useFakeTimers();
+    const { feed, sent, key } = parted();
+    key('Enter');
+    const parts = actions(sent);
+    expect(parts.length).toBeGreaterThan(2);
+    feed(echo(parts[0]!));
+    vi.advanceTimersByTime(31_000);
+    const again = [...document.querySelectorAll<HTMLButtonElement>('.outgoing-note button')].find((b) => b.textContent === 'Try again')!;
+    again.click();
+    expect(actions(sent).slice(parts.length).map(body)).toEqual(parts.slice(1).map(body));
+    for (const line of actions(sent).slice(parts.length)) feed(echo(line));
+    expect(document.querySelector('.line.outgoing')).toBeNull();
+  });
+
+  it('keeps only the rest of a long message when the connection closes between its parts', () => {
+    vi.useFakeTimers();
+    const { chat, feed, sent, key, buffer } = parted();
+    const raw = chat.client as unknown as { outTokens: number; outStamp: number };
+    raw.outTokens = 1;
+    raw.outStamp = Date.now();
+    key('Enter');
+    expect(actions(sent)).toHaveLength(1);
+    feed(echo(actions(sent)[0]!));
+    chat.client.disconnect();
+    const [row, ...more] = buffer.outgoing.peek();
+    expect(more).toHaveLength(0);
+    expect(row).toMatchObject({ state: 'failed', unconfirmed: true });
+    expect(row!.text).toBe(`/me ${row!.missing.join('')}`);
+    const first = body(actions(sent)[0]!).slice(8, -1);
+    expect(`/me ${first}${row!.missing.join('')}`).toBe(`/me ${'waves and '.repeat(120)}`.trim());
+  });
+
   it('does not take an earlier message with the same text for the lost one', () => {
     const { chat, feed, type, key, buffer } = open();
     const earlier = `msgid=1;time=${now()} :me!u@h PRIVMSG #rust :ok`;
@@ -382,6 +424,42 @@ describe('after a reconnect', () => {
     page('a', 0);
     // Reached (its first message is at 00:00): no more.
     expect(sent.filter((l) => l.includes('CHATHISTORY BEFORE'))).toHaveLength(1);
+  });
+
+  it('repeats the request that failed', () => {
+    const { chat, feed, sent } = fakeChat();
+    const asked = () => sent.filter((l) => l.startsWith('CHATHISTORY'));
+    feed(...JOIN, ':srv BATCH +h chathistory #rust', '@batch=h;msgid=old;time=2026-01-01T00:00:00.000Z :alice!u@h PRIVMSG #rust :old', ':srv BATCH -h');
+    const buffer = chat.find('#rust')!;
+    expect(buffer.historyDone.peek()).toBe(true);
+    feed(':me!u@h JOIN #rust');
+    buffer.setLoading('failed');
+    const before = asked().length;
+    chat.loadOlder(buffer);
+    expect(asked()).toHaveLength(before + 1);
+    expect(asked().at(-1)).toContain('LATEST #rust *');
+    // The gap is still closed after it.
+    feed(':srv BATCH +n chathistory #rust');
+    for (let i = 0; i < 50; i++) feed(`@batch=n;msgid=n${i};time=2026-01-01T05:${String(i).padStart(2, '0')}:00.000Z :alice!u@h PRIVMSG #rust :new ${i}`);
+    feed(':srv BATCH -n');
+    expect(asked().at(-1)).toContain('BEFORE #rust msgid=n0');
+    buffer.setLoading('failed');
+    chat.loadOlder(buffer);
+    expect(asked()).toHaveLength(before + 3);
+    expect(asked().at(-1)).toContain('BEFORE #rust msgid=n0');
+  });
+
+  it('puts what was missed after what was there, also in the same millisecond', () => {
+    const { chat, feed } = fakeChat();
+    const said = (id: string) => `msgid=${id};time=2026-01-01T00:00:00.000Z :alice!u@h PRIVMSG #rust :${id}`;
+    feed(...JOIN, `@${said('a')}`);
+    const texts = () => chat.find('#rust')!.lines.peek().filter((l) => isMessage(l.kind)).map((l) => l.text);
+    chat.requestHistory(chat.find('#rust')!);
+    feed(':srv BATCH +h chathistory #rust', `@batch=h;${said('a')}`, `@batch=h;${said('b')}`, ':srv BATCH -h');
+    expect(texts()).toEqual(['a', 'b']);
+    chat.requestHistory(chat.find('#rust')!);
+    feed(':srv BATCH +h chathistory #rust', `@batch=h;${said('c')}`, ':srv BATCH -h');
+    expect(texts()).toEqual(['a', 'b', 'c']);
   });
 
   it('does not load for ever', () => {

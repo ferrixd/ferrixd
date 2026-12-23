@@ -224,6 +224,48 @@ describe('call panel', () => {
     expect(calls.local.peek().stream!.getAudioTracks().find((x) => x.readyState === 'live')?.enabled).toBe(false);
   });
 
+  it.each(['flip', 'loss', 'switch'])('keeps the camera off that was turned off during a %s', async (how) => {
+    let release: (() => void) | undefined;
+    let wait = false;
+    let late: MediaStream | undefined;
+    const { calls } = await inCall({
+      capture: async (a, v) => {
+        if (!wait) return endable(a, v);
+        await new Promise<void>((resolve) => (release = resolve));
+        return (late = endable(a, v));
+      },
+    });
+    wait = true;
+    const live = calls.local.peek().stream!.getVideoTracks()[0];
+    if (how === 'flip') void calls.flipCamera();
+    else if (how === 'loss') lose(live);
+    else void calls.useDevice('videoInput', 'other');
+    await flush();
+    const first = release!;
+    await calls.toggleVideo();
+    expect(release).toBe(first);
+    expect(calls.local.peek().video).toBe(false);
+    first();
+    await flush();
+    await flush();
+    expect(calls.local.peek().video).toBe(false);
+    expect(calls.local.peek().stream!.getVideoTracks()).toHaveLength(0);
+    expect(late!.getVideoTracks()[0]!.readyState).toBe('ended');
+    // And on again when asked.
+    wait = false;
+    await calls.toggleVideo();
+    expect(calls.local.peek().video).toBe(true);
+  });
+
+  it('lowers the hand of whoever left while the connection was gone', async () => {
+    const { calls, feed } = await inCall();
+    for (const nick of ['alice', 'bob']) feed(`@+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=g1 :${nick}!u@h TAGMSG #c`);
+    expect([...calls.hands.peek()].sort()).toEqual(['alice', 'bob']);
+    feed(joined(one('bob~3', 'bob')));
+    await flush();
+    expect([...calls.hands.peek()]).toEqual(['bob']);
+  });
+
   it('leaves the camera of the next call alone when a flip ends late', async () => {
     let release: (() => void) | undefined;
     let wait = false;
