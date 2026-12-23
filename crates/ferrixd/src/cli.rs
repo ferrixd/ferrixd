@@ -75,7 +75,7 @@ Set RUST_LOG (or --log) to tune logging, e.g. RUST_LOG=ferrixd=debug.";
 #[command(
     name = "ferrixd",
     version,
-    about = "Ferrous IRC Daemon — a memory-safe, IRCv3-complete IRC server",
+    about = "Ferrous IRC Daemon — an IRC server in Rust with IRCv3 support",
     after_help = EXAMPLES,
     styles = help_styles(),
 )]
@@ -621,6 +621,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         sendq_lines: config.limits.sendq_lines,
         recv_burst: config.limits.recv_burst,
         recv_rate: config.limits.recv_rate,
+        recv_queue: config.limits.recv_queue,
         ping_interval: Duration::from_secs(config.limits.ping_interval_secs),
     };
     let handshake_timeout = Duration::from_secs(config.limits.handshake_timeout_secs);
@@ -792,6 +793,30 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
 
     info!("ferrixd is running; press Ctrl-C to stop");
 
+    // SIGHUP reloads the configuration, as REHASH does.
+    #[cfg(unix)]
+    {
+        let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .context("listening for SIGHUP")?;
+        let server = params.server.clone();
+        tokio::spawn(async move {
+            while sighup.recv().await.is_some() {
+                match server.rehash() {
+                    Ok(()) => {
+                        info!(
+                            event = "server.rehash",
+                            cause = "sighup",
+                            "configuration reloaded"
+                        );
+                    }
+                    Err(err) => {
+                        error!(event = "server.rehash_failed", cause = "sighup", %err, "configuration not reloaded; the running one stays");
+                    }
+                }
+            }
+        });
+    }
+
     // Run until a listener fails fatally or the operator interrupts.
     tokio::select! {
         result = tls_task => {
@@ -827,12 +852,25 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         }
     }
 
+    let reason = if params.server.restart_requested() || params.server.is_draining() {
+        "Server restarting"
+    } else {
+        "Server shutting down"
+    };
+    params
+        .server
+        .close_connections(reason, SHUTDOWN_CLOSE_GRACE)
+        .await;
+
     // The history writer runs write-behind on its own thread; give whatever it
     // has already accepted a bounded window to reach disk before the process
     // (and with it that thread) goes away.
     drain_persistence(&params.server).await;
     Ok(params.server.restart_requested())
 }
+
+/// How long a shutdown waits for clients and peers to take their last line.
+const SHUTDOWN_CLOSE_GRACE: Duration = Duration::from_secs(3);
 
 /// How long a graceful shutdown waits for the persistence queue to commit.
 const SHUTDOWN_FLUSH_GRACE: Duration = Duration::from_secs(2);
@@ -1194,7 +1232,7 @@ fn cmd_check(global: &GlobalOpts, color: bool) -> Result<ExitCode> {
         style.green("✓"),
         style.bold(&format!("{} is valid", global.config.display()))
     );
-    if let Some(note) = socket_note {
+    for note in socket_note.into_iter().chain(config.warnings()) {
         println!("  {} {note}", style.yellow("!"));
     }
     println!();

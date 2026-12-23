@@ -15,6 +15,8 @@ pub const RPL_ISUPPORT: u16 = 5;
 // --- Server info queries (VERSION / TIME / ADMIN / INFO) ---
 pub const RPL_VERSION: u16 = 351;
 pub const RPL_TIME: u16 = 391;
+/// Too many nick changes in a short time.
+pub const ERR_NICKTOOFAST: u16 = 438;
 pub const RPL_ADMINME: u16 = 256;
 pub const RPL_ADMINLOC1: u16 = 257;
 pub const RPL_ADMINLOC2: u16 = 258;

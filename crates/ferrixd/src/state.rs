@@ -1134,6 +1134,16 @@ impl LinkHandle {
     }
 }
 
+/// Counts one running connection or link until it is dropped.
+#[derive(Debug)]
+pub struct OpenGuard(Arc<Server>);
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The gates of `links` (see [`LinkHandle`]'s `gate`), each once, taken in
 /// the order of their SIDs, as everyone takes them: two takers of
 /// overlapping sets cannot each hold one the other waits for.
@@ -1470,6 +1480,12 @@ pub struct Server {
     /// Kept in sync by `SSERVER` introductions and `SQUIT` splits; consulted to
     /// refuse links and introductions that would close a cycle.
     remote_servers: DashMap<String, RemoteServer>,
+    /// Connections and links with a running task (see [`OpenGuard`]).
+    open: AtomicUsize,
+    /// Set to the reason once the server stops.
+    closing: tokio::sync::watch::Sender<Option<String>>,
+    nick_change_limit: RwLock<(usize, u64)>,
+    admin_info: RwLock<[Option<String>; 3]>,
     /// Users on linked servers, keyed by folded nickname (S2S).
     remote_users: DashMap<String, RemoteUser>,
     /// Multiline messages relayed from peers (`SMULTI`), by msgid, collected
@@ -1666,6 +1682,10 @@ impl Server {
             remote_routes: DashMap::new(),
             net_joins: DashMap::new(),
             remote_servers: DashMap::new(),
+            open: AtomicUsize::new(0),
+            closing: tokio::sync::watch::Sender::new(None),
+            nick_change_limit: RwLock::new((5, 20)),
+            admin_info: RwLock::default(),
             remote_users: DashMap::new(),
             remote_batches: Mutex::new(HashMap::new()),
             relayed_lines: Mutex::new(RelayedLines::default()),
@@ -2792,6 +2812,52 @@ impl Server {
             }
         }
         count
+    }
+
+    /// Count a connection until the returned guard is dropped (see
+    /// [`Server::close_connections`]).
+    #[must_use]
+    pub fn open_guard(self: &Arc<Self>) -> OpenGuard {
+        self.open.fetch_add(1, Ordering::SeqCst);
+        OpenGuard(self.clone())
+    }
+
+    /// Why every connection has to end now, once the server stops.
+    #[must_use]
+    pub fn closing(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.closing.subscribe()
+    }
+
+    /// The server stops: end all links and connections with `reason`, and
+    /// wait, but not longer than `grace`, until they are gone. Peers first,
+    /// so that they see one split instead of every user leaving.
+    pub async fn close_connections(&self, reason: &str, grace: std::time::Duration) {
+        self.draining.store(true, Ordering::SeqCst);
+        for link in &self.links {
+            let squit = crate::s2s::LinkMessage::Squit {
+                sid: self.info.sid.clone(),
+                reason: reason.to_owned(),
+            };
+            link.send(squit.to_line());
+            link.squit();
+        }
+        self.closing.send_replace(Some(reason.to_owned()));
+        let deadline = tokio::time::Instant::now() + grace;
+        while self.open.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The limit for nick changes: how many, in how many seconds.
+    #[must_use]
+    pub fn nick_change_limit(&self) -> (usize, u64) {
+        *self.nick_change_limit.read()
+    }
+
+    /// The configured `ADMIN` texts: location, organisation, contact.
+    #[must_use]
+    pub fn admin_info(&self) -> [Option<String>; 3] {
+        self.admin_info.read().clone()
     }
 
     /// Configured operator block names, for `STATS o`.
@@ -6497,6 +6563,18 @@ impl Server {
     ///
     /// Returns a message if a password fails to hash or an operator lacks one.
     pub fn apply_config(&self, config: &Config) -> Result<(), String> {
+        for warning in config.warnings() {
+            tracing::warn!(event = "config.warning", "{warning}");
+        }
+        *self.nick_change_limit.write() = (
+            config.limits.nick_changes,
+            config.limits.nick_change_window_secs,
+        );
+        *self.admin_info.write() = [
+            config.server.admin_location.clone(),
+            config.server.admin_organization.clone(),
+            config.server.admin_contact.clone(),
+        ];
         let offered_before = self.offered_caps();
         self.accounts.clear();
         for account in &config.accounts {

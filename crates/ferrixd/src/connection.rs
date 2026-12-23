@@ -94,6 +94,9 @@ pub struct ConnContext {
     pub recv_burst: u32,
     /// Sustained inbound command rate per second (token-bucket refill).
     pub recv_rate: u32,
+    /// Inbound lines that may wait for their turn before the client is
+    /// disconnected.
+    pub recv_queue: usize,
     /// Idle interval after which the server pings a quiet client (and, if the
     /// previous ping went unanswered, disconnects it).
     pub ping_interval: Duration,
@@ -104,6 +107,43 @@ pub struct ConnContext {
 /// Advertised as `ISUPPORT ferrix.chat/MULTILINE-COST`, so clients pace
 /// batch lines by it only on a server that charges this.
 pub(crate) const MULTILINE_LINE_COST: f64 = 0.1;
+
+/// Bytes of input that may wait for their turn, however few the lines are:
+/// this bounds what a connection can make the server hold.
+const RECV_QUEUE_BYTES: usize = 256 * 1024;
+
+/// Input that was read and waits for its turn.
+#[derive(Default)]
+struct Waiting {
+    lines: std::collections::VecDeque<bytes::Bytes>,
+    bytes: usize,
+    /// Why the input ended, once every line before that was handled.
+    end: Option<String>,
+}
+
+impl Waiting {
+    fn push(&mut self, line: bytes::Bytes) {
+        self.bytes += line.len();
+        self.lines.push_back(line);
+    }
+
+    fn pop(&mut self) -> Option<bytes::Bytes> {
+        let line = self.lines.pop_front()?;
+        self.bytes -= line.len();
+        Some(line)
+    }
+}
+
+/// What a line costs in the inbound token bucket. A line of an open
+/// multiline batch costs a fraction of a command: the batch is one message,
+/// bounded by its own advertised `max-lines`/`max-bytes`, and a client that
+/// honours those must not be slowed down as a flooder.
+fn line_cost(session: &Session, line: &[u8], limits: &Limits) -> f64 {
+    match Message::parse_with(line, limits) {
+        Ok(message) if session.is_multiline_line(&message) => MULTILINE_LINE_COST,
+        _ => 1.0,
+    }
+}
 
 /// A simple token bucket for inbound-command rate limiting.
 struct TokenBucket {
@@ -129,11 +169,34 @@ impl TokenBucket {
         self.try_consume_cost(now, 1.0)
     }
 
-    /// Refill for elapsed time and try to consume `cost` tokens.
-    fn try_consume_cost(&mut self, now: Instant, cost: f64) -> bool {
+    fn refill(&mut self, now: Instant) {
         let elapsed = now.duration_since(self.last).as_secs_f64();
         self.last = now;
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+    }
+
+    /// When there are `cost` tokens (at most the burst), if nothing else is
+    /// consumed.
+    fn ready_at(&mut self, now: Instant, cost: f64) -> Instant {
+        self.refill(now);
+        let missing = cost.min(self.burst) - self.tokens;
+        if missing <= 0.0 {
+            now
+        } else {
+            now + Duration::from_secs_f64(missing / self.rate)
+        }
+    }
+
+    /// Consume `cost` tokens once [`Self::ready_at`] has come.
+    fn consume(&mut self, now: Instant, cost: f64) {
+        self.refill(now);
+        self.tokens = (self.tokens - cost).max(0.0);
+    }
+
+    /// Refill for elapsed time and try to consume `cost` tokens.
+    #[cfg(test)]
+    fn try_consume_cost(&mut self, now: Instant, cost: f64) -> bool {
+        self.refill(now);
         if self.tokens >= cost {
             self.tokens -= cost;
             true
@@ -165,6 +228,7 @@ pub async fn serve<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let started = Instant::now();
+    let _open = ctx.server.open_guard();
     // An IPv4 client on a dual-stack listener arrives as `::ffff:192.0.2.1`.
     // It is the IPv4 address everywhere: limits, bans, blocklists, cloaks.
     let peer = canonical_peer(peer);
@@ -257,13 +321,41 @@ pub async fn serve<S>(
     let mut ping = tokio::time::interval(ctx.ping_interval);
     ping.tick().await; // consume the immediate first tick
     let mut awaiting_pong = false;
+    let mut waiting = Waiting::default();
+    let mut closing = ctx.server.closing();
 
     let reason = loop {
         // The user this connection acts as — itself, or (multiclient) the
         // user it attached to. Server-forced changes are addressed to it.
         let user = session.entry.clone();
         let batch_deadline = session.multiline_deadline();
-        tokio::select! {
+        // When the next waiting line may be handled.
+        let next_cost = waiting
+            .lines
+            .front()
+            .map(|line| line_cost(&session, line, &ctx.limits));
+        let next_at = next_cost.map(|cost| bucket.ready_at(Instant::now(), cost));
+        if next_at.is_none()
+            && let Some(end) = waiting.end.take()
+        {
+            break end;
+        }
+        let line = tokio::select! {
+            biased;
+
+            // Forced teardown: SendQ overflow, KILL, or K-Line.
+            () = entry.kill.notified() => {
+                break entry.take_kill_reason().unwrap_or_else(|| "Killed".to_owned());
+            }
+
+            // The server stops.
+            reason = closing.wait_for(Option::is_some) => {
+                break reason
+                    .ok()
+                    .and_then(|r| r.clone())
+                    .unwrap_or_else(|| "Server shutting down".to_owned());
+            }
+
             // An open multiline batch times out on its own clock, whatever
             // else the client sends meanwhile.
             () = async move {
@@ -273,16 +365,12 @@ pub async fn serve<S>(
                 }
             } => {
                 session.expire_multiline();
+                continue;
             }
 
             // Slot guard: a connection that never registers is closed.
             () = &mut reg_deadline, if !session.registered => {
                 break "Registration timeout".to_owned();
-            }
-
-            // Forced teardown: SendQ overflow, KILL, or K-Line.
-            () = entry.kill.notified() => {
-                break entry.take_kill_reason().unwrap_or_else(|| "Killed".to_owned());
             }
 
             // A server-forced nick change (nick reservation), applied here so
@@ -297,6 +385,7 @@ pub async fn serve<S>(
                 if let Some(reason) = session.quit.take() {
                     break reason;
                 }
+                continue;
             }
 
             // Idle ping / ping-timeout.
@@ -308,159 +397,173 @@ pub async fn serve<S>(
                     entry.send_direct(Line::bare().command("PING").trailing(&ctx.server.info.name).build());
                     awaiting_pong = true;
                 }
+                continue;
             }
 
-            frame = reader.next() => {
-                let Some(frame) = frame else {
-                    break "Connection closed".to_owned();
-                };
-                let line = match frame {
-                    Ok(line) => line,
-                    Err(err) => break format!("Input error: {err}"),
-                };
-                awaiting_pong = false; // any inbound traffic clears the ping wait
-                let parsed = Message::parse_with(&line, &ctx.limits);
-                // Inbound rate limit: sustained flooding drops the connection.
-                // A line of an open multiline batch costs a fraction of a
-                // command: the batch is one message, bounded by its own
-                // advertised `max-lines`/`max-bytes`, and a client that
-                // honours those must not be cut off as a flooder.
-                let cost = match &parsed {
-                    Ok(message) if session.is_multiline_line(message) => MULTILINE_LINE_COST,
-                    _ => 1.0,
-                };
-                if !bucket.try_consume_cost(Instant::now(), cost) {
-                    break "Excess Flood".to_owned();
+            // The next waiting line has its turn.
+            () = async move {
+                match next_at {
+                    // Without a timer, which takes a millisecond at least.
+                    Some(at) if at <= Instant::now() => {}
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
                 }
-                match parsed {
-                    Ok(message) => {
-                        Metrics::incr(&ctx.server.metrics.commands_total);
-                        session.entry.data.lock().last_active = crate::state::now_unix();
-                        command::settle(&ctx.server, &message).await;
-                        // A multiline batch ends: room for it on its links,
-                        // kept until it is relayed (see `LinkRoom`).
-                        let room = match session.multiline_end_room(&message) {
-                            Some((links, lines)) => {
-                                match room_for_multiline_end(&mut session, &entry, links, lines).await {
-                                    Some(room) => Some(room),
-                                    // Killed meanwhile: the batch goes nowhere.
-                                    None => {
-                                        break entry
-                                            .take_kill_reason()
-                                            .unwrap_or_else(|| "Killed".to_owned());
-                                    }
-                                }
-                            }
-                            None => None,
-                        };
-                        // A logout forced while the command waited (its
-                        // account was dropped, say) applies before it runs.
-                        if session.entry.take_forced_logout() {
-                            session.apply_forced_logout();
-                        }
-                        session.begin_label(&message);
-                        let label = command::metric_label(&message);
-                        let started = Instant::now();
-                        command::dispatch(&mut session, &message);
-                        drop(room);
-                        let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                        ctx.server.metrics.commands.observe(label, micros);
-                        session.end_label();
-                        // A reply larger than the SendQ goes out as the
-                        // client reads it; one that cannot drain in time
-                        // ends the connection like any SendQ overflow.
-                        if let Some(lines) = session.take_stream() {
-                            let conn = session.conn.clone();
-                            let drain = tokio::time::timeout(STREAM_TIMEOUT, async move {
-                                for line in lines {
-                                    if !conn.send_direct_wait(line).await {
-                                        return false;
-                                    }
-                                }
-                                true
-                            });
-                            // A KILL (or K-Line) while the client is slow to
-                            // read ends it now, with its own reason.
-                            // An open multiline batch keeps its own clock
-                            // meanwhile: its TIMEOUT is not held back by
-                            // the drain.
-                            tokio::pin!(drain);
-                            let sent = loop {
-                                let batch_deadline = session.multiline_deadline();
-                                tokio::select! {
-                                    sent = &mut drain => break Some(sent),
-                                    () = entry.kill.notified() => break None,
-                                    () = async move {
-                                        match batch_deadline {
-                                            Some(at) => tokio::time::sleep_until(at).await,
-                                            None => std::future::pending().await,
-                                        }
-                                    } => session.expire_multiline(),
-                                }
-                            };
-                            match sent {
-                                // The client read the whole reply: the
-                                // ticks missed while draining are not an
-                                // unanswered ping.
-                                Some(Ok(true)) => {
-                                    ping.reset();
-                                    awaiting_pong = false;
-                                }
-                                Some(_) => break "SendQ exceeded".to_owned(),
-                                None => {
-                                    break entry
-                                        .take_kill_reason()
-                                        .unwrap_or_else(|| "Killed".to_owned());
-                                }
-                            }
-                        }
-                    }
-                    Err(
-                        ferrix_protocol::parser::ParseError::TagsTooLong { .. }
-                        | ferrix_protocol::parser::ParseError::BodyTooLong { .. },
-                    ) => {
-                        // Over-long input is refused, never relayed.
-                        session.numeric(
-                            crate::numeric::ERR_INPUTTOOLONG,
-                            &[],
-                            Some("Input line was too long"),
-                        );
-                    }
-                    Err(ferrix_protocol::parser::ParseError::InvalidUtf8 { .. }) => {
-                        // UTF8ONLY: refuse the line visibly (IRCv3 utf8only).
-                        let verb = command_of(&line);
-                        // The utf8only spec mandates this FAIL whatever the
-                        // client negotiated.
-                        session.send(
-                            Line::server(&ctx.server.info.name)
-                                .command("FAIL")
-                                .param(&verb)
-                                .param("INVALID_UTF8")
-                                .trailing("Message rejected: not UTF-8"),
-                        );
-                    }
-                    Err(ferrix_protocol::parser::ParseError::InvalidCommand) => {
-                        // A command token that is not a valid verb (e.g. with
-                        // `_` or digits) is still an unknown command: answer
-                        // 421, labeled when the client asked for a label.
-                        if let Some((verb, stand_in)) = unknown_command_stand_in(&line)
-                            && let Ok(message) = Message::parse_with(&stand_in, &ctx.limits)
+            } => match waiting.pop() {
+                Some(line) => {
+                    bucket.consume(Instant::now(), next_cost.unwrap_or(1.0));
+                    line
+                }
+                None => continue,
+            },
+
+            // Input is read on while lines wait, so that a client that never
+            // stops is told apart from one that sends a burst.
+            frame = reader.next(), if waiting.end.is_none() => {
+                match frame {
+                    Some(Ok(line)) => {
+                        awaiting_pong = false; // any inbound traffic clears the ping wait
+                        waiting.push(bytes::Bytes::copy_from_slice(&line));
+                        if waiting.lines.len() > ctx.recv_queue.max(1)
+                            || waiting.bytes > RECV_QUEUE_BYTES
                         {
-                            session.begin_label(&message);
-                            session.numeric(
-                                crate::numeric::ERR_UNKNOWNCOMMAND,
-                                &[&verb],
-                                Some("Unknown command"),
-                            );
-                            session.end_label();
+                            break "Excess Flood".to_owned();
                         }
                     }
-                    Err(err) => debug!(%peer, %err, "ignoring malformed line"),
+                    Some(Err(err)) => waiting.end = Some(format!("Input error: {err}")),
+                    None => waiting.end = Some("Connection closed".to_owned()),
                 }
-                if let Some(reason) = session.quit.take() {
-                    break reason;
+                continue;
+            }
+        };
+
+        let parsed = Message::parse_with(&line, &ctx.limits);
+        match parsed {
+            Ok(message) => {
+                Metrics::incr(&ctx.server.metrics.commands_total);
+                session.entry.data.lock().last_active = crate::state::now_unix();
+                command::settle(&ctx.server, &message).await;
+                // A multiline batch ends: room for it on its links,
+                // kept until it is relayed (see `LinkRoom`).
+                let room = match session.multiline_end_room(&message) {
+                    Some((links, lines)) => {
+                        match room_for_multiline_end(&mut session, &entry, links, lines).await {
+                            Some(room) => Some(room),
+                            // Killed meanwhile: the batch goes nowhere.
+                            None => {
+                                break entry
+                                    .take_kill_reason()
+                                    .unwrap_or_else(|| "Killed".to_owned());
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                // A logout forced while the command waited (its
+                // account was dropped, say) applies before it runs.
+                if session.entry.take_forced_logout() {
+                    session.apply_forced_logout();
+                }
+                session.begin_label(&message);
+                let label = command::metric_label(&message);
+                let started = Instant::now();
+                command::dispatch(&mut session, &message);
+                drop(room);
+                let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                ctx.server.metrics.commands.observe(label, micros);
+                session.end_label();
+                // A reply larger than the SendQ goes out as the
+                // client reads it; one that cannot drain in time
+                // ends the connection like any SendQ overflow.
+                if let Some(lines) = session.take_stream() {
+                    let conn = session.conn.clone();
+                    let drain = tokio::time::timeout(STREAM_TIMEOUT, async move {
+                        for line in lines {
+                            if !conn.send_direct_wait(line).await {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    // A KILL (or K-Line) while the client is slow to
+                    // read ends it now, with its own reason.
+                    // An open multiline batch keeps its own clock
+                    // meanwhile: its TIMEOUT is not held back by
+                    // the drain.
+                    tokio::pin!(drain);
+                    let sent = loop {
+                        let batch_deadline = session.multiline_deadline();
+                        tokio::select! {
+                            sent = &mut drain => break Some(sent),
+                            () = entry.kill.notified() => break None,
+                            () = async move {
+                                match batch_deadline {
+                                    Some(at) => tokio::time::sleep_until(at).await,
+                                    None => std::future::pending().await,
+                                }
+                            } => session.expire_multiline(),
+                        }
+                    };
+                    match sent {
+                        // The client read the whole reply: the
+                        // ticks missed while draining are not an
+                        // unanswered ping.
+                        Some(Ok(true)) => {
+                            ping.reset();
+                            awaiting_pong = false;
+                        }
+                        Some(_) => break "SendQ exceeded".to_owned(),
+                        None => {
+                            break entry
+                                .take_kill_reason()
+                                .unwrap_or_else(|| "Killed".to_owned());
+                        }
+                    }
                 }
             }
+            Err(
+                ferrix_protocol::parser::ParseError::TagsTooLong { .. }
+                | ferrix_protocol::parser::ParseError::BodyTooLong { .. },
+            ) => {
+                // Over-long input is refused, never relayed.
+                session.numeric(
+                    crate::numeric::ERR_INPUTTOOLONG,
+                    &[],
+                    Some("Input line was too long"),
+                );
+            }
+            Err(ferrix_protocol::parser::ParseError::InvalidUtf8 { .. }) => {
+                // UTF8ONLY: refuse the line visibly (IRCv3 utf8only).
+                let verb = command_of(&line);
+                // The utf8only spec mandates this FAIL whatever the
+                // client negotiated.
+                session.send(
+                    Line::server(&ctx.server.info.name)
+                        .command("FAIL")
+                        .param(&verb)
+                        .param("INVALID_UTF8")
+                        .trailing("Message rejected: not UTF-8"),
+                );
+            }
+            Err(ferrix_protocol::parser::ParseError::InvalidCommand) => {
+                // A command token that is not a valid verb (e.g. with
+                // `_` or digits) is still an unknown command: answer
+                // 421, labeled when the client asked for a label.
+                if let Some((verb, stand_in)) = unknown_command_stand_in(&line)
+                    && let Ok(message) = Message::parse_with(&stand_in, &ctx.limits)
+                {
+                    session.begin_label(&message);
+                    session.numeric(
+                        crate::numeric::ERR_UNKNOWNCOMMAND,
+                        &[&verb],
+                        Some("Unknown command"),
+                    );
+                    session.end_label();
+                }
+            }
+            Err(err) => debug!(%peer, %err, "ignoring malformed line"),
+        }
+        if let Some(reason) = session.quit.take() {
+            break reason;
         }
     };
 

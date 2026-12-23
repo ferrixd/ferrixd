@@ -3261,7 +3261,37 @@ impl Session {
             self.numeric(ERR_ERRONEUSNICKNAME, &[nick], Some("Erroneous nickname"));
             return;
         }
+        if self.registered && nick != self.entry.nick() && !self.nick_change_allowed(nick) {
+            return;
+        }
         self.change_nick(nick, true);
+    }
+
+    /// Whether the client may change its nick once more now; else a `438`.
+    fn nick_change_allowed(&mut self, nick: &str) -> bool {
+        let (limit, window) = self.server.nick_change_limit();
+        if limit == 0 {
+            return true;
+        }
+        let window = std::time::Duration::from_secs(window);
+        self.nick_changes.retain(|at| at.elapsed() < window);
+        if self.nick_changes.len() < limit {
+            self.nick_changes.push_back(tokio::time::Instant::now());
+            return true;
+        }
+        let wait = self
+            .nick_changes
+            .front()
+            .map_or(window, |at| window.saturating_sub(at.elapsed()));
+        let wait = wait.as_secs() + 1;
+        self.numeric(
+            ERR_NICKTOOFAST,
+            &[nick],
+            Some(&format!(
+                "Nick change too fast. Please wait {wait} second(s)"
+            )),
+        );
+        false
     }
 
     /// RFC 2811 §4.2.1: `anonymous` is the identity every member of an
@@ -8104,6 +8134,7 @@ impl Session {
 
     fn cmd_admin(&self) {
         let info = &self.server.info;
+        let [location, organization, contact] = self.server.admin_info();
         self.numeric(
             RPL_ADMINME,
             &[&info.name],
@@ -8112,21 +8143,26 @@ impl Session {
         self.numeric(
             RPL_ADMINLOC1,
             &[],
-            Some(&format!("Network: {}", info.network)),
+            Some(&location.unwrap_or_else(|| format!("Network: {}", info.network))),
         );
-        self.numeric(RPL_ADMINLOC2, &[], Some(&format!("Server: {}", info.name)));
+        self.numeric(
+            RPL_ADMINLOC2,
+            &[],
+            Some(&organization.unwrap_or_else(|| format!("Server: {}", info.name))),
+        );
         self.numeric(
             RPL_ADMINEMAIL,
             &[],
-            Some("Contact your network's operators"),
+            Some(&contact.unwrap_or_else(|| "Contact your network's operators".to_owned())),
         );
     }
 
     fn cmd_info(&self) {
         for line in [
             format!("{} — the Ferrous IRC Daemon", self.server.info.version),
-            "A from-scratch, memory-safe, IRCv3-complete IRC server in Rust.".to_owned(),
-            "Zero unsafe code; TLS-first; horizontally shardable.".to_owned(),
+            "An IRC server in Rust with IRCv3 support, federation and WebAssembly plugins."
+                .to_owned(),
+            "https://github.com/ferrixd/ferrixd".to_owned(),
         ] {
             self.numeric(RPL_INFO, &[], Some(&line));
         }

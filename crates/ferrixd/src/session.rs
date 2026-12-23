@@ -128,6 +128,9 @@ pub struct Session {
     stream: RefCell<Option<Vec<Bytes>>>,
     /// The reply of a command run with [`Session::paced`], so far.
     collected: RefCell<Option<Vec<Bytes>>>,
+    /// When the client changed its nick lately (see `[limits]
+    /// nick_changes`).
+    pub nick_changes: std::collections::VecDeque<tokio::time::Instant>,
     /// The reference of a reply batch this connection's handler has open
     /// (see [`Session::open_reply_batch`]): every reply sent meanwhile is
     /// tagged with it.
@@ -404,6 +407,7 @@ impl Session {
             label_open: RefCell::new(None),
             stream: RefCell::new(None),
             collected: RefCell::new(None),
+            nick_changes: std::collections::VecDeque::new(),
             reply_batch: RefCell::new(None),
         }
     }

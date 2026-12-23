@@ -68,6 +68,7 @@ fn test_context() -> ConnContext {
         sendq_lines: 1024,
         recv_burst: 200,
         recv_rate: 200,
+        recv_queue: 256,
         ping_interval: Duration::from_secs(120),
     }
 }
@@ -572,6 +573,7 @@ async fn excess_flood_disconnects() {
     let mut ctx = test_context();
     ctx.recv_burst = 5;
     ctx.recv_rate = 1;
+    ctx.recv_queue = 20;
     let mut c = Conn::spawn(ctx, 7401);
     c.register("alice").await;
 
@@ -1023,6 +1025,7 @@ async fn channel_limit_is_enforced() {
         sendq_lines: 1024,
         recv_burst: 200,
         recv_rate: 200,
+        recv_queue: 256,
         ping_interval: Duration::from_secs(120),
     };
     let mut a = Conn::spawn(ctx, 9820);
@@ -2859,6 +2862,37 @@ async fn webirc_rewrites_apparent_host() {
         whois.contains("198.51.100.7"),
         "WEBIRC IP was not applied: {whois}"
     );
+}
+
+#[tokio::test]
+async fn webirc_reads_every_flag() {
+    let ctx = test_context();
+    ctx.server
+        .set_webirc_gateways(vec![ferrixd::config::WebircConfig {
+            name: "gw".to_owned(),
+            password: "s3cret".to_owned(),
+            hosts: vec!["127.0.0.*".to_owned()],
+        }]);
+    // In one parameter, as gateways send them, and in several.
+    for (n, (flags, secure)) in [
+        (":secure remote-port=1", true),
+        (":remote-port=1 local-port=2 secure", true),
+        ("remote-port=1 secure", true),
+        (":remote-port=1", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut conn = Conn::spawn(ctx.clone(), 13230 + u16::try_from(n).unwrap());
+        conn.send(&format!(
+            "WEBIRC s3cret gw host.example 198.51.100.7 {flags}"
+        ))
+        .await;
+        let nick = format!("web{n}");
+        conn.register(&nick).await;
+        let whois = reply(&mut conn, &format!("WHOIS {nick}")).await;
+        assert_eq!(whois.contains(" 671 "), secure, "{flags}: {whois}");
+    }
 }
 
 #[tokio::test]
@@ -5738,7 +5772,7 @@ async fn inbound_links_follow_rehashed_link_config() {
     let leaf_client = ferrixd::tls::build_link_client_config(&leaf.tls_config()).unwrap();
     let to_hub = ferrixd::config::LinkConfig {
         name: "hub.test".to_owned(),
-        connect: Some(hub_addr),
+        connect: Some((hub_addr).into()),
         fingerprint: hub.fingerprint.clone(),
         password: "s3cret".to_owned(),
         protocol: ferrixd::config::LinkProtocol::Ferrix,
@@ -5845,7 +5879,7 @@ async fn linked_call_servers(tag: &str) -> (LinkNode, LinkNode, ConnContext, Con
     let leaf_client = ferrixd::tls::build_link_client_config(&leaf.tls_config()).unwrap();
     let to_hub = ferrixd::config::LinkConfig {
         name: "hub.test".to_owned(),
-        connect: Some(hub_addr),
+        connect: Some((hub_addr).into()),
         fingerprint: hub.fingerprint.clone(),
         password: "s3cret".to_owned(),
         protocol: ferrixd::config::LinkProtocol::Ferrix,
@@ -6883,7 +6917,7 @@ async fn link_pins_rotate_through_an_explicit_overlap() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let to_hub = ferrixd::config::LinkConfig {
         name: "hub.test".to_owned(),
-        connect: Some(listener.local_addr().unwrap()),
+        connect: Some((listener.local_addr().unwrap()).into()),
         fingerprint: hub.fingerprint.clone(),
         password: "s3cret".to_owned(),
         ..Default::default()
@@ -11008,4 +11042,92 @@ async fn isupport_escapes_configured_text() {
     a.send("USER alice 0 * :Alice").await;
     let line = a.expect("NETWORK=").await;
     assert!(line.contains("NETWORK=My\\x20Net\\x3D1\\x5C2"), "{line}");
+}
+
+#[tokio::test]
+async fn a_burst_waits_and_a_flood_ends() {
+    let mut ctx = test_context();
+    (ctx.recv_burst, ctx.recv_rate) = (20, 10);
+    let mut a = client(&ctx, 13220, "alice", "", &[]).await;
+    let joins: String = (0..30).map(|n| format!("JOIN #c{n}\r\n")).collect();
+    a.send(joins.trim_end()).await;
+    a.expect("JOIN #c29").await;
+
+    ctx.recv_queue = 50;
+    let mut b = client(&ctx, 13221, "bob", "", &[]).await;
+    let pings: String = (0..200).map(|n| format!("PING {n}\r\n")).collect();
+    b.send(pings.trim_end()).await;
+    b.expect("Excess Flood").await;
+}
+
+/// Lines that wait are still handled when the client has hung up.
+#[tokio::test]
+async fn waiting_lines_are_handled_before_a_hangup() {
+    let mut ctx = test_context();
+    (ctx.recv_burst, ctx.recv_rate) = (12, 20);
+    let mut a = client(&ctx, 13222, "alice", "", &["#m"]).await;
+    let mut b = client(&ctx, 13223, "bob", "", &["#m"]).await;
+    let lines: String = (0..20).map(|n| format!("PRIVMSG #m :n{n}\r\n")).collect();
+    b.send(&format!("{lines}QUIT :done")).await;
+    drop(b);
+    let seen = a.expect("QUIT").await;
+    assert!(seen.contains("n19") && seen.contains("done"), "{seen}");
+}
+
+#[tokio::test]
+async fn nick_changes_are_limited() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13224, "alice", "", &[]).await;
+    for n in 0..5 {
+        let line = reply(&mut a, &format!("NICK alice{n}")).await;
+        assert!(
+            line.contains(&format!("NICK :alice{n}")) || line.contains(&format!("NICK alice{n}")),
+            "{line}"
+        );
+    }
+    let line = reply(&mut a, "NICK alice9").await;
+    assert!(line.contains(" 438 ") && line.contains("wait"), "{line}");
+}
+
+#[tokio::test]
+async fn admin_shows_the_configured_contact() {
+    let (ctx, config) = (test_context(), parse_config("").unwrap());
+    let mut config = config;
+    config.server.admin_location = Some("Rack 7, Vienna".to_owned());
+    config.server.admin_contact = Some("admin@example.org".to_owned());
+    ctx.server.apply_config(&config).unwrap();
+    let mut a = client(&ctx, 13225, "alice", "", &[]).await;
+    let line = reply(&mut a, "ADMIN").await;
+    assert!(
+        line.contains(":Rack 7, Vienna") && line.contains(":admin@example.org"),
+        "{line}"
+    );
+    assert!(line.contains("Server: "), "{line}");
+}
+
+#[tokio::test]
+async fn everybody_is_told_when_the_server_stops() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13226, "alice", "", &[]).await;
+    let mut early = Conn::spawn(ctx.clone(), 13227);
+    early.send("NICK bob").await;
+    early.send("CAP LS").await;
+    early.expect("CAP").await;
+    let started = std::time::Instant::now();
+    let grace = std::time::Duration::from_secs(5);
+    let (_, a_end, early_end) = tokio::join!(
+        ctx.server.close_connections("Server shutting down", grace),
+        a.expect("ERROR"),
+        early.expect("ERROR"),
+    );
+    for line in [a_end, early_end] {
+        assert!(
+            line.contains("Closing link: Server shutting down"),
+            "{line}"
+        );
+    }
+    assert!(
+        started.elapsed() < grace,
+        "it waited although nobody was left"
+    );
 }

@@ -347,6 +347,13 @@ pub struct History {
     erase_seq: std::sync::atomic::AtomicU64,
 }
 
+/// Where the msgid counter starts: at the clock, so that a server without
+/// persistence does not give the ids of its last run again. The low bits
+/// leave room for 65,536 messages a millisecond.
+fn first_id() -> u64 {
+    crate::state::now_millis() << 16
+}
+
 impl History {
     /// Create a history keeping at most `max_per_target` messages per target and
     /// at most `max_targets` distinct targets (rings) in memory.
@@ -356,7 +363,7 @@ impl History {
             max_per_target: max_per_target.max(1),
             max_targets: max_targets.max(1),
             log: DashMap::new(),
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(first_id()),
             msgid_prefix: OnceLock::new(),
             persist: OnceLock::new(),
             erasing: ErasePending::default(),
@@ -407,7 +414,7 @@ impl History {
     /// Seed the msgid counter after loading persisted history so new ids stay
     /// unique and monotonic across restarts.
     pub fn seed_next_id(&self, next: u64) {
-        self.next_id.store(next.max(1), Ordering::Relaxed);
+        self.next_id.fetch_max(next, Ordering::Relaxed);
     }
 
     /// Allocate a unique, monotonically-increasing message id.
@@ -1134,5 +1141,20 @@ mod tests {
         assert_eq!(h.latest("#c500", &Selector::Latest, 1, true).len(), 1);
         // A long-evicted early target is gone.
         assert!(h.latest("#c1", &Selector::Latest, 1, true).is_empty());
+    }
+
+    #[test]
+    fn a_new_run_does_not_repeat_ids() {
+        let first = History::new(10, 10);
+        let ids: Vec<String> = (0..1000).map(|_| first.next_msgid()).collect();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // No persistence, so nothing seeds the second one.
+        let second = History::new(10, 10).next_msgid();
+        assert!(ids.is_sorted());
+        assert!(*ids.last().unwrap() < second, "{second}");
+        // An older database does not turn the counter back.
+        let third = History::new(10, 10);
+        third.seed_next_id(5);
+        assert!(third.next_msgid() >= second);
     }
 }

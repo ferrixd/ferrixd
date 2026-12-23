@@ -116,6 +116,7 @@ impl Net {
                     sendq_lines: 4096,
                     recv_burst: 1000,
                     recv_rate: 1000,
+                    recv_queue: 256,
                     ping_interval: Duration::from_secs(120),
                 },
                 server,
@@ -183,7 +184,7 @@ impl Net {
         });
         let peer = LinkConfig {
             name: self.nodes[b].server.info.name.clone(),
-            connect: Some(proxy_addr),
+            connect: Some((proxy_addr).into()),
             fingerprint: self.nodes[b].fingerprint.clone(),
             password: "s3cret".to_owned(),
             protocol: LinkProtocol::Ferrix,
@@ -1029,4 +1030,24 @@ async fn an_operator_changes_modes_for_a_remote_member() {
     assert!(done.contains("-o+o alice bob"), "{done}");
     alice.expect("-o+o alice bob").await;
     net.converged().await;
+}
+
+#[tokio::test]
+async fn a_stopping_server_splits_with_its_reason() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    let mut bob = net.client(1, "bob").await;
+    alice.run("JOIN #m").await;
+    net.converged().await;
+    bob.run("JOIN #m").await;
+    net.converged().await;
+    net.nodes[1]
+        .server
+        .close_connections("Server shutting down", Duration::from_secs(5))
+        .await;
+    let quit = alice.expect("QUIT").await;
+    assert!(quit.contains("bob"), "{quit}");
+    let a = net.nodes[0].server.clone();
+    wait_for("the link to end", || a.link_count() == 0).await;
 }

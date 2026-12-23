@@ -860,6 +860,13 @@ pub enum AuthError {
     InvalidCredentials,
 }
 
+/// Whether `text` is a password hash this server can check.
+#[must_use]
+pub fn is_password_hash(text: &str) -> bool {
+    PasswordHash::new(text)
+        .is_ok_and(|h| h.algorithm.as_str().starts_with("argon2") && h.hash.is_some())
+}
+
 impl AccountStore {
     /// Create an empty store.
     #[must_use]
