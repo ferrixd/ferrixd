@@ -83,6 +83,7 @@ test.describe('with camera and microphone', () => {
     await ringing.getByRole('button', { name: /^Accept/ }).first().click();
     await expect(ann.locator('.call-waiting')).toBeHidden();
     await expect(ann.locator('.call-panel')).toHaveAttribute('data-status', 'connected', { timeout: 20_000 });
+    for (const page of [ann, ben]) await expect(page.locator('.call-lock')).toHaveClass(/\bon\b/);
     await ann.getByRole('button', { name: 'Hang up' }).click();
     await expect(ben.locator('.call-panel')).toBeHidden();
     for (const page of [ann, ben]) await page.context().close();
