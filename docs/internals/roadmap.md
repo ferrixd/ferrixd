@@ -190,6 +190,12 @@ holding the 1.x stability promise:
   opt-in [reporting](/guide/reporting) to a directory service, documentation
   per version, functional tests of the release archives, and a
   [prepared security assessment](/internals/security-assessment).
+- **1.14 — web client quality.** The chat and call interface
+  [reviewed and reworked](/internals/web-client-audit), browser tests in three
+  engines, [accessibility](/guide/accessibility) checked against WCAG 2.2 AA,
+  a [browser matrix](/reference/browser-compatibility),
+  [call quality](/reference/media-quality) measured on emulated networks, and
+  the client's [architecture](/internals/web-client) documented.
 
 ## Horizon
 

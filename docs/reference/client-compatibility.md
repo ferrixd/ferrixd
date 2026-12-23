@@ -15,7 +15,7 @@ Tested on 2026-12-22 with ferrixd 1.12, on Linux:
 | [HexChat](https://hexchat.github.io/) | 2.16.2, the last release: the project is archived | desktop |
 | [Halloy](https://halloy.chat/) | 2026.10.1 | desktop |
 | [The Lounge](https://thelounge.chat/) | 4.5.2 | self-hosted web client that stays connected |
-| [ferrixd's web client](/guide/web-client) | 1.12 | web |
+| [ferrixd's web client](/guide/web-client) | 1.14 | web |
 
 Each client connected to a real server, with its default settings apart
 from the address and the login. A second user then sent it messages with

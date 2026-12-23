@@ -35,12 +35,14 @@ IRCv3 specifications, and documentation that says what is and is not
 guaranteed — for example
 [when a message is durable](https://ferrixd.github.io/ferrixd/guide/persistence).
 
-**Version 1.13.0** is the current release of the 1.x line, which has been
-stable since 1.0 (July 2026). 1.13 is the production readiness release: a
-complete [production guide](https://ferrixd.github.io/ferrixd/guide/deployment)
-with [capacity planning](https://ferrixd.github.io/ferrixd/guide/capacity-planning),
-a ready-made [monitoring bundle](https://ferrixd.github.io/ferrixd/guide/monitoring),
-and [notice of new versions](https://ferrixd.github.io/ferrixd/guide/updates).
+**Version 1.14.0** is the current release of the 1.x line, which has been
+stable since 1.0 (July 2026). 1.14 is the web client release: a
+reworked chat and call interface, tested in Chromium, Firefox and WebKit on
+every change, with its
+[accessibility](https://ferrixd.github.io/ferrixd/guide/accessibility),
+[browser support](https://ferrixd.github.io/ferrixd/reference/browser-compatibility)
+and [call quality](https://ferrixd.github.io/ferrixd/reference/media-quality)
+written down.
 The 1.x line includes:
 
 - the IRC core with **34 negotiable IRCv3 capabilities**, server-side
@@ -391,7 +393,7 @@ irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.13.0` (PowerShell: `... install v1.13.0`);
+`sh -s -- install --version v1.14.0` (PowerShell: `... install v1.14.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -455,7 +457,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/ferrixd/ferrixd:latest` (or a version tag such as
-`1.13.0`). Map `8443` as well when you enable the `[web]` listener.
+`1.14.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and

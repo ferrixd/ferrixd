@@ -6,6 +6,70 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.14.0] — 2026-12-23
+
+The web client release: the chat and the calls were reviewed and reworked, and
+real browsers now test them against a real server on every change. The server
+itself is the same as in 1.13.
+
+### Upgrading from 1.13
+
+- **Nothing has to change.** Replace the web client (`[web] root`) and the
+  binary, and restart. There are no new settings, no database changes and no
+  new frames between servers.
+- **Open tabs offer a reload** by themselves. Saved logins, settings and
+  joined channels are kept.
+- **The client needs a browser from 2023 or later**: Chrome or Edge 111,
+  Firefox 121, Safari 16.4
+  ([matrix](https://ferrixd.github.io/ferrixd/reference/browser-compatibility)).
+- **`Alt+S`, `Alt+H`, `Alt+F` and `Alt+P`** are new shortcuts during a call.
+  `Ctrl+K`, `Ctrl+Shift+F`, `Ctrl+,` and `Ctrl+/` are new everywhere.
+- **Rolling back** to 1.13 or older needs no conversion. For versions before
+  1.13, see the notes on configuration there.
+
+### Added
+
+- **Search** (#150). Messages in your channels and direct messages, with
+  `from:` and `in:`; a result opens in the conversation.
+- **Go to any conversation** with `Ctrl+K`, and a list of all shortcuts with
+  `Ctrl+/` (#150).
+- **Messages that could not be sent stay**, with the reason, to be sent
+  again, edited or discarded (#150).
+- **Calls** (#149): grid and speaker layouts, pinning, a small window and
+  picture in picture, full screen, raised hands, a movable self view, the front
+  and rear camera of a phone, a microphone meter before joining, and a call
+  screen made for phones.
+- **Installing as an app** is offered in the settings, with proper icons on
+  every system (#133).
+- **[Browser tests](https://ferrixd.github.io/ferrixd/internals/web-client#working-on-it)** (#132)
+  in Chromium, Firefox and WebKit, for every pull request.
+- **Documentation**: [browser compatibility](https://ferrixd.github.io/ferrixd/reference/browser-compatibility)
+  (#133), [accessibility](https://ferrixd.github.io/ferrixd/guide/accessibility) (#134),
+  [call quality](https://ferrixd.github.io/ferrixd/reference/media-quality) on slow and lossy
+  networks (#135), the [client's architecture](https://ferrixd.github.io/ferrixd/internals/web-client)
+  (#144), and the [review](https://ferrixd.github.io/ferrixd/internals/web-client-audit)
+  behind this release (#149, #150).
+
+### Changed
+
+- **Busy channels are much cheaper to show**: a new message no longer redraws
+  the conversation (#150).
+- **Accessibility** (#134): everything works from the keyboard, new messages
+  and call events are announced, and all colours meet WCAG AA in both themes.
+- **Calls survive more** (#149): after a change of network the client looks for
+  a new path at once, and a headset that is unplugged is replaced by another
+  device, with a notice.
+- **Ending a call for everyone** and deleting a message ask first.
+- Each conversation keeps its reading position and unsent text (#150).
+
+### Fixed
+
+- A channel joined while the client was still connecting was never joined.
+- Scrolling up could stop loading older messages, and messages sent within the
+  same moment could appear in the wrong order.
+- After a long disconnection only the newest messages were fetched, leaving a
+  gap.
+
 ## [1.13.0] — 2026-12-22
 
 The production readiness release: what it takes to run ferrixd for other
@@ -2008,7 +2072,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.13.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.14.0...HEAD
+[1.14.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.14.0
 [1.13.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.13.0
 [1.12.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.12.0
 [1.11.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.11.0
