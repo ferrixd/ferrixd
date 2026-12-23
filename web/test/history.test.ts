@@ -107,6 +107,50 @@ describe('a long history', () => {
     await settled();
     expect(texts(c).length).toBe(100);
   });
+
+  it('does not take an older page that is still coming for the newest one', async () => {
+    const { chat, c } = withHistory(3000);
+    await settled();
+    for (let i = 0; i < 12; i++) {
+      chat.loadOlder(c);
+      await settled();
+    }
+    chat.loadOlder(c);
+    chat.toLatest(c);
+    for (let i = 0; i < 3; i++) await settled();
+    expect(texts(c).at(-1)).toBe('line 2999');
+    // One page, and not two with a hole in between.
+    expect(texts(c)).toHaveLength(50);
+    expect(c.newer.value).toBeNull();
+  });
+
+  it('shows the end after a jump to the newest, whatever was scrolled meanwhile', async () => {
+    const { chat, c } = withHistory(3000);
+    await settled();
+    await toTheTop(chat, c);
+    const scope = new Scope();
+    const host = document.createElement('div');
+    document.body.append(host);
+    host.append(messagePane(scope, { chat, showEvents: () => true, markdown: () => false, canUpload: () => false, uploadTarget: () => null }, c));
+    const scroller = host.querySelector<HTMLElement>('.scroller')!;
+    let top = 300;
+    Object.defineProperties(scroller, {
+      scrollHeight: { get: () => 1000 },
+      clientHeight: { get: () => 200 },
+      scrollTop: { get: () => top },
+      scrollTo: { value: (to: { top: number }) => (top = Math.min(800, to.top)) },
+    });
+    scroller.dispatchEvent(new Event('scroll'));
+    host.querySelector<HTMLElement>('.jump-latest')!.click();
+    // The last of the user's own scrolling arrives after the click.
+    top = 100;
+    scroller.dispatchEvent(new Event('scroll'));
+    for (let i = 0; i < 3; i++) await settled();
+    expect(texts(c).at(-1)).toBe('line 2999');
+    expect(top).toBe(800);
+    scope.dispose();
+    host.remove();
+  });
 });
 
 describe('reactions and deletions in the history', () => {

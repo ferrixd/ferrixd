@@ -169,6 +169,12 @@ export class Buffer {
   start: Cursor | null = null;
   end: Cursor | null = null;
   readonly loose = new LooseReactions();
+  /** The newest messages are to be loaded once the request that is out has
+   * its answer. */
+  latestNext = false;
+  /** The window was replaced by the newest messages: the view has to go to
+   * its end, wherever it was. */
+  toEnd = false;
   private historyTimer: ReturnType<typeof setTimeout> | undefined;
   readonly readMarker = signal(0);
   private readonly typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -251,6 +257,7 @@ export class Buffer {
   restart(lines: Line[]): void {
     for (const line of this.lines.peek()) this.loose.keep(line);
     const waiting = this.newer.peek() ?? [];
+    this.toEnd = true;
     this.lines.value = lines;
     this.start = this.end = this.newer.value = null;
     if (waiting.length) this.add(waiting, false, 'latest');
@@ -1311,6 +1318,7 @@ export class Chat {
       for (const id of deletedIn(buffer.lines.peek(), page, until)) buffer.update(id, redacted);
       const lines = this.readPage(buffer, b.messages);
       this.placePage(buffer, { kind, lines, page, gap, full: page.length >= HISTORY_PAGE && !ended, lost: kind === 'after' && !page.length && !ended });
+      if (buffer.latestNext && !buffer.request) this.toLatest(buffer);
       this.dropConfirmed(buffer, lines.filter((l) => !l.msgid || !known.has(l.msgid)));
       if (!buffer.request) buffer.setLoading(false);
       if (!buffer.newer.peek() && !this.visible(buffer)) this.recount(buffer);
@@ -1441,7 +1449,10 @@ export class Chat {
 
   /** Leave the place in the history for the newest messages. */
   toLatest(buffer: Buffer): void {
-    if (this.client.has('draft/chathistory')) this.askHistory(buffer, { kind: 'restart', from: null, gap: null });
+    // An answer does not say what it answers: the page that is still coming
+    // would be taken for the newest one.
+    buffer.latestNext = !!buffer.request && buffer.loadingHistory.peek();
+    if (!buffer.latestNext && this.client.has('draft/chathistory')) this.askHistory(buffer, { kind: 'restart', from: null, gap: null });
   }
 
   markRead(buffer: Buffer): void {

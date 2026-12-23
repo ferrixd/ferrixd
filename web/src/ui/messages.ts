@@ -686,7 +686,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const arrived = moved ? 0 : arrivedIn(lines);
     lastKey = last?.key;
     if (detached) pinned = false;
-    const stick = pinned || ownNew || list.childElementCount === 0;
+    const jumped = buffer.toEnd && !detached;
+    if (jumped) buffer.toEnd = false;
+    const stick = pinned || ownNew || jumped || list.childElementCount === 0;
     const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
     const firstBefore = firstKey();
     const prevHeight = scroller.scrollHeight;
