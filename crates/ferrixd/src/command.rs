@@ -227,6 +227,14 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         // registration and verification work during the handshake.
         Some("REGISTER") => return session.cmd_register(params),
         Some("VERIFY") => return session.cmd_verify(params),
+        // Whoever forgot the password cannot log in first.
+        Some("ACCOUNT")
+            if params
+                .first()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("RESET")) =>
+        {
+            return session.account_reset(&params[1..]);
+        }
         // A directory service verifying that this server answers at the
         // address it is listed under. Unknown unless listing is enabled.
         Some("LISTING") if session.server.reporting.config().listing.enabled => {
@@ -1141,7 +1149,7 @@ const MAX_HOST_LEN: usize = 63;
 
 /// Whether `host` can stand in a `nick!user@host` prefix: nothing in it ends
 /// a parameter or the prefix, or starts a trailing one.
-fn is_valid_host(host: &str) -> bool {
+pub(crate) fn is_valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_HOST_LEN
         && !host.starts_with(':')
@@ -1525,11 +1533,10 @@ impl Session {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let sts = self.sts_token();
-                let mut line = cap::ls_line(
-                    sts.as_deref(),
-                    self.server.registration.email_required(),
-                    |c| self.server.cap_available(c),
-                );
+                let mut line =
+                    cap::ls_line(sts.as_deref(), self.server.registration.cap_policy(), |c| {
+                        self.server.cap_available(c)
+                    });
                 if self.server.passkeys.rp().is_some() {
                     let mechs = cap::SASL_MECHANISMS.join(",");
                     line = line.replace(

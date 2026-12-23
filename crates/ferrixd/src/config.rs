@@ -448,6 +448,19 @@ pub struct RegistrationConfig {
     /// Subject line of the verification mail (`{network}` substituted).
     #[serde(default = "default_verify_subject")]
     pub subject: String,
+    /// Fewest characters a new password may have (`REGISTER`, `ACCOUNT
+    /// PASSWORD`, `ACCOUNT RESET`, `ACCOUNT SET`). Existing passwords stay
+    /// valid.
+    #[serde(default = "default_min_password_length")]
+    pub min_password_length: usize,
+    /// Whether a forgotten password can be reset with a code sent to the
+    /// account's address (`ACCOUNT RESET`). Needs `verification`.
+    #[serde(default = "default_true")]
+    pub password_reset: bool,
+    /// Subject line of the mail with a password reset code (`{network}`
+    /// substituted).
+    #[serde(default = "default_reset_subject")]
+    pub reset_subject: String,
     /// Registrations allowed per source IP (IPv6: per /64) per hour; `0`
     /// disables the limit.
     #[serde(default = "default_registrations_per_ip")]
@@ -460,8 +473,9 @@ pub struct RegistrationConfig {
     #[serde(default)]
     pub smtp: Option<SmtpConfig>,
     /// External delivery command (`verification = "command"`): argv, run
-    /// with `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`,
-    /// `FERRIXD_NETWORK` and `FERRIXD_VERIFY_URL` in its environment.
+    /// with `FERRIXD_PURPOSE` (`verify` or `reset`), `FERRIXD_ACCOUNT`,
+    /// `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK` and
+    /// `FERRIXD_VERIFY_URL` in its environment.
     #[serde(default)]
     pub command: Vec<String>,
 }
@@ -474,6 +488,9 @@ impl Default for RegistrationConfig {
             code_length: default_code_length(),
             verify_url: None,
             subject: default_verify_subject(),
+            min_password_length: default_min_password_length(),
+            password_reset: true,
+            reset_subject: default_reset_subject(),
             max_per_ip_per_hour: default_registrations_per_ip(),
             before_connect: true,
             smtp: None,
@@ -517,6 +534,10 @@ pub struct SmtpConfig {
     pub password_env: Option<String>,
     /// Envelope and header sender address.
     pub from: String,
+    /// The name this server greets the relay with (`EHLO`). Defaults to
+    /// `[server] name`.
+    #[serde(default)]
+    pub helo_name: Option<String>,
     /// Overall timeout for one delivery, in seconds.
     #[serde(default = "default_smtp_timeout")]
     pub timeout_secs: u64,
@@ -537,6 +558,12 @@ pub enum SmtpSecurity {
 
 fn default_code_ttl() -> u64 {
     86_400
+}
+fn default_min_password_length() -> usize {
+    8
+}
+fn default_reset_subject() -> String {
+    "Reset your password for {network}".to_owned()
 }
 fn default_code_length() -> usize {
     8
@@ -727,7 +754,7 @@ pub struct FilehostConfig {
     /// Total bytes one account may keep stored (0 = unlimited).
     #[serde(default = "default_upload_quota")]
     pub quota_bytes: u64,
-    /// Uploads one account may make per hour.
+    /// Uploads one account may make per hour (0 = unlimited).
     #[serde(default = "default_uploads_per_hour")]
     pub uploads_per_hour: u32,
     /// Delete uploads after this many days (0 = keep forever).
@@ -2731,6 +2758,11 @@ impl Config {
                 "account_registration.code_length must be between 6 and 32".to_owned(),
             ));
         }
+        if !(1..=64).contains(&reg.min_password_length) {
+            return Err(ConfigError::Invalid(
+                "account_registration.min_password_length must be between 1 and 64".to_owned(),
+            ));
+        }
         match reg.verification {
             VerificationMode::Smtp if reg.smtp.is_none() => {
                 return Err(ConfigError::Invalid(
@@ -2752,6 +2784,14 @@ impl Config {
             return Err(ConfigError::Invalid(format!(
                 "account_registration.smtp.from {:?} is not an e-mail address",
                 smtp.from
+            )));
+        }
+
+        if let Some(name) = reg.smtp.as_ref().and_then(|s| s.helo_name.as_deref())
+            && !crate::command::is_valid_host(name)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "account_registration.smtp.helo_name {name:?} is not a host name"
             )));
         }
 

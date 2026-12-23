@@ -59,6 +59,13 @@ fn test_context() -> ConnContext {
         cloak_key: None,
         sts: None,
     });
+    // Accounts here have short passwords.
+    server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            min_password_length: 1,
+            ..Default::default()
+        });
     ConnContext {
         server,
         limits: Limits::default(),
@@ -3696,6 +3703,7 @@ async fn registration_requires_email_verification_when_configured() {
         .registration
         .set_config(ferrixd::config::RegistrationConfig {
             verification: ferrixd::config::VerificationMode::Command,
+            min_password_length: 1,
             command: vec![
                 "/bin/sh".to_owned(),
                 "-c".to_owned(),
@@ -3745,6 +3753,186 @@ async fn registration_requires_email_verification_when_configured() {
     c.send("WHOIS bob").await;
     let whois = c.expect("318").await;
     assert!(whois.contains("330 bob bob bob"), "{whois}");
+}
+
+async fn sasl_as(conn: &mut Conn, account: &str, password: &str) {
+    conn.send("AUTHENTICATE PLAIN").await;
+    conn.expect("AUTHENTICATE +").await;
+    conn.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload(account, password)
+    ))
+    .await;
+    conn.expect(" 903 ").await;
+}
+
+/// The text a delivery command wrote to `path`, once it did.
+async fn delivered(path: &std::path::Path) -> String {
+    for _ in 0..60 {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && text.ends_with('\n')
+        {
+            std::fs::remove_file(path).unwrap();
+            return text.trim().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nothing was delivered");
+}
+
+/// Codes are delivered by writing `<purpose> <account> <address> <code>` to
+/// a file.
+fn deliver_to(path: &std::path::Path) -> ferrixd::config::RegistrationConfig {
+    ferrixd::config::RegistrationConfig {
+        verification: ferrixd::config::VerificationMode::Command,
+        command: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "echo \"$FERRIXD_PURPOSE $FERRIXD_ACCOUNT $FERRIXD_EMAIL $FERRIXD_CODE\" > {}",
+                path.display()
+            ),
+        ],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_forgotten_password_is_reset_by_e_mail() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("mail");
+    let accounts = &ctx.server.accounts;
+    accounts
+        .register(
+            "alice",
+            "old password",
+            Some("a@example.test".to_owned()),
+            None,
+        )
+        .unwrap();
+
+    // Without a way to send mail there is no reset.
+    let mut c = Conn::spawn(ctx.clone(), 13240);
+    c.send("ACCOUNT RESET alice").await;
+    c.expect("RESET_UNAVAILABLE").await;
+    ctx.server.registration.set_config(deliver_to(&out));
+
+    let mut thief = client(&ctx, 13241, "thief", "sasl", &[]).await;
+    sasl_as(&mut thief, "alice", "old password").await;
+    let token = accounts
+        .issue_login_token(
+            "alice",
+            accounts.info("alice").unwrap().created_ms,
+            3_600_000,
+        )
+        .unwrap()
+        .token;
+
+    // The answer does not tell which accounts there are, and it works
+    // before the connection is registered.
+    c.send("ACCOUNT RESET nobody").await;
+    let unknown = c.expect("RESET_REQUESTED").await;
+    c.send("ACCOUNT RESET alice").await;
+    let known = c.expect("RESET_REQUESTED").await;
+    assert_eq!(known.replace("alice", "nobody"), unknown);
+    let mail = delivered(&out).await;
+    let code = mail
+        .strip_prefix("reset alice a@example.test ")
+        .expect(&mail)
+        .to_owned();
+
+    c.send("ACCOUNT RESET alice WRONGONE :new password").await;
+    c.expect("INVALID_CODE").await;
+    c.send("ACCOUNT RESET nobody WRONGONE :new password").await;
+    c.expect("INVALID_CODE").await;
+    c.send(&format!("ACCOUNT RESET alice {code} :short")).await;
+    c.expect("WEAK_PASSWORD").await;
+    assert!(accounts.verify_password("alice", "old password").is_ok());
+    c.send(&format!("ACCOUNT RESET alice {code} :new password"))
+        .await;
+    c.expect("PASSWORD_CHANGED").await;
+
+    assert!(accounts.verify_password("alice", "new password").is_ok());
+    assert!(accounts.verify_password("alice", "old password").is_err());
+    // Whoever was in is out, and so are the tokens.
+    thief.expect(" 901 ").await;
+    assert!(accounts.login_token_holder("alice", &token).is_none());
+    // The code is spent.
+    c.send(&format!("ACCOUNT RESET alice {code} :other password"))
+        .await;
+    c.expect("INVALID_CODE").await;
+}
+
+#[tokio::test]
+async fn password_resets_are_limited() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("mail");
+    ctx.server.registration.set_config(deliver_to(&out));
+    ctx.server
+        .accounts
+        .register(
+            "alice",
+            "old password",
+            Some("a@example.test".to_owned()),
+            None,
+        )
+        .unwrap();
+    // Three mails an hour for an account, whoever asks; nothing tells that
+    // the fourth is not sent.
+    for i in 0..4 {
+        let mut c = Conn::spawn_from(ctx.clone(), &format!("192.0.2.{i}:9"), true);
+        c.send("ACCOUNT RESET alice").await;
+        c.expect("RESET_REQUESTED").await;
+        if i < 3 {
+            delivered(&out).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!out.exists(), "a fourth mail was sent");
+    // Five requests an hour from an address.
+    let mut c = Conn::spawn_from(ctx.clone(), "192.0.2.77:9", true);
+    for i in 0..5 {
+        c.send(&format!("ACCOUNT RESET nobody{i}")).await;
+        c.expect("RESET_REQUESTED").await;
+    }
+    c.send("ACCOUNT RESET nobody").await;
+    c.expect("TEMPORARILY_UNAVAILABLE").await;
+}
+
+#[tokio::test]
+async fn a_new_password_has_a_minimum_length() {
+    let ctx = test_context_with_oper("root", "pw");
+    ctx.server.accounts.set_password("old", "pw").unwrap();
+    ctx.server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig::default());
+    let mut a = Conn::spawn(ctx.clone(), 13242);
+    a.send("CAP LS 302").await;
+    let ls = a.expect(" LS :").await;
+    a.send("CAP REQ :standard-replies").await;
+    a.expect("ACK").await;
+    assert!(ls.contains("min-password-length=8"), "{ls}");
+    a.send("REGISTER alice * 1234567").await;
+    let refused = a.expect("REGISTER WEAK_PASSWORD alice").await;
+    assert!(refused.contains("at least 8 characters"), "{refused}");
+    // Characters, not bytes.
+    a.send("REGISTER alice * ääää").await;
+    a.expect("REGISTER WEAK_PASSWORD alice").await;
+    a.send("REGISTER alice * 12345678").await;
+    a.expect("REGISTER SUCCESS alice").await;
+    a.send("CAP END").await;
+    a.register("alice").await;
+    a.send("ACCOUNT PASSWORD 12345678 short").await;
+    a.expect("ACCOUNT WEAK_PASSWORD alice").await;
+    a.send("OPER root pw").await;
+    a.expect(" 381 ").await;
+    a.send("ACCOUNT SET alice PASSWORD short").await;
+    a.expect("ACCOUNT WEAK_PASSWORD alice").await;
+    // An account from before the limit still logs in.
+    let mut old = client(&ctx, 13243, "old", "sasl", &[]).await;
+    sasl_as(&mut old, "old", "pw").await;
 }
 
 // ---------------------------------------------------------------------------
@@ -6028,7 +6216,7 @@ async fn whois_shows_the_profile_of_a_user_on_another_server() {
     let mut dora = Conn::spawn(leaf_ctx.clone(), 9965);
     dora.register_caps("dora", "draft/metadata-2 standard-replies")
         .await;
-    dora.send("REGISTER * * s3cret").await;
+    dora.send("REGISTER * * s3cret-password").await;
     dora.expect("REGISTER").await;
     dora.send("METADATA * SET pronouns :they/them").await;
     dora.expect("761").await;

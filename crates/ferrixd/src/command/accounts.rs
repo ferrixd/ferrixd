@@ -70,15 +70,7 @@ impl Session {
             );
             return;
         }
-        // Same rule as `ACCOUNT SET PASSWORD`: an empty password (`REGISTER
-        // a * :`) would make an account anyone can log into.
-        if password.is_empty() || password.len() > crate::cap::MAX_PASSWORD_LEN {
-            self.fail(
-                "REGISTER",
-                "WEAK_PASSWORD",
-                &[&name],
-                "Unacceptable password",
-            );
+        if !self.password_acceptable("REGISTER", &name, password) {
             return;
         }
         let email = (email != "*").then(|| email.to_owned());
@@ -237,6 +229,8 @@ impl Session {
         let policy = server.registration.config();
         let message = CodeMessage {
             network: server.info.network.clone(),
+            server: server.info.name.clone(),
+            purpose: verify::Purpose::Verify,
             account: account.to_owned(),
             email: email.to_owned(),
             code,
@@ -348,6 +342,149 @@ impl Session {
                     .param(&shown)
                     .trailing("Verified"),
             );
+        }
+    }
+
+    /// Whether `password` may become a password: long enough for the
+    /// policy, and short enough to be checked. Refuses it if not.
+    fn password_acceptable(&self, command: &str, account: &str, password: &str) -> bool {
+        let min = self.server.registration.config().min_password_length;
+        let problem = if password.chars().count() < min.max(1) {
+            format!("The password must have at least {} characters", min.max(1))
+        } else if password.len() > crate::cap::MAX_PASSWORD_LEN {
+            format!(
+                "The password must not be longer than {} bytes",
+                crate::cap::MAX_PASSWORD_LEN
+            )
+        } else {
+            return true;
+        };
+        self.fail(command, "WEAK_PASSWORD", &[account], &problem);
+        false
+    }
+
+    /// `ACCOUNT RESET <account> [<code> <new password>]` — for whoever
+    /// forgot the password: ask for a code at the account's e-mail address,
+    /// then set a new password with it. Works before registration.
+    pub(super) fn account_reset(&mut self, args: &[&str]) {
+        let Some(&account) = args.first() else {
+            self.fail(
+                "ACCOUNT",
+                "NEED_MORE_PARAMS",
+                &["RESET"],
+                "Usage: ACCOUNT RESET <account> [<code> <new password>]",
+            );
+            return;
+        };
+        if !self.server.registration.reset_offered() {
+            self.fail(
+                "ACCOUNT",
+                "RESET_UNAVAILABLE",
+                &["RESET"],
+                "This server cannot reset passwords by e-mail; ask an operator",
+            );
+            return;
+        }
+        match args.get(1..).unwrap_or_default() {
+            [] => self.request_password_reset(account),
+            [_] => self.fail(
+                "ACCOUNT",
+                "NEED_MORE_PARAMS",
+                &["RESET"],
+                "Usage: ACCOUNT RESET <account> <code> <new password>",
+            ),
+            [code, new, ..] => self.reset_password(account, code, new),
+        }
+    }
+
+    /// Send a reset code to the address of `account`. The answer is the
+    /// same whether or not there is such an account or address.
+    fn request_password_reset(&mut self, account: &str) {
+        let source = self.auth_source();
+        if self.server.registration.resets.ask(source).is_err() {
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &["RESET"],
+                "Too many requests from your address; try again later",
+            );
+            return;
+        }
+        let record = self.server.accounts.record(account);
+        if let Some(record) = record.filter(|r| r.verified)
+            && let Some(email) = record.email
+        {
+            let policy = self.server.registration.config();
+            let folded = self.server.fold(account);
+            let code = verify::new_code(policy.code_length).ok().filter(|code| {
+                self.server
+                    .registration
+                    .resets
+                    .issue(&folded, record.created_ms, code)
+            });
+            if let Some(code) = code {
+                tracing::info!(event = "account.reset_requested", account = %record.display, peer = %self.peer, "password reset code requested");
+                let message = CodeMessage {
+                    network: self.server.info.network.clone(),
+                    server: self.server.info.name.clone(),
+                    purpose: verify::Purpose::Reset,
+                    account: record.display,
+                    email,
+                    code,
+                };
+                tokio::spawn(async move {
+                    if let Err(err) = verify::deliver(&policy, &message).await {
+                        tracing::warn!(event = "account.reset_failed", account = %message.account, %err, "password reset code delivery failed");
+                    }
+                });
+            }
+        }
+        self.note(
+            "ACCOUNT",
+            "RESET_REQUESTED",
+            &[account],
+            "If this account has an e-mail address, a code was sent to it; \
+             set the new password with ACCOUNT RESET <account> <code> <new password>",
+        );
+    }
+
+    /// Set a new password with a reset code. Ends every session and token
+    /// of the account.
+    fn reset_password(&mut self, account: &str, code: &str, new: &str) {
+        if !self.password_acceptable("ACCOUNT", account, new) {
+            return;
+        }
+        let folded = self.server.fold(account);
+        let mut valid = None;
+        let checked = self.verify_failures < MAX_VERIFY_FAILURES
+            && self.with_auth_slot(|this| {
+                valid = this.server.registration.resets.check(&folded, code);
+                if valid.is_none() {
+                    this.verify_failures += 1;
+                    this.count_source_failure();
+                }
+            });
+        if !checked {
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &["RESET"],
+                "Too many failed attempts",
+            );
+            return;
+        }
+        let Some(created_ms) = valid else {
+            self.fail(
+                "ACCOUNT",
+                "INVALID_CODE",
+                &[account],
+                "Invalid or expired code",
+            );
+            return;
+        };
+        if self.account_set_password(account, new, &PasswordProof::Reset { created_ms }) {
+            self.server.registration.resets.spend(&folded);
+            tracing::info!(event = "account.password_reset", account = %account, peer = %self.peer, "password reset by e-mail");
         }
     }
 
@@ -490,7 +627,7 @@ impl Session {
                 let Some(checked) = self.check_current_password(&account, old) else {
                     return;
                 };
-                self.account_set_password(&account, new, Some(&checked));
+                self.account_set_password(&account, new, &PasswordProof::Current(&checked));
             }
             "CERT" => self.account_cert(&account, args, true),
             "PASSKEY" => self.account_passkey(&account, args),
@@ -781,7 +918,9 @@ impl Session {
         tracing::info!(event = "account.oper_change", %oper, account = %info.display, change = %what, "operator account change");
         match what.to_ascii_uppercase().as_str() {
             "PASSWORD" => match rest.first() {
-                Some(&new) => self.account_set_password(&info.display, new, None),
+                Some(&new) => {
+                    self.account_set_password(&info.display, new, &PasswordProof::Operator);
+                }
                 None => self.need_more_params("ACCOUNT"),
             },
             "EMAIL" => match rest.first() {
@@ -863,34 +1002,36 @@ impl Session {
         }
     }
 
-    /// Set the password; with `checked` (self-service) only while the
-    /// password the user gave is still the account's.
+    /// Set the password while `proof` holds of the account. Returns whether
+    /// it is set.
     fn account_set_password(
         &mut self,
         account: &str,
         new: &str,
-        checked: Option<&crate::account::CheckedPassword>,
-    ) {
-        if new.is_empty() || new.len() > crate::cap::MAX_PASSWORD_LEN {
-            self.fail(
-                "ACCOUNT",
-                "WEAK_PASSWORD",
-                &[account],
-                "Unacceptable password",
-            );
-            return;
+        proof: &PasswordProof<'_>,
+    ) -> bool {
+        if !self.password_acceptable("ACCOUNT", account, new) {
+            return false;
         }
         let accounts = &self.server.accounts;
-        let Ok(Ok(set)) =
-            crate::authlimit::blocking(|| accounts.change_password_if(account, new, checked))
-        else {
+        let Ok(Ok(set)) = crate::authlimit::blocking(|| match *proof {
+            PasswordProof::Current(checked) => {
+                accounts.change_password_if(account, new, Some(checked))
+            }
+            PasswordProof::Reset { created_ms } => {
+                accounts.change_password_where(account, new, |r| {
+                    r.verified && r.created_ms == created_ms
+                })
+            }
+            PasswordProof::Operator => accounts.change_password_if(account, new, None),
+        }) else {
             self.fail(
                 "ACCOUNT",
                 "TEMPORARILY_UNAVAILABLE",
                 &[account],
                 "Password change failed",
             );
-            return;
+            return false;
         };
         // Saved only while the record still is the registration and the
         // password just set: a linked server's replacement (or newer
@@ -908,9 +1049,13 @@ impl Session {
                 &[account],
                 "The account changed on another server meanwhile; try again",
             );
-            return;
+            return false;
         };
-        self.server.announce_account(account);
+        if matches!(proof, PasswordProof::Reset { .. }) {
+            self.server.announce_password_reset(account);
+        } else {
+            self.server.announce_account(account);
+        }
         self.server.revoke_web_tokens_of(account, set.created_ms());
         if !saved {
             // In effect here (old tokens stay revoked), but not on disk: a
@@ -921,7 +1066,7 @@ impl Session {
                 &[account],
                 "The new password is active but could not be saved; to retry, give the new password as the current one",
             );
-            return;
+            return true;
         }
         self.note(
             "ACCOUNT",
@@ -929,6 +1074,7 @@ impl Session {
             &[account],
             "Password changed",
         );
+        true
     }
 
     /// `ACCOUNT PASSKEY …` — WebAuthn credentials for `WEBAUTHN` login:
@@ -1630,6 +1776,16 @@ impl Session {
             "Account deleted, with its channel registrations, read markers and direct messages",
         );
     }
+}
+
+/// Why a password may be set.
+enum PasswordProof<'a> {
+    /// The user gave the current one.
+    Current(&'a crate::account::CheckedPassword),
+    /// The user gave a reset code, issued for the registration created then.
+    Reset { created_ms: u64 },
+    /// An operator sets it.
+    Operator,
 }
 
 /// An account's token state before a credential removal ended its tokens,

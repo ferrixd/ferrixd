@@ -450,7 +450,12 @@ impl FileHost {
         Ok(upload)
     }
 
+    /// Count an upload of `account`; `false` beyond `per_hour` (0: no
+    /// limit).
     fn allow_upload(&self, account: &str, per_hour: u32) -> bool {
+        if per_hour == 0 {
+            return true;
+        }
         let now = crate::state::now_millis();
         let mut window = self.windows.entry(account.to_owned()).or_default();
         while window
@@ -1105,6 +1110,26 @@ mod tests {
             Some(11)
         );
         assert_eq!(ogg_opus_duration_secs(b"RIFF...."), None);
+    }
+
+    #[tokio::test]
+    async fn an_hourly_limit_of_zero_is_no_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = FilehostConfig {
+            enabled: true,
+            uploads_per_hour: 0,
+            encryption: UploadEncryption::Optional,
+            storage: StorageConfig::Local {
+                path: tmp.path().join("uploads").display().to_string(),
+            },
+            ..FilehostConfig::default()
+        };
+        let host = FileHost::open(&config, "https://chat.test/").unwrap();
+        for _ in 0..5 {
+            host.upload("alice", "x.txt", "text/plain", vec![1])
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

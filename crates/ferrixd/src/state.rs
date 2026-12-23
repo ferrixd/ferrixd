@@ -1954,7 +1954,7 @@ impl Server {
             self.announce_vapid(after.contains(&push));
         }
         let (new, del) =
-            crate::cap::availability_change(before, &after, self.registration.email_required());
+            crate::cap::availability_change(before, &after, self.registration.cap_policy());
         if new.is_none() && del.is_none() {
             return;
         }
@@ -6800,6 +6800,19 @@ impl Server {
 
     /// Announce an account's current record to the network (`SACCT`).
     pub fn announce_account(&self, name: &str) {
+        self.announce_account_with(name, "");
+    }
+
+    /// The password of `name` was reset: log its sessions out, here and on
+    /// linked servers, and announce the new record.
+    pub fn announce_password_reset(&self, name: &str) {
+        self.logout_local_sessions(name);
+        self.announce_account_with(name, crate::account::RESET_FIELD);
+    }
+
+    /// [`Server::announce_account`] with a field for this announcement
+    /// alone.
+    fn announce_account_with(&self, name: &str, extra: &str) {
         if self.links.is_empty() {
             return;
         }
@@ -6813,7 +6826,7 @@ impl Server {
             let msg = crate::s2s::LinkMessage::AccountSync {
                 account: record.display.clone(),
                 updated_ms: record.updated_ms,
-                fields: record.encode_fields(),
+                fields: record.encode_fields() + extra,
             };
             self.propagate_to_links(&msg.to_line());
         }
@@ -6878,7 +6891,10 @@ impl Server {
         self.persist_account(account);
         // Sessions logged in to an account that is no longer usable (e.g. it
         // was replaced by an unverified registration) are logged out.
-        if !self.accounts.info(account).is_some_and(|i| i.verified) {
+        // So are those of an account whose password was reset.
+        if !self.accounts.info(account).is_some_and(|i| i.verified)
+            || fields.ends_with(crate::account::RESET_FIELD)
+        {
             self.logout_local_sessions(account);
         }
         true

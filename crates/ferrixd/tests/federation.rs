@@ -595,6 +595,54 @@ async fn log_in(conn: &mut Conn, account: &str, password: &str) {
     conn.expect(" 903 ").await;
 }
 
+/// A password reset on one server logs the account out on every one.
+#[tokio::test]
+async fn a_password_reset_ends_sessions_on_other_servers() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let accounts = &net.nodes[0].server.accounts;
+    accounts
+        .register(
+            "zoe",
+            "old password",
+            Some("z@example.test".to_owned()),
+            None,
+        )
+        .unwrap();
+    net.nodes[0].server.sync_account("zoe");
+    net.converged().await;
+    let mut there = net.sasl_client(2, "zoe", "old password").await;
+    let config = ferrixd::config::RegistrationConfig {
+        verification: ferrixd::config::VerificationMode::Command,
+        command: vec!["/bin/true".to_owned()],
+        ..Default::default()
+    };
+    net.nodes[0].server.registration.set_config(config);
+    let created = net.nodes[0].server.accounts.info("zoe").unwrap().created_ms;
+    let resets = &net.nodes[0].server.registration.resets;
+    assert!(resets.issue("zoe", created, "THECODE1"));
+
+    let mut here = net.client(0, "somebody").await;
+    here.run("ACCOUNT RESET zoe THECODE1 :new password").await;
+    there.expect(" 901 ").await;
+    there.run("NICK guest").await;
+    net.converged().await;
+    let again = net.sasl_client(1, "zoe", "new password").await;
+    net.converged().await;
+    drop(again);
+    // Only the reset did that: a later change leaves the sessions alone.
+    let gone = net.nodes[2].server.clone();
+    wait_for("the nick to be free", || {
+        gone.find_remote_user("zoe").is_none()
+    })
+    .await;
+    let mut there = net.sasl_client(2, "zoe", "new password").await;
+    net.nodes[0].server.sync_account("zoe");
+    net.converged().await;
+    assert!(there.run("WHOIS zoe").await.contains(" 330 "));
+}
+
 /// A profile comes and goes with its user on another server: at a join, a
 /// login, a logout, and when a link brings many users at once.
 #[tokio::test]

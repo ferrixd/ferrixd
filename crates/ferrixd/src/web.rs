@@ -75,6 +75,8 @@ impl WebService {
                     .get()
                     .map(|h| h.config().encryption.as_str()),
                 "registration": self.server.registration_open(),
+                "min_password_length": self.server.registration.config().min_password_length,
+                "password_reset": self.server.registration.reset_offered(),
                 "calls": self.server.cap_available(crate::cap::Cap::Calls),
                 "e2ee": self.server.cap_available(crate::cap::Cap::E2ee),
                 "passkeys": self.server.passkeys.rp().is_some(),
