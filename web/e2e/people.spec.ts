@@ -18,14 +18,16 @@ test('scrolls through 3000 messages to the first and back', async ({ page, serve
   await open(page, channel);
   await expect(line(page, 'straw 2999.')).toBeVisible();
 
-  const view = page.locator('.scroller');
-  const wheel = (by: number) => async () => {
-    await view.evaluate((el, d) => el.scrollBy(0, d), by);
-  };
-  await expect(async () => {
-    await wheel(-100_000)();
-    await expect(line(page, 'straw 0.')).toHaveCount(1, { timeout: 100 });
-  }).toPass({ timeout: 60_000, intervals: [50] });
+  // In the page itself: 60 pages with several calls from here for each take
+  // longer than all of the scrolling, in Firefox more than a minute.
+  await page.locator('.scroller').evaluate(async (view) => {
+    const first = () => [...view.querySelectorAll('.line')].some((el) => el.textContent?.includes('straw 0.'));
+    for (const end = Date.now() + 60_000; !first() && Date.now() < end;) {
+      view.scrollBy(0, -100_000);
+      await new Promise(requestAnimationFrame);
+    }
+  });
+  await expect(line(page, 'straw 0.')).toHaveCount(1);
   await expect(line(page, 'straw 2999.')).toHaveCount(0);
 
   // Nothing is loaded over and over while nobody scrolls.
