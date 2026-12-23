@@ -47,7 +47,7 @@ The complete payload:
 | --- | --- | --- |
 | `protocol` | `1` | |
 | `instance` | `9f2c…` | random, not derived from anything |
-| `version` | `1.13.0` | |
+| `version` | `1.14.0` | |
 | `plugin_abi` | `4` | |
 | `os` | `linux` | family only |
 | `uptime` | `7-29d` | `<1d`, `1-6d`, `7-29d`, `30d+` |

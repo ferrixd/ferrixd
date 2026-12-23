@@ -109,7 +109,14 @@ caveats:
   is on another site, so that host receives the requests.
 - **Conversations**: channels and direct messages, member list with prefixes
   and away state, topics, nick changes, `/join`, `/msg`, `/me`, `/topic`,
-  `/away`, `/nick`, `/quote`.
+  `/away`, `/nick`, `/quote` (`/help` lists them all, and Tab completes
+  commands and names). `Ctrl+K` goes to a conversation by a few letters. Each
+  one keeps its unsent text and its reading position.
+- **Search** (`Ctrl+Shift+F`): messages in the channels you are in and your
+  own direct messages, when the server has `[persistence]`. `from:alice` and
+  `in:#rust` narrow it down.
+- **Sending** tells you when it failed, and why: the message stays below the
+  conversation to be sent again, edited or discarded.
 - **Modern IRC**: history with infinite scroll (`draft/chathistory`),
   unread counts and read markers synced across devices
   (`draft/read-marker`), multi-line messages (`draft/multiline`; a line
@@ -141,7 +148,12 @@ caveats:
   the speaker, share your screen **with its sound** (a tab's, a window's
   or the whole system's audio, where the browser offers it), invite
   channel members and — as a
-  moderator — mute, remove or ban participants. Calls are end-to-end
+  moderator — mute, remove or ban participants. The call sits above the
+  messages, fills the conversation, or shrinks to a small window; show
+  someone large with the pin on their picture, or whoever speaks with the
+  speaker layout. Raise a hand (Alt+H), and move your own picture to another
+  corner or hide it. On a phone, a button changes between the front and the
+  rear camera. Calls are end-to-end
   encrypted when the server's policy allows it (`e2ee` not `"off"`),
   encryption is chosen for the call (always for 1:1 calls the browsers
   can encrypt; for a channel call when it is started with encryption, or
@@ -158,11 +170,13 @@ caveats:
 - **Push notifications** (opt-in, Settings → Notifications) for mentions
   and direct messages while the tab is closed, when the server enables
   [Web Push](/guide/web-push); payloads are encrypted for the browser.
-- **Installable PWA** with an offline app shell; reconnects with backoff and
-  on network change or when the tab becomes visible again.
-- Light/dark theme, comfortable or compact density, English and German, keyboard navigation (Alt+↑/↓ switches
-  conversations, Escape closes drawers), screen-reader labels and live
-  regions. Accessibility audits run in CI.
+- **Installable** as an app (Settings → Appearance), which also starts
+  without a network; reconnects with backoff and
+  on network change or when the tab becomes visible again, and fetches what
+  was said meanwhile. [What works in which browser](/reference/browser-compatibility).
+- Light/dark theme, comfortable or compact density, English and German.
+- **Keyboard and screen readers**: everything works without a pointer
+  (`Ctrl+/` lists the shortcuts). See [Accessibility](/guide/accessibility).
 
 ### Security
 
@@ -255,6 +269,9 @@ which stay on the local control socket.
 - Every command is logged as `admin.command` with the operator's name.
 
 ## Development
+
+How it is built, and how to add to it, is in
+[Web Client Architecture](/internals/web-client).
 
 ```sh
 cd web

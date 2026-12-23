@@ -6,7 +6,7 @@ import { fromBase64Url } from '../src/filecrypt';
 import { WANTED_CAPS } from '../src/irc/client';
 import type { IrcClient } from '../src/irc/client';
 import { PushOpener, validTarget } from '../src/pushopen';
-import { PUSH_CAPS, disablePush, enablePush, forgetUnconfirmedPush, logoutPush, pushRevokePending, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
+import { PUSH_CAPS, disablePush, enablePush, forgetUnconfirmedPush, logoutPush, pushRevokePending, pushActive, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
 
 interface Note {
   title: string;
@@ -511,6 +511,24 @@ describe('push ownership', () => {
     expect(unsubscribe).toHaveBeenCalledTimes(1);
     expect(send).not.toHaveBeenCalled();
     expect(pushWanted('alice')).toBe(false);
+  });
+
+  it('does not ask the push manager where push was never on', async () => {
+    const { client } = setup(null);
+    vi.stubGlobal('Notification', { permission: 'default' });
+    const reg = await navigator.serviceWorker.getRegistration();
+    const asked = vi.spyOn(reg!.pushManager, 'getSubscription');
+    await syncPush(client);
+    expect(await pushActive()).toBe(false);
+    expect(asked).not.toHaveBeenCalled();
+  });
+
+  it('still drops a subscription left behind when notifications were blocked since', async () => {
+    localStorage.setItem('ferrix.push', 'alice');
+    const { client, unsubscribe } = setup('bob');
+    vi.stubGlobal('Notification', { permission: 'denied' });
+    await syncPush(client);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the owner when unsubscribing fails, so the next connect retries', async () => {

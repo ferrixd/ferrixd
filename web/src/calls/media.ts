@@ -19,7 +19,11 @@ export interface DeviceChoice {
   audioInput?: string | undefined;
   videoInput?: string | undefined;
   audioOutput?: string | undefined;
+  /** The front or the rear camera (a phone's), instead of a certain one. */
+  facing?: Facing | undefined;
 }
+
+export type Facing = 'user' | 'environment';
 
 export interface Devices {
   audioInput: MediaDeviceInfo[];
@@ -65,7 +69,7 @@ function constraints(audio: boolean, video: boolean, choice: DeviceChoice): Medi
       ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(choice.audioInput ? { deviceId: { exact: choice.audioInput } } : {}) }
       : false,
     video: video
-      ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...(choice.videoInput ? { deviceId: { exact: choice.videoInput } } : {}) }
+      ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...(choice.facing ? { facingMode: { ideal: choice.facing } } : choice.videoInput ? { deviceId: { exact: choice.videoInput } } : {}) }
       : false,
   };
 }
@@ -109,6 +113,11 @@ export async function listDevices(): Promise<Devices> {
   };
 }
 
+/** The cameras are a phone's or tablet's front and rear ones. */
+export function hasRearCamera(devices: Devices): boolean {
+  return devices.videoInput.length > 1 && (devices.videoInput.some((d) => /\b(back|rear|environment|rück)/i.test(d.label)) || matchMedia('(pointer: coarse)').matches);
+}
+
 /** Route an element's audio to a device, where supported. */
 export async function setOutput(el: HTMLMediaElement, deviceId: string | undefined): Promise<void> {
   const sink = el as HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> };
@@ -137,22 +146,29 @@ export class SpeakingDetector {
   constructor(
     stream: MediaStream,
     private readonly onChange: (speaking: boolean) => void,
+    /** Each measured level, 0 to 1 (for a meter). Never called while the
+     * browser does not run audio (Firefox without any sound output). */
+    onLevel?: (level: number) => void,
   ) {
     const Ctx = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext;
     if (!Ctx || !stream.getAudioTracks().length) return;
     try {
-      this.ctx = new Ctx();
-      const source = this.ctx.createMediaStreamSource(stream);
-      const analyser = this.ctx.createAnalyser();
+      const ctx = (this.ctx = new Ctx());
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
       source.connect(analyser);
       const data = new Uint8Array(analyser.fftSize);
       this.timer = setInterval(() => {
+        // Nothing is measured yet: that is not silence.
+        if (ctx.state !== 'running') return;
         analyser.getByteTimeDomainData(data);
         let sum = 0;
         for (const v of data) sum += ((v - 128) / 128) ** 2;
         const level = Math.sqrt(sum / data.length);
         const now = Date.now();
+        onLevel?.(Math.min(1, level * 4));
         if (level > 0.04) {
           this.quietSince = now;
           if (!this.speaking) this.set(true);

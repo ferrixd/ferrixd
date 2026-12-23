@@ -2,7 +2,7 @@
 
 The technical limits and known gaps of ferrixd, collected in one place.
 Each entry links to the page with the details and, where work is planned,
-to the GitHub issue that tracks it. This page describes **1.13.0**; it is
+to the GitHub issue that tracks it. This page describes **1.14.0**; it is
 reviewed with every minor release.
 
 For the maturity of each feature see [Feature Maturity](/reference/maturity);
@@ -112,25 +112,28 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 
 ## Web client, media and browsers
 
-- **Modern browsers only.** The web client needs a current browser; a
-  browser and PWA compatibility matrix does not exist yet
-  ([#133](https://github.com/ferrixd/ferrixd/issues/133)).
+- **Modern browsers only**: Chrome and Edge 111, Firefox 121, Safari 16.4 or
+  later. What each can do is in
+  [Browser Compatibility](/reference/browser-compatibility).
+- **Phones.** Tests emulate them; no release has been tested systematically on
+  a physical one. Android browsers cannot share a screen, and iOS pauses the
+  camera when the app is not in front.
 - **End-to-end encrypted calls** need WebRTC encoded transforms (current
   Chrome, Edge, Safari, Firefox); encrypted mesh and 1:1 video use VP8 only.
 - **Screen-share audio** depends on the browser: Chromium shares tab audio
   (system audio on Windows and ChromeOS); Firefox and Safari share none.
 - **Calls** need TURN for many NAT setups, keep mesh calls small
-  (`mesh_max_participants`, default 4), and have no recording. Media quality
-  has not been validated under realistic network conditions
-  ([#135](https://github.com/ferrixd/ferrixd/issues/135)); call controls on
-  mobile need work ([#149](https://github.com/ferrixd/ferrixd/issues/149)).
+  (`mesh_max_participants`, default 4), and have no recording. Their
+  [quality](/reference/media-quality) was measured on emulated networks, not
+  in the field, and without an SFU.
 - **Passkeys** need WebAuthn in a secure context (HTTPS) and an origin
   listed in `[passkeys] origins`.
 - **Web Push** needs the browser's push service (it is not available in
-  every browser or private mode) and the opt-in in each browser.
-- **Testing.** The web client has unit and accessibility tests but no
-  automated end-to-end tests ([#132](https://github.com/ferrixd/ferrixd/issues/132));
-  accessibility has open work ([#134](https://github.com/ferrixd/ferrixd/issues/134)).
+  every browser or private mode) and the opt-in in each browser. On the iPhone
+  and iPad it works only in the installed app.
+- **Accessibility.** Calls have no captions, images no descriptions, and no
+  screen reader has been used to test the client yet.
+  [Accessibility](/guide/accessibility#known-limitations)
 
 ## Encryption and privacy
 

@@ -14,6 +14,8 @@ export const REASON_TAG = '+ferrix.chat/call-reason';
 export const DATA_TAG = '+ferrix.chat/call-data';
 export const SEQ_TAG = '+ferrix.chat/call-seq';
 export const MEDIA_TAG = '+ferrix.chat/call-media';
+/** A raised (or lowered) hand in a channel call, sent to the channel. */
+export const HAND_TAG = '+ferrix.chat/call-hand';
 
 export type FrameKind = 'offer' | 'ringing' | 'answer' | 'candidate' | 'reject' | 'hangup' | 'media' | 'key' | 'part';
 

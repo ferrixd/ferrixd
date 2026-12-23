@@ -131,6 +131,54 @@ jobs:
         working-directory: web
         run: npm run build
 
+  # The browser tests (web/e2e): the built client in real browsers against a
+  # real server, with the WCAG 2.2 AA rules of axe-core. One job per engine.
+  e2e:
+    name: browser tests (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build ferrixd
+        run: cargo build --release -p ferrixd
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the web client
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Install the browser
+        working-directory: web
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      # Firefox runs no audio at all, not even a microphone meter, on a
+      # machine without any sound output. Runners have none.
+      - name: Add a virtual sound output
+        if: matrix.browser == 'firefox'
+        run: |
+          sudo apt-get install -y pulseaudio pulseaudio-utils
+          pulseaudio --daemonize --exit-idle-time=-1
+          pactl load-module module-null-sink
+      # Includes the emulated phone of the same engine, where there is one.
+      - name: Run the tests
+        working-directory: web
+        env:
+          BROWSER_ENGINE: ${{ matrix.browser }}
+        run: npm run e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: browser-tests-${{ matrix.browser }}
+          path: web/playwright-report
+
   # The irctest conformance suite (progval/irctest) against a release build.
   # Fails on failures not in ci/irctest/expected-failures.txt; see
   # ci/irctest/README.md.
@@ -215,7 +263,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [v1.0.0, v1.9.1, v1.10.0, v1.11.0, v1.12.0]
+        from: [v1.0.0, v1.9.1, v1.10.0, v1.11.0, v1.12.0, v1.13.0]
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -253,7 +301,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for tag in v1.0.0 v1.9.1 v1.10.0 v1.11.0 v1.12.0; do
+          for tag in v1.0.0 v1.9.1 v1.10.0 v1.11.0 v1.12.0 v1.13.0; do
             ci/upgrade/fetch-release.sh "$tag" "old/$tag"
           done
       - name: Link them with this build
