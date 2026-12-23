@@ -57,12 +57,13 @@ loopback, in runs of 10 to 20 seconds. So network latency is not included,
 the history buffers had not filled up (see [below](#memory)), and your
 hardware will differ. The tested binary was a development build of 1.13.0.
 
-To measure your own host:
+To measure your own host (two descriptors per client, so 10,000 clients need
+a hard open-file limit, `ulimit -Hn`, of at least 20,000):
 
 ```sh
 cargo build --release -p ferrixd
 (cd loadtest && cargo build --release)
-ulimit -Sn 20000    # two descriptors per client at 10,000 clients
+ulimit -Sn 20000 &&
 python3 loadtest/run-benchmarks.py --ferrixd target/release/ferrixd \
   --loadtest loadtest/target/release/loadtest --out results --only capacity \
   --host-label "what this host is"

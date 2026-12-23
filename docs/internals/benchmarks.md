@@ -366,16 +366,16 @@ in this benchmark, 31.8 KiB per TLS connection against 16.0 KiB.
 ## Reproducing
 
 Build both tools, raise the open-file limit, and run the set; each case
-starts its own server:
+starts its own server. The hard limit (`ulimit -Hn`) must be at least 20,000:
 
 ```sh
 cargo build --release -p ferrixd
 cargo build --release -p ferrixd --example archive_bench
 cargo build --release --manifest-path loadtest/Cargo.toml
-ulimit -Sn 20000
 # Connections, traffic, plugins, and delivery on a 1M-message archive
 # (archive_bench wants a new or empty --dir):
 ./target/release/examples/archive_bench --dir /tmp/archive-1m --stages 1000000 --out archive-1m.json
+ulimit -Sn 20000 &&
 python3 loadtest/run-benchmarks.py --ferrixd target/release/ferrixd \
     --loadtest loadtest/target/release/loadtest --out results/ \
     --archive /tmp/archive-1m/archive.db

@@ -153,12 +153,21 @@ describe('service worker caches', () => {
   }
 
   it('keep the previous build for tabs that still run it, and drop older ones', async () => {
-    const { deploy, builds, stores } = browser('another-app', 'ferrix-shell-v1', 'ferrix-shell-v2', 'newer-app');
+    const { deploy, builds, stores } = browser('another-app', 'ferrix-shell-v2', 'newer-app');
     await deploy('a');
     expect(builds()).toEqual(['a', 'v2']);
     await deploy('b');
     expect(builds()).toEqual(['a', 'b']);
     expect(stores.has('another-app') && stores.has('newer-app')).toBe(true);
+  });
+
+  it('keep the cache of a build without a record when the first upgrade failed', async () => {
+    const { deploy, builds } = browser('ferrix-shell-v2');
+    await deploy('a', true);
+    await deploy('b');
+    expect(builds()).toEqual(['a', 'b', 'v2']);
+    await deploy('c');
+    expect(builds()).toEqual(['b', 'c']);
   });
 
   it('keep the build a rollback returned to', async () => {

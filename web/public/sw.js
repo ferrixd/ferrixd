@@ -27,10 +27,11 @@ async function dropOldCaches() {
   const others = (await caches.keys()).filter((k) => k.startsWith('ferrix-shell-') && k !== CACHE);
   const record = await caches.open(RECORD);
   const last = await (await record.match('/'))?.text();
-  // Without a record (builds before 1.13 kept none): the newest.
-  const previous = others.includes(last) ? last : others.at(-1);
   await record.put('/', new Response(CACHE));
-  await Promise.all(others.filter((k) => k !== previous).map((k) => caches.delete(k)));
+  // Without a record (builds before 1.13 kept none) any of them may be the
+  // one in use: the next build deletes them.
+  if (last === undefined) return;
+  await Promise.all(others.filter((k) => k !== last).map((k) => caches.delete(k)));
 }
 
 self.addEventListener('activate', (event) => {
