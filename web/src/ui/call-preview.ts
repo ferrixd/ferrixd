@@ -54,8 +54,14 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
       clearTimeout(silence);
       heard.textContent = t('call.micHeard');
     };
-    silence = setTimeout(() => (heard.textContent = t('call.micSilent')), 6000);
-    detector = new SpeakingDetector(to, (on) => on && spoke(), (level) => bar.style.setProperty('--level', level.toFixed(2)));
+    // Silence counts from the first measurement: without one, nobody knows
+    // whether the microphone works, and it is not to blame.
+    let measured = false;
+    detector = new SpeakingDetector(to, (on) => on && spoke(), (level) => {
+      if (!measured) silence = setTimeout(() => (heard.textContent = t('call.micSilent')), 6000);
+      measured = true;
+      bar.style.setProperty('--level', level.toFixed(2));
+    });
   };
   let stream: MediaStream | null = null;
   let handedOver = false;

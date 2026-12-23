@@ -146,19 +146,23 @@ export class SpeakingDetector {
   constructor(
     stream: MediaStream,
     private readonly onChange: (speaking: boolean) => void,
-    /** Each measured level, 0 to 1 (for a meter). */
+    /** Each measured level, 0 to 1 (for a meter). Never called while the
+     * browser does not run audio (Firefox without any sound output). */
     onLevel?: (level: number) => void,
   ) {
     const Ctx = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext;
     if (!Ctx || !stream.getAudioTracks().length) return;
     try {
-      this.ctx = new Ctx();
-      const source = this.ctx.createMediaStreamSource(stream);
-      const analyser = this.ctx.createAnalyser();
+      const ctx = (this.ctx = new Ctx());
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
       source.connect(analyser);
       const data = new Uint8Array(analyser.fftSize);
       this.timer = setInterval(() => {
+        // Nothing is measured yet: that is not silence.
+        if (ctx.state !== 'running') return;
         analyser.getByteTimeDomainData(data);
         let sum = 0;
         for (const v of data) sum += ((v - 128) / 128) ** 2;

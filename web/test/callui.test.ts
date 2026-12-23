@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Devices } from '../src/calls/media';
 import { parse } from '../src/irc/message';
 import { callPanel } from '../src/ui/call';
+import { previewDialog } from '../src/ui/call-preview';
 import { bestColumns, nearestCorner } from '../src/ui/call-stage';
 import { Scope } from '../src/ui/dom';
 import { fakeCalls, fakeStream } from './helpers';
@@ -39,6 +40,48 @@ describe('call layout', () => {
   it('snaps to the nearest corner', () => {
     expect(nearestCorner(10, 10, 100, 100)).toBe('top-left');
     expect(nearestCorner(90, 60, 100, 100)).toBe('bottom-right');
+  });
+});
+
+describe('microphone meter', () => {
+  afterEach(() => {
+    document.querySelectorAll('dialog').forEach((d) => d.remove());
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  /** What the preview says after `seconds` of a silent microphone. */
+  async function silent(state: AudioContextState, seconds: number): Promise<string | null | undefined> {
+    vi.useFakeTimers();
+    vi.stubGlobal('AudioContext', class {
+      state = state;
+      resume = () => Promise.resolve();
+      close = () => Promise.resolve();
+      createMediaStreamSource = () => ({ connect: () => undefined });
+      createAnalyser = () => ({ fftSize: 0, getByteTimeDomainData: (data: Uint8Array) => data.fill(128) });
+    });
+    vi.stubGlobal('RTCPeerConnection', class {});
+    vi.spyOn(HTMLMediaElement.prototype, 'srcObject', 'set').mockImplementation(() => undefined);
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('navigator', Object.assign(Object.create(navigator), {
+      mediaDevices: { getUserMedia: () => Promise.resolve(fakeStream(true, false)), enumerateDevices: () => Promise.resolve([]), addEventListener: () => undefined, removeEventListener: () => undefined },
+    }));
+    previewDialog(fakeCalls().calls, { kind: 'start', target: '#c', video: false });
+    await vi.advanceTimersByTimeAsync(seconds * 1000);
+    expect(document.querySelector('dialog [role=alert]')?.textContent ?? '').toBe('');
+    expect(document.querySelector<HTMLElement>('.mic-level')?.hidden).toBe(false);
+    return document.querySelector('.mic-level [role=status]')?.textContent;
+  }
+
+  it('says when nothing is heard', async () => {
+    expect(await silent('running', 5)).toBe('');
+    document.querySelectorAll('dialog').forEach((d) => d.remove());
+    expect(await silent('running', 7)).toMatch(/^Nothing to hear yet/);
+  });
+
+  it('does not blame the microphone when the browser cannot measure', async () => {
+    expect(await silent('suspended', 20)).toBe('');
   });
 });
 

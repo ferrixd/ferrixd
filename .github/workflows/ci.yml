@@ -159,6 +159,14 @@ jobs:
       - name: Install the browser
         working-directory: web
         run: npx playwright install --with-deps ${{ matrix.browser }}
+      # Firefox runs no audio at all, not even a microphone meter, on a
+      # machine without any sound output. Runners have none.
+      - name: Add a virtual sound output
+        if: matrix.browser == 'firefox'
+        run: |
+          sudo apt-get install -y pulseaudio pulseaudio-utils
+          pulseaudio --daemonize --exit-idle-time=-1
+          pactl load-module module-null-sink
       # Includes the emulated phone of the same engine, where there is one.
       - name: Run the tests
         working-directory: web
