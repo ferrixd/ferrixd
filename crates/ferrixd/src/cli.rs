@@ -491,6 +491,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         let mut host = crate::plugin::PluginHost::new(plugins_cfg.fuel);
         host.set_max_memory(plugins_cfg.max_memory);
         host.set_expose_private_messages(plugins_cfg.expose_private_messages);
+        host.set_expose_typing(plugins_cfg.expose_typing);
         host.set_grants(&plugins_cfg.grants);
         host.set_plugin_config(&resolve_plugin_secrets(&plugins_cfg.config));
         host.set_http_allow(&plugins_cfg.http);
@@ -514,6 +515,17 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         host.set_world(Arc::downgrade(&server) as std::sync::Weak<dyn crate::plugin::WorldView>);
         let ticking = plugins_cfg.tick_secs > 0 && host.wants_timer();
         server.attach_plugins(host);
+        // A store changed by a plugin that is not called again soon is
+        // written all the same.
+        if plugins_cfg.state_dir.is_some() {
+            let writer = server.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    flush_plugin_stores(&writer, false).await;
+                }
+            });
+        }
         // Bot pseudo-clients for plugins that are loaded and hold `bot`.
         for (plugin, bot) in &plugins_cfg.bots {
             let granted = server
@@ -835,6 +847,8 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     // The history writer runs write-behind on its own thread; give whatever it
     // has already accepted a bounded window to reach disk before the process
     // (and with it that thread) goes away.
+    // After the last quit hooks.
+    flush_plugin_stores(&params.server, true).await;
     drain_persistence(&params.server).await;
     Ok(params.server.restart_requested())
 }
@@ -844,6 +858,19 @@ const SHUTDOWN_CLOSE_GRACE: Duration = Duration::from_secs(3);
 
 /// How long a graceful shutdown waits for the persistence queue to commit.
 const SHUTDOWN_FLUSH_GRACE: Duration = Duration::from_secs(2);
+
+/// Write the plugins' changed stores, `all` of them or those that are due.
+async fn flush_plugin_stores(server: &Arc<state::Server>, all: bool) {
+    let server = server.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        if let Some(plugins) = server.plugins() {
+            plugins.flush_stores(all);
+        }
+    });
+    if let Err(err) = written.await {
+        error!(%err, "writing the plugin stores failed");
+    }
+}
 
 /// Wait (up to [`SHUTDOWN_FLUSH_GRACE`]) for the write-behind persistence queue
 /// to commit everything it has accepted. A no-op when persistence is disabled.

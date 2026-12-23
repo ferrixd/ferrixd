@@ -3818,7 +3818,7 @@ impl Session {
         let is_oper = self.may(Privilege::Override);
         let account = self.account();
         if !created {
-            let mut data = channel.data.lock();
+            let data = channel.data.lock();
             let invite = data.invited.get(&folded_nick).copied();
             let rejection: Option<(u16, &str)> = if force {
                 None
@@ -3846,7 +3846,6 @@ impl Session {
                 self.numeric(code, &[&display], Some(text));
                 return;
             }
-            data.invited.remove(&folded_nick); // consume the invite
         }
 
         // Let WASM plugins veto the join (fail-open; the guard reaps a channel
@@ -3878,6 +3877,8 @@ impl Session {
         };
         let display = {
             let mut data = channel.data.lock();
+            // Used up by this join, not by one a plugin refused.
+            data.invited.remove(&folded_nick);
             data.members.insert(
                 self.entry.id,
                 Member {
@@ -4703,6 +4704,32 @@ impl Session {
 
     // -------------------------------------------------------------- queries ---
 
+    /// Whether the plugins let a `TAGMSG` to `shown` pass. If not, the client
+    /// is told, naming the `target` it gave.
+    fn plugins_pass_tags(
+        &mut self,
+        nick: &str,
+        shown: &str,
+        target: &str,
+        tags: &str,
+        private: bool,
+    ) -> bool {
+        let Some(host) = self.server.plugins() else {
+            return true;
+        };
+        let outcome = host.on_tagmsg(nick, shown, tags, private);
+        self.server.apply_plugin_actions(outcome.actions);
+        if outcome.verdict != crate::plugin::Verdict::Block {
+            return true;
+        }
+        let reason = outcome
+            .reason
+            .as_deref()
+            .unwrap_or("Message blocked by server policy");
+        self.fail("TAGMSG", "MSG_BLOCKED", &[target], reason);
+        false
+    }
+
     /// `TAGMSG <target>` — relay a client's message tags (e.g. `+typing`,
     /// `+reply`, `+draft/react`) to a channel or user with no message body.
     /// Only recipients with `message-tags` receive it.
@@ -4755,6 +4782,9 @@ impl Session {
                 (d.name.clone(), d.modes.anonymous)
             };
             let wire_target = status_target(status, &display);
+            if !self.plugins_pass_tags(&nick, &display, target, &tagstr, false) {
+                return;
+            }
             // RFC 2811 `+a`: typing notices and reactions must not unmask the
             // sender either.
             let (shown, account, is_bot, is_oper) = if anonymous {
@@ -4807,6 +4837,9 @@ impl Session {
                 Some((msgid.as_str(), now_ms)),
             );
         } else {
+            if !self.plugins_pass_tags(&nick, target, target, &tagstr, true) {
+                return;
+            }
             let folded = self.server.fold(target);
             let Some(dest) = self.server.find_client(&folded) else {
                 // Not local: route it to the user's server over S2S.

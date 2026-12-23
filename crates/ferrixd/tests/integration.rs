@@ -4161,6 +4161,7 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
             nick: "helper".to_owned(),
             realname: "Help bot".to_owned(),
             channels: vec!["#help".to_owned()],
+            reconnect: true,
         },
     );
 
@@ -11609,4 +11610,132 @@ async fn hsts_is_sent_over_https_only() {
             .contains("Strict-Transport-Security: max-age=86400\r\n")
     );
     assert!(!get(false).await.contains("Strict-Transport-Security"));
+}
+
+/// A host with the plugin `wat`, which may drive a bot.
+fn plugin_host(name: &str, wat: &str) -> ferrixd::plugin::PluginHost {
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&std::collections::HashMap::from([(
+        name.to_owned(),
+        vec!["bot".to_owned()],
+    )]));
+    host.load_bytes(name, &wat::parse_str(wat).unwrap())
+        .unwrap();
+    host
+}
+
+#[tokio::test]
+async fn a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban() {
+    // Joins #more whenever its bot comes up; a topic says whether `bot_join`
+    // works: it is refused (blocked) if not.
+    let wat = r##"(module
+      (import "ferrix" "bot_join" (func $join (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "#more")
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_bot_status") (param i32 i32) (result i32)
+        (call $join (i32.const 0) (i32.const 5)))
+      (func (export "ferrix_on_topic") (param i32 i32) (result i32)
+        (call $join (i32.const 0) (i32.const 5))))"##;
+    let ctx = test_context_with_oper("root", "pw");
+    ctx.server.attach_plugins(plugin_host("guard", wat));
+    let world: std::sync::Arc<dyn ferrixd::plugin::WorldView> = ctx.server.clone();
+    ctx.server
+        .plugins()
+        .unwrap()
+        .set_world(std::sync::Arc::downgrade(&world));
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "guard",
+        &ferrixd::config::BotConfig {
+            nick: "warden".to_owned(),
+            realname: "Guard".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: true,
+        },
+    );
+    let mut op = client(&ctx, 13300, "op", "", &["#mine"]).await;
+    assert!(reply(&mut op, "OPER root pw").await.contains(" 381 "));
+    let mut channels = String::new();
+    for _ in 0..50 {
+        channels = reply(&mut op, "WHOIS warden").await;
+        if channels.contains("#more") {
+            break;
+        }
+    }
+    assert!(
+        channels.contains("#help") && channels.contains("#more"),
+        "{channels}"
+    );
+
+    op.send("KILL warden :away with you").await;
+    op.sync().await;
+    assert!(reply(&mut op, "WHOIS warden").await.contains(" 401 "));
+    assert!(
+        reply(&mut op, "TOPIC #mine :x")
+            .await
+            .contains("TOPIC_BLOCKED")
+    );
+    op.send("MONITOR + warden").await;
+    op.expect(" 730 ").await;
+    op.sync().await;
+    let back = reply(&mut op, "WHOIS warden").await;
+    assert!(back.contains("#help") && back.contains("#more"), "{back}");
+    assert!(!reply(&mut op, "TOPIC #mine :y").await.contains("BLOCKED"));
+
+    // An operator keeps it away with a ban. It comes back when that ends.
+    op.send("KLINE warden!*@* :not now").await;
+    op.sync().await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert!(reply(&mut op, "WHOIS warden").await.contains(" 401 "));
+}
+
+#[tokio::test]
+async fn a_plugin_can_stop_reactions() {
+    let wat = r#"(module
+      (memory (export "memory") 1)
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_tagmsg") (param i32 i32) (result i32) (i32.const 1)))"#;
+    let ctx = test_context();
+    ctx.server.attach_plugins(plugin_host("quiet", wat));
+    let caps = "message-tags standard-replies";
+    let mut alice = client(&ctx, 13310, "alice", caps, &["#c"]).await;
+    let mut bob = client(&ctx, 13311, "bob", caps, &["#c"]).await;
+    let refused = reply(&mut alice, "@+draft/react=x TAGMSG #c").await;
+    assert!(
+        refused.contains("FAIL TAGMSG MSG_BLOCKED #c :"),
+        "{refused}"
+    );
+    // Typing is not shown to it, nor what is private.
+    reply(&mut alice, "@+typing=active TAGMSG #c").await;
+    reply(&mut alice, "@+draft/react=y TAGMSG bob").await;
+    let got = bob.sync().await;
+    assert!(
+        got.contains("+typing=active") && got.contains("+draft/react=y"),
+        "{got}"
+    );
+    assert!(!got.contains("+draft/react=x"), "{got}");
+}
+
+#[tokio::test]
+async fn an_invite_outlasts_a_join_a_plugin_refused() {
+    // Refuses the second join.
+    let wat = r#"(module
+      (memory (export "memory") 1)
+      (global $n (mut i32) (i32.const 0))
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_join") (param i32 i32) (result i32)
+        (global.set $n (i32.add (global.get $n) (i32.const 1)))
+        (i32.eq (global.get $n) (i32.const 2))))"#;
+    let ctx = test_context();
+    ctx.server.attach_plugins(plugin_host("picky", wat));
+    let mut alice = client(&ctx, 13320, "alice", "", &["#c"]).await;
+    let mut bob = client(&ctx, 13321, "bob", "standard-replies", &[]).await;
+    reply(&mut alice, "MODE #c +i").await;
+    reply(&mut alice, "INVITE bob #c").await;
+    assert!(reply(&mut bob, "JOIN #c").await.contains("JOIN_BLOCKED"));
+    assert!(reply(&mut bob, "JOIN #c").await.contains(" 366 "));
+    // Once only.
+    reply(&mut bob, "PART #c").await;
+    assert!(reply(&mut bob, "JOIN #c").await.contains(" 473 "));
 }

@@ -1843,6 +1843,10 @@ pub struct PluginsConfig {
     /// privacy decision, never the plugin author's.
     #[serde(default)]
     pub expose_private_messages: bool,
+    /// Feed typing notices to `ferrix_on_tagmsg` too. They come every few
+    /// seconds from everyone who types, and carry no text.
+    #[serde(default)]
+    pub expose_typing: bool,
     /// Directory for host-managed per-plugin state files (the bounded
     /// key-value store's persistence). Unset → plugin state is in-memory only.
     #[serde(default)]
@@ -1899,6 +1903,10 @@ pub struct BotConfig {
     /// Channels joined at startup.
     #[serde(default)]
     pub channels: Vec<String>,
+    /// Whether it comes back after it was disconnected, for example by
+    /// `KILL`.
+    #[serde(default = "default_true")]
+    pub reconnect: bool,
 }
 
 fn default_bot_realname() -> String {

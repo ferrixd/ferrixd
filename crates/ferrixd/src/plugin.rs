@@ -65,7 +65,7 @@ pub const DEFAULT_FUEL: u64 = 5_000_000;
 pub const DEFAULT_MAX_MEMORY: usize = 16 * 1024 * 1024;
 
 /// The ABI level reported to plugins in the `ferrix_on_load` payload.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 // --- plugin output bounds (all enforced host-side) -------------------------
 /// Longest replacement/notice text a plugin can produce (bytes, pre-truncated
@@ -392,6 +392,10 @@ pub trait WorldView: Send + Sync {
     /// Display names of the channels a locally connected user is in, or
     /// `None` if the nick is unknown.
     fn user_channels(&self, nick: &str) -> Option<Vec<String>>;
+    /// Whether the bot of `plugin` is connected.
+    fn bot_is_up(&self, _plugin: &str) -> bool {
+        true
+    }
 }
 
 /// Late-bound world reference: instances are created before the server exists,
@@ -419,6 +423,8 @@ enum Hook {
     Load,
     HttpResponse,
     BotMessage,
+    Tagmsg,
+    BotStatus,
 }
 
 impl Hook {
@@ -437,6 +443,7 @@ impl Hook {
                 | Hook::Load
                 | Hook::HttpResponse
                 | Hook::BotMessage
+                | Hook::BotStatus
         )
     }
 }
@@ -462,6 +469,8 @@ const HOOK_EXPORTS: &[(Hook, &str, u32)] = &[
     (Hook::Load, "ferrix_on_load", 2),
     (Hook::HttpResponse, "ferrix_on_http_response", 4),
     (Hook::BotMessage, "ferrix_on_bot_message", 4),
+    (Hook::Tagmsg, "ferrix_on_tagmsg", 5),
+    (Hook::BotStatus, "ferrix_on_bot_status", 5),
 ];
 
 /// Every host function of the `ferrix` module, with the ABI level that
@@ -537,6 +546,8 @@ struct KvStore {
     path: Option<PathBuf>,
     dirty: bool,
     last_flush_ms: u64,
+    /// The last attempt to write it failed.
+    failing: bool,
 }
 
 impl KvStore {
@@ -595,7 +606,8 @@ impl KvStore {
     }
 
     /// Write the store to its backing file if dirty and the flush interval has
-    /// elapsed (called after hook calls, off the wasm execution path).
+    /// elapsed (called after hook calls, off the wasm execution path, and
+    /// regularly by [`PluginHost::flush_stores`]).
     fn flush_if_due(&mut self, plugin: &str) {
         // Cheap gates first: the common case is a clean store on the per-message
         // hot path, so bail before cloning the path or reading the clock.
@@ -616,6 +628,7 @@ impl KvStore {
             out.push_str(&BASE64.encode(value));
             out.push('\n');
         }
+        self.last_flush_ms = now;
         // Write to a sibling temp file and rename into place, so a crash mid-
         // write can never truncate the live store (rename is atomic on the same
         // filesystem). A failed write leaves the previous state intact.
@@ -624,11 +637,15 @@ impl KvStore {
         match result {
             Ok(()) => {
                 self.dirty = false;
-                self.last_flush_ms = now;
+                self.failing = false;
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp);
-                warn!(plugin, %err, "failed to persist plugin KV store");
+                // Tried again after the interval, reported once.
+                if !self.failing {
+                    warn!(plugin, %err, "failed to persist plugin KV store");
+                }
+                self.failing = true;
             }
         }
     }
@@ -680,6 +697,17 @@ impl HostState {
             "ferrix.{func} without the required grant"
         );
         false
+    }
+
+    /// The `bot` grant, and a bot that is connected.
+    fn require_bot(&self, function: &str) -> bool {
+        let up = |name: &str| {
+            self.world
+                .get()
+                .and_then(Weak::upgrade)
+                .is_none_or(|world| world.bot_is_up(name))
+        };
+        self.require_cap(Capability::Bot, function) && up(&self.name)
     }
 
     /// Account one action against the per-call budget and the rolling-minute
@@ -879,6 +907,8 @@ pub struct PluginHost {
     fuel: u64,
     max_memory: usize,
     expose_private_messages: bool,
+    /// Whether typing notices reach the tag hook.
+    expose_typing: bool,
     grants: HashMap<String, Vec<Capability>>,
     plugin_config: HashMap<String, HashMap<String, String>>,
     state_dir: Option<PathBuf>,
@@ -913,6 +943,7 @@ impl PluginHost {
             fuel,
             max_memory: DEFAULT_MAX_MEMORY,
             expose_private_messages: false,
+            expose_typing: false,
             grants: HashMap::new(),
             plugin_config: HashMap::new(),
             state_dir: None,
@@ -934,6 +965,12 @@ impl PluginHost {
     /// decision the operator makes, not the plugin author.
     pub fn set_expose_private_messages(&mut self, expose: bool) {
         self.expose_private_messages = expose;
+    }
+
+    /// Feed typing notices to the `ferrix_on_tagmsg` hook. Off by default,
+    /// to save the calls.
+    pub fn set_expose_typing(&mut self, expose: bool) {
+        self.expose_typing = expose;
     }
 
     /// Whether private messages are fed to plugins.
@@ -1065,6 +1102,58 @@ impl PluginHost {
     /// Tell a plugin its bot was addressed (mention or private message).
     pub fn on_bot_message(&self, plugin: &str, payload: &str) -> Outcome {
         self.deliver(plugin, Hook::BotMessage, payload, false)
+    }
+
+    /// Tell a plugin its bot connected or disconnected.
+    pub fn on_bot_status(&self, plugin: &str, payload: &str) -> Outcome {
+        self.deliver(plugin, Hook::BotStatus, payload, false)
+    }
+
+    /// Run the `on_tagmsg` hook of every plugin on a `TAGMSG` to `target`
+    /// with the client tags `tags` (as on the wire, escaped). A block drops
+    /// it. A private one is shown under the same condition as a private
+    /// message, a mere typing notice only if the operator wants that.
+    #[must_use]
+    pub fn on_tagmsg(&self, source: &str, target: &str, tags: &str, private: bool) -> Outcome {
+        let hidden = private && !self.expose_private_messages;
+        if self.plugins.is_empty() || hidden || !self.wants(Hook::Tagmsg) {
+            return Outcome::default();
+        }
+        let line = format!("@{tags} TAGMSG");
+        let Ok(message) = ferrix_protocol::Message::parse(line.as_bytes()) else {
+            return Outcome::default();
+        };
+        let typing = |key: &str| matches!(key, "+typing" | "+draft/typing");
+        if !self.expose_typing && message.tags.iter().all(|t| typing(t.key)) {
+            return Outcome::default();
+        }
+        let tags: serde_json::Map<String, serde_json::Value> = message
+            .tags
+            .iter()
+            .map(|t| (t.key.to_owned(), t.value.as_deref().into()))
+            .collect();
+        let event = serde_json::json!({"source": source, "target": target, "tags": tags});
+        self.run_veto(Hook::Tagmsg, &event.to_string())
+    }
+
+    /// Whether a loaded plugin has `hook`.
+    fn wants(&self, hook: Hook) -> bool {
+        self.plugins
+            .iter()
+            .any(|plugin| plugin.lock().hooks.contains_key(&hook))
+    }
+
+    /// Write the changed stores to disk: those not written for
+    /// [`KV_FLUSH_INTERVAL_MS`], or `all`.
+    pub fn flush_stores(&self, all: bool) {
+        for plugin in &self.plugins {
+            let mut plugin = plugin.lock();
+            let state = plugin.store.data_mut();
+            if all {
+                state.kv.last_flush_ms = 0;
+            }
+            state.kv.flush_if_due(&state.name);
+        }
     }
 
     /// Run one hook on one named plugin. With `http_done`, first release one
@@ -1582,9 +1671,7 @@ impl PluginHost {
     /// skip spawning the ticker entirely).
     #[must_use]
     pub fn wants_timer(&self) -> bool {
-        self.plugins
-            .iter()
-            .any(|plugin| plugin.lock().hooks.contains_key(&Hook::Timer))
+        self.wants(Hook::Timer)
     }
 }
 
@@ -2528,7 +2615,7 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                 // The lexical check only: the bot's JOIN goes through the
                 // server's own check, which admits a registered channel
                 // named before 1.8 and refuses new invisible names.
-                if !state.require_cap(Capability::Bot, "bot_join")
+                if !state.require_bot("bot_join")
                     || !crate::casemap::is_valid_existing_channel(&channel)
                     || !state.take_action_slot()
                 {
@@ -2558,7 +2645,7 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                 };
                 let reason = read_plugin_string(&caller, rptr, rlen, 1024).unwrap_or_default();
                 let state = caller.data_mut();
-                if !state.require_cap(Capability::Bot, "bot_part")
+                if !state.require_bot("bot_part")
                     || !crate::casemap::is_valid_existing_channel(&channel)
                     || !state.take_action_slot()
                 {
@@ -2582,7 +2669,7 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                     return 1;
                 };
                 let state = caller.data_mut();
-                if !state.require_cap(Capability::Bot, "bot_say") {
+                if !state.require_bot("bot_say") {
                     return 1;
                 }
                 let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -3043,6 +3130,80 @@ mod tests {
         assert_eq!(host.on_message("2").verdict, Verdict::Allow);
         assert_eq!(host.on_message("3").verdict, Verdict::Block);
         assert_eq!(host.on_message("4").verdict, Verdict::Block);
+    }
+
+    #[test]
+    fn the_tag_hook_gets_decoded_tags_but_no_typing_notices() {
+        // Blocks everything, with what it was given as the reason.
+        let wat = r#"(module
+          (import "ferrix" "set_reason" (func $reason (param i32 i32)))
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "ferrix_on_tagmsg") (param i32 i32) (result i32)
+            (call $reason (local.get 0) (local.get 1))
+            (i32.const 1)))"#;
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        host.load_bytes("tags", &wat::parse_str(wat).unwrap())
+            .unwrap();
+        let seen = |host: &PluginHost, tags: &str, private: bool| {
+            let outcome = host.on_tagmsg("alice", "#c", tags, private);
+            assert_eq!(outcome.verdict == Verdict::Block, outcome.reason.is_some());
+            outcome
+                .reason
+                .map(|r| serde_json::from_str::<serde_json::Value>(&r).unwrap())
+        };
+        assert_eq!(
+            seen(&host, r"+draft/react=a\sb;+flag", false).unwrap(),
+            serde_json::json!({
+                "source": "alice", "target": "#c",
+                "tags": {"+draft/react": "a b", "+flag": null},
+            })
+        );
+        assert_eq!(seen(&host, "+typing=active", false), None);
+        assert!(seen(&host, "+typing=active;+x=text", false).is_some());
+        assert_eq!(seen(&host, "+x=1", true), None, "private");
+        host.set_expose_typing(true);
+        host.set_expose_private_messages(true);
+        assert!(seen(&host, "+typing=active", false).is_some());
+        assert!(seen(&host, "+x=1", true).is_some());
+    }
+
+    #[test]
+    fn a_store_is_written_without_another_call() {
+        let wat = r#"(module
+          (import "ferrix" "kv_set" (func $set (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "ferrix_on_nick") (param i32 i32) (result i32)
+            (drop (call $set (local.get 0) (i32.const 1) (local.get 0) (local.get 1)))
+            (i32.const 0)))"#;
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let mut host = PluginHost::new(DEFAULT_FUEL);
+            host.set_state_dir(dir.path().to_path_buf());
+            host.load_bytes("p", &wat::parse_str(wat).unwrap()).unwrap();
+            host
+        };
+        let stored =
+            |host: &PluginHost| host.plugins[0].lock().store.data().kv.map.get("{").cloned();
+        let host = start();
+        let _ = host.on_nick("a", "b");
+        let _ = host.on_nick("a", "c");
+        // Within the interval of the last write.
+        host.flush_stores(false);
+        assert_ne!(stored(&start()), stored(&host));
+        // A stop does not wait.
+        host.flush_stores(true);
+        assert_eq!(stored(&start()), stored(&host));
+        // A failure is not the end of it.
+        let _ = host.on_nick("a", "d");
+        let blocker = dir.path().join("p.kv.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        host.flush_stores(true);
+        assert_ne!(stored(&start()), stored(&host));
+        std::fs::remove_dir(&blocker).unwrap();
+        host.flush_stores(true);
+        assert_eq!(stored(&start()), stored(&host));
     }
 
     #[test]

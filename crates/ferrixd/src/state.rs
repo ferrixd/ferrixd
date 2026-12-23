@@ -5341,6 +5341,21 @@ impl Server {
         })
     }
 
+    /// Whether the plugins let a relayed `TAGMSG` pass, as on the sender's
+    /// server. Never asked about output of a server.
+    fn relayed_tags_pass(&self, source: &str, target: &str, tags: &str, private: bool) -> bool {
+        let Some(host) = self
+            .plugins()
+            .filter(|_| self.server_source_sid(source).is_none())
+        else {
+            return true;
+        };
+        let nick = source.split('!').next().unwrap_or(source);
+        let outcome = host.on_tagmsg(nick, target, tags, private);
+        self.apply_plugin_actions(outcome.actions);
+        outcome.verdict != crate::plugin::Verdict::Block
+    }
+
     /// A peer starts relaying a multiline message (`SMULTI +`): collect its
     /// lines until [`Server::remote_batch_close`].
     #[allow(clippy::too_many_arguments)]
@@ -6290,6 +6305,9 @@ impl Server {
                 let d = channel.data.lock();
                 (d.name.clone(), d.modes.quiet || d.modes.anonymous)
             };
+            if !self.relayed_tags_pass(source, &display, tags, false) {
+                return;
+            }
             // The origin's id and time where it sent them (a 1.8 server), so a
             // redaction of the event finds this copy too.
             let (msgid, now_ms) = origin
@@ -6343,7 +6361,9 @@ impl Server {
                 Some((msgid.as_str(), now_ms)),
             );
         } else if let Some(client) = self.find_client(&self.fold(target)) {
-            if client.silences(source, self.info.casemapping) {
+            if client.silences(source, self.info.casemapping)
+                || !self.relayed_tags_pass(source, target, tags, true)
+            {
                 return;
             }
             // The origin's id and time where it sent them (a 1.8 server), so a
@@ -10784,6 +10804,10 @@ fn mode_text(flags: &str, args: &[String]) -> String {
 }
 
 impl crate::plugin::WorldView for Server {
+    fn bot_is_up(&self, plugin: &str) -> bool {
+        self.bots.is_up(plugin)
+    }
+
     fn channel_members(&self, channel: &str) -> Option<Vec<String>> {
         let channel = self.find_channel(&self.fold(channel))?;
         let data = channel.data.lock();
