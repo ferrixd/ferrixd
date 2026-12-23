@@ -258,6 +258,46 @@ async fn nothing_is_sent_while_the_switches_are_off() {
     assert!(!state.exists(), "no identity is made before it is needed");
 }
 
+/// Turned off at the very moment the timers fire: still nothing is sent.
+#[tokio::test(start_paused = true)]
+async fn switching_off_wins_over_a_timer_that_fires() {
+    const AT: Duration = Duration::from_secs(10);
+    let dir = tempfile::tempdir().unwrap();
+    // Which of two ready events a `select!` takes is random without `biased`.
+    for _ in 0..50 {
+        let server = server();
+        let mut on = reports("http://127.0.0.1:9", &dir.path().join("reporting.json"));
+        let off = on.clone();
+        on.heartbeat.enabled = true;
+        server.reporting.set_config(on);
+        server.updates.set_config(updates("http://127.0.0.1:9"));
+        let tasks = [
+            tokio::spawn(update::run_with(server.clone(), (AT, AT))),
+            tokio::spawn(reporting::run_with(
+                server.clone(),
+                Kind::Heartbeat,
+                (AT, AT),
+                AT,
+            )),
+        ];
+        // Both tasks take the notice of the first configuration and wait.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // Both wake up only once this task, which holds the thread, waits.
+        tokio::time::advance(AT).await;
+        server.reporting.set_config(off);
+        server.updates.set_config(UpdatesConfig::default());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(server.updates.requests(), 0);
+        let status = server.reporting.status();
+        assert!(status["heartbeat"]["last_attempt"].is_null(), "{status}");
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+}
+
 // ------------------------------------------------------- update check ---
 
 /// The request is the same from every server: these bytes and no others.
@@ -324,8 +364,15 @@ async fn a_failed_update_check_is_only_noted() {
         (broken, "malformed"),
     ] {
         let server = server();
+        let failures = |n: &str| {
+            ferrixd::metrics::render(&server)
+                .contains(&format!("ferrixd_update_check_failures {n}"))
+        };
+        assert!(!failures(""), "absent while the check is off");
         server.updates.set_config(updates(&source));
+        assert!(failures("0\n"));
         let err = update::check(&server).await.unwrap_err();
+        assert!(failures("1\n"));
         assert!(err.contains(expected), "{err}");
         let status = server.updates.status();
         assert_eq!(status["last_error"], err);

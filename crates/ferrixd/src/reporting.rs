@@ -456,18 +456,17 @@ fn report_body(server: &Server, config: &ReportingConfig, kind: Kind, instance: 
 }
 
 /// Send one report now.
-async fn report(server: &Arc<Server>, kind: Kind) -> Result<(), String> {
+async fn report(server: &Arc<Server>, config: &ReportingConfig, kind: Kind) -> Result<(), String> {
     let reporting = &server.reporting;
-    let config = reporting.config();
     reporting.progress.lock()[kind.index()].last_attempt = Some(now_unix());
     let result = async {
         let identity = {
             let _file = reporting.file.lock();
-            ensure_identity(Reporting::state_file(&config)?, kind)?
+            ensure_identity(Reporting::state_file(config)?, kind)?
         };
-        let body = report_body(server, &config, kind, &identity.id()).to_string();
-        let url = endpoint(&config, kind);
-        send(&config, &identity, kind.method(), &url, body.as_bytes()).await
+        let body = report_body(server, config, kind, &identity.id()).to_string();
+        let url = endpoint(config, kind);
+        send(config, &identity, kind.method(), &url, body.as_bytes()).await
     }
     .await;
     let mut progress = reporting.progress.lock();
@@ -537,13 +536,20 @@ pub async fn run_with(
             info!(event = "reporting.on", kind = kind.name(), url = %config.url, "reporting to the directory service");
             announced = true;
         }
+        // `biased`: a change that comes as the timer fires wins.
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+            biased;
             () = changed.notified() => { wait = start(); continue; }
+            () = tokio::time::sleep(wait) => {}
+        }
+        // A `REHASH` in between has stored its settings, and notifies next.
+        if server.reporting.config() != config {
+            continue;
         }
         let outcome = tokio::select! {
-            outcome = report(&server, kind) => outcome,
+            biased;
             () = changed.notified() => { wait = start(); continue; }
+            outcome = report(&server, &config, kind) => outcome,
         };
         wait = match outcome {
             Ok(()) => {

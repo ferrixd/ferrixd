@@ -424,6 +424,14 @@ pub fn render(server: &Server) -> String {
 /// Append the update check's result and the reports' last successes; each
 /// only once there is something to say.
 fn render_updates(out: &mut String, server: &Server) {
+    if let Some(failures) = server.updates.failures() {
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_update_check_failures Failed update checks since the last success (0 = none)"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_update_check_failures gauge");
+        let _ = writeln!(out, "ferrixd_update_check_failures {failures}");
+    }
     if let (Some(found), Some(at)) = (server.updates.findings(), server.updates.last_success()) {
         let _ = writeln!(
             out,

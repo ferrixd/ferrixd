@@ -28,7 +28,7 @@ section with `enabled = true`, where you can see it and change it.
 | --- | --- |
 | log | one `update.available` line per release: `warn` if it fixes a security problem, otherwise `info` |
 | `ferrixd ctl status`, `ctl update-status` | latest version, security flag, last check, last error |
-| metrics | `ferrixd_update_available`, `ferrixd_update_last_check_seconds` ([reference](/reference/metrics)) |
+| metrics | `ferrixd_update_available`, `ferrixd_update_last_check_seconds`, `ferrixd_update_check_failures` ([reference](/reference/metrics)) |
 | admin dashboard | on the overview, for administrators |
 | IRC operators | one server notice when a release is found, and one after `OPER` (`notify_operators = false` turns both off) |
 
@@ -60,8 +60,9 @@ independent of [reporting](/guide/reporting).
 Without a network, with a slow or broken answer, or when rate limited, the
 check is logged at `debug` and tried again after an hour, then at growing
 intervals up to the normal one. Start, shutdown and clients never wait for
-it. `ctl update-status` shows the last error, and an
-[alert rule](/guide/monitoring) can watch the age of the last success.
+it. `ctl update-status` shows the last error, and the
+[alert](/guide/monitoring#alerts) `FerrixdUpdateCheckFailing` fires after a
+day without success.
 
 ### Turn it off
 

@@ -172,13 +172,26 @@ jobs:
         if: matrix.qemu
         with:
           platforms: ${{ matrix.qemu }}
+      # A pattern, unlike a name, may match nothing.
       - uses: actions/download-artifact@v8
         with:
-          name: ferrixd-${{ matrix.target }}
+          pattern: ferrixd-${{ matrix.target }}
+          merge-multiple: true
           path: artifact
       - name: Unpack and test
         shell: bash
+        env:
+          BUILD: ${{ needs.build.result }}
         run: |
+          if [ -z "$(ls artifact 2>/dev/null)" ]; then
+            # The failed build already stops the release; one failure is enough.
+            if [ "$BUILD" != success ]; then
+              echo "::warning::not tested: ${{ matrix.target }} was not built"
+              exit 0
+            fi
+            echo "::error::every build succeeded, but there is no archive for ${{ matrix.target }}"
+            exit 1
+          fi
           version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
           cd artifact
           if [ -f "ferrixd-${{ matrix.target }}.zip" ]; then
@@ -215,6 +228,10 @@ jobs:
             version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
             for target in x86_64-unknown-freebsd i686-unknown-freebsd; do
               echo "== $target"
+              if [ ! -d "artifact/ferrixd-$target" ]; then
+                echo "::warning::not tested: $target was not built"
+                continue
+              fi
               tar -xzf "artifact/ferrixd-$target/ferrixd-$target.tar.gz" -C "artifact/ferrixd-$target"
               if ! python3 ci/smoke/smoke.py "artifact/ferrixd-$target/ferrixd" --expect-version "$version"; then
                 # Nobody can log in here afterwards: say where it crashed.

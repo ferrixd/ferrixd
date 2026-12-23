@@ -438,6 +438,14 @@ impl Updates {
     pub fn last_success(&self) -> Option<u64> {
         self.state.lock().last_success
     }
+
+    /// Failed checks since the last success, for `/metrics`. `None` while
+    /// the check is off.
+    #[must_use]
+    pub fn failures(&self) -> Option<u32> {
+        let enabled = self.config.read().enabled;
+        enabled.then(|| self.state.lock().failures)
+    }
 }
 
 /// Whether a result obtained under `a` also answers for `b`. One from another
@@ -531,25 +539,33 @@ pub async fn run(server: Arc<Server>) {
 pub async fn run_with(server: Arc<Server>, first: (Duration, Duration)) {
     let mut wait = crate::background::between(first.0, first.1);
     loop {
-        if !server.updates.config().enabled {
+        let config = server.updates.config();
+        if !config.enabled {
             server.updates.changed.notified().await;
             wait = crate::background::between(first.0, first.1);
             continue;
         }
+        // `biased`: a change that comes as the timer fires wins.
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+            biased;
             () = server.updates.changed.notified() => {
                 wait = crate::background::between(first.0, first.1);
                 continue;
             }
+            () = tokio::time::sleep(wait) => {}
+        }
+        // A `REHASH` in between has stored its settings, and notifies next.
+        if server.updates.config() != config {
+            continue;
         }
         // Turning the check off (or changing it) ends a running request.
         let outcome = tokio::select! {
-            outcome = check(&server) => outcome,
+            biased;
             () = server.updates.changed.notified() => {
                 wait = crate::background::between(first.0, first.1);
                 continue;
             }
+            outcome = check(&server) => outcome,
         };
         let interval = server.updates.config().interval();
         wait = match outcome {

@@ -65,3 +65,10 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "Plugin {{ $labels.plugin }} traps and no longer enforces its policy"
+
+      - alert: FerrixdUpdateCheckFailing
+        expr: ferrixd_update_check_failures > 0
+        for: 1d
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has not been able to check for updates for a day"

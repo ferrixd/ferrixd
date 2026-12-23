@@ -92,6 +92,7 @@ Some panels stay empty by design:
 | `FerrixdFileDescriptors` | over 80 % of the descriptor limit is used |
 | `FerrixdFloodKills` | more than one flood disconnect per second for 10 minutes |
 | `FerrixdPluginTraps` | a plugin traps, and so no longer enforces its policy |
+| `FerrixdUpdateCheckFailing` | the [update check](/guide/updates) is on and has failed for a day |
 
 The thresholds are starting points. Small or very large networks will want
 other values for the population drop and the backlog.

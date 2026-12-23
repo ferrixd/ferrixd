@@ -108,6 +108,17 @@ ones Prometheus client libraries use, so generic process dashboards work.
 | --- | --- | --- |
 | `ferrixd_tls_cert_not_after_seconds` | gauge | `notAfter` of the served certificate (Unix time); updated on every reload. Absent when unknown |
 
+## Update check and reporting
+
+Since 1.13, for the [update check](/guide/updates) and [reporting](/guide/reporting).
+
+| Metric | Type | Help |
+| --- | --- | --- |
+| `ferrixd_update_available{latest,security}` | gauge | 1 while a newer release exists. Absent before the first successful check |
+| `ferrixd_update_last_check_seconds` | gauge | Last successful update check (Unix time). Absent before the first one |
+| `ferrixd_update_check_failures` | gauge | Failed update checks since the last success. Absent while the check is off |
+| `ferrixd_report_last_success_seconds{kind}` | gauge | Last report the directory service accepted (Unix time, 0 = none yet). Absent while the report is off |
+
 ## Labelled counters
 
 Feature counters with one label, emitted once the first event happens.
