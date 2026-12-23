@@ -12,7 +12,8 @@
     "test": "vitest run",
     "preview": "vite preview",
     "e2e": "playwright test",
-    "measure": "node e2e/measure.ts"
+    "measure": "node e2e/measure.ts",
+    "media": "node e2e/media.ts"
   },
   "dependencies": {
     "@bquery/bquery": "^1.18.0",

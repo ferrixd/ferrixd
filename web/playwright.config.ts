@@ -6,6 +6,19 @@ import { defineConfig, devices } from '@playwright/test';
  *
  * `npm run e2e` runs every project; `-- --project=chromium` just one.
  */
+const projects = [
+  { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+  { name: 'firefox', use: { ...devices['Desktop Firefox'] } },
+  { name: 'webkit', use: { ...devices['Desktop Safari'] } },
+  // Emulated: a phone's screen, touch and user agent in the desktop engine.
+  // Not a replacement for a device.
+  { name: 'mobile-chromium', use: { ...devices['Pixel 7'] }, testMatch: /(chat|a11y|mobile)\.spec\.ts/ },
+  { name: 'mobile-webkit', use: { ...devices['iPhone 15'] }, testMatch: /(chat|a11y|mobile)\.spec\.ts/ },
+];
+
+/** CI runs one engine per job, with its emulated phone. */
+const engine = process.env.BROWSER_ENGINE;
+
 export default defineConfig({
   testDir: 'e2e',
   testMatch: '*.spec.ts',
@@ -23,13 +36,5 @@ export default defineConfig({
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
-  projects: [
-    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
-    { name: 'firefox', use: { ...devices['Desktop Firefox'] } },
-    { name: 'webkit', use: { ...devices['Desktop Safari'] } },
-    // Emulated: the phone's screen, touch and user agent in the desktop
-    // engine. Not a replacement for a device.
-    { name: 'mobile-chromium', use: { ...devices['Pixel 7'] }, testMatch: /(chat|a11y|mobile)\.spec\.ts/ },
-    { name: 'mobile-webkit', use: { ...devices['iPhone 15'] }, testMatch: /(chat|a11y|mobile)\.spec\.ts/ },
-  ],
+  projects: projects.filter(({ name }) => !engine || name.endsWith(engine)),
 });
