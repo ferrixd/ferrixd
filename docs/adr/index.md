@@ -18,6 +18,7 @@ shaped the way it is — and what it would cost to change it.
 | [0006](/adr/0006-no-lts-line-yet) | No long-term-support line for 1.x yet | Accepted |
 | [0007](/adr/0007-update-check) | Update check against a static manifest | Accepted |
 | [0008](/adr/0008-reporting-protocol) | Opt-in reporting with signed, separate identities | Accepted |
+| [0009](/adr/0009-plugin-abi-policy) | One additive plugin ABI number, tested with frozen plugins | Accepted |
 
 ADRs 0002–0005 record decisions taken before the ADR process existed
 (1.0–1.9). They were written retroactively in December 2026 from the code,

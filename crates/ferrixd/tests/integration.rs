@@ -9429,6 +9429,46 @@ fn bang_blocker() -> ferrixd::plugin::PluginHost {
     host
 }
 
+/// What plugins get from `user_info`, `channel_info` and `server_info` keeps
+/// the fields published in `docs/public/plugin-abi.json`.
+#[tokio::test]
+async fn plugin_queries_answer_with_the_published_fields() {
+    use ferrixd::plugin::WorldView;
+
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9971);
+    a.register("alice").await;
+    a.send("JOIN #general").await;
+    a.expect("366").await;
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/public/plugin-abi.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for (function, answer) in [
+        ("user_info", ctx.server.user_info_json("alice")),
+        ("channel_info", ctx.server.channel_info_json("#general")),
+        ("server_info", Some(ctx.server.server_info_json())),
+    ] {
+        let answer: serde_json::Value = serde_json::from_str(&answer.unwrap()).unwrap();
+        let mut fields: Vec<&str> = answer
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut published: Vec<&str> = doc["imports"][function]["answer"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        fields.sort_unstable();
+        published.sort_unstable();
+        assert_eq!(fields, published, "{function}");
+    }
+}
+
 /// WASM plugins × message processing × persistence: what a plugin blocks is
 /// neither delivered nor stored; what it rewrites is stored as rewritten.
 /// After a restart, history and search show exactly what members saw. (The

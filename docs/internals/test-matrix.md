@@ -25,6 +25,7 @@ Test references are `<file>::<test>`:
 - `integration::…` is `crates/ferrixd/tests/integration.rs`.
 - `federation::…` is `crates/ferrixd/tests/federation.rs`.
 - `upgrade::…` is `crates/ferrixd/tests/upgrade.rs`.
+- `plugin_abi::…` is `crates/ferrixd/tests/plugin_abi.rs`.
 - `outbound::…` is `crates/ferrixd/tests/outbound.rs`.
 - `webpush_persistence::…` is `crates/ferrixd/tests/webpush_persistence.rs`.
 - `state::…`, `persist::…`, `search::…` and the like are the unit tests in `crates/ferrixd/src/<file>.rs`.
@@ -51,6 +52,7 @@ Test references are `<file>::<test>`:
 | 15 | Update check, reporting | Upgraded configuration | Privacy | P1 | covered | `outbound::upgraded_and_example_configurations_report_nothing`, `outbound::nothing_is_sent_while_the_switches_are_off`, `outbound::an_update_check_sends_nothing_about_the_server`, `outbound::a_heartbeat_holds_the_documented_fields_and_nothing_personal` |
 | 16 | Update check, reporting | Unreachable service | Client connections | P1 | covered | `outbound::a_failed_update_check_is_only_noted`, `outbound::a_source_that_hangs_holds_up_nothing`, `outbound::failed_reports_back_off_and_recover` |
 | 17 | Release archives | Every supported platform | Persistence | P1 | covered | `ci/smoke/smoke.py`, on each release ([which platforms](/guide/installation)) |
+| 18 | WASM plugins | Version change | Hooks, actions and queries | P1 | covered | `plugin_abi::plugins_of_every_level_can_veto`, `plugin_abi::actions_work_for_plugins_of_every_level`, `plugin_abi::queries_answer_plugins_of_every_level`, `plugin_abi::the_llm_assistant_of_1_4_0_works` (plugins compiled for earlier levels, never rebuilt), `ci/plugins/plugins.py` (today's examples and the SDK's ten languages in a running server) |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover

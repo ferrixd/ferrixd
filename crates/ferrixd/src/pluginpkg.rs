@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::plugin::{ABI_VERSION, Capability};
+use crate::plugin::{ABI_VERSION, Capability, hook_since, import_since};
 
 /// Name of the custom section that may carry an embedded manifest.
 pub const MANIFEST_SECTION: &str = "ferrix.manifest";
@@ -215,6 +215,42 @@ pub fn check(
     })
 }
 
+/// The host functions `module` imports that this server does not provide, as
+/// `module.name`. Such a module cannot be instantiated.
+#[must_use]
+pub fn unknown_imports(module: &wasmi::Module) -> Vec<String> {
+    module
+        .imports()
+        .filter(|i| i.module() != "ferrix" || import_since(i.name()).is_none())
+        .map(|i| format!("{}.{}", i.module(), i.name()))
+        .collect()
+}
+
+/// One sentence for every `ferrix_on_*` export the server will never call:
+/// it does not know the name, or the signature is not `(i32, i32) -> i32`.
+#[must_use]
+pub fn unusable_hooks(module: &wasmi::Module) -> Vec<String> {
+    use wasmi::ValType::I32;
+    module
+        .exports()
+        .filter(|e| e.name().starts_with("ferrix_on_"))
+        .filter_map(|e| {
+            let name = e.name();
+            if hook_since(name).is_none() {
+                return Some(format!(
+                    "{name} is not a hook of plugin ABI {ABI_VERSION} and is never called"
+                ));
+            }
+            let usable = e
+                .ty()
+                .func()
+                .is_some_and(|f| matches!(f.params(), [I32, I32]) && matches!(f.results(), [I32]));
+            (!usable)
+                .then(|| format!("{name} is not a function (i32, i32) -> i32 and is never called"))
+        })
+        .collect()
+}
+
 /// Everything `ferrixd plugin inspect` shows.
 #[derive(Debug, Clone)]
 pub struct Inspection {
@@ -230,8 +266,15 @@ pub struct Inspection {
     pub imports: Vec<String>,
     /// Capabilities those imports need.
     pub needs: Vec<String>,
-    /// Problems found (ABI, checksum, undeclared capabilities).
+    /// The lowest ABI level that has all the hooks and host functions this
+    /// server knows of those the module uses.
+    pub min_abi: u32,
+    /// Problems found (ABI, checksum, unknown host functions, undeclared
+    /// capabilities).
     pub problems: Vec<String>,
+    /// Things that do not keep the plugin from loading but are probably not
+    /// intended.
+    pub notes: Vec<String>,
 }
 
 /// Inspect a plugin module without loading it into a server.
@@ -264,8 +307,43 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
     needs.sort();
     needs.dedup();
     let (manifest, source) = load(path, &wasm)?;
+    let min_abi = hooks
+        .iter()
+        .filter_map(|h| hook_since(h))
+        .chain(imports.iter().filter_map(|i| import_since(i)))
+        .max()
+        .unwrap_or(1);
     let mut problems = Vec::new();
+    let unknown = unknown_imports(&module);
+    if !unknown.is_empty() {
+        problems.push(format!(
+            "imports functions plugin ABI {ABI_VERSION} does not provide: {}",
+            unknown.join(", ")
+        ));
+    }
+    if !module
+        .exports()
+        .any(|e| e.name() == "memory" && e.ty().memory().is_some())
+    {
+        problems.push("does not export its memory as `memory`".to_owned());
+    }
+    if !module.exports().any(|e| {
+        e.name() == "alloc"
+            && e.ty().func().is_some_and(|f| {
+                matches!(f.params(), [wasmi::ValType::I32])
+                    && matches!(f.results(), [wasmi::ValType::I32])
+            })
+    }) {
+        problems.push("does not export `alloc(i32) -> i32`".to_owned());
+    }
+    let mut notes = unusable_hooks(&module);
     if let Some(m) = &manifest {
+        if m.abi < min_abi {
+            notes.push(format!(
+                "the manifest says ABI {}, but the module uses functions or hooks of ABI {min_abi}",
+                m.abi
+            ));
+        }
         match check(m, &wasm, &imports, &[]) {
             Ok(c) if !c.undeclared.is_empty() => problems.push(format!(
                 "imports need capabilities the manifest does not request: {}",
@@ -282,7 +360,9 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
         hooks,
         imports,
         needs,
+        min_abi,
         problems,
+        notes,
     })
 }
 
