@@ -39,7 +39,7 @@ features:
   - icon: 📡
     title: Extensive IRCv3 support
     details: >-
-      34 negotiable capabilities — 19 ratified specifications, 12 drafts or
+      35 negotiable capabilities — 19 ratified specifications, 13 drafts or
       proposals and vendor extensions — including server-time, batch,
       labeled-response, draft/chathistory and draft/multiline, checked by
       the irctest conformance suite in CI. See the capability matrix.

@@ -1000,6 +1000,19 @@ impl Session {
         }
     }
 
+    /// Show `target`'s metadata to this connection without being asked (see
+    /// [`crate::metadata::push_sync`]). In a labeled command the batch is
+    /// nested in the `labeled-response` one.
+    pub(crate) fn push_metadata(&self, target: &str, read: impl Fn() -> Vec<crate::metadata::Row>) {
+        if self.caps().metadata_sync() {
+            self.open_label_batch();
+        }
+        let outer = self.label_open.borrow().clone();
+        let nick = self.nick_or_star();
+        let server = &self.server;
+        crate::metadata::push_sync(server, &self.conn, &nick, target, outer.as_deref(), read);
+    }
+
     /// The streamed reply [`Session::finish_snapshot`] left for the
     /// connection to send, waiting for room, before it reads on.
     pub fn take_stream(&self) -> Option<Vec<Bytes>> {
@@ -1184,6 +1197,11 @@ impl Session {
         self.standard_reply("FAIL", command, code, context, text);
     }
 
+    /// Send a `WARN` standard reply.
+    pub fn warn(&self, command: &str, code: &str, context: &[&str], text: &str) {
+        self.standard_reply("WARN", command, code, context, text);
+    }
+
     /// Send a `NOTE` standard reply.
     pub fn note(&self, command: &str, code: &str, context: &[&str], text: &str) {
         self.standard_reply("NOTE", command, code, context, text);
@@ -1309,6 +1327,16 @@ impl Session {
     /// names — so the new device looks exactly like the others.
     fn attach_to(&mut self, user: Arc<ClientEntry>) {
         self.server.forget_connection_identity(&self.conn);
+        // What this connection set and subscribed to before registration
+        // (draft/metadata-3) is the user's now.
+        let (metadata, subs) = {
+            let mut d = self.conn.data.lock();
+            (
+                std::mem::take(&mut d.metadata),
+                std::mem::take(&mut d.metadata_subs),
+            )
+        };
+        crate::command::adopt_metadata(&self.server, &user, metadata, subs, self.conn.id);
         let reattached = user.live_connections() == 0;
         {
             let (nick, uname, host) = {
@@ -1421,10 +1449,11 @@ impl Session {
             self.isupport_sent = true;
         }
         self.send_lusers();
-        // draft/metadata-2: a client that negotiated the cap gets its own
-        // metadata (profile included) in a `metadata` batch before the end
-        // of the MOTD, an empty batch when there is none.
-        if self.caps().has(Cap::Metadata) {
+        // draft/metadata: a client that negotiated the cap gets its own
+        // metadata (profile included, and what it set before registration)
+        // in a `metadata` batch before the end of the MOTD, an empty batch
+        // when there is none.
+        if self.caps().metadata() {
             let nick = self.nick_or_star();
             // The opener goes out before the snapshot is read (as for
             // METADATA SYNC): a change queued meanwhile then follows the
@@ -1445,14 +1474,14 @@ impl Session {
                 .collect();
             own.sort();
             for (key, value) in &own {
-                self.send(
-                    Line::server(self.server_name())
-                        .command("METADATA")
-                        .param(&nick)
-                        .param(key)
-                        .param("*")
-                        .trailing(value),
-                );
+                self.send_bytes(crate::metadata::line(
+                    self.server_name(),
+                    &nick,
+                    self.caps(),
+                    &nick,
+                    key,
+                    Some(value),
+                ));
             }
             self.close_reply_batch();
         }

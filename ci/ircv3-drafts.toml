@@ -35,6 +35,15 @@ status = "draft"
 pinned = "9f65105eda718666dbc6cf4409d2c68f2dd9c73f"
 
 [[spec]]
+name = "draft/metadata-3"
+kind = "cap"
+path = "extensions/metadata.md"
+# https://github.com/ircv3/ircv3-specifications/pull/613 (open), implemented
+# at 97e401b. Until it is merged, the file describes draft/metadata-2.
+status = "proposed"
+pinned = ""
+
+[[spec]]
 name = "draft/metadata-2"
 kind = "cap"
 path = "extensions/metadata.md"

@@ -9848,3 +9848,242 @@ async fn a_reconnect_resumes_at_the_read_marker_with_the_missed_messages() {
         .collect();
     assert_eq!(texts, ["before 3", "missed 1", "missed 2"], "{replay}");
 }
+
+/// Subscribe to `keys` and wait for the hint to synchronize.
+async fn metadata_sub(conn: &mut Conn, keys: &str) -> String {
+    conn.send(&format!("METADATA * SUB {keys}")).await;
+    conn.expect(" 774 ").await
+}
+
+#[tokio::test]
+async fn metadata_3_can_be_set_before_registration() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12401);
+    a.send("CAP LS 302").await;
+    let ls = a.expect("LS :").await;
+    assert!(
+        ls.contains("draft/metadata-3=before-connect,max-subs=20 "),
+        "{ls}"
+    );
+    // One version at a time.
+    a.send("CAP REQ :draft/metadata-2 draft/metadata-3").await;
+    a.expect(" NAK ").await;
+    a.send("CAP REQ :batch draft/metadata-3").await;
+    a.expect(" ACK ").await;
+    a.send("CAP REQ :draft/metadata-2").await;
+    a.expect(" NAK ").await;
+
+    a.send("METADATA * SET display-name :a b c").await;
+    a.expect(" 761 * * display-name * :a b c").await;
+    a.send("METADATA alice GET display-name").await;
+    a.expect("FAIL METADATA INVALID_TARGET alice").await;
+    a.send("METADATA * SUB display-name").await;
+    a.expect(" 770 * display-name").await;
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :A").await;
+    a.send("CAP END").await;
+    let burst = a.expect(" 422 ").await;
+    assert!(!burst.contains(" 774 "), "{burst}");
+    assert!(burst.contains(" metadata alice"), "{burst}");
+    assert!(
+        burst.contains(" 761 alice alice display-name * :a b c"),
+        "{burst}"
+    );
+    a.send("METADATA * SUBS").await;
+    a.expect(" 772 alice display-name").await;
+
+    // The subscriptions end with `batch`.
+    a.send("CAP REQ :-batch").await;
+    a.expect(" ACK ").await;
+    a.send("METADATA * SUBS").await;
+    let subs = a.sync().await;
+    assert!(!subs.contains(" 772 "), "{subs}");
+
+    // Without the capability nothing changes: not before registration.
+    let mut b = Conn::spawn(ctx, 12402);
+    b.send("CAP REQ :draft/metadata-2").await;
+    b.send("METADATA * SET display-name :B").await;
+    b.expect(" 451 ").await;
+}
+
+#[tokio::test]
+async fn metadata_3_errors_name_what_was_wrong() {
+    let mut a = Conn::spawn(test_context(), 12403);
+    a.register_caps("alice", "draft/metadata-3 batch").await;
+    for (command, answer) in [
+        ("METADATA", "FAIL METADATA INVALID_PARAMS * :"),
+        ("METADATA * GET", "FAIL METADATA INVALID_PARAMS GET :"),
+        ("METADATA * LIST x", "FAIL METADATA INVALID_PARAMS LIST :"),
+        ("METADATA * SNEEZE", "FAIL METADATA INVALID_PARAMS SNEEZE :"),
+        ("METADATA * :: hi!", "FAIL METADATA INVALID_PARAMS * :"),
+        (
+            "METADATA * SYNC yesterday",
+            "FAIL METADATA INVALID_PARAMS SYNC :",
+        ),
+        ("METADATA bob LIST", "FAIL METADATA INVALID_TARGET bob :"),
+        (
+            "METADATA bob SET k :v",
+            "FAIL METADATA INVALID_TARGET bob :",
+        ),
+        ("METADATA bob SUB k", "FAIL METADATA INVALID_TARGET bob :"),
+        (
+            "METADATA * SET $url$ :v",
+            "FAIL METADATA INVALID_KEY $url$ :",
+        ),
+        ("METADATA * GET $url$", "WARN METADATA INVALID_KEY $url$ :"),
+        ("METADATA * SUB $url$", "WARN METADATA INVALID_KEY $url$ :"),
+        (
+            "METADATA * SET color :red",
+            "FAIL METADATA INVALID_VALUE color :",
+        ),
+        // Removing what is not there succeeds.
+        ("METADATA * SET k", " 766 alice alice k :"),
+        ("METADATA * UNSUB k", " 771 alice k"),
+    ] {
+        a.send(command).await;
+        a.expect(answer).await;
+    }
+    let keys = |from: u32, to: u32| {
+        let keys: Vec<String> = (from..to).map(|i| format!("k{i}")).collect();
+        keys.join(" ")
+    };
+    metadata_sub(&mut a, &keys(0, 10)).await;
+    metadata_sub(&mut a, &keys(10, 19)).await;
+    let last = metadata_sub(&mut a, "k0 k19 k20 k21").await;
+    assert!(last.contains(" 770 alice k19"), "{last}");
+    assert!(last.contains("TOO_MANY_SUBS k20 20 :"), "{last}");
+    assert!(!last.contains("k21"), "{last}");
+    // Nothing new, nothing to synchronize.
+    a.send("METADATA * SUB k0").await;
+    assert!(!a.sync().await.contains(" 774 "));
+    for i in 0..20 {
+        a.send(&format!("METADATA * SET m{i} :v")).await;
+    }
+    a.send("METADATA * SET m20 :v").await;
+    a.expect("FAIL METADATA LIMIT_REACHED * 20 :").await;
+}
+
+#[tokio::test]
+async fn metadata_3_subscribers_hear_of_channels_people_and_monitored_nicks() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12404);
+    a.register_caps("alice", "draft/metadata-3 batch labeled-response")
+        .await;
+    let subscribed = metadata_sub(&mut a, "display-name url").await;
+    assert!(subscribed.contains(" 774 alice *ALL 0 :"), "{subscribed}");
+    let mut b = Conn::spawn(ctx.clone(), 12405);
+    b.register("bob").await;
+    b.send("JOIN #m").await;
+    b.expect(" 366 ").await;
+    b.send("METADATA #m SET url :https://m/").await;
+    b.send("METADATA * SET display-name :Bob").await;
+    b.send("METADATA * SET secret :x").await;
+    b.sync().await;
+
+    // Joining brings the channel's and the members' subscribed keys.
+    a.send("@label=j JOIN #m").await;
+    let join = a.sync().await;
+    let open = join
+        .lines()
+        .find(|l| l.contains(" metadata #m"))
+        .expect("a batch");
+    assert!(open.starts_with("@batch="), "nested in the label: {join}");
+    assert!(join.contains(" 761 alice #m url * :https://m/"), "{join}");
+    assert!(
+        join.contains(" 761 alice bob display-name * :Bob"),
+        "{join}"
+    );
+    assert!(!join.contains("secret"), "{join}");
+
+    // Changes come as the same numerics, and only once to who made them.
+    b.send("METADATA * SET display-name :Bobby").await;
+    a.expect(" 761 alice bob display-name * :Bobby").await;
+    b.send("METADATA #m SET url").await;
+    a.expect(" 766 alice #m url :").await;
+    a.send("METADATA alice SET url :https://a/").await;
+    let own = a.sync().await;
+    assert_eq!(own.matches(" 761 ").count(), 1, "{own}");
+
+    // Somebody monitored counts as seen, without a common channel.
+    let mut c = Conn::spawn(ctx.clone(), 12406);
+    c.register("carol").await;
+    c.send("METADATA * SET url :https://c/").await;
+    c.sync().await;
+    a.send("MONITOR + carol,dave").await;
+    let monitor = a.sync().await;
+    assert!(monitor.contains(" metadata carol"), "{monitor}");
+    assert!(
+        monitor.contains(" 761 alice carol url * :https://c/"),
+        "{monitor}"
+    );
+    c.send("METADATA * SET url").await;
+    a.expect(" 766 alice carol url :").await;
+    let mut d = Conn::spawn(ctx, 12407);
+    d.register("dave").await;
+    let online = a.expect("BATCH -").await;
+    assert!(
+        online.contains(" 730 ") && online.contains(" metadata dave"),
+        "{online}"
+    );
+
+    // All of it at once, everybody once.
+    d.send("METADATA * SET url :https://d/").await;
+    a.expect("https://d/").await;
+    a.send("METADATA *ALL SYNC").await;
+    let all = a.expect("BATCH -").await;
+    assert!(all.contains(" metadata *ALL"), "{all}");
+    for row in [
+        "alice url * :https://a/",
+        "bob display-name * :Bobby",
+        "dave url * :https://d/",
+    ] {
+        assert_eq!(all.matches(row).count(), 1, "{row}: {all}");
+    }
+
+    // WHOIS has the profile as numerics.
+    a.send("WHOIS bob").await;
+    let whois = a.expect(" 318 ").await;
+    assert!(
+        whois.contains(" 760 alice bob display-name * :Bobby"),
+        "{whois}"
+    );
+    assert!(!whois.contains(" 320 "), "{whois}");
+}
+
+#[tokio::test]
+async fn metadata_of_an_invite_only_channel_is_for_its_members() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12408);
+    a.register("alice").await;
+    a.send("JOIN #inv").await;
+    a.expect(" 366 ").await;
+    a.send("MODE #inv +i").await;
+    a.send("METADATA #inv SET url :https://hidden/").await;
+    a.expect(" 761 ").await;
+    for (port, cap) in [(12409, "draft/metadata-2"), (12410, "draft/metadata-3")] {
+        let mut b = Conn::spawn(ctx.clone(), port);
+        b.register_caps(&format!("b{port}"), &format!("{cap} batch"))
+            .await;
+        b.send("METADATA * SUB url").await;
+        for sub in ["GET url", "LIST", "SYNC"] {
+            b.send(&format!("METADATA #inv {sub}")).await;
+            let reply = b.expect("INVALID_TARGET #inv").await;
+            assert!(!reply.contains("hidden"), "{reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_metadata_sync_that_does_not_fit_is_postponed() {
+    let mut ctx = test_context();
+    ctx.sendq_lines = 60;
+    let mut a = Conn::spawn(ctx, 12411);
+    a.register_caps("alice", "draft/metadata-3 batch").await;
+    metadata_sub(&mut a, "url").await;
+    a.send("JOIN #small").await;
+    a.expect(" 774 alice #small 2 :").await;
+    // Asked for, it is streamed.
+    a.send("METADATA #small SYNC").await;
+    a.expect(" metadata #small").await;
+    a.expect("BATCH -").await;
+}

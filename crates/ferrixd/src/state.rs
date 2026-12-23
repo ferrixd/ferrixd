@@ -6758,6 +6758,7 @@ impl Server {
             return false;
         }
         let before = current.as_ref().map(Credentials::of);
+        let profile_before = self.accounts.profile(account);
         // A newer record that drops a credential ends the upload tokens
         // before it takes effect, so no upload slips in between.
         if let (Some(current), Some(before)) = (&current, &before)
@@ -6793,6 +6794,7 @@ impl Server {
         if lost || invalidated {
             self.revoke_web_tokens(account);
         }
+        self.announce_remote_profile(account, &profile_before);
         self.persist_account(account);
         // Sessions logged in to an account that is no longer usable (e.g. it
         // was replaced by an unverified registration) are logged out.
@@ -6800,6 +6802,36 @@ impl Server {
             self.logout_local_sessions(account);
         }
         true
+    }
+
+    /// The profile of `account` changed on a linked server: tell those who
+    /// see its users there and subscribed to the keys.
+    fn announce_remote_profile(
+        &self,
+        account: &str,
+        before: &std::collections::BTreeMap<String, String>,
+    ) {
+        let after = self.accounts.profile(account);
+        if *before == after {
+            return;
+        }
+        let folded = self.fold(account);
+        let users: Vec<(String, String)> = self
+            .remote_users
+            .iter()
+            .filter(|u| u.account.as_deref().is_some_and(|a| self.fold(a) == folded))
+            .map(|u| (u.uid.clone(), u.nick.clone()))
+            .collect();
+        for (uid, nick) in users {
+            for key in crate::command::profile::KEYS {
+                let new = after.get(*key);
+                if before.get(*key) != new {
+                    let channels = self.remote_membership_channels(&uid);
+                    let new = new.map(String::as_str);
+                    crate::metadata::announce_remote_user(self, channels, &nick, key, new);
+                }
+            }
+        }
     }
 
     /// Revoke every web (upload) token of `account`: after a credential
@@ -7359,8 +7391,34 @@ impl Server {
     }
 
     /// Announce that `nick` (with hostmask `mask`) is now online to its watchers.
+    /// Those who get metadata learn the user's subscribed keys with it.
     pub fn monitor_online(&self, nick: &str, mask: &str) {
-        self.notify_monitors(&self.fold(nick), crate::numeric::RPL_MONONLINE, mask);
+        let folded = self.fold(nick);
+        self.notify_monitors(&folded, crate::numeric::RPL_MONONLINE, mask);
+        for watcher in self.monitor_watchers(&folded) {
+            if !watcher.caps().metadata() {
+                continue;
+            }
+            let (watcher_nick, subs) = {
+                let data = watcher.data.lock();
+                (data.nick.clone(), data.metadata_subs.clone())
+            };
+            for conn in watcher.connections() {
+                crate::metadata::push_sync(self, &conn, &watcher_nick, nick, None, || {
+                    crate::metadata::user_rows(self, &folded, &subs)
+                });
+            }
+        }
+    }
+
+    /// The local users who monitor `folded`.
+    pub(crate) fn monitor_watchers(&self, folded: &str) -> Vec<Arc<ClientEntry>> {
+        let watchers = self.monitors.get(folded).map(|s| s.clone());
+        watchers
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.client_by_id(id))
+            .collect()
     }
 
     /// [`Server::monitor_online`] for a full `nick!user@host` mask.

@@ -88,10 +88,58 @@ Status-targeted messages are not recorded in the shared channel history.
 | `WEBPUSH REGISTER <endpoint> <keys>` / `WEBPUSH UNREGISTER <endpoint>` | | register or remove a Web Push subscription for the logged-in account (`draft/webpush`, `soju.im/webpush`) — [guide](/guide/web-push#protocol) |
 | `KEYS PUBLISH\|PREKEYS\|DEVICES\|FETCH\|REMOVE …` | | the E2EE prekey directory (`ferrix.chat/e2ee`) — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory) |
 | `CHATHISTORY <sub> …` | | `LATEST` / `BEFORE` / `AFTER` / `AROUND` / `BETWEEN` / `TARGETS` — full grammar in the [CHATHISTORY reference](/reference/chathistory); with `draft/event-playback`, JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events are replayed too |
-| `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS\|SYNC …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys (`FAIL METADATA LIMIT_REACHED` beyond; profile keys do not count), key ≤ 32 chars of `a-z0-9_./-`, custom values ≤ 300 bytes (profile keys such as `bio` have their own limits, in characters); channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `GET` answers each key with `761 RPL_KEYVALUE` or `766 RPL_KEYNOTSET`, `LIST` with 761s, `CLEAR` with a 766 per cleared key, all in a `metadata` batch; `SET` answers 761, or 766 when it removed the key (removing an unset key is `FAIL METADATA KEY_NOT_SET`). `SUB`/`UNSUB` (770/771) manage key subscriptions and `SUBS` lists them (772, in a `metadata-subs` batch) — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key. `SYNC` sends the subscribed keys of a user, or of a channel and its members, in a `metadata` batch. With `draft/metadata-2` the registration burst carries the client's own metadata in a `metadata` batch |
+| `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS\|SYNC …` | | key-value store on users and channels, with subscriptions (`draft/metadata-3`, `draft/metadata-2`) — [below](#metadata) |
 | `MARKREAD <target> [timestamp=…]` | | get or set your read marker (`draft/read-marker`); markers only move forward and sync to every connection of the same account |
 | `REDACT <target> <msgid> [:<reason>]` | | delete a sent message from history (`draft/message-redaction`); channel ops may redact anything, everyone else only their own (sent from the same account, or without one from the same `nick!user@host`); federated over S2S |
 | `RENAME <#old> <#new> [:<reason>]` | | rename a channel in place (`draft/channel-rename`, op-only); members, modes, topic, history, registration and read markers follow; non-supporting members get a PART/JOIN resync; the channel type (its prefix) cannot change (`CANNOT_RENAME`) |
+
+
+### Metadata
+
+`<target>` is a channel, a nick, or `*` for yourself. You can change your own
+keys and, as a channel operator, those of the channel.
+
+| Command | Answer |
+| --- | --- |
+| `METADATA <target> GET <key>…` | one line per key, in order: `761` with the value, or `766` if it is not set |
+| `METADATA <target> LIST` | a `761` per key |
+| `METADATA <target> SET <key> [:<value>]` | the new state: `761`, or `766` once removed |
+| `METADATA <target> CLEAR` | a `766` per removed key |
+| `METADATA * SUB <key>…` / `UNSUB <key>…` | `770` / `771` |
+| `METADATA * SUBS` | your subscriptions (`772`) |
+| `METADATA <target> SYNC` | your subscribed keys of a user, or of a channel and the people in it; `*ALL` is everything you see |
+
+`GET`, `LIST`, `CLEAR` and `SYNC` answer in a `metadata` batch, `SUBS` in a
+`metadata-subs` batch. You **see** the channels you are in, the people there
+and the users you `MONITOR`: when a key you subscribed to changes on one of
+them, you get its `761` or `766` unasked. In quiet (`+q`) and anonymous (`+a`)
+channels people see nothing of each other. To outsiders, a secret, private or
+invite-only channel answers `INVALID_TARGET`.
+
+With `draft/metadata-3` and `batch`, metadata also comes by itself: your own
+keys in the registration burst; what `SYNC` would answer after you join a
+channel, and with every `730` for a user you monitor. If that is too much for
+your connection's queue, and after every `SUB` that adds a key, you get
+`774 <target> <seconds>` instead: send `SYNC` for that target when it suits
+you. ferrixd accepts `METADATA *` before registration, too
+(`before-connect`).
+
+The [limits](/reference/limits#metadata-draft-metadata-3) are 20 keys per
+target, 32 bytes per key, 300 bytes per value and 20 subscriptions; the
+[profile keys](/guide/accounts#profiles) have limits of their own.
+
+**`draft/metadata-2`** stays for clients that do not know the new version. A
+client can have only one of the two; a request for both is refused. What
+differs with the old one:
+
+- Changes and `SYNC` rows are `METADATA <target> <key> * :<value>` messages,
+  not numerics, and you hear of your own changes, too.
+- Nothing is sent before registration, there is no `774` and no `*ALL`, and
+  the automatic lines at `JOIN` and `730` are not in a batch.
+- Errors are called `KEY_INVALID`, `VALUE_INVALID` and `SUBCOMMAND_INVALID`,
+  and are `FAIL` where the new version warns (`WARN`) about one key of
+  several. Removing a key that is not set fails with `KEY_NOT_SET`.
+- `WHOIS` shows the profile as text (`320`) instead of `760`.
 
 ## Accounts
 
@@ -146,7 +194,7 @@ specification requires standard replies (`BATCH`, `CHATHISTORY`,
 | `JOIN` | `JOIN_BLOCKED` (plugin veto) |
 | `PRIVMSG`/`NOTICE` | `MSG_BLOCKED` (plugin veto) |
 | `TOPIC` | `TOPIC_BLOCKED` (plugin veto) |
-| `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `KEY_NOT_SET` (`SET` removing an unset key), `KEY_INVALID`, `VALUE_INVALID`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `SUBCOMMAND_INVALID`, `TEMPORARILY_UNAVAILABLE` |
+| `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `INVALID_KEY`, `INVALID_VALUE`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `TEMPORARILY_UNAVAILABLE`; [other names](#metadata) for `draft/metadata-2` |
 | `MARKREAD` | `NEED_MORE_PARAMS`, `INVALID_PARAMS` |
 | `REDACT` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `UNKNOWN_MSGID`, `REDACT_FORBIDDEN` |
 | `RENAME` | `NEED_MORE_PARAMS`, `CANNOT_RENAME`, `CHANNEL_NAME_IN_USE` |

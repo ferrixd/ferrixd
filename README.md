@@ -13,7 +13,7 @@ TLS-first, with extensive IRCv3 support and federation over mutual TLS.
 [![CI](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
-![IRCv3](https://img.shields.io/badge/IRCv3-34_capabilities-d4581e)
+![IRCv3](https://img.shields.io/badge/IRCv3-35_capabilities-d4581e)
 [![irctest](https://img.shields.io/badge/irctest-results_per_release-d4581e)](https://ferrixd.github.io/ferrixd/reference/conformance)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
@@ -44,7 +44,7 @@ for them, and a [catalog](https://ferrixd.github.io/ferrixd/reference/plugin-cat
 of plugins to install.
 The 1.x line includes:
 
-- the IRC core with **34 negotiable IRCv3 capabilities**, server-side
+- the IRC core with **35 negotiable IRCv3 capabilities**, server-side
   **message history** with SQLite persistence, **search**, accounts with
   SASL and **passkeys**, channel registration and moderation tools;
 - **federation** over pinned mutual-TLS links in a loop-free tree, and a
@@ -98,7 +98,7 @@ allowed. SASL <code>PLAIN</code>, <code>EXTERNAL</code>,
 </td>
 <td width="33%" valign="top">
 <b>📡 Extensive IRCv3 support</b><br>
-34 negotiable capabilities — 19 ratified, 12 drafts or proposals, and
+35 negotiable capabilities — 19 ratified, 13 drafts or proposals, and
 vendor extensions — from <code>server-time</code> to
 <code>draft/chathistory</code>, checked with irctest in CI
 (<a href="https://ferrixd.github.io/ferrixd/reference/conformance">results per release</a>).
@@ -199,7 +199,7 @@ connections.
   `batch`, `msgid` tags on live and replayed messages, and DM history —
   **SQLite write-behind persistence** keeps history (and its msgids) across
   restarts.
-- `draft/multiline` batches, `draft/metadata-2`
+- `draft/multiline` batches, `draft/metadata-3`
   (`METADATA GET/SET/LIST/CLEAR` on users and channels), and
   `standard-replies` (`FAIL`/`NOTE`).
 - **Channel registration** — `REGISTER #channel` records a founder account;
@@ -339,7 +339,7 @@ reload when they change, or come from the built-in **ACME** client.
 `extended-join` · `chghost` · `setname` · `multi-prefix` ·
 `userhost-in-names` · `cap-notify` · `invite-notify` · `batch` ·
 `labeled-response` · `standard-replies` · `extended-monitor` ·
-`no-implicit-names` · `draft/chathistory` · `draft/metadata-2` ·
+`no-implicit-names` · `draft/chathistory` · `draft/metadata-3` · `draft/metadata-2` ·
 `draft/multiline` · `draft/account-registration` · `draft/read-marker` ·
 `draft/event-playback` · `draft/message-redaction` ·
 `draft/channel-rename` · `draft/pre-away` · `draft/extended-isupport` ·

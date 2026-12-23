@@ -1,5 +1,5 @@
 /**
- * User profiles over IRCv3 `draft/metadata-2`: display name, pronouns,
+ * User profiles over IRCv3 `draft/metadata-3` (or `-2`): display name, pronouns,
  * status, bio, homepage, location, time zone, avatar and colour.
  *
  * ferrixd binds these keys to the account, so a profile follows its owner
@@ -69,10 +69,13 @@ export function initials(name: string): string {
   return (first + second).toUpperCase();
 }
 
+/** Wait this long (ms) for more `774`s before synchronizing. */
+const SYNC_DELAY = 300;
+
 export class Profiles {
   /** Profiles by folded nick; replaced on every change so readers re-run. */
   readonly all: Signal<Map<string, Profile>> = signal(new Map());
-  /** Whether the server supports profiles (`draft/metadata-2`). */
+  /** Whether the server supports profiles (`draft/metadata-3` or `-2`). */
   readonly supported = signal(false);
 
   /**
@@ -80,6 +83,10 @@ export class Profiles {
    * never an optimistic edit: what a refused save goes back to.
    */
   private readonly confirmed = new Map<ProfileKey, string | undefined>();
+
+  /** Targets the server asked to synchronize later, and the timer for them. */
+  private readonly syncLater = new Set<string>();
+  private syncTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly client: IrcClient) {
     client.onMessage((msg) => this.handle(msg));
@@ -150,6 +157,25 @@ export class Profiles {
     this.store(me ? this.client.nick.peek() : target, key, value);
   }
 
+  /**
+   * `774`: ask for the values of `target` in `seconds`. Several of them, as
+   * after connecting and joining, become one request for everything.
+   */
+  private postponeSync(target: string, seconds: number): void {
+    this.syncLater.add(target);
+    clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => {
+      const [only, ...more] = this.syncLater;
+      this.cancelSync();
+      if (only) this.client.send('METADATA', [more.length ? '*ALL' : only, 'SYNC']);
+    }, Math.max(SYNC_DELAY, seconds * 1000));
+  }
+
+  private cancelSync(): void {
+    clearTimeout(this.syncTimer);
+    this.syncLater.clear();
+  }
+
   private rename(from: string, to: string): void {
     const map = new Map(this.all.peek());
     const profile = map.get(this.client.fold(from));
@@ -165,7 +191,8 @@ export class Profiles {
       case '001':
         this.all.value = new Map();
         this.confirmed.clear();
-        this.supported.value = this.client.has('draft/metadata-2');
+        this.supported.value = this.client.has('draft/metadata-3') || this.client.has('draft/metadata-2');
+        this.cancelSync();
         if (this.supported.peek()) {
           this.client.send('METADATA', ['*', 'SUB', ...PROFILE_KEYS]);
           this.client.send('METADATA', ['*', 'LIST']);
@@ -182,6 +209,10 @@ export class Profiles {
       case '766':
         // RPL_KEYNOTSET <me> <target> <key> :key not set — an empty field.
         if (p[1] && p[2] && !this.client.isChannel(p[1])) this.heard(p[1], p[2], undefined);
+        break;
+      case '774':
+        // ERR_METADATASYNCLATER <me> <target> <seconds> :…
+        if (p[1]) this.postponeSync(p[1], Number(p[2]) || 0);
         break;
       case 'FAIL':
         // FAIL METADATA KEY_NOT_SET <target> <key> :Key not set — the answer

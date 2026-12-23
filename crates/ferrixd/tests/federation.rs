@@ -555,6 +555,33 @@ async fn limits_invites_mutes_and_no_ctcp_hold_across_links() {
     assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
 }
 
+/// A profile changed on one server reaches those who subscribed to its keys
+/// on another, through a shared channel or `MONITOR`.
+#[tokio::test]
+async fn profile_changes_are_announced_across_links() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut setup = net.client(0, "setup").await;
+    setup.run("REGISTER zoe * secret-pass-1").await;
+    net.converged().await;
+    let mut zoe = net.sasl_client(0, "zoe", "secret-pass-1").await;
+    zoe.run("JOIN #hall").await;
+    net.converged().await;
+    let mut bob = net.client(1, "bob").await;
+    let mut eve = net.client(1, "eve").await;
+    for conn in [&mut bob, &mut eve] {
+        conn.run("CAP REQ :draft/metadata-3 batch").await;
+        conn.run("METADATA * SUB display-name").await;
+    }
+    bob.run("JOIN #hall").await;
+    eve.run("MONITOR + zoe").await;
+    zoe.run("METADATA * SET display-name :Zoe Z.").await;
+    bob.expect(" 761 bob zoe display-name * :Zoe Z.").await;
+    eve.expect(" 761 eve zoe display-name * :Zoe Z.").await;
+    zoe.run("METADATA * SET display-name").await;
+    bob.expect(" 766 bob zoe display-name :").await;
+}
+
 /// `WHOIS` and `WHO` name a remote user's server, however far away it is, and
 /// `WHO` marks a remote operator.
 #[tokio::test]

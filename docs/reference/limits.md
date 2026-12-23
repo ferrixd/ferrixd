@@ -56,7 +56,7 @@ collected in [Known Limitations](/guide/known-limitations).
 | Metadata subscriptions | 20 keys | fixed | `FAIL METADATA TOO_MANY_SUBS` beyond |
 | Multiline batch | 100 lines / 4096 bytes | fixed | advertised as the `draft/multiline` cap value; exceeding either kills the batch with `FAIL BATCH MULTILINE_MAX_LINES`/`MULTILINE_MAX_BYTES` |
 
-## Metadata (`draft/metadata-2`)
+## Metadata (`draft/metadata-3`)
 
 | Limit | Value |
 | --- | --- |
@@ -67,7 +67,7 @@ collected in [Known Limitations](/guide/known-limitations).
 Profile keys (saved on the account) have their own, tighter value limits —
 `bio` 300, `avatar` and `homepage` 256, `status` 128, `display-name`,
 `location` and `timezone` 64, `pronouns` 32, `color` 7 characters — and
-refuse control characters (`FAIL METADATA VALUE_INVALID`); see
+refuse control characters (`FAIL METADATA INVALID_VALUE`); see
 [Profiles](/guide/accounts#profiles).
 
 ## SASL & accounts

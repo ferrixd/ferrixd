@@ -82,12 +82,15 @@ export const WANTED_CAPS = [
   'draft/channel-rename',
   'soju.im/search',
   'ferrix.chat/calls',
+  'draft/metadata-3',
   'draft/metadata-2',
   'draft/webpush',
 ];
 
 /** Batch types whose lines are processed individually when the batch ends. */
 const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport']);
+/** Where a metadata line names its target: `METADATA <target> <key>`, `761 <me> <target> <key>`; -1 for others. */
+const metadataAt = (m: Message): number => (m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1);
 /** Transparent batches whose lines are handled on arrival, not at the end. */
 const MEMBERSHIP_BATCHES = new Set(['netsplit', 'netjoin']);
 
@@ -689,7 +692,7 @@ export class IrcClient {
 
   /** A metadata row's target moved to `to` (or the row as is). */
   private retargetRow(m: Message, old: string, to: string): Message {
-    const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
+    const at = metadataAt(m);
     if (at < 0 || this.fold(m.params[at] ?? '') !== old) return m;
     const params = [...m.params];
     params[at] = to;
@@ -788,8 +791,10 @@ export class IrcClient {
   private noteLiveMetadata(msg: Message): void {
     // A live metadata change that arrives while a metadata reply is still
     // open is newer than that reply's snapshot of the same key.
-    if (msg.command === 'METADATA' && msg.params.length >= 2) {
-      const key = `${this.metadataTarget(msg.params[0] ?? '')}\0${msg.params[1]}`;
+    // (draft/metadata-3 reports it as 761/766, like a reply.)
+    const at = metadataAt(msg);
+    if (at >= 0 && msg.params.length >= at + 2) {
+      const key = `${this.metadataTarget(msg.params[at] ?? '')}\0${msg.params[at + 1]}`;
       for (const b of this.openBatches.values()) if (b.type === 'metadata') (b.live ??= new Set()).add(key);
     }
     // A nick change while metadata is buffered: the buffered values (and
@@ -977,7 +982,7 @@ export class IrcClient {
     // Not over a newer live value of the same key.
     // (METADATA <target> <key> …, and the numerics 761/766 <me> <target> <key> …)
     const stale = (m: Message): boolean => {
-      const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
+      const at = metadataAt(m);
       // (`*` is oneself, whom a live update names by nick.)
       return Boolean(live && at >= 0 && live.has(`${this.metadataTarget(m.params[at] ?? '')}\0${m.params[at + 1]}`));
     };
@@ -1025,7 +1030,11 @@ export class IrcClient {
         }
         if (more) return;
         const wanted = WANTED_CAPS.filter((c) => this.available.has(c) && !this.caps.has(c));
-        const request = wanted.filter((c) => c !== 'sasl' || this.options?.credentials);
+        const request = wanted.filter((c) => {
+          // One version of the metadata draft, the newer one if there is a choice.
+          if (c === 'draft/metadata-2') return !this.available.has('draft/metadata-3');
+          return c !== 'sasl' || this.options?.credentials;
+        });
         if (request.length) this.send('CAP', ['REQ', request.join(' ')]);
         else if (sub === 'LS') this.finishCap();
         break;

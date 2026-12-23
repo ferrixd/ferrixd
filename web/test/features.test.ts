@@ -209,6 +209,35 @@ describe('profiles', () => {
     expect(chat.toasts.peek()).toEqual([]);
   });
 
+  it('hears about changes as 761 and 766, and asks for postponed values once (draft/metadata-3)', () => {
+    vi.useFakeTimers();
+    try {
+      const { chat, feed, sent } = fakeChat();
+      (chat.client as unknown as { caps: Set<string> }).caps.add('draft/metadata-3');
+      feed(':srv 001 me :Welcome', ':srv 774 me *ALL 0 :Later', ':srv 774 me #chan 1 :Later');
+      vi.advanceTimersByTime(900);
+      expect(sent.some((l) => l.includes(' SYNC'))).toBe(false);
+      vi.advanceTimersByTime(200);
+      expect(sent.filter((l) => l.includes(' SYNC')).map((l) => l.trim())).toEqual(['METADATA *ALL SYNC']);
+      // A change that arrives inside an open batch is newer than its rows.
+      feed(
+        ':srv BATCH +m1 metadata *ALL',
+        ':srv 761 me bob status * :new',
+        '@batch=m1 :srv 761 me bob status * :old',
+        '@batch=m1 :srv 761 me bob pronouns * :he/him',
+        ':srv BATCH -m1',
+      );
+      expect(chat.profiles.peek('bob')).toEqual({ status: 'new', pronouns: 'he/him' });
+      feed(':srv 766 me bob status :Key not set', ':srv 774 me #big 2 :Later');
+      expect(chat.profiles.peek('bob').status).toBeUndefined();
+      vi.advanceTimersByTime(2000);
+      expect(sent.at(-1)?.trim()).toBe('METADATA #big SYNC');
+      expect(chat.toasts.peek()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('counts clearing an already empty field as saved', async () => {
     const { chat, feed, sent } = fakeChat();
     (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response');

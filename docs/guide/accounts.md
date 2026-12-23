@@ -386,7 +386,8 @@ and it stays valid on the server until it expires or is revoked with
 
 ## Profiles
 
-Users describe themselves with `draft/metadata-2` keys. For a logged-in
+Users describe themselves with metadata keys (`draft/metadata-3`,
+[commands](/reference/commands#metadata)). For a logged-in
 user these **profile keys** are saved on the account: they come back at
 every login, on every device, and are visible on linked servers.
 
@@ -408,14 +409,15 @@ METADATA * SET avatar :https://files.example.org/u/alice/avatar.webp
 ```
 
 `WHOIS` shows display name, pronouns, status, homepage, location and time
-zone (`320` lines). Other keys work as before and last for the connection.
+zone (`320` lines); clients with `draft/metadata-3` get every profile key, as
+`760` numerics. Other keys work as before and last for the connection.
 
 How profile keys behave:
 
 - **Validation.** Besides the length limits above, values may not contain
   control characters, `avatar` must be an `https://` URL, `homepage` an
   `http://` or `https://` URL, and `color` exactly `#rrggbb`. A refused value
-  fails with `FAIL METADATA VALUE_INVALID <target> <key> :<reason>`.
+  fails with `FAIL METADATA INVALID_VALUE <key> :<reason>`.
 - **Every session of the account.** Setting or deleting a profile key
   (`METADATA * SET <key>` without a value deletes it; `METADATA * CLEAR`
   deletes all of them) changes it on the account itself and on the
@@ -442,7 +444,8 @@ How profile keys behave:
   change.
 - **Across linked servers.** The profile travels with the account record
   (`SACCT`), so `METADATA <nick> GET` and `WHOIS` for a user on another
-  server answer from that user's account profile. Servers on 1.5 ignore
+  server answer from that user's account profile, and a change there is
+  announced to subscribers here. Servers on 1.5 ignore
   the profile fields.
 - **Config-seeded accounts** (`[[accounts]]`) keep their profile in memory
   only: it is shared by their sessions on this server, but is neither

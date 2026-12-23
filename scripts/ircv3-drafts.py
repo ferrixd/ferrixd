@@ -91,8 +91,9 @@ def main() -> int:
         latest = cache[path]
         if spec.get("status") == "proposed":
             # Implemented from an open upstream pull request: nothing to
-            # compare until the spec lands in the repository.
-            if latest is not None and not args.update:
+            # compare until the spec lands in the repository. (Its file may
+            # exist already, with the version before.)
+            if latest is not None and not args.update and name in (spec_text(latest[0], path) or ""):
                 findings.append(
                     f"- **{name}**: `{path}` is now upstream — review it against the implementation,"
                     ' set `status = "draft"` and pin it'
