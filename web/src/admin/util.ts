@@ -132,11 +132,60 @@ export function globMatch(pattern: string, text: string): boolean {
   return pi === p.length;
 }
 
-/** Whether an IP matches a D-line mask. The server compares D-lines as
- * globs against the IP text, so a CIDR range matches nothing. */
+/** The bits of an IP address; an IPv4-mapped IPv6 address is the IPv4 one. */
+function ipBits(text: string): string | null {
+  const v4 = (t: string): string | null => {
+    const parts = t.split('.');
+    if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) < 256)) return null;
+    return parts.map((p) => Number(p).toString(2).padStart(8, '0')).join('');
+  };
+  if (!text.includes(':')) return v4(text);
+  const sides = text.split('::');
+  if (sides.length > 2) return null;
+  const groups = (side: string | undefined): string[] | null => {
+    if (!side) return [];
+    const out: string[] = [];
+    const parts = side.split(':');
+    for (const [i, part] of parts.entries()) {
+      if (part.includes('.')) {
+        const bits = i === parts.length - 1 ? v4(part) : null;
+        if (!bits) return null;
+        out.push(bits.slice(0, 16), bits.slice(16));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+        out.push(parseInt(part, 16).toString(2).padStart(16, '0'));
+      }
+    }
+    return out;
+  };
+  const [head, tail] = [groups(sides[0]), groups(sides[1])];
+  if (!head || !tail) return null;
+  const gap = 8 - head.length - tail.length;
+  if (sides.length === 2 ? gap < 1 : gap !== 0) return null;
+  const bits = [...head, ...Array<string>(gap).fill('0'.repeat(16)), ...tail].join('');
+  return bits.startsWith('0'.repeat(80) + '1'.repeat(16)) ? bits.slice(96) : bits;
+}
+
+/** A range such as `192.0.2.0/24`, as the leading bits it asks for. */
+function cidr(text: string): { prefix: string; length: number } | null {
+  const [address, size, more] = text.split('/');
+  if (more !== undefined || !size || !/^\d{1,3}$/.test(size)) return null;
+  const bits = ipBits(address ?? '');
+  return bits && Number(size) <= bits.length ? { prefix: bits.slice(0, Number(size)), length: bits.length } : null;
+}
+
+/** Whether `text` is an address range the server takes. */
+export function isCidr(text: string): boolean {
+  return cidr(text) !== null;
+}
+
+/** Whether an IP matches a D-line mask, as the server judges it: a range by
+ * its bits, everything else as a glob against the address. */
 export function ipMatches(mask: string, ip: string): boolean {
-  if (mask.includes('/')) return false;
-  return globMatch(mask, ip);
+  if (!mask.includes('/')) return globMatch(mask, ip);
+  const range = cidr(mask);
+  const bits = ipBits(ip);
+  return !!range && bits?.length === range.length && bits.startsWith(range.prefix);
 }
 
 export interface BanTarget {
@@ -164,7 +213,17 @@ export function banHits(kind: 'kline' | 'gline' | 'dline', mask: string, target:
   const m = mask.trim();
   if (!m) return false;
   if (kind === 'dline') return ipMatches(m, target.ip);
-  return globMatch(normalizeBanMask(m), `${target.nick ?? '*'}!${target.user}@${target.ip}`);
+  const full = normalizeBanMask(m);
+  const at = full.lastIndexOf('@');
+  const who = `${target.nick ?? '*'}!${target.user}`;
+  if (at >= 0 && isCidr(full.slice(at + 1))) return globMatch(full.slice(0, at), who) && ipMatches(full.slice(at + 1), target.ip);
+  return globMatch(full, `${who}@${target.ip}`);
+}
+
+/** Whether a ban lasts: empty, minutes, or units such as `90m` and `1d12h`
+ * (as `parse_duration` on the server). */
+export function isBanDuration(text: string): boolean {
+  return text === '' || /^\d{1,9}$/.test(text) || /^(\d{1,9}[wdhms])+$/i.test(text);
 }
 
 /** The suggested ban mask for a user: `*@ip` for K/G-lines (they match the

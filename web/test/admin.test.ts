@@ -10,6 +10,8 @@ import {
   type Rate,
   webClientHref,
   banHits,
+  isBanDuration,
+  isCidr,
   certStatus,
   compareValues,
   csvField,
@@ -92,10 +94,16 @@ describe('admin helpers', () => {
     expect(globMatch('?!*@*', '\u{1F600}!u@h')).toBe(true);
     expect(globMatch('a*', 'b')).toBe(false);
     // The server matches D-lines as globs, so CIDR ranges hit nobody.
-    expect(ipMatches('203.0.113.0/24', '203.0.113.77')).toBe(false);
+    expect(ipMatches('203.0.113.0/24', '203.0.113.77')).toBe(true);
+    expect(ipMatches('203.0.113.0/24', '203.0.114.77')).toBe(false);
+    expect(ipMatches('203.0.113.0/24', '::ffff:203.0.113.77')).toBe(true);
+    expect(ipMatches('203.0.113.0/33', '203.0.113.77')).toBe(false);
     expect(ipMatches('203.0.113.*', '203.0.113.77')).toBe(true);
-    expect(ipMatches('0.0.0.0/0', '8.8.8.8')).toBe(false);
-    expect(ipMatches('2001:db8::/32', '2001:db8::1')).toBe(false);
+    expect(ipMatches('0.0.0.0/0', '8.8.8.8')).toBe(true);
+    expect(ipMatches('0.0.0.0/0', '2001:db8::1')).toBe(false);
+    expect(ipMatches('2001:db8::/32', '2001:db8::1')).toBe(true);
+    expect(ipMatches('2001:db8::/32', '2001:db9::1')).toBe(false);
+    for (const bad of ['203.0.113.0/', '203.0.113/24', '1::2::3/64', '203.0.113.0/24/1', 'x/8', '::/129']) expect(isCidr(bad)).toBe(false);
     const target = { nick: 'eve', user: '~eve', host: 'evil.example', ip: '198.51.100.9' };
     // As the server: the full real hostmask nick!user@ip, never the shown host.
     expect(banHits('kline', '*@evil.example', target)).toBe(false);
@@ -113,6 +121,13 @@ describe('admin helpers', () => {
     expect(banHits('kline', 'eve', sibling)).toBe(false);
     expect(banHits('dline', '198.51.100.*', target)).toBe(true);
     expect(banHits('dline', '', target)).toBe(false);
+    expect(banHits('kline', 'eve!*@198.51.100.0/24', target)).toBe(true);
+    expect(banHits('kline', 'eve!*@198.51.100.0/24', sibling)).toBe(false);
+  });
+
+  it('takes ban lengths like the server', () => {
+    for (const ok of ['', '90', '12h', '1d12h', '2W']) expect(isBanDuration(ok)).toBe(true);
+    for (const bad of ['1d5', 'h', '-5', '1y', '1 d']) expect(isBanDuration(bad)).toBe(false);
   });
 
   it('generates unbiased passwords of the requested length', () => {
@@ -437,6 +452,34 @@ describe('admin sections', () => {
     kind.value = 'dline';
     kind.dispatchEvent(new Event('change', { bubbles: true }));
     expect(document.querySelector('.dialog-preview')?.textContent).toContain('1 local user(s): eve');
+  });
+
+  it('adds a timed ban and lifts a G-line as one', async () => {
+    const calls = fakeApi((cmd, args) => {
+      if (cmd === 'clients') return CLIENTS;
+      if (args[0] !== 'list') return { affected: 0, removed: true };
+      return { klines: [], glines: [{ mask: '*!*@198.51.100.0/24', reason: 'spam', set_by: 'alice', set_at: 1, expires_at: 4_000_000_000 }], dlines: [] };
+    });
+    const el = await bansSection(context());
+    document.body.replaceChildren(el);
+    const row = el.querySelector('tbody tr');
+    expect(row?.textContent).toContain('G-line');
+    expect(row?.textContent).toContain('2096');
+    [...el.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('Add ban'))?.click();
+    const set = (name: string, value: string) => {
+      const input = document.querySelector<HTMLInputElement>(`dialog input[name=${name}]`);
+      if (!input) throw new Error(`no ${name}`);
+      input.value = value;
+    };
+    set('mask', '*@203.0.113.0/24');
+    set('duration', '1d12h');
+    set('reason', 'spam');
+    document.querySelector('dialog form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await vi.waitFor(() => expect(calls.map(([, args]) => args)).toContainEqual(['add', 'kline', '1d12h', '*@203.0.113.0/24', 'spam']));
+    [...(row?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => b.textContent === 'Remove')?.click();
+    await vi.waitFor(() => expect(document.querySelector('dialog h2')?.textContent).toContain('Remove ban'));
+    document.querySelector('dialog form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await vi.waitFor(() => expect(calls.map(([, args]) => args)).toContainEqual(['del', 'gline', '*!*@198.51.100.0/24']));
   });
 
   it('marks ban hits unknown when the user list fails', async () => {
