@@ -4,12 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.16.0] — 2026-12-23
 
-The results of a review of the whole project, about 90 issues: six security
-fixes, bans that last and end, operators with limited rights, clients behind
-proxies, forgotten passwords, and a web client for moderators and long
-histories.
+The security and reliability release: the results of a review of the whole
+project, about 90 issues. Six security fixes, bans that last and end, operators
+with limited rights, clients behind proxies, forgotten passwords, and a web
+client for moderators and long histories.
 
 ### Upgrading from 1.15
 
@@ -2317,7 +2317,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.16.0...HEAD
+[1.16.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.0
 [1.15.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.15.0
 [1.14.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.14.0
 [1.13.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.13.0

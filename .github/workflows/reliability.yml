@@ -123,6 +123,7 @@ jobs:
           - v1.12.0
           - v1.13.0
           - v1.14.0
+          - v1.15.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -161,7 +162,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Add each new line.
-          for tag in v1.0.0 v1.1.0 v1.2.0 v1.3.1 v1.4.1 v1.5.0 v1.6.0 v1.7.1 v1.8.2 v1.9.1 v1.10.0 v1.11.0 v1.12.0 v1.13.0 v1.14.0; do
+          for tag in v1.0.0 v1.1.0 v1.2.0 v1.3.1 v1.4.1 v1.5.0 v1.6.0 v1.7.1 v1.8.2 v1.9.1 v1.10.0 v1.11.0 v1.12.0 v1.13.0 v1.14.0 v1.15.0; do
             ci/upgrade/fetch-release.sh "$tag" "old/$tag"
           done
       - name: Link them with this build

@@ -27,7 +27,7 @@ They are published whether tests fail or not. For any other commit, open
 its CI run: the jobs *irctest conformance (ascii)* and *(rfc1459)* show the
 table in their summary and keep the files as artifacts.
 
-## Result for 1.15.0
+## Result for 1.16.0
 
 | `casemapping` | Passed | Failed | Skipped | Not selected |
 | --- | --- | --- | --- | --- |

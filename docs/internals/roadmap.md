@@ -201,6 +201,11 @@ holding the 1.x stability promise:
   that is tested with plugins compiled for every earlier level, and a
   [catalog](/reference/plugin-catalog). Mutes, `+C` and `draft/metadata-3` for
   clients, and a [reviewed](/internals/docs-audit) documentation website.
+- **1.16 — security and reliability.** The results of a
+  [review of the whole project](/internals/security-reviews#review-log): six security fixes,
+  bans that end and survive a restart, [operator classes](/guide/operators#operator-classes),
+  [proxies](/guide/deployment#behind-a-proxy), password resets, `dns-01`, plugin ABI 5, and
+  moderation and account settings in the web client.
 
 ## Horizon
 

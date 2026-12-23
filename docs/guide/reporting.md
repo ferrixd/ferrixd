@@ -52,7 +52,7 @@ The complete payload:
 | --- | --- | --- |
 | `protocol` | `1` | |
 | `instance` | `9f2c…` | random, not derived from anything |
-| `version` | `1.15.0` | |
+| `version` | `1.16.0` | |
 | `plugin_abi` | `4` | |
 | `os` | `linux` | family only |
 | `uptime` | `7-29d` | `<1d`, `1-6d`, `7-29d`, `30d+` |

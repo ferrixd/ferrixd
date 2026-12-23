@@ -122,11 +122,11 @@ stay where they are.
 ::: code-group
 
 ```sh [Linux, macOS, FreeBSD, Termux]
-curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.15.0
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.16.0
 ```
 
 ```powershell [Windows (PowerShell)]
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) install v1.15.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) install v1.16.0
 ```
 
 :::
@@ -150,7 +150,7 @@ If you pinned the server to a version, fetch the bundle of the same
 release instead:
 
 ```sh
-curl -fsSL https://github.com/ferrixd/ferrixd/releases/download/v1.15.0/ferrixd-web.tar.gz \
+curl -fsSL https://github.com/ferrixd/ferrixd/releases/download/v1.16.0/ferrixd-web.tar.gz \
   | tar -xz -C /usr/share/ferrixd/web
 ```
 
@@ -162,7 +162,7 @@ enable `[web]` — see [Web Client & Admin](/guide/web-client).
 Prebuilt images are published for every release:
 
 ```sh
-docker pull ghcr.io/ferrixd/ferrixd:latest   # or :1.15.0, :1.15, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or :1.16.0, :1.16, :1
 docker run --rm ghcr.io/ferrixd/ferrixd --version
 ```
 
