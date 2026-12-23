@@ -62,6 +62,12 @@ pub struct Config {
     /// DNS blocklist checks at connect time.
     #[serde(default)]
     pub dnsbl: DnsblConfig,
+    /// Host names of clients.
+    #[serde(default)]
+    pub dns: DnsConfig,
+    /// Proxies that name the client behind a connection.
+    #[serde(default)]
+    pub proxy: ProxyConfig,
     /// The built-in HTTP(S) server (file uploads, web client).
     #[serde(default)]
     pub web: Option<WebConfig>,
@@ -610,6 +616,117 @@ impl Default for DnsblConfig {
             max_inflight: default_dnsbl_inflight(),
             lists: Vec::new(),
         }
+    }
+}
+
+/// Host names of clients (`[dns]`), see [`crate::rdns`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsConfig {
+    /// Look up the host name of each client. It is shown instead of the
+    /// address unless hosts are cloaked, and bans can name it.
+    #[serde(default)]
+    pub resolve_clients: bool,
+    /// Longest wait for the answer when a client connects.
+    #[serde(default = "default_dns_timeout_ms")]
+    pub timeout_ms: u64,
+    /// How long an answer (also "no name") is remembered.
+    #[serde(default = "default_dns_cache_secs")]
+    pub cache_secs: u64,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            resolve_clients: false,
+            timeout_ms: default_dns_timeout_ms(),
+            cache_secs: default_dns_cache_secs(),
+        }
+    }
+}
+
+fn default_dns_timeout_ms() -> u64 {
+    2000
+}
+fn default_dns_cache_secs() -> u64 {
+    3600
+}
+
+/// Load balancers and reverse proxies in front of the server (`[proxy]`),
+/// see [`crate::proxy`]. Entries are addresses or ranges (`10.0.0.0/8`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyConfig {
+    /// Who starts each connection with a PROXY protocol header (version 1
+    /// or 2). Applies to the IRC, WebSocket, web and dashboard listeners.
+    #[serde(default)]
+    pub protocol_from: Vec<String>,
+    /// Whose HTTP `header` names the client.
+    #[serde(default)]
+    pub headers_from: Vec<String>,
+    /// The header those proxies set.
+    #[serde(default)]
+    pub header: ForwardedHeader,
+}
+
+/// The HTTP header a reverse proxy names the client in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForwardedHeader {
+    /// `X-Forwarded-For: <client>, <proxy>`.
+    #[default]
+    XForwardedFor,
+    /// `Forwarded: for=<client>` (RFC 7239).
+    Forwarded,
+}
+
+impl ForwardedHeader {
+    /// The header's name in lower case.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::XForwardedFor => "x-forwarded-for",
+            Self::Forwarded => "forwarded",
+        }
+    }
+}
+
+/// The addresses a listener is bound to: one, or a list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "OneOrMany")]
+pub struct Binds(Vec<SocketAddr>);
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "an address such as \"0.0.0.0:6697\" or a list of them"
+)]
+enum OneOrMany {
+    One(SocketAddr),
+    Many(Vec<SocketAddr>),
+}
+
+impl From<OneOrMany> for Binds {
+    fn from(value: OneOrMany) -> Self {
+        Self(match value {
+            OneOrMany::One(addr) => vec![addr],
+            OneOrMany::Many(addrs) => addrs,
+        })
+    }
+}
+
+impl std::ops::Deref for Binds {
+    type Target = [SocketAddr];
+
+    fn deref(&self) -> &[SocketAddr] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Binds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let all: Vec<String> = self.0.iter().map(SocketAddr::to_string).collect();
+        f.write_str(&all.join(", "))
     }
 }
 
@@ -1912,12 +2029,13 @@ pub struct ServerConfig {
     pub sid: String,
     /// Optional listen address for inbound S2S links.
     #[serde(default)]
-    pub link_bind: Option<SocketAddr>,
-    /// TLS listen address (the primary, mandatory transport).
-    pub tls_bind: SocketAddr,
+    pub link_bind: Binds,
+    /// TLS listen address, or a list of them (the primary, mandatory
+    /// transport).
+    pub tls_bind: Binds,
     /// Optional plaintext listen address. Disabled unless set.
     #[serde(default)]
-    pub plain_bind: Option<SocketAddr>,
+    pub plain_bind: Binds,
     /// Guard rail: a plaintext bind to a non-loopback address is refused unless
     /// this is explicitly set to `true` (plaintext is loopback-only
     /// by default). Also governs `ws_bind`.
@@ -1926,11 +2044,11 @@ pub struct ServerConfig {
     /// Optional plaintext WebSocket (`ws://`) listen address. Like `plain_bind`,
     /// loopback-only unless `allow_plain_nonlocal = true` (prefer `wss_bind`).
     #[serde(default)]
-    pub ws_bind: Option<SocketAddr>,
+    pub ws_bind: Binds,
     /// Optional secure WebSocket (`wss://`) listen address, terminating TLS with
     /// the same certificate as `tls_bind` before the WebSocket handshake.
     #[serde(default)]
-    pub wss_bind: Option<SocketAddr>,
+    pub wss_bind: Binds,
     /// Where the server is or who runs it, shown by `ADMIN`.
     #[serde(default)]
     pub admin_location: Option<String>,
@@ -2519,6 +2637,23 @@ impl Config {
             ));
         }
 
+        if self.server.tls_bind.is_empty() {
+            return Err("server.tls_bind needs an address".to_owned());
+        }
+        for (key, list) in [
+            ("protocol_from", &self.proxy.protocol_from),
+            ("headers_from", &self.proxy.headers_from),
+        ] {
+            if let Some(bad) = list.iter().find(|r| crate::mask::Cidr::parse(r).is_none()) {
+                return Err(format!(
+                    "[proxy] {key}: {bad:?} is not an address or a range such as 10.0.0.0/8"
+                ));
+            }
+        }
+        if !(100..=10_000).contains(&self.dns.timeout_ms) {
+            return Err("[dns] timeout_ms must be between 100 and 10000".to_owned());
+        }
+
         let listeners = self.listeners();
         for (i, (name, addr)) in listeners.iter().enumerate() {
             let same = listeners[..i].iter().find(|(_, other)| {
@@ -2529,7 +2664,11 @@ impl Config {
                     && (a == b || a.is_unspecified() || b.is_unspecified())
             });
             if let Some((other, _)) = same {
-                return Err(format!("{name} and {other} use the same address {addr}"));
+                return Err(if name == other {
+                    format!("{name} lists {addr} twice, or an address that includes it")
+                } else {
+                    format!("{name} and {other} use the same address {addr}")
+                });
             }
         }
         Ok(())
@@ -2539,20 +2678,25 @@ impl Config {
     #[must_use]
     pub fn listeners(&self) -> Vec<(&'static str, SocketAddr)> {
         let server = &self.server;
-        [
-            ("server.tls_bind", Some(server.tls_bind)),
-            ("server.plain_bind", server.plain_bind),
-            ("server.ws_bind", server.ws_bind),
-            ("server.wss_bind", server.wss_bind),
-            ("server.link_bind", server.link_bind),
+        let many = [
+            ("server.tls_bind", &server.tls_bind),
+            ("server.plain_bind", &server.plain_bind),
+            ("server.ws_bind", &server.ws_bind),
+            ("server.wss_bind", &server.wss_bind),
+            ("server.link_bind", &server.link_bind),
+        ];
+        let many = many
+            .into_iter()
+            .flat_map(|(name, binds)| binds.iter().map(move |addr| (name, *addr)));
+        let one = [
             ("web.bind", self.web.as_ref().map(|w| w.bind)),
             ("admin.bind", self.admin.as_ref().map(|a| a.bind)),
             ("metrics.bind", self.metrics.as_ref().map(|m| m.bind)),
             ("control.bind", self.control.as_ref().and_then(|c| c.bind)),
         ]
         .into_iter()
-        .filter_map(|(name, addr)| Some((name, addr?)))
-        .collect()
+        .filter_map(|(name, addr)| Some((name, addr?)));
+        many.chain(one).collect()
     }
 
     /// Settings that work but are probably not meant (`ferrixd check` shows
@@ -2593,6 +2737,18 @@ impl Config {
                 ));
             }
         }
+        for range in self
+            .proxy
+            .protocol_from
+            .iter()
+            .chain(&self.proxy.headers_from)
+        {
+            if crate::mask::Cidr::parse(range).is_some_and(|r| r.prefix() == 0) {
+                out.push(format!(
+                    "[proxy] {range} lets every client choose the address it is known by"
+                ));
+            }
+        }
         for ban in &self.bans {
             if crate::bans::is_too_wide(
                 crate::bans::BanKind::Kline,
@@ -2623,8 +2779,8 @@ impl Config {
         }
         // A plaintext listener on a non-loopback address is refused unless the
         // operator explicitly opts in.
-        if let Some(addr) = self.server.plain_bind
-            && !addr.ip().is_loopback()
+        let open = |binds: &Binds| binds.iter().copied().find(|a| !a.ip().is_loopback());
+        if let Some(addr) = open(&self.server.plain_bind)
             && !self.server.allow_plain_nonlocal
         {
             return Err(ConfigError::Invalid(format!(
@@ -2633,8 +2789,7 @@ impl Config {
             )));
         }
         // The plaintext WebSocket listener is held to the same rule.
-        if let Some(addr) = self.server.ws_bind
-            && !addr.ip().is_loopback()
+        if let Some(addr) = open(&self.server.ws_bind)
             && !self.server.allow_plain_nonlocal
         {
             return Err(ConfigError::Invalid(format!(

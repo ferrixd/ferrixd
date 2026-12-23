@@ -58,6 +58,13 @@ ring = "0.17"
 # caller-supplied randomness, which pqtls draws from ring's CSPRNG.
 ml-kem = { version = "0.3", default-features = false, features = ["hazmat", "zeroize"] }
 
+# Reverse DNS: a safe wrapper of the system's `getnameinfo`, which the
+# standard library does not offer.
+dns-lookup = "4"
+# Listening sockets that can share a port between IPv4 and IPv6 — already in
+# the tree through tokio.
+socket2 = "0.6"
+
 # --- data structures & parsing helpers ---
 smallvec = { version = "1", features = ["union", "const_generics"] }
 memchr = "2"

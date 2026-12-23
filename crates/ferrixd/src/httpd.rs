@@ -265,6 +265,10 @@ pub trait Service: Send + Sync + 'static {
     fn max_connections_per_source(&self) -> usize {
         MAX_CONNECTIONS_PER_SOURCE
     }
+    /// The proxies whose word about a client's address counts.
+    fn proxies(&self) -> crate::proxy::Proxies {
+        crate::proxy::Proxies::default()
+    }
     /// Take over the connection; the request head is replayed first.
     fn upgrade(
         self: Arc<Self>,
@@ -286,8 +290,9 @@ pub async fn serve<S: Service>(
     service: Arc<S>,
 ) -> Result<()> {
     let slots = Arc::new(Slots::default());
+    let proxies = service.proxies();
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let (mut stream, peer) = match listener.accept().await {
             Ok((stream, peer)) => (stream, crate::connection::canonical_peer(peer)),
             Err(err) => {
                 debug!(%err, "http accept failed");
@@ -295,7 +300,12 @@ pub async fn serve<S: Service>(
                 continue;
             }
         };
-        let per_source = service.max_connections_per_source();
+        // A proxy carries many clients: each is counted once it is known.
+        let per_source = if proxies.is_proxy(peer.ip()) {
+            MAX_CONNECTIONS
+        } else {
+            service.max_connections_per_source()
+        };
         let Some(slot) = ConnectionSlot::take(&slots, peer, per_source) else {
             debug!(%peer, "http connection refused: too many open connections");
             continue;
@@ -303,20 +313,28 @@ pub async fn serve<S: Service>(
         let _ = stream.set_nodelay(true);
         let service = service.clone();
         let tls = tls.clone();
+        let proxies = proxies.clone();
         tokio::spawn(async move {
-            let _slot = slot;
+            let slot = slot;
+            let peer = match proxies.accept(&mut stream, peer).await {
+                Ok(client) => client,
+                Err(err) => {
+                    debug!(%peer, %err, "http connection from a proxy refused");
+                    return;
+                }
+            };
             match tls {
                 Some(tls) => {
                     let acceptor = tls.acceptor();
                     match tokio::time::timeout(HEAD_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(stream)) => {
                             let kx = crate::tls::kx_group(stream.get_ref().1);
-                            connection_kx(stream, peer, true, kx, service).await;
+                            connection_kx(stream, peer, true, kx, service, Some(slot)).await;
                         }
                         _ => debug!(%peer, "http TLS handshake failed"),
                     }
                 }
-                None => connection(stream, peer, false, service).await,
+                None => connection_kx(stream, peer, false, None, service, Some(slot)).await,
             }
         });
     }
@@ -340,6 +358,8 @@ struct Slots {
 struct ConnectionSlot {
     slots: Arc<Slots>,
     source: std::net::IpAddr,
+    /// Whether it counts towards [`MAX_CONNECTIONS`].
+    total: bool,
 }
 
 impl ConnectionSlot {
@@ -362,15 +382,38 @@ impl ConnectionSlot {
         Some(Self {
             slots: slots.clone(),
             source,
+            total: true,
+        })
+    }
+
+    /// Whether `client` is not whom this slot counts.
+    fn is_other(&self, client: SocketAddr) -> bool {
+        crate::authlimit::source_key(client.ip()) != self.source
+    }
+
+    /// The place of the `client` a proxy speaks for on this connection.
+    fn for_client(&self, client: SocketAddr, per_source: usize) -> Option<Self> {
+        let source = crate::authlimit::source_key(client.ip());
+        let mut count = self.slots.per_source.entry(source).or_insert(0);
+        if *count >= per_source {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            slots: self.slots.clone(),
+            source,
+            total: false,
         })
     }
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        self.slots
-            .total
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if self.total {
+            self.slots
+                .total
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if let Some(mut count) = self.slots.per_source.get_mut(&self.source) {
             *count = count.saturating_sub(1);
         }
@@ -386,7 +429,7 @@ where
     St: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Service,
 {
-    connection_kx(stream, peer, secure, None, service).await;
+    connection_kx(stream, peer, secure, None, service, None).await;
 }
 
 /// [`connection`], recording the TLS key exchange group.
@@ -396,12 +439,22 @@ async fn connection_kx<St, S>(
     secure: bool,
     kx: Option<String>,
     service: Arc<S>,
+    slot: Option<ConnectionSlot>,
 ) where
     St: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Service,
 {
     let mut head_only = false;
-    let response = match read_request(&mut stream, peer, secure, kx, &*service).await {
+    // Held until the connection ends, for the client a proxy named too.
+    let mut client_slot = None;
+    let mut admit = |client: SocketAddr| {
+        let Some(slot) = slot.as_ref().filter(|s| s.is_other(client)) else {
+            return true;
+        };
+        client_slot = slot.for_client(client, service.max_connections_per_source());
+        client_slot.is_some()
+    };
+    let response = match read_request(&mut stream, peer, secure, kx, &*service, &mut admit).await {
         Ok(mut request) if service.wants_upgrade(&request) => {
             let upgraded = Upgraded {
                 prefix: std::mem::take(&mut request.raw),
@@ -437,6 +490,7 @@ async fn read_request<St, S>(
     secure: bool,
     kx: Option<String>,
     service: &S,
+    admit: &mut (dyn FnMut(SocketAddr) -> bool + Send),
 ) -> Result<Request, Option<Response>>
 where
     St: AsyncRead + AsyncWrite + Unpin,
@@ -486,6 +540,12 @@ where
         None => (target.to_owned(), String::new()),
     };
     let method = method.to_ascii_uppercase();
+    let named = headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    let peer = service.proxies().client(peer, named);
+    if !admit(peer) {
+        debug!(%peer, "http request refused: too many open connections");
+        return Err(Some(Response::text(429, "too many open connections")));
+    }
     let mut request = Request {
         method,
         path,

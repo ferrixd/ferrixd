@@ -273,17 +273,24 @@ pub async fn serve<S>(
 
     // DNS blocklists: refuse (or mark) listed addresses before any session
     // state exists. Bounded by per-list timeouts; fails open.
-    let dnsbl_mark = match ctx
+    // The host name is looked up meanwhile. A gateway's own address needs
+    // neither.
+    let gateway = ctx
         .server
-        .dnsbl
-        .check(
-            peer.ip(),
-            ctx.server
-                .is_webirc_gateway_ip(&crate::mask::ip_text(peer.ip())),
-            &ctx.server.metrics,
-        )
-        .await
-    {
+        .is_webirc_gateway_ip(&crate::mask::ip_text(peer.ip()));
+    let (listed, host_name) = tokio::join!(
+        ctx.server
+            .dnsbl
+            .check(peer.ip(), gateway, &ctx.server.metrics),
+        async {
+            if gateway {
+                None
+            } else {
+                ctx.server.host_names.lookup(peer.ip()).await
+            }
+        }
+    );
+    let dnsbl_mark = match listed {
         crate::dnsbl::Verdict::Clean => None,
         crate::dnsbl::Verdict::Mark { zone } => Some(zone),
         crate::dnsbl::Verdict::Reject { zone, reason } => {
@@ -308,6 +315,10 @@ pub async fn serve<S>(
         d.secure = secure;
         d.tls_kx = kx;
         d.dnsbl_mark = dnsbl_mark;
+        if let Some(name) = &host_name {
+            d.host.clone_from(name);
+        }
+        d.real_host = host_name;
     }
     let mut writer_task = tokio::spawn(writer_loop(writer, rx, ctx.server.clone()));
 

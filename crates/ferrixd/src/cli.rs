@@ -721,10 +721,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
             params.server.clone(),
         ));
     }
-    if let Some(link_addr) = config.server.link_bind {
-        let link_listener = TcpListener::bind(link_addr)
-            .await
-            .with_context(|| format!("binding link listener on {link_addr}"))?;
+    for link_listener in listener::bind_all("server.link_bind", &config.server.link_bind)? {
         let link_server = params.server.clone();
         let link_tls = shared_tls.clone();
         tokio::spawn(async move {
@@ -736,11 +733,8 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         });
     }
 
-    // Optional secure WebSocket (`wss://`) listener — shares the TLS acceptor.
-    if let Some(addr) = config.server.wss_bind {
-        let wss_listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("binding secure WebSocket listener on {addr}"))?;
+    // Optional secure WebSocket (`wss://`) listeners — share the TLS acceptor.
+    for wss_listener in listener::bind_all("server.wss_bind", &config.server.wss_bind)? {
         let wss_params = params.clone();
         let wss_tls = shared_tls.clone();
         tokio::spawn(async move {
@@ -752,11 +746,9 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         });
     }
 
-    // Optional plaintext WebSocket (`ws://`) listener (loopback-only by default).
-    if let Some(addr) = config.server.ws_bind {
-        let ws_listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("binding WebSocket listener on {addr}"))?;
+    // Optional plaintext WebSocket (`ws://`) listeners (loopback-only by
+    // default).
+    for ws_listener in listener::bind_all("server.ws_bind", &config.server.ws_bind)? {
         let ws_params = params.clone();
         tokio::spawn(async move {
             if let Err(err) = listener::run_ws(ws_listener, ws_params, handshake_timeout).await {
@@ -765,31 +757,20 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         });
     }
 
-    // Bind the TLS listener up front so a bind failure is fatal at startup.
-    let tls_addr = config.server.tls_bind;
-    let tls_listener = TcpListener::bind(tls_addr)
-        .await
-        .with_context(|| format!("binding TLS listener on {tls_addr}"))?;
-    let tls_task = tokio::spawn(listener::run_tls(
-        tls_listener,
-        shared_tls.clone(),
-        params.clone(),
-        handshake_timeout,
-    ));
-
-    // Optionally bind and spawn the plaintext listener.
-    let plain_task = match config.server.plain_bind {
-        Some(addr) => {
-            let plain_listener = TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding plaintext listener on {addr}"))?;
-            Some(tokio::spawn(listener::run_plain(
-                plain_listener,
-                params.clone(),
-            )))
-        }
-        None => None,
-    };
+    // The IRC listeners. One that ends (which none does by itself) stops
+    // the server.
+    let mut irc_tasks = tokio::task::JoinSet::new();
+    for tls_listener in listener::bind_all("server.tls_bind", &config.server.tls_bind)? {
+        irc_tasks.spawn(listener::run_tls(
+            tls_listener,
+            shared_tls.clone(),
+            params.clone(),
+            handshake_timeout,
+        ));
+    }
+    for plain_listener in listener::bind_all("server.plain_bind", &config.server.plain_bind)? {
+        irc_tasks.spawn(listener::run_plain(plain_listener, params.clone()));
+    }
 
     info!("ferrixd is running; press Ctrl-C to stop");
 
@@ -819,16 +800,11 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
 
     // Run until a listener fails fatally or the operator interrupts.
     tokio::select! {
-        result = tls_task => {
+        Some(result) = irc_tasks.join_next() => {
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => error!(%err, "TLS listener exited with error"),
-                Err(err) => error!(%err, "TLS listener task panicked"),
-            }
-        }
-        result = flatten_optional(plain_task) => {
-            if let Err(err) = result {
-                error!(%err, "plaintext listener exited with error");
+                Ok(Err(err)) => error!(%err, "IRC listener exited with error"),
+                Err(err) => error!(%err, "IRC listener task panicked"),
             }
         }
         signal = tokio::signal::ctrl_c() => {
@@ -932,18 +908,6 @@ async fn terminate_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         std::future::pending().await
-    }
-}
-
-/// Await an optional listener task, or pend forever if there is none — so the
-/// `select!` arm is inert when no plaintext listener is configured.
-async fn flatten_optional(task: Option<tokio::task::JoinHandle<Result<()>>>) -> Result<()> {
-    match task {
-        Some(handle) => match handle.await {
-            Ok(inner) => inner,
-            Err(join_err) => Err(anyhow::anyhow!("listener task panicked: {join_err}")),
-        },
-        None => std::future::pending().await,
     }
 }
 
@@ -1571,16 +1535,26 @@ fn print_summary(config: &Config, style: &Style) {
         &format!("{}  {}", server.tls_bind, style.dim(&tls_source)),
     );
 
-    match server.plain_bind {
-        Some(addr) => banner_row(style, "plain", &addr.to_string()),
-        None => banner_row(style, "plain", &style.dim("disabled")),
+    let plain = if server.plain_bind.is_empty() {
+        style.dim("disabled")
+    } else {
+        server.plain_bind.to_string()
+    };
+    banner_row(style, "plain", &plain);
+    let websocket: Vec<String> = [("wss", &server.wss_bind), ("ws", &server.ws_bind)]
+        .into_iter()
+        .flat_map(|(scheme, binds)| binds.iter().map(move |a| format!("{scheme}://{a}")))
+        .collect();
+    if !websocket.is_empty() {
+        banner_row(style, "websocket", &websocket.join(", "));
     }
 
-    if server.link_bind.is_some() || !config.links.is_empty() {
-        let listen = server
-            .link_bind
-            .map(|a| format!("listen {a}"))
-            .unwrap_or_else(|| "no listener".to_owned());
+    if !server.link_bind.is_empty() || !config.links.is_empty() {
+        let listen = if server.link_bind.is_empty() {
+            "no listener".to_owned()
+        } else {
+            format!("listen {}", server.link_bind)
+        };
         banner_row(
             style,
             "links",
@@ -1732,7 +1706,7 @@ mod tests {
     #[test]
     fn dev_config_parses_and_validates() {
         let config = Config::from_toml(DEV_CONFIG).expect("built-in dev config must be valid");
-        assert!(config.server.plain_bind.is_some());
+        assert!(!config.server.plain_bind.is_empty());
         assert!(config.tls.self_signed_dev);
     }
 

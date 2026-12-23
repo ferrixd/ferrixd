@@ -46,6 +46,8 @@ pub mod persist;
 pub mod plugin;
 pub mod pluginpkg;
 pub mod pqtls;
+pub mod proxy;
+pub mod rdns;
 pub mod reporting;
 pub mod s2s;
 pub mod sasl;

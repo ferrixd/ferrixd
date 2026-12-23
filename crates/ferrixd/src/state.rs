@@ -1390,6 +1390,10 @@ pub struct Server {
     pub registration: crate::verify::Registration,
     /// DNS blocklist checks (`[dnsbl]`).
     pub dnsbl: crate::dnsbl::Dnsbl,
+    /// Host names of clients (`[dns]`).
+    pub host_names: crate::rdns::HostNames,
+    /// Proxies that name the client behind a connection (`[proxy]`).
+    pub proxies: crate::proxy::Proxies,
     /// Plugin-owned bot pseudo-clients.
     pub bots: crate::bot::Bots,
     /// `[multiclient]` policy.
@@ -1646,6 +1650,8 @@ impl Server {
             search: OnceLock::new(),
             registration: crate::verify::Registration::default(),
             dnsbl: crate::dnsbl::Dnsbl::default(),
+            host_names: crate::rdns::HostNames::default(),
+            proxies: crate::proxy::Proxies::default(),
             bots: crate::bot::Bots::default(),
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
@@ -2771,15 +2777,15 @@ impl Server {
     /// (`ERR_NOOPERHOST`). An unlisted operator or an empty list allows any
     /// host.
     #[must_use]
-    pub fn oper_host_allowed(&self, name: &str, hostmask: &str, ip: &str) -> bool {
+    pub fn oper_host_allowed(&self, name: &str, hostmasks: &[String], ip: &str) -> bool {
         let blocks = self.oper_blocks.read();
         let Some(masks) = blocks.get(&self.fold(name)).map(|b| &b.hosts) else {
             return true;
         };
         masks.is_empty()
-            || masks
-                .iter()
-                .any(|m| self.user_matches(m, hostmask) || crate::mask::matches_ip(m, ip))
+            || masks.iter().any(|m| {
+                hostmasks.iter().any(|h| self.user_matches(m, h)) || crate::mask::matches_ip(m, ip)
+            })
     }
 
     /// `(servers, users)` reachable through the directly-linked peer `sid`,
@@ -6630,6 +6636,8 @@ impl Server {
         *self.tls_config.write() = Some(config.tls.clone());
         self.nicks.set_policy(config.nicks.clone());
         self.dnsbl.set_config(config.dnsbl.clone());
+        self.host_names.set_config(config.dns.clone());
+        self.proxies.set_config(&config.proxy);
         *self.multiclient.write() = config.multiclient.clone();
         self.calls.set_config(config.calls.clone());
         self.keys.set_config(config.e2ee.clone());
@@ -10738,6 +10746,17 @@ impl ClientEntry {
         format!("{}!{}@{}", d.nick, d.user, d.real_ip)
     }
 
+    /// The masks server bans are compared with: `nick!user@ip`, and
+    /// `nick!user@name` if the host name is known.
+    #[must_use]
+    pub fn ban_masks(&self) -> Vec<String> {
+        let d = self.data.lock();
+        std::iter::once(&d.real_ip)
+            .chain(&d.real_host)
+            .map(|host| format!("{}!{}@{host}", d.nick, d.user))
+            .collect()
+    }
+
     /// Whether this client has silenced `source_mask` (`SILENCE`), so a private
     /// message from it must not be delivered.
     #[must_use]
@@ -10867,6 +10886,9 @@ pub struct ClientData {
     pub host: String,
     /// The real source IP (never cloaked), for D-Lines and cloaking.
     pub real_ip: String,
+    /// The confirmed host name of `real_ip`, if one was looked up (or a
+    /// WEBIRC gateway gave one). Never shown when hosts are cloaked.
+    pub real_host: Option<String>,
     /// Real name / GECOS.
     pub realname: String,
     /// Whether registration has completed.
@@ -10977,6 +10999,7 @@ impl ClientData {
             silence: HashSet::new(),
             service: false,
             dnsbl_mark: None,
+            real_host: None,
             connected_at: now_unix(),
             last_active: now_unix(),
             former_masks: Vec::new(),

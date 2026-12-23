@@ -5418,7 +5418,8 @@ impl Session {
 
         // Operators (and the user themselves) see the real IP behind any cloak.
         if requester_oper || is_self {
-            let actual = format!("{user}@{real_ip}");
+            let real_host = entry.data.lock().real_host.clone();
+            let actual = format!("{user}@{}", real_host.as_ref().unwrap_or(&real_ip));
             self.numeric(
                 RPL_WHOISACTUALLY,
                 &[&nick, &actual, &real_ip],
@@ -6445,14 +6446,12 @@ impl Session {
             return;
         };
         // The operator block may be restricted to certain hosts.
-        let (hostmask, real_ip) = {
-            let d = self.entry.data.lock();
-            (
-                format!("{}!{}@{}", d.nick, d.user, d.host),
-                d.real_ip.clone(),
-            )
-        };
-        if !self.server.oper_host_allowed(name, &hostmask, &real_ip) {
+        // The host shown to others, and the name and address behind it.
+        let hostmask = self.entry.hostmask();
+        let real_ip = self.entry.data.lock().real_ip.clone();
+        let mut hostmasks = self.entry.ban_masks();
+        hostmasks.push(hostmask.clone());
+        if !self.server.oper_host_allowed(name, &hostmasks, &real_ip) {
             tracing::warn!(
                 event = "oper.failed",
                 oper = %name,
@@ -6473,7 +6472,7 @@ impl Session {
                 Ok(Ok((_, hash))) => {
                     if opers.password_hash(name).as_deref() != Some(hash.as_str()) {
                         this.note_auth_failure();
-                    } else if this.server.oper_host_allowed(name, &hostmask, &real_ip) {
+                    } else if this.server.oper_host_allowed(name, &hostmasks, &real_ip) {
                         verified = true;
                     } else {
                         host_refused = true;
@@ -8255,6 +8254,7 @@ impl Session {
         };
         {
             let mut d = self.entry.data.lock();
+            d.real_host = (host != real_ip).then(|| host.clone());
             d.real_ip = real_ip;
             d.host = host;
             if secure {

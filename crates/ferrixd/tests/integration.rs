@@ -2974,13 +2974,18 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> WsTestClient<S> {
     }
 
     /// [`Self::connect`] to a given request path.
-    async fn connect_path(mut io: S, path: &str, subprotocol: &str) -> Self {
+    async fn connect_path(io: S, path: &str, subprotocol: &str) -> Self {
+        Self::connect_with(io, path, subprotocol, "").await
+    }
+
+    /// [`Self::connect_path`] with `more` header lines.
+    async fn connect_with(mut io: S, path: &str, subprotocol: &str, more: &str) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // "dGhlIHNhbXBsZSBub25jZQ==" → RFC 6455's worked-example accept value.
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {subprotocol}\r\n\r\n"
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {subprotocol}\r\n{more}\r\n"
         );
         io.write_all(request.as_bytes()).await.unwrap();
 
@@ -11317,5 +11322,225 @@ async fn everybody_is_told_when_the_server_stops() {
     assert!(
         started.elapsed() < grace,
         "it waited although nobody was left"
+    );
+}
+
+/// A context that takes the word of `127.0.0.1` for a client's address.
+fn context_behind_proxy(more: &str) -> ConnContext {
+    context_with_config(&format!(
+        "[proxy]\nprotocol_from = [\"127.0.0.1\"]\n{more}\n\
+         [[bans]]\nmask = \"*!*@198.51.100.9\"\nreason = \"banned\"\n"
+    ))
+}
+
+/// Send `lines` to `addr` and read until `needle`.
+async fn over_tcp(addr: std::net::SocketAddr, lines: &str, needle: &str) -> String {
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (rd, mut wr) = stream.into_split();
+    wr.write_all(lines.as_bytes()).await.unwrap();
+    read_until(&mut BufReader::new(rd), needle).await
+}
+
+#[tokio::test]
+async fn a_client_behind_a_proxy_has_its_own_address() {
+    use tokio::io::AsyncReadExt;
+    let mut ctx = context_behind_proxy("");
+    ctx.max_clients_per_ip = 1;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(ferrixd::listener::run_plain(listener, ctx.clone()));
+
+    let login = |ip: &str, nick: &str| {
+        format!(
+            "PROXY TCP4 {ip} 127.0.0.1 5000 6667\r\n\
+             NICK {nick}\r\nUSER {nick} 0 * :x\r\nWHOIS {nick}\r\n"
+        )
+    };
+    // Its address is shown, and limits count it, not the proxy.
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (rd, mut wr) = stream.into_split();
+    wr.write_all(login("192.0.2.7", "alice").as_bytes())
+        .await
+        .unwrap();
+    let mut alice = BufReader::new(rd);
+    let whois = read_until(&mut alice, " 318 ").await;
+    assert!(
+        whois.contains(" 338 alice alice ~alice@192.0.2.7 192.0.2.7 "),
+        "{whois}"
+    );
+    over_tcp(addr, &login("192.0.2.7", "again"), "Too many connections").await;
+    over_tcp(addr, &login("192.0.2.8", "bob"), " 318 ").await;
+    // Bans meet it.
+    over_tcp(addr, &login("198.51.100.9", "mallory"), "banned").await;
+    // Without the header there is no connection at all.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"NICK eve\r\nUSER eve 0 * :x\r\n")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut got))
+        .await
+        .expect("the connection stays open");
+    assert!(got.is_empty(), "{}", String::from_utf8_lossy(&got));
+}
+
+#[tokio::test]
+async fn nobody_but_a_proxy_names_an_address() {
+    let ctx = context_with_config("[proxy]\nprotocol_from = [\"10.0.0.1\"]\n");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(ferrixd::listener::run_plain(listener, ctx));
+    let whois = over_tcp(
+        addr,
+        "PROXY TCP4 192.0.2.7 127.0.0.1 5000 6667\r\nNICK eve\r\nUSER eve 0 * :x\r\nWHOIS eve\r\n",
+        " 318 ",
+    )
+    .await;
+    assert!(whois.contains(" 338 eve eve ~eve@127.0.0.1 "), "{whois}");
+}
+
+#[tokio::test]
+async fn a_reverse_proxy_names_websocket_clients() {
+    let ctx = context_with_config("[proxy]\nheaders_from = [\"127.0.0.1\"]\n");
+    let port_ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addrs = [
+        port_ws.local_addr().unwrap(),
+        port_web.local_addr().unwrap(),
+    ];
+    tokio::spawn(ferrixd::listener::run_ws(
+        port_ws,
+        ctx.clone(),
+        Duration::from_secs(5),
+    ));
+    tokio::spawn(ferrixd::httpd::serve(
+        port_web,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: addrs[1],
+                tls: false,
+                public_url: None,
+                irc: true,
+                client: false,
+                root: String::new(),
+            },
+        ),
+    ));
+    for (i, addr) in addrs.into_iter().enumerate() {
+        let io = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client = WsTestClient::connect_with(
+            io,
+            "/irc",
+            "text.ircv3.net",
+            "X-Forwarded-For: 8.8.8.8, 192.0.2.7\r\n",
+        )
+        .await;
+        let nick = format!("web{i}");
+        client.send_line(&format!("NICK {nick}")).await;
+        client.send_line(&format!("USER {nick} 0 * :x")).await;
+        client.send_line(&format!("WHOIS {nick}")).await;
+        let mut seen = String::new();
+        while !seen.contains(" 318 ") {
+            let (_, payload) = tokio::time::timeout(Duration::from_secs(3), client.recv_frame())
+                .await
+                .expect("ws read timeout");
+            seen.push_str(&String::from_utf8_lossy(&payload));
+            seen.push('\n');
+        }
+        assert!(
+            seen.contains(&format!(" 338 {nick} {nick} ~{nick}@192.0.2.7 ")),
+            "{seen}"
+        );
+    }
+}
+
+/// A context where `192.0.2.<n>` is `host<n>.office.example.org`, and
+/// `198.51.100.<n>` is `host<n>.bad.example`.
+fn context_with_host_names(config: &str) -> ConnContext {
+    let ctx = context_with_config(&format!("[dns]\nresolve_clients = true\n{config}"));
+    name_hosts(&ctx);
+    ctx
+}
+
+fn name_hosts(ctx: &ConnContext) {
+    ctx.server.host_names.set_resolvers(
+        std::sync::Arc::new(|ip| {
+            Box::pin(async move {
+                let text = ip.to_string();
+                let (net, n) = text.rsplit_once('.')?;
+                match net {
+                    "192.0.2" => Some(format!("host{n}.office.example.org")),
+                    "198.51.100" => Some(format!("host{n}.bad.example")),
+                    _ => None,
+                }
+            })
+        }),
+        std::sync::Arc::new(|name| {
+            Box::pin(async move {
+                let n = name.trim_start_matches("host").split('.').next().unwrap();
+                let net = if name.ends_with(".bad.example") {
+                    "198.51.100"
+                } else {
+                    "192.0.2"
+                };
+                Ok(vec![format!("{net}.{n}").parse().unwrap()])
+            })
+        }),
+    );
+}
+
+#[tokio::test]
+async fn bans_and_operator_hosts_may_name_a_host() {
+    // As in the operator guide.
+    let ctx = context_with_host_names(
+        "[[operators]]\nname = \"root\"\npassword = \"pw\"\n\
+         hosts = [\"*!*@*.office.example.org\"]\n",
+    );
+    let mut admin = Conn::spawn_from(ctx.clone(), "192.0.2.7:9", true);
+    let welcome = admin.register("admin").await;
+    assert!(
+        welcome.contains("~admin@host7.office.example.org"),
+        "{welcome}"
+    );
+    let mut stranger = Conn::spawn_from(ctx.clone(), "203.0.113.5:9", true);
+    stranger.register("stranger").await;
+    assert!(reply(&mut stranger, "OPER root pw").await.contains(" 491 "));
+    assert!(reply(&mut admin, "OPER root pw").await.contains(" 381 "));
+
+    let mut spammer = Conn::spawn_from(ctx.clone(), "198.51.100.3:9", true);
+    spammer.register("spammer").await;
+    admin.send("KLINE *!*@*.bad.example :Spam network").await;
+    spammer.expect("Spam network").await;
+    let mut next = Conn::spawn_from(ctx.clone(), "198.51.100.4:9", true);
+    next.send("NICK next").await;
+    next.send("USER next 0 * :x").await;
+    next.expect("Spam network").await;
+}
+
+#[tokio::test]
+async fn a_cloak_hides_the_host_name() {
+    let mut ctx = test_context();
+    ctx.server = Server::new(ServerInfo {
+        cloak_key: Some("secret".to_owned()),
+        ..ctx.server.info.clone()
+    });
+    let config = parse_config("[dns]\nresolve_clients = true\n").unwrap();
+    ctx.server.apply_config(&config).unwrap();
+    name_hosts(&ctx);
+    let mut alice = Conn::spawn_from(ctx.clone(), "192.0.2.7:9", true);
+    alice.register("alice").await;
+    let mut bob = client(&ctx, 13250, "bob", "", &[]).await;
+    let seen = reply(&mut bob, "WHOIS alice").await + &reply(&mut bob, "WHO alice").await;
+    assert!(
+        !seen.contains("office") && !seen.contains("192.0.2.7"),
+        "{seen}"
+    );
+    let own = reply(&mut alice, "WHOIS alice").await;
+    assert!(
+        own.contains("~alice@host7.office.example.org 192.0.2.7 "),
+        "{own}"
     );
 }

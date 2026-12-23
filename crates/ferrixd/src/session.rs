@@ -1371,7 +1371,8 @@ impl Session {
         }
         // Refuse a K-Lined hostmask (real IP) before the client is admitted.
         let mask = self.entry.real_hostmask();
-        if let Some(ban) = self.server.user_ban(&mask) {
+        let masks = self.entry.ban_masks();
+        if let Some(ban) = masks.iter().find_map(|m| self.server.user_ban(m)) {
             let (label, reason) = (ban.kind.label(), ban.reason);
             tracing::info!(
                 event = "connection.rejected",

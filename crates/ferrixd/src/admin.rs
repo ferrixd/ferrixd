@@ -100,7 +100,7 @@ impl AdminService {
                 .has(Privilege::Dashboard)
             && self.server.oper_host_allowed(
                 &session.name,
-                &format!("*!*@{}", session.login_ip),
+                &[format!("*!*@{}", session.login_ip)],
                 &session.login_ip,
             )
     }
@@ -115,7 +115,7 @@ impl AdminService {
         let peer_ip = request.peer.ip().to_string();
         let host_ok =
             self.server
-                .oper_host_allowed(&session.name, &format!("*!*@{peer_ip}"), &peer_ip);
+                .oper_host_allowed(&session.name, &[format!("*!*@{peer_ip}")], &peer_ip);
         if !host_ok {
             return None;
         }
@@ -229,7 +229,7 @@ impl AdminService {
         let peer_ip = ip.to_string();
         if !self
             .server
-            .oper_host_allowed(name, &format!("*!*@{peer_ip}"), &peer_ip)
+            .oper_host_allowed(name, &[format!("*!*@{peer_ip}")], &peer_ip)
         {
             drop(attempt);
             warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "admin login from a host outside the operator's allowlist");
@@ -255,7 +255,7 @@ impl AdminService {
         // off the operator's allowlist.
         if !self
             .server
-            .oper_host_allowed(name, &format!("*!*@{peer_ip}"), &peer_ip)
+            .oper_host_allowed(name, &[format!("*!*@{peer_ip}")], &peer_ip)
         {
             warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "admin login from a host outside the operator's allowlist");
             return Response::json(401, &json!({"error": "invalid credentials"}));
@@ -396,6 +396,10 @@ fn command_privilege(cmd: &str, args: &[String]) -> Privilege {
 }
 
 impl Service for AdminService {
+    fn proxies(&self) -> crate::proxy::Proxies {
+        self.server.proxies.clone()
+    }
+
     fn body_limit(&self, method: &str, path: &str) -> usize {
         if method == "POST" && path.starts_with("/api/") {
             MAX_BODY

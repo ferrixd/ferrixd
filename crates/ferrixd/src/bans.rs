@@ -316,8 +316,11 @@ impl Server {
 
     /// Whether a ban on `mask` applies to `client`.
     fn ban_hits(&self, kind: BanKind, mask: &str, client: &ClientEntry) -> bool {
-        let (hostmask, ip) = (client.real_hostmask(), client.data.lock().real_ip.clone());
-        self.ban_applies(kind, mask, &hostmask, &ip)
+        let ip = client.data.lock().real_ip.clone();
+        client
+            .ban_masks()
+            .iter()
+            .any(|hostmask| self.ban_applies(kind, mask, hostmask, &ip))
     }
 
     fn ban_applies(&self, kind: BanKind, mask: &str, hostmask: &str, ip: &str) -> bool {

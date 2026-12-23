@@ -455,6 +455,10 @@ impl Service for WebService {
         }
     }
 
+    fn proxies(&self) -> crate::proxy::Proxies {
+        self.server.proxies.clone()
+    }
+
     fn wants_upgrade(&self, request: &Request) -> bool {
         self.config.irc
             && request.method == "GET"
