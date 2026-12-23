@@ -328,6 +328,7 @@ where
         bail!("link refused: {reason}");
     }
     info!(event = "link.up", peer = %name, %sid, protocol = "ferrix", "S2S link established");
+    server.snotice(crate::oper::Watch::Link, &format!("{name} ({sid}) linked"));
     // The peer's burst JOINs reach local clients in one `netjoin` batch,
     // closed at its end-of-burst PING (or after NETJOIN_MAX at the latest).
     {
@@ -353,7 +354,16 @@ where
     drop(handle);
     finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ferrix", "S2S link down");
+    server.snotice(crate::oper::Watch::Link, &link_down_text(&name, &result));
     result
+}
+
+/// The server notice for the end of a link.
+fn link_down_text(name: &str, result: &Result<()>) -> String {
+    match result {
+        Ok(()) => format!("link to {name} closed"),
+        Err(err) => format!("link to {name} lost: {err:#}"),
+    }
 }
 
 /// How soon the next expired multiline message of a peer is delivered after
@@ -919,6 +929,14 @@ where
                 server.remote_gline(add, &mask, &set_by, &reason);
                 server.forward_to_links(peer_sid, &raw);
             }
+            LinkMessage::SbanEnd {
+                mask,
+                set_by,
+                expires_at,
+            } => {
+                server.remote_gline_end(&mask, &set_by, expires_at);
+                server.forward_to_links(peer_sid, &raw);
+            }
             LinkMessage::Sserver {
                 name,
                 sid,
@@ -1213,6 +1231,10 @@ where
         bail!("link refused: {reason}");
     }
     info!(event = "link.up", peer = %name, %sid, protocol = "ts6", "TS6 link established");
+    server.snotice(
+        crate::oper::Watch::Link,
+        &format!("{name} ({sid}, TS6) linked"),
+    );
     // The peer's burst JOINs reach local clients in one `netjoin` batch,
     // closed at its end-of-burst PING (or after NETJOIN_MAX at the latest).
     {
@@ -1253,6 +1275,7 @@ where
     drop(handle);
     finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ts6", "TS6 link down");
+    server.snotice(crate::oper::Watch::Link, &link_down_text(&name, &result));
     result
 }
 

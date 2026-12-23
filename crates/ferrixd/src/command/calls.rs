@@ -657,7 +657,7 @@ impl Session {
             );
             return None;
         };
-        let level = if self.entry.data.lock().oper {
+        let level = if self.may(crate::oper::Privilege::Override) {
             ChannelLevel::Op
         } else {
             crate::calls::level_of(prefix)

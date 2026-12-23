@@ -192,7 +192,18 @@ pub struct Event {
 impl Event {
     /// Create an event from a rendered body (see [`crate::wire::Line::body`]).
     #[must_use]
-    pub fn new(body: String) -> Self {
+    pub fn new(mut body: String) -> Self {
+        // Events that end in free text: what one server accepts can be too
+        // long behind another user's mask. (A PRIVMSG is split instead.)
+        let max = crate::cap::MAX_LINE - 2;
+        if body.len() > max
+            && matches!(
+                body.split(' ').nth(1),
+                Some("TOPIC" | "PART" | "QUIT" | "KICK" | "AWAY" | "SETNAME" | "RENAME")
+            )
+        {
+            body.truncate(body.floor_char_boundary(max));
+        }
         Self {
             body,
             time: None,

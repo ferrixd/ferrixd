@@ -1350,7 +1350,7 @@ pub fn encode_outbound(
         },
         // Network bans are not bridged into a TS6 network (their KLINE model
         // is per-user-duration ENCAP; mapping ours would be lossy).
-        LinkMessage::Sban { .. } => Vec::new(),
+        LinkMessage::Sban { .. } | LinkMessage::SbanEnd { .. } => Vec::new(),
         LinkMessage::Sserver {
             name,
             sid,

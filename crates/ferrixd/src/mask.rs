@@ -67,6 +67,12 @@ impl Cidr {
         }
     }
 
+    /// Whether it is a range of IPv4 addresses.
+    #[must_use]
+    pub fn is_ipv4(&self) -> bool {
+        self.base.is_ipv4()
+    }
+
     /// How many leading bits are fixed (0 matches every address of its
     /// family).
     #[must_use]

@@ -751,7 +751,7 @@ impl Session {
     /// `ACCOUNT SET <account> PASSWORD|EMAIL|CERT|DROP|VERIFY …` — the
     /// operator equivalents, no old password needed.
     fn account_set(&mut self, args: &[&str]) {
-        if !self.require_oper() {
+        if !self.require_priv(crate::oper::Privilege::Accounts) {
             return;
         }
         let (Some(&account), Some(&what)) = (args.first(), args.get(1)) else {
@@ -822,7 +822,7 @@ impl Session {
         let name = match (target, &own) {
             (Some(t), Some(o)) if self.server.fold(t) == self.server.fold(o) => o.clone(),
             (Some(t), _) => {
-                if !self.require_oper() {
+                if !self.require_priv(crate::oper::Privilege::Accounts) {
                     return;
                 }
                 t.to_owned()

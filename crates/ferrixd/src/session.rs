@@ -126,6 +126,8 @@ pub struct Session {
     /// A reply too large for the SendQ, sent with backpressure once the
     /// command is done ([`Session::finish_snapshot`]).
     stream: RefCell<Option<Vec<Bytes>>>,
+    /// The reply of a command run with [`Session::paced`], so far.
+    collected: RefCell<Option<Vec<Bytes>>>,
     /// The reference of a reply batch this connection's handler has open
     /// (see [`Session::open_reply_batch`]): every reply sent meanwhile is
     /// tagged with it.
@@ -200,6 +202,37 @@ impl MultilineBatch {
             None
         }
     }
+}
+
+/// `items` joined with `separator` into texts of at most `max` bytes (an item
+/// that is longer stands alone).
+pub(crate) fn pack(items: &[String], separator: char, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        match out.last_mut() {
+            Some(text) if text.len() + 1 + item.len() <= max => {
+                text.push(separator);
+                text.push_str(item);
+            }
+            _ => out.push(item.clone()),
+        }
+    }
+    out
+}
+
+/// Configured text as the value of an `ISUPPORT` token: what would end the
+/// token or its name is written as `\xHH`.
+fn isupport_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            ' ' | '=' | '\\' | '\0'..='\x1f' | '\x7f' => {
+                out.push_str(&format!("\\x{:02X}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Refused client batches remembered at once per connection.
@@ -370,6 +403,7 @@ impl Session {
             label_buffer: RefCell::new(None),
             label_open: RefCell::new(None),
             stream: RefCell::new(None),
+            collected: RefCell::new(None),
             reply_batch: RefCell::new(None),
         }
     }
@@ -892,6 +926,8 @@ impl Session {
             }
         } else if let Some(buffer) = self.label_buffer.borrow_mut().as_mut() {
             buffer.push(bytes);
+        } else if let Some(collected) = self.collected.borrow_mut().as_mut() {
+            collected.push(bytes);
         } else {
             self.conn.send_direct(bytes);
         }
@@ -1121,6 +1157,43 @@ impl Session {
         self.entry.nick() != "*"
     }
 
+    /// Run a command whose reply can have more lines than the SendQ holds
+    /// (`LIST`, `WHO`, …). Such a reply is sent as the client reads it
+    /// instead of ending the connection.
+    pub fn paced(&mut self, command: impl FnOnce(&mut Self)) {
+        // A labeled command collects its reply anyway.
+        let labeled = self.label_buffer.borrow().is_some();
+        if !labeled {
+            *self.collected.borrow_mut() = Some(Vec::new());
+        }
+        command(self);
+        let lines = self.collected.borrow_mut().take().unwrap_or_default();
+        let buffered = self.label_buffer.borrow().as_ref().map_or(0, Vec::len);
+        if lines.len() + buffered + crate::metadata::SYNC_HEADROOM > self.conn.send_room() {
+            self.stream_reply(None, lines, None);
+        } else {
+            for line in lines {
+                self.conn.send_direct(line);
+            }
+        }
+    }
+
+    /// Send `items` as the trailing text of as many numerics as it takes,
+    /// joined with `separator`.
+    pub fn numeric_list(&self, code: u16, params: &[&str], items: &[String], separator: char) {
+        let overhead = Line::server(self.server_name())
+            .code(code)
+            .param(&self.nick_or_star())
+            .body()
+            .len()
+            + params.iter().map(|p| p.len() + 1).sum::<usize>()
+            + " :\r\n".len();
+        let budget = crate::cap::MAX_LINE.saturating_sub(overhead);
+        for text in pack(items, separator, budget) {
+            self.numeric(code, params, Some(&text));
+        }
+    }
+
     /// Queue a built line to this client. During a labeled command the line is
     /// buffered (to be tagged on flush) instead of sent immediately.
     pub fn send(&self, line: Line) {
@@ -1143,19 +1216,35 @@ impl Session {
             line = line.param(param);
         }
         if let Some(text) = trailing {
-            line = line.trailing(text);
+            line = line.trailing(text).fit();
         }
         self.send(line);
     }
 
-    /// Send a server `NOTICE` to this client.
+    /// Send a server `NOTICE` to this client, in several lines if it is
+    /// long.
     pub fn notice(&self, text: &str) {
-        self.send(
+        let start = || {
             Line::server(self.server_name())
                 .command("NOTICE")
                 .param(&self.nick_or_star())
-                .trailing(text),
-        );
+        };
+        let budget = crate::cap::MAX_LINE.saturating_sub(start().trailing("").body().len() + 2);
+        let mut rest = text;
+        loop {
+            // Between words, if there is one in the second half.
+            let mut cut = rest.floor_char_boundary(budget.max(4));
+            if cut < rest.len()
+                && let Some(space) = rest[..cut].rfind(' ').filter(|at| *at > cut / 2)
+            {
+                cut = space;
+            }
+            self.send(start().trailing(&rest[..cut]));
+            rest = rest[cut..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+        }
     }
 
     /// Send an IRCv3 standard reply (`FAIL`/`WARN`/`NOTE`). If the client did not
@@ -1237,6 +1326,29 @@ impl Session {
         false
     }
 
+    /// Whether this client is an operator with `privilege`.
+    #[must_use]
+    pub fn may(&self, privilege: crate::oper::Privilege) -> bool {
+        self.server.client_may(&self.entry, privilege)
+    }
+
+    /// The gate of an operator command: like [`Session::require_oper`], and
+    /// an operator without `privilege` gets `ERR_NOPRIVS`.
+    pub fn require_priv(&self, privilege: crate::oper::Privilege) -> bool {
+        if !self.require_oper() {
+            return false;
+        }
+        if self.may(privilege) {
+            return true;
+        }
+        self.numeric(
+            ERR_NOPRIVS,
+            &[privilege.as_str()],
+            Some("Insufficient oper privileges"),
+        );
+        false
+    }
+
     /// Attempt to complete registration if all preconditions are met.
     pub fn maybe_register(&mut self) {
         if self.registered || self.cap_negotiating || !self.has_user || !self.has_nick() {
@@ -1254,7 +1366,9 @@ impl Session {
             return;
         }
         // Refuse a K-Lined hostmask (real IP) before the client is admitted.
-        if let Some(reason) = self.server.matches_kline(&self.entry.real_hostmask()) {
+        let mask = self.entry.real_hostmask();
+        if let Some(ban) = self.server.user_ban(&mask) {
+            let (label, reason) = (ban.kind.label(), ban.reason);
             tracing::info!(
                 event = "connection.rejected",
                 peer = %self.peer,
@@ -1262,7 +1376,11 @@ impl Session {
                 %reason,
                 "registration refused: K-Lined"
             );
-            self.quit = Some(format!("K-Lined: {reason}"));
+            self.server.snotice(
+                crate::oper::Watch::Ban,
+                &format!("{mask} refused by the {label} on {}", ban.mask),
+            );
+            self.quit = Some(format!("{label}d: {reason}"));
             return;
         }
 
@@ -1295,6 +1413,18 @@ impl Session {
         self.apply_cloak();
         self.registered = true;
         self.entry.data.lock().registered = true;
+        self.server.snotice(
+            crate::oper::Watch::Connect,
+            &format!(
+                "{} connected{}",
+                self.entry.real_hostmask(),
+                if self.entry.data.lock().secure {
+                    " (TLS)"
+                } else {
+                    ""
+                }
+            ),
+        );
         self.send_welcome_burst();
         let nick = self.nick_or_star();
         let (user, host) = {
@@ -1450,7 +1580,7 @@ impl Session {
         // Channel modes advertised in MYINFO derive from the single BOOL_MODES
         // table plus the parameterised key/limit modes.
         let chanmodes = format!("{}kl", state::bool_mode_letters());
-        let umodes = format!("iow{}", crate::command::BOT_UMODE);
+        let umodes = format!("iosw{}", crate::command::BOT_UMODE);
         self.numeric(
             RPL_MYINFO,
             &[&info.name, &info.version, &umodes, &chanmodes],
@@ -1554,15 +1684,18 @@ impl Session {
             "UTF8ONLY".to_owned(),
             format!("BOT={}", crate::command::BOT_UMODE),
             format!("CASEMAPPING={}", info.casemapping.isupport_token()),
-            format!("NETWORK={}", info.network),
+            format!("NETWORK={}", isupport_value(&info.network)),
         ];
         // draft/network-icon: advertise the network's icon URL when configured.
         if let Some(icon) = &info.icon {
-            tokens.push(format!("draft/ICON={icon}"));
+            tokens.push(format!("draft/ICON={}", isupport_value(icon)));
         }
         // soju.im/filehost: where to upload files.
         if let Some(host) = self.server.filehost.get() {
-            tokens.push(format!("soju.im/FILEHOST={}", host.upload_url()));
+            tokens.push(format!(
+                "soju.im/FILEHOST={}",
+                isupport_value(&host.upload_url())
+            ));
             // Whether uploads must be end-to-end encrypted (zero knowledge).
             tokens.push(format!(
                 "ferrix.chat/FILEHOST-E2EE={}",

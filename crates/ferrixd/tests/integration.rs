@@ -12,7 +12,9 @@ use std::time::Duration;
 use base64::Engine;
 use ferrix_protocol::Limits;
 use ferrixd::account::AccountStore;
+use ferrixd::bans::{BanKind, ServerBan};
 use ferrixd::casemap::CaseMapping;
+use ferrixd::config::Config;
 use ferrixd::connection::ConnContext;
 use ferrixd::state::{Server, ServerInfo};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
@@ -3984,7 +3986,7 @@ async fn plugin_network_actions_are_audited_to_operators() {
     )
     .await
     .unwrap();
-    assert_eq!(bans["klines"][0]["set_by"], "plugin:netguard");
+    assert_eq!(bans["glines"][0]["set_by"], "plugin:netguard");
     // An administrator's ban on the same mask is not the plugin's to lift.
     ctx.server.add_kline(
         "*!*@botnet.example".to_owned(),
@@ -4001,7 +4003,7 @@ async fn plugin_network_actions_are_audited_to_operators() {
     .await
     .unwrap();
     assert_eq!(purged["removed"], 1);
-    let left = ctx.server.klines_snapshot();
+    let left = ctx.server.bans_snapshot(None);
     assert_eq!(left.len(), 1, "the other setter's ban stays");
     assert_eq!(left[0].set_by, "server administrator");
 }
@@ -10366,4 +10368,644 @@ async fn silence_covers_tagmsg_invite_and_the_history() {
     // The sender's own history shows what it sent.
     let own = reply(&mut bad, "CHATHISTORY LATEST usr * 50").await;
     assert!(own.contains("hidden"), "{own}");
+}
+
+/// `config` (TOML) with the entries every configuration needs.
+fn parse_config(config: &str) -> Result<Config, ferrixd::config::ConfigError> {
+    Config::from_toml(&format!(
+        "[server]\nname = \"irc.test\"\nnetwork = \"TestNet\"\nsid = \"42T\"\n\
+         tls_bind = \"127.0.0.1:0\"\n[tls]\ncert = \"c\"\nkey = \"k\"\n{config}"
+    ))
+}
+
+/// A context whose operators and bans come from `config` (TOML).
+fn context_with_config(config: &str) -> ConnContext {
+    let ctx = test_context();
+    let config = parse_config(config).unwrap();
+    ctx.server.apply_config(&config).unwrap();
+    ctx
+}
+
+async fn oper(ctx: &ConnContext, port: u16, nick: &str) -> Conn {
+    let mut conn = client(ctx, port, nick, "", &[]).await;
+    let up = reply(&mut conn, "OPER root pw").await;
+    assert!(up.contains(" 381 "), "{up}");
+    conn
+}
+
+const ROOT: &str = "[[operators]]\nname = \"root\"\npassword = \"pw\"\n";
+
+#[tokio::test]
+async fn a_ban_exists_once_and_can_end() {
+    let ctx = context_with_config(ROOT);
+    let mut op = oper(&ctx, 13101, "opal").await;
+    let first = reply(&mut op, "KLINE 60 foo!*@* :reason one").await;
+    assert!(first.contains("Added K-Line for foo!*@* for 1h"), "{first}");
+    let again = reply(&mut op, "KLINE FOO!*@* :reason two").await;
+    assert!(again.contains("Replaced K-Line for FOO!*@* ("), "{again}");
+    let stats = reply(&mut op, "STATS k").await;
+    assert_eq!(stats.matches(" 216 ").count(), 1, "{stats}");
+    assert!(stats.contains("reason two (set by opal)"), "{stats}");
+    reply(&mut op, "KLINE 1d12h bar!*@*").await;
+    let stats = reply(&mut op, "STATS k").await;
+    assert!(stats.contains("ends in 1d 1"), "{stats}");
+
+    // A duration is never banned as a nick.
+    for line in ["KLINE 60", "KLINE 1h 30m!*@* :x"] {
+        reply(&mut op, line).await;
+    }
+    assert!(ctx.server.matches_kline("60!u@h").is_none());
+
+    // One that ended bans nobody and leaves the list.
+    ctx.server.store_ban(ServerBan {
+        kind: BanKind::Kline,
+        mask: "past!*@*".into(),
+        reason: "x".into(),
+        set_by: "opal".into(),
+        set_at: 1,
+        expires_at: Some(2),
+        local: true,
+    });
+    assert!(ctx.server.matches_kline("past!u@h").is_none());
+    assert_eq!(ctx.server.expire_bans().len(), 1);
+}
+
+#[tokio::test]
+async fn stats_tells_g_lines_from_k_lines() {
+    let ctx = context_with_config(ROOT);
+    let mut op = oper(&ctx, 13102, "opal").await;
+    reply(&mut op, "GLINE gg!*@* :net").await;
+    reply(&mut op, "KLINE kk!*@* :here").await;
+    let g = reply(&mut op, "STATS g").await;
+    assert!(g.contains(" 247 opal G gg!*@* "), "{g}");
+    assert!(!g.contains("kk!"), "{g}");
+    let k = reply(&mut op, "STATS k").await;
+    assert!(k.contains(" 216 opal K kk!*@* "), "{k}");
+    assert!(!k.contains("gg!"), "{k}");
+}
+
+#[tokio::test]
+async fn bans_take_address_ranges() {
+    let ctx = context_with_config(&format!(
+        "{ROOT}[[bans]]\nmask = \"*!*@203.0.113.0/24\"\nreason = \"range\"\n"
+    ));
+    let mut hit = Conn::spawn_from(ctx.clone(), "203.0.113.9:1", false);
+    hit.send("NICK a").await;
+    hit.send("USER a 0 * :a").await;
+    hit.expect("K-Lined: range").await;
+
+    let mut op = oper(&ctx, 13103, "opal").await;
+    let mut six = Conn::spawn_from(ctx.clone(), "[2001:db8:5::1]:1", false);
+    six.register("six").await;
+    let set = reply(&mut op, "KLINE *!*@2001:db8::/32 :v6").await;
+    assert!(set.contains("(1 user(s) affected)"), "{set}");
+    six.expect("K-Lined: v6").await;
+    let set = reply(&mut op, "DLINE 192.0.2.0/24 :v4").await;
+    assert!(set.contains("Added D-Line"), "{set}");
+    Conn::spawn_from(ctx.clone(), "192.0.2.200:1", false)
+        .expect("D-Lined: v4")
+        .await;
+    for bad in [
+        "KLINE *!*@192.0.2.0/33",
+        "DLINE 192.0.2.0/33",
+        "DLINE a!*@*",
+    ] {
+        let refused = reply(&mut op, bad).await;
+        assert!(refused.contains("refused: "), "{bad}: {refused}");
+    }
+    let bad = "[[bans]]\nmask = \"*!*@10.0.0.0/40\"\n";
+    assert!(parse_config(bad).is_err());
+}
+
+#[tokio::test]
+async fn a_channel_ban_on_a_range_does_not_see_behind_a_cloak() {
+    let mut info = test_context().server.info.clone();
+    info.cloak_key = Some("0123456789abcdef0123456789abcdef".into());
+    let mut ctx = test_context();
+    ctx.server = Server::new(info);
+    let mut op = client(&ctx, 13104, "opal", "", &["#r"]).await;
+    reply(&mut op, "MODE #r +b *!*@198.51.100.0/24").await;
+    let mut other = Conn::spawn_from(ctx.clone(), "198.51.100.7:1", false);
+    other.register("other").await;
+    let joined = reply(&mut other, "JOIN #r").await;
+    assert!(joined.contains(" 366 "), "{joined}");
+}
+
+#[tokio::test]
+async fn a_ban_on_everybody_needs_force() {
+    let ctx = context_with_config(ROOT);
+    let mut op = oper(&ctx, 13105, "opal").await;
+    for line in [
+        "KLINE *",
+        "KLINE *!*@*.*",
+        "GLINE *!*@0.0.0.0/0",
+        "DLINE *",
+        "DLINE 0::/0",
+        "KLINE opal!*@*",
+    ] {
+        let refused = reply(&mut op, line).await;
+        assert!(refused.contains("add -force"), "{line}: {refused}");
+    }
+    assert!(ctx.server.bans_snapshot(None).is_empty());
+    for args in [vec!["add", "kline", "*"], vec!["add", "dline", "*"]] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let refused =
+            ferrixd::control::execute(&ctx.server, "bans", &args, Default::default()).await;
+        assert!(refused.unwrap_err().contains("add -force"));
+    }
+    ctx.server
+        .apply_plugin_actions(vec![ferrixd::plugin::Action::Kline {
+            mask: "*".into(),
+            reason: "oops".into(),
+            set_by: "plugin:p".into(),
+        }]);
+    assert!(ctx.server.bans_snapshot(None).is_empty());
+    let forced = reply(&mut op, "DLINE -force 5 192.0.0.0/2 :lockdown").await;
+    assert!(forced.contains("D-Line for 192.0.0.0/2 for 5m"), "{forced}");
+}
+
+#[tokio::test]
+async fn an_operator_class_limits_the_commands() {
+    let ctx = context_with_config(
+        "[[operator_classes]]\nname = \"helper\"\nprivileges = [\"kill\", \"kline\"]\n\
+         [[operators]]\nname = \"root\"\npassword = \"pw\"\nclass = \"helper\"\n",
+    );
+    let mut op = oper(&ctx, 13106, "helper").await;
+    let mut victim = client(&ctx, 13107, "victim", "", &["#hidden"]).await;
+    reply(&mut victim, "MODE #hidden +s").await;
+    for (line, privilege) in [
+        ("GLINE a!*@*", "gline"),
+        ("DLINE 192.0.2.1", "dline"),
+        ("DIE", "die"),
+        ("RESTART", "die"),
+        ("REHASH", "rehash"),
+        ("CONNECT x", "link"),
+        ("SQUIT x", "link"),
+        ("WALLOPS x", "wallops"),
+        ("GLOBOPS x", "wallops"),
+        ("CHGHOST victim x", "chghost"),
+        ("STATS k", "inspect"),
+        ("SAMODE #hidden +t", "override"),
+        ("SAJOIN #hidden", "override"),
+        ("ACCOUNT SET a DROP", "accounts"),
+    ] {
+        let refused = reply(&mut op, line).await;
+        assert!(
+            refused.contains(&format!(" 723 helper {privilege} ")),
+            "{line}: {refused}"
+        );
+    }
+    let names = reply(&mut op, "WHOIS victim").await;
+    assert!(!names.contains("#hidden"), "{names}");
+    assert!(!names.contains(" 338 "), "{names}");
+    assert!(reply(&mut op, "KLINE a!*@*").await.contains("Added K-Line"));
+    reply(&mut op, "KILL victim :bye").await;
+    victim.expect("Killed (helper: bye)").await;
+
+    let unknown = "[[operator_classes]]\nname = \"c\"\nprivileges = [\"fly\"]\n";
+    assert!(parse_config(unknown).is_err());
+}
+
+#[tokio::test]
+async fn an_operator_chooses_the_server_notices() {
+    let ctx = context_with_config(ROOT);
+    let mut op = oper(&ctx, 13108, "opal").await;
+    let mut quiet = oper(&ctx, 13109, "quiet").await;
+    let mut user = client(&ctx, 13110, "user", "", &[]).await;
+    let set = reply(&mut op, "MODE opal +s connect,ban").await;
+    assert!(set.contains(" 008 opal +connect,ban "), "{set}");
+    let set = reply(&mut op, "MODE opal +s +oper,kill,flood,-ban").await;
+    assert!(set.contains(" 008 opal +connect,kill,oper,flood "), "{set}");
+    assert!(reply(&mut op, "MODE opal").await.contains("+os"));
+    // Not for others.
+    let refused = reply(&mut user, "MODE user +s").await;
+    assert!(!refused.contains(" 008 "), "{refused}");
+
+    let mut late = Conn::spawn_from(ctx.clone(), "192.0.2.77:9", false);
+    late.register("late").await;
+    op.expect("*** connect: late!~late@192.0.2.77 connected")
+        .await;
+    reply(&mut late, "OPER root wrong").await;
+    op.expect("*** oper: failed OPER root by late!").await;
+    reply(&mut op, "KILL late :out").await;
+    op.expect("*** connect: late!~late@192.0.2.77 disconnected")
+        .await;
+    assert!(!quiet.sync().await.contains("***"));
+    assert!(!user.sync().await.contains("***"));
+    let gone = reply(&mut op, "MODE opal -s").await;
+    assert!(
+        gone.contains("MODE opal -s") || gone.contains("MODE opal :-s"),
+        "{gone}"
+    );
+}
+
+#[tokio::test]
+async fn an_operator_repairs_a_channel_in_the_open() {
+    let ctx = context_with_config(ROOT);
+    let mut a = client(&ctx, 13111, "alice", "", &["#c"]).await;
+    reply(&mut a, "MODE #c -o alice").await;
+    reply(&mut a, "MODE #c +i").await;
+    let mut op = oper(&ctx, 13112, "opal").await;
+    reply(&mut op, "SAMODE #c +ik-t secret").await;
+    let seen = a.sync().await;
+    assert!(seen.contains("MODE #c +ik-t secret"), "{seen}");
+    assert!(
+        seen.contains("NOTICE #c :IRC operator opal used SAMODE +ik-t secret"),
+        "{seen}"
+    );
+    let joined = reply(&mut op, "SAJOIN #c").await;
+    assert!(joined.contains(" 366 "), "{joined}");
+    assert!(a.sync().await.contains("IRC operator opal used SAJOIN"));
+    reply(&mut op, "SAMODE #c +o alice").await;
+    assert!(a.sync().await.contains("MODE #c +o alice"));
+    let refused = reply(&mut a, "SAMODE #c +t").await;
+    assert!(refused.contains(" 481 "), "{refused}");
+}
+
+#[tokio::test]
+async fn runtime_bans_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrixd.db").display().to_string();
+    let start = || {
+        let ctx = context_with_config(&format!("{ROOT}[[bans]]\nmask = \"cfg!*@*\"\n"));
+        let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
+        ctx.server.attach_chanreg(store, records).unwrap();
+        ctx
+    };
+    let ctx = start();
+    let mut op = oper(&ctx, 13113, "opal").await;
+    for line in [
+        "KLINE 1d keep!*@* :k",
+        "GLINE net!*@* :g",
+        "DLINE 192.0.2.0/24 :d",
+        "KLINE gone!*@* :x",
+        "UNKLINE GONE!*@*",
+    ] {
+        reply(&mut op, line).await;
+    }
+    let before = ctx.server.bans_snapshot(None);
+    assert_eq!(before.len(), 4);
+    drop(op);
+    let after = start().server.bans_snapshot(None);
+    let sorted = |mut bans: Vec<ServerBan>| {
+        bans.sort_by(|a, b| a.mask.cmp(&b.mask));
+        bans
+    };
+    let (mut before, mut after) = (sorted(before), sorted(after));
+    for list in [&mut before, &mut after] {
+        assert_eq!(list.iter().filter(|b| b.set_by == "config").count(), 1);
+        list.retain(|b| b.set_by != "config");
+    }
+    assert_eq!(before, after);
+}
+
+/// A user logged in to a new account `nick` (password `password1`).
+async fn account_user(ctx: &ConnContext, port: u16, nick: &str) -> Conn {
+    let mut conn = client(
+        ctx,
+        port,
+        nick,
+        "draft/account-registration standard-replies",
+        &[],
+    )
+    .await;
+    let made = reply(&mut conn, "REGISTER * * password1").await;
+    assert!(made.contains("REGISTER SUCCESS"), "{made}");
+    conn
+}
+
+#[tokio::test]
+async fn a_full_or_repeated_channel_list_entry_is_answered() {
+    let ctx = test_context();
+    let mut op = client(&ctx, 13120, "opal", "", &["#c"]).await;
+    reply(&mut op, "MODE #c +b *!*@x.example").await;
+    let same = reply(&mut op, "MODE #c +b *!*@X.EXAMPLE").await;
+    assert!(!same.contains("MODE #c"), "{same}");
+    let removed = reply(&mut op, "MODE #c -b *!*@X.example").await;
+    assert!(
+        removed.contains("MODE #c -b :*!*@x.example")
+            || removed.contains("MODE #c -b *!*@x.example"),
+        "{removed}"
+    );
+    for i in 0..100 {
+        op.send(&format!("MODE #c +b n{i}!*@*")).await;
+    }
+    op.sync().await;
+    let full = reply(&mut op, "MODE #c +b last!*@*").await;
+    assert!(full.contains(" 478 opal #c last!*@* "), "{full}");
+}
+
+#[tokio::test]
+async fn a_founder_manages_the_registration() {
+    let ctx = test_context();
+    let mut alice = account_user(&ctx, 13121, "alice").await;
+    let mut bob = account_user(&ctx, 13122, "bob").await;
+    reply(&mut alice, "JOIN #c").await;
+    let none = reply(&mut alice, "CHANNEL #c ACCESS").await;
+    assert!(none.contains("NOT_REGISTERED"), "{none}");
+    reply(&mut alice, "REGISTER #c").await;
+    for line in [
+        "CHANNEL #c DROP",
+        "UNREGISTER #c",
+        "CHANNEL #c TRANSFER bob",
+        "CHANNEL #c ACCESS ADD bob OP",
+    ] {
+        let refused = reply(&mut bob, line).await;
+        assert!(refused.contains("FOUNDER_REQUIRED"), "{line}: {refused}");
+    }
+    for (line, answer) in [
+        ("CHANNEL #c ACCESS ADD nobody OP", "NO_SUCH_ACCOUNT"),
+        ("CHANNEL #c ACCESS ADD bob KING", "INVALID_LEVEL"),
+        (
+            "CHANNEL #c ACCESS ADD BOB VOICE",
+            "ACCESS_ADDED #c bob VOICE",
+        ),
+        ("CHANNEL #c", "ACCESS #c bob VOICE"),
+    ] {
+        let seen = reply(&mut alice, line).await;
+        assert!(seen.contains(answer), "{line}: {seen}");
+    }
+    let joined = reply(&mut bob, "JOIN #c").await;
+    assert!(joined.contains("+bob"), "{joined}");
+    reply(&mut bob, "PART #c").await;
+    reply(&mut alice, "CHANNEL #c ACCESS ADD bob OP").await;
+    let joined = reply(&mut bob, "JOIN #c").await;
+    assert!(joined.contains("@bob"), "{joined}");
+    // An account that is dropped does not leave its access to the next one.
+    reply(&mut alice, "CHANNEL #c ACCESS ADD bob VOICE").await;
+    let moved = reply(&mut alice, "CHANNEL #c TRANSFER bob").await;
+    assert!(moved.contains("NOTE CHANNEL TRANSFERRED #c bob"), "{moved}");
+    let lost = reply(&mut alice, "CHANNEL #c DROP").await;
+    assert!(lost.contains("FOUNDER_REQUIRED"), "{lost}");
+    reply(&mut bob, "CHANNEL #c ACCESS ADD alice OP").await;
+    reply(&mut alice, "ACCOUNT DROP password1").await;
+    let list = reply(&mut bob, "CHANNEL #c ACCESS LIST").await;
+    assert!(!list.contains("alice"), "{list}");
+    let ended = reply(&mut bob, "UNREGISTER #c").await;
+    assert!(ended.contains("NOTE CHANNEL DROPPED #c"), "{ended}");
+    assert!(!ctx.server.is_channel_registered("#c"));
+}
+
+#[tokio::test]
+async fn a_registered_channel_keeps_its_lists_and_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrixd.db").display().to_string();
+    let start = || {
+        let ctx = test_context();
+        let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
+        for record in store.load_accounts() {
+            ctx.server.accounts.restore_record(record);
+        }
+        ctx.server.attach_chanreg(store, records).unwrap();
+        ctx
+    };
+    let ctx = start();
+    let mut alice = account_user(&ctx, 13123, "alice").await;
+    reply(&mut alice, "JOIN #c").await;
+    ctx.server
+        .find_channel("#c")
+        .unwrap()
+        .data
+        .lock()
+        .created_at = 1_000_000_000;
+    reply(&mut alice, "REGISTER #c").await;
+    reply(&mut alice, "MODE #c +beI bad!*@* ok!*@* in!*@*").await;
+    reply(&mut alice, "CHANNEL #c ACCESS ADD alice VOICE").await;
+    drop(alice);
+
+    let ctx = start();
+    let mut bob = client(&ctx, 13124, "bob", "", &["#c"]).await;
+    let mode = reply(&mut bob, "MODE #c").await;
+    assert!(mode.contains(" 329 bob #c 1000000000"), "{mode}");
+    for (letter, mask) in [('b', "bad!*@*"), ('e', "ok!*@*"), ('I', "in!*@*")] {
+        let list = reply(&mut bob, &format!("MODE #c {letter}")).await;
+        assert!(list.contains(&format!("#c {mask} alice ")), "{list}");
+    }
+    let mut bad = client(&ctx, 13125, "bad", "", &[]).await;
+    assert!(reply(&mut bad, "JOIN #c").await.contains(" 474 "));
+}
+
+/// The longest line of `reply` without its tags, with CRLF.
+fn longest_line(reply: &str) -> usize {
+    reply
+        .lines()
+        .map(|l| {
+            let body = match l.strip_prefix('@') {
+                Some(tagged) => tagged.split_once(' ').map_or("", |(_, body)| body),
+                None => l,
+            };
+            body.trim_end().len() + 2
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn a_long_list_is_paced_instead_of_ending_the_connection() {
+    let mut ctx = test_context();
+    ctx.sendq_lines = 128;
+    for n in 0..1000 {
+        let name = format!("#room{n:04}");
+        ctx.server.get_or_create_channel(&name, &name);
+    }
+    let mut a = client(&ctx, 13201, "alice", "", &[]).await;
+    let list = reply(&mut a, "LIST").await;
+    assert_eq!(list.matches(" 322 ").count(), 1000);
+    assert!(list.contains(" 323 "), "no end of the list");
+}
+
+#[tokio::test]
+async fn list_takes_several_names() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13202, "alice", "", &["#one", "#two", "#three"]).await;
+    let list = reply(&mut a, "LIST #one,#three").await;
+    assert!(list.contains("#one") && list.contains("#three"), "{list}");
+    assert!(!list.contains("#two"), "{list}");
+    // A condition still narrows the names.
+    let none = reply(&mut a, "LIST #one,#three,>1").await;
+    assert!(!none.contains(" 322 "), "{none}");
+}
+
+#[tokio::test]
+async fn mode_parameters_stay_with_their_mode() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13203, "alice", "", &["#m"]).await;
+    let mut b = client(&ctx, 13204, "bob", "", &["#m"]).await;
+    b.sync().await;
+    reply(&mut a, "MODE #m +k secret").await;
+    // The key given with `-k` is not the nick of `+o`.
+    let line = reply(&mut a, "MODE #m -k+o secret bob").await;
+    assert!(line.contains("-k+o * bob"), "{line}");
+    reply(&mut a, "MODE #m +k secret").await;
+    // It may be left out, as before.
+    let line = reply(&mut a, "MODE #m -k+l 5").await;
+    assert!(line.contains("-k+l * 5"), "{line}");
+    for mode in ["o", "v", "k", "l"] {
+        let line = reply(&mut a, &format!("MODE #m +{mode}")).await;
+        assert!(line.contains(&format!(" 696 alice #m {mode} ")), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn invisible_members_are_hidden_from_outsiders() {
+    let ctx = test_context_with_oper("root", "pw");
+    let mut a = client(&ctx, 13205, "alice", "", &["#m"]).await;
+    let _b = client(&ctx, 13206, "bob", "", &["#m"]).await;
+    let mut c = client(&ctx, 13207, "carol", "", &[]).await;
+    reply(&mut a, "MODE alice +i").await;
+    for query in ["NAMES #m", "WHO #m"] {
+        let seen = reply(&mut c, query).await;
+        assert!(seen.contains("bob") && !seen.contains("alice"), "{seen}");
+    }
+    reply(&mut c, "OPER root pw").await;
+    let seen = reply(&mut c, "NAMES #m").await;
+    assert!(seen.contains("alice"), "{seen}");
+}
+
+#[tokio::test]
+async fn cap_versions_above_302_get_values() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 13208);
+    a.send("CAP LS 307").await;
+    let line = a.expect("CAP * LS").await;
+    assert!(line.contains("sasl="), "{line}");
+    a.send("CAP").await;
+    let line = a.expect(" 461 ").await;
+    assert!(line.contains("CAP"), "{line}");
+}
+
+#[tokio::test]
+async fn chathistory_refuses_a_limit_that_is_no_positive_number() {
+    let ctx = test_context();
+    let mut a = client(
+        &ctx,
+        13209,
+        "alice",
+        "batch draft/chathistory standard-replies",
+        &["#m"],
+    )
+    .await;
+    for limit in ["0", "-1", "x", "+5"] {
+        for command in [
+            format!("CHATHISTORY LATEST #m * {limit}"),
+            format!(
+                "CHATHISTORY TARGETS timestamp=2020-01-01T00:00:00.000Z \
+                 timestamp=2030-01-01T00:00:00.000Z {limit}"
+            ),
+        ] {
+            let line = reply(&mut a, &command).await;
+            assert!(
+                line.contains("FAIL CHATHISTORY INVALID_PARAMS"),
+                "{command}: {line}"
+            );
+        }
+    }
+    // More than the maximum is the maximum.
+    let line = reply(&mut a, "CHATHISTORY LATEST #m * 99999999999999999999999").await;
+    assert!(!line.contains("FAIL") && line.contains("BATCH"), "{line}");
+}
+
+#[tokio::test]
+async fn chghost_takes_a_user_and_checks_the_host() {
+    let ctx = test_context_with_oper("root", "pw");
+    let mut a = client(&ctx, 13210, "alice", "", &[]).await;
+    let mut b = client(&ctx, 13211, "bob", "chghost", &[]).await;
+    reply(&mut a, "OPER root pw").await;
+    reply(&mut a, "CHGHOST bob staff.example").await;
+    let line = b.sync().await;
+    assert!(line.contains("staff.example"), "{line}");
+    reply(&mut a, "CHGHOST bob helper desk/staff").await;
+    let line = b.sync().await;
+    assert!(line.contains("CHGHOST helper desk/staff"), "{line}");
+    let long = "a".repeat(64);
+    for bad in ["bad!host", "a@b", ":x y", long.as_str()] {
+        let line = reply(&mut a, &format!("CHGHOST bob {bad}")).await;
+        assert!(line.contains("CHGHOST refused"), "{bad}: {line}");
+    }
+    let whois = reply(&mut a, "WHOIS bob").await;
+    assert!(whois.contains("311 alice bob helper desk/staff"), "{whois}");
+}
+
+#[tokio::test]
+async fn replies_and_events_stay_within_512_bytes() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13212, "alice", "", &["#m"]).await;
+    let mut b = client(&ctx, 13213, "bob", "", &["#m"]).await;
+    let nicks: Vec<String> = (0..60)
+        .map(|n| format!("somebody-far-away-{n:04}"))
+        .collect();
+    for some in nicks.chunks(20) {
+        reply(&mut a, &format!("MONITOR + {}", some.join(","))).await;
+    }
+    for query in ["MONITOR S", "MONITOR L"] {
+        let line = reply(&mut a, query).await;
+        assert!(longest_line(&line) <= 512, "{line}");
+        for nick in &nicks {
+            assert!(line.contains(nick.as_str()), "{nick} is missing");
+        }
+    }
+
+    let long = "ä".repeat(240);
+    for command in ["TOPIC #m", "PART #m", "AWAY"] {
+        reply(&mut a, &format!("{command} :{long}")).await;
+        let seen = b.sync().await;
+        assert!(longest_line(&seen) <= 512, "{command}: {seen}");
+    }
+    // The channels of a WHOIS, in as many lines as it takes.
+    for n in 0..20 {
+        let name = format!("#{}{n:02}", "x".repeat(40));
+        a.send(&format!("JOIN {name}")).await;
+        a.expect(" 366 ").await;
+    }
+    let whois = reply(&mut a, "WHOIS alice").await;
+    assert!(longest_line(&whois) <= 512, "{whois}");
+    for n in 0..20 {
+        assert!(
+            whois.contains(&format!("x{n:02}")),
+            "channel {n} is missing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn monitor_names_every_refused_target() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13214, "alice", "", &[]).await;
+    let mut n = 0;
+    while n < 1000 {
+        let nicks: Vec<String> = (n..n + 50).map(|i| format!("n{i}")).collect();
+        let line = reply(&mut a, &format!("MONITOR + {}", nicks.join(","))).await;
+        if line.contains(" 734 ") {
+            let all = reply(&mut a, "MONITOR + zoe,yan,xia").await;
+            assert!(all.contains("zoe,yan,xia"), "{all}");
+            return;
+        }
+        n += 50;
+    }
+    panic!("the monitor list has no limit");
+}
+
+#[tokio::test]
+async fn a_rename_looks_like_a_join_to_older_clients() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13215, "alice", "extended-join", &["#old"]).await;
+    reply(&mut a, "MODE #old +s").await;
+    let seen = reply(&mut a, "RENAME #old #new").await;
+    assert!(seen.contains("JOIN #new * :"), "{seen}");
+    assert!(seen.contains(" 353 alice @ #new "), "{seen}");
+}
+
+#[tokio::test]
+async fn isupport_escapes_configured_text() {
+    let mut ctx = test_context();
+    let info = ServerInfo {
+        network: "My Net=1\\2".to_owned(),
+        ..ctx.server.info.clone()
+    };
+    ctx.server = Server::new(info);
+    let mut a = Conn::spawn(ctx.clone(), 13216);
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :Alice").await;
+    let line = a.expect("NETWORK=").await;
+    assert!(line.contains("NETWORK=My\\x20Net\\x3D1\\x5C2"), "{line}");
 }

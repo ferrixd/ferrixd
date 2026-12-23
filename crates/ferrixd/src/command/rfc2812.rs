@@ -223,7 +223,7 @@ impl Session {
     pub(super) fn cmd_trace(&self, params: &[&str]) {
         let me = self.server.info.name.clone();
         let version = self.server.info.version.clone();
-        let is_oper = self.entry.data.lock().oper;
+        let is_oper = self.may(crate::oper::Privilege::Inspect);
         let target = params
             .first()
             .copied()
@@ -326,7 +326,7 @@ impl Session {
     /// persistence queue is drained as for `DIE`), then re-execute the same
     /// binary with the same arguments.
     pub(super) fn cmd_restart(&mut self) {
-        if !self.require_oper() {
+        if !self.require_priv(crate::oper::Privilege::Die) {
             return;
         }
         let nick = self.entry.nick();

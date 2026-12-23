@@ -1118,7 +1118,8 @@ mod tests {
         Connection::open(&path)
             .unwrap()
             .execute_batch(
-                "CREATE VIRTUAL TABLE history_fts USING fts5(
+                "ALTER TABLE history ADD COLUMN withheld_from TEXT;
+                 CREATE VIRTUAL TABLE history_fts USING fts5(
                     body, content='history', content_rowid='id',
                     tokenize='unicode61 remove_diacritics 2');",
             )
@@ -1141,7 +1142,8 @@ mod tests {
         Connection::open(&path)
             .unwrap()
             .execute_batch(
-                "CREATE VIRTUAL TABLE history_fts USING fts5(
+                "ALTER TABLE history ADD COLUMN withheld_from TEXT;
+                 CREATE VIRTUAL TABLE history_fts USING fts5(
                     body, content='history', content_rowid='id',
                     tokenize='unicode61 remove_diacritics 2');
                  CREATE TRIGGER history_fts_insert AFTER INSERT ON history BEGIN
@@ -1492,7 +1494,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
-                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT, withheld_from TEXT);
                  INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
                  VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'hi');",
             )
@@ -1535,7 +1537,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
-                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT, withheld_from TEXT);
                  INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
                  VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'hi');",
             )
@@ -1574,7 +1576,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
-                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT, withheld_from TEXT);
                  INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
                  VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'old');",
             )
@@ -1624,7 +1626,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, folded TEXT, msgid TEXT,
-                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);",
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT, withheld_from TEXT);",
             )
             .unwrap();
         for (folded, msgid) in rows {

@@ -1956,7 +1956,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 // topic would be cut at roughly half the advertised length.
                 let text = sanitize_text(&text, MAX_TOPIC_SCRATCH_BYTES, false);
                 let text =
-                    crate::command::truncate_chars(&text, crate::command::MAX_TOPIC_LEN).to_owned();
+                    crate::command::truncate_text(&text, crate::command::MAX_TOPIC_LEN).to_owned();
                 if !state.take_action_slot() {
                     return 1;
                 }

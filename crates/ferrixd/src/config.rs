@@ -29,6 +29,9 @@ pub struct Config {
     /// IRC operator credentials (used by the `OPER` command).
     #[serde(default)]
     pub operators: Vec<OperatorConfig>,
+    /// Sets of privileges for operators that shall not have them all.
+    #[serde(default)]
+    pub operator_classes: Vec<OperatorClassConfig>,
     /// Server bans (K-Lines) applied at startup.
     #[serde(default)]
     pub bans: Vec<BanConfig>,
@@ -1713,6 +1716,21 @@ pub struct OperatorConfig {
     /// (`ERR_NOOPERHOST` otherwise). Empty (the default) allows any host.
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// The `[[operator_classes]]` entry with this operator's privileges.
+    /// Without one it has them all.
+    #[serde(default)]
+    pub class: Option<String>,
+}
+
+/// A named set of operator privileges.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorClassConfig {
+    /// The name [`OperatorConfig::class`] refers to.
+    pub name: String,
+    /// Names of [`crate::oper::Privilege`]s.
+    #[serde(default)]
+    pub privileges: Vec<String>,
 }
 
 /// A startup server ban (K-Line).
@@ -2182,7 +2200,70 @@ impl Config {
     }
 
     /// Check cross-field invariants that the type system cannot.
+    /// The privileges of `operator`: its class's, or all of them.
+    #[must_use]
+    pub fn oper_privileges(&self, operator: &OperatorConfig) -> crate::oper::Privileges {
+        let Some(class) = &operator.class else {
+            return crate::oper::Privileges::all();
+        };
+        self.operator_classes
+            .iter()
+            .filter(|c| c.name == *class)
+            .flat_map(|c| &c.privileges)
+            .filter_map(|p| crate::oper::Privilege::parse(p))
+            .collect()
+    }
+
+    fn validate_operators(&self) -> Result<(), String> {
+        for (i, class) in self.operator_classes.iter().enumerate() {
+            if self.operator_classes[..i]
+                .iter()
+                .any(|c| c.name == class.name)
+            {
+                return Err(format!("[[operator_classes]] {} exists twice", class.name));
+            }
+            for name in &class.privileges {
+                if crate::oper::Privilege::parse(name).is_none() {
+                    let known: Vec<&str> = crate::oper::Privilege::ALL
+                        .into_iter()
+                        .map(crate::oper::Privilege::as_str)
+                        .collect();
+                    return Err(format!(
+                        "[[operator_classes]] {}: unknown privilege {name:?} (known: {})",
+                        class.name,
+                        known.join(", ")
+                    ));
+                }
+            }
+        }
+        for oper in &self.operators {
+            if let Some(class) = &oper.class
+                && !self.operator_classes.iter().any(|c| c.name == *class)
+            {
+                return Err(format!(
+                    "[[operators]] {}: there is no [[operator_classes]] {class}",
+                    oper.name
+                ));
+            }
+            for mask in &oper.hosts {
+                if crate::mask::has_invalid_range(mask) {
+                    return Err(format!(
+                        "[[operators]] {}: {mask} is not a valid address range",
+                        oper.name
+                    ));
+                }
+            }
+        }
+        for ban in &self.bans {
+            if let Err(err) = crate::bans::normalize(crate::bans::BanKind::Kline, &ban.mask) {
+                return Err(format!("[[bans]] {}: {err}", ban.mask));
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_operators().map_err(ConfigError::Invalid)?;
         // Link pins: each block valid as a unit, and no certificate pinned by
         // two links (an inbound handshake must name exactly one peer).
         let mut pinned: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();

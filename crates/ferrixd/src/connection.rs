@@ -467,7 +467,13 @@ pub async fn serve<S>(
     // Attribute the disconnect for metrics.
     match reason.as_str() {
         "SendQ exceeded" => Metrics::incr(&ctx.server.metrics.sendq_drops_total),
-        "Excess Flood" => Metrics::incr(&ctx.server.metrics.flood_disconnects_total),
+        "Excess Flood" => {
+            Metrics::incr(&ctx.server.metrics.flood_disconnects_total);
+            ctx.server.snotice(
+                crate::oper::Watch::Flood,
+                &format!("{} disconnected for flooding", entry.real_hostmask()),
+            );
+        }
         "Registration timeout" => Metrics::incr(&ctx.server.metrics.registration_timeouts_total),
         _ => {}
     }

@@ -18,6 +18,7 @@ use std::time::Duration;
 use base64::Engine;
 use ferrix_protocol::Limits;
 use ferrixd::account::AccountStore;
+use ferrixd::bans::BanKind;
 use ferrixd::casemap::CaseMapping;
 use ferrixd::config::{LinkConfig, LinkProtocol, TlsConfig};
 use ferrixd::connection::ConnContext;
@@ -961,4 +962,71 @@ async fn random_partitions_converge_seed_3() {
 #[tokio::test]
 async fn random_partitions_converge_seed_4() {
     random_partitions(4).await;
+}
+
+#[tokio::test]
+async fn remote_users_are_as_visible_as_local_ones() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut alice = net.client(0, "alice").await;
+    let mut carol = net.client(2, "carol").await;
+    carol.run("JOIN #m").await;
+    carol.run("MODE carol +i").await;
+    net.converged().await;
+    wait_for("carol to be invisible on s0", || {
+        net.nodes[0]
+            .server
+            .find_remote_user("carol")
+            .is_some_and(|u| u.invisible)
+    })
+    .await;
+
+    for query in ["WHO *", "WHO #m", "NAMES #m"] {
+        let seen = alice.run(query).await;
+        assert!(!seen.contains("carol"), "{query}: {seen}");
+    }
+    let whois = alice.run("WHOIS carol").await;
+    assert!(whois.contains(" 319 ") && whois.contains("@#m"), "{whois}");
+    let host = alice.run("USERHOST carol").await;
+    assert!(host.contains("carol=+"), "{host}");
+    alice.run("JOIN #m").await;
+    let who = alice.run("WHO #m").await;
+    let row = who.lines().find(|l| l.contains("carol")).expect("carol");
+    assert!(row.contains(" :2 "), "two links away: {row}");
+}
+
+#[tokio::test]
+async fn a_lifted_gline_ends_on_linked_servers() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let (a, b) = (net.nodes[0].server.clone(), net.nodes[1].server.clone());
+    a.place_ban(BanKind::Gline, "spam!*@*", "no spam", "alice", Some(3600));
+    let listed = |s: &Arc<Server>| {
+        s.bans_snapshot(Some(BanKind::Gline))
+            .iter()
+            .any(|ban| ban.mask == "spam!*@*" && ban.expires_at.is_some())
+    };
+    wait_for("the G-Line on s1, with its end", || listed(&b)).await;
+    a.lift_ban(BanKind::Gline, "spam!*@*", "alice");
+    wait_for("the end of the G-Line on s1", || !listed(&b)).await;
+}
+
+#[tokio::test]
+async fn an_operator_changes_modes_for_a_remote_member() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    let mut bob = net.client(1, "bob").await;
+    alice.run("JOIN #m").await;
+    net.converged().await;
+    bob.run("JOIN #m").await;
+    net.converged().await;
+    let hash = AccountStore::hash_password("pw", "root").unwrap();
+    net.nodes[1].server.opers.upsert_password("root", hash);
+    bob.run("OPER root pw").await;
+    let done = bob.run("SAMODE #m -o+o alice bob").await;
+    assert!(done.contains("-o+o alice bob"), "{done}");
+    alice.expect("-o+o alice bob").await;
+    net.converged().await;
 }

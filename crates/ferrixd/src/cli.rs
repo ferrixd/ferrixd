@@ -582,6 +582,13 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                     );
                 }
                 housekeeping.expire_device_tombstones();
+                for ban in housekeeping.expire_bans() {
+                    info!(event = "ban.expired", kind = ban.kind.as_str(), mask = %ban.mask, "server ban ended");
+                    housekeeping.snotice(
+                        crate::oper::Watch::Ban,
+                        &format!("the {} on {} ended", ban.kind.label(), ban.mask),
+                    );
+                }
                 housekeeping.nicks.purge_expired();
                 housekeeping.registration.purge();
                 housekeeping.auth_throttle.purge();
