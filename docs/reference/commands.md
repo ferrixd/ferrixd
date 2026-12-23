@@ -45,10 +45,10 @@ Status-targeted messages are not recorded in the shared channel history.
 | `PART <#chan>[,…] [:<reason>]` | | leave |
 | `TOPIC <#chan> [:<text>]` | @ | get, or set (op-only while `+t` — the default) |
 | `MODE <#chan> [modes…]` | @ | query or change channel modes — full table in [Modes & ISUPPORT](/reference/modes); ≤ 6 changes per command |
-| `KICK <#chan> <nick> [:<reason>]` | @ | remove a member |
-| `INVITE [<nick> <#chan>]` | @ | invite (op-only when `+i`); `invite-notify` informs other ops; works cross-server; with no arguments lists your pending invitations (336/337) |
+| `KICK <#chan> <nick>[,<nick>…] [:<reason>]` | @ | remove up to 4 members (`TARGMAX=KICK:4`); also `<#chan>,<#chan> <nick>,<nick>` in pairs |
+| `INVITE [<nick> <#chan>]` | @ | invite (op-only when `+i`); lifts `+i` for the next join, and the member limit `+l` if an op invites; `invite-notify` informs other ops; works cross-server; with no arguments lists your pending invitations (336/337) |
 | `KNOCK <#chan>` | | ask the ops of an invite-only channel for an invitation (710 to ops, 711 to you) |
-| `NAMES <#chan>` | | member list with prefixes (`multi-prefix`, `userhost-in-names` honored); `@` symbol marks a secret channel |
+| `NAMES <#chan>[,<#chan>…]` | | member list of up to 10 channels, ended by one `366` that repeats the list, with prefixes (`multi-prefix`, `userhost-in-names` honored); `@` symbol marks a secret channel |
 | `LIST [filters]` | | channel directory; `+s` channels hidden from non-members; `SAFELIST`; ELIST filters: `>n`/`<n` member counts, `C<n`/`C>n` creation age, `T<n`/`T>n` topic age (minutes), name masks and `!mask` |
 | `REGISTER <#chan>` | @ | register the channel to your account (founder, persisted topic/modes, auto-op) — [details](/guide/channels#channel-registration) |
 
@@ -71,7 +71,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `ISUPPORT` | | the `RPL_ISUPPORT` (005) list again; with `draft/extended-isupport` also before registration, and in a `draft/isupport` batch when `batch` is negotiated too |
 | `LINKS` | | the servers of the network with uplinks and hop counts (364/365) |
 | `STATS u\|o\|k\|d` | | uptime is public; operator/ban reports require the oper flag |
-| `HELP [topic]` | | command index, or usage for one command (704/705/706) |
+| `HELP [topic]`, `HELPOP [topic]` | | command index, or usage for one command (704/705/706) |
 | `TRACE [<server\|nick>]` | | this server's connections and links (200–209, 262). IRC operators see every connection (205 users, 203 unregistered); others see only operators (204), services (207) and links (206). A remote target answers with the next hop (200 `RPL_TRACELINK`); unknown → 402 |
 | `SERVLIST [<mask> [<type>]]` | | the services visible from here (234/235) |
 | `SQUERY <service> :<text>` | | message a service (408 if there is none) |

@@ -267,6 +267,7 @@ connect "{peer.name}" {{
         (self.dir / "ircd.conf").write_text(
             f"""
 loadmodule "extensions/extb_account";
+loadmodule "extensions/chm_noctcp";
 serverinfo {{
     name = "{self.name}"; sid = "{self.sid}"; description = "solanum"; network_name = "interop";
     ssl_cert = "{self.cert}"; ssl_private_key = "{self.key}";

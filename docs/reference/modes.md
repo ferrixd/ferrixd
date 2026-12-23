@@ -2,7 +2,7 @@
 
 ## Channel modes
 
-Advertised as `CHANMODES=beI,k,l,aimnpqst` (list, param-when-set-and-unset,
+Advertised as `CHANMODES=beI,k,l,Caimnpqst` (list, param-when-set-and-unset,
 param-when-set, flags). Up to **6** mode changes per `MODE` command
 (`MODES=6`).
 
@@ -19,6 +19,7 @@ param-when-set, flags). Up to **6** mode changes per `MODE` command
 | --- | --- | --- |
 | `i` | off | invite-only; join requires `INVITE` or matching `+I` |
 | `a` | off | anonymous (RFC 2811) — **`&` channels only**; other members see every message, typing notice, reaction, redaction, join, part, kick, topic and mode change as from `anonymous!anonymous@anonymous.` (nicks in `+o`/`+v` are masked too, and no invite-notify is sent), and `NAMES`/`WHO` show only yourself. The nick `anonymous` is reserved |
+| `C` | off | no CTCP: a `PRIVMSG` to the channel that starts with `\x01` is refused with `404`, except `ACTION` (`/me`); a CTCP `NOTICE` is dropped silently, as nothing answers a `NOTICE`. Applies to everyone, to `@#channel` messages, and to a multi-line message if any of its lines is a CTCP |
 | `m` | off | moderated; only `+o`/`+v` may speak |
 | `n` | **on** | no external messages (must be a member to send) |
 | `p` | off | private (RFC 2811) — listed in `LIST` but with its topic withheld from non-members; hidden from non-members' `WHOIS`/`NAMES`/`WHO`; `NAMES` symbol `*` |
@@ -47,7 +48,7 @@ TS-based netjoin already resolves.
 | Mode | Parameter | Meaning |
 | --- | --- | --- |
 | `k` | key | join requires `JOIN #chan <key>` |
-| `l` | limit | join refused once the member count reaches the limit |
+| `l` | limit | join refused (`471`) once the channel has that many members, those on linked servers included. An `INVITE` from a channel operator lifts it for one join; one from a member without `@` does not. A ban and the key still apply |
 
 ### List modes
 
@@ -57,8 +58,8 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 
 | Mode | List | Effect |
 | --- | --- | --- |
-| `b` | bans | matching users cannot join, and members who match cannot speak unless voiced or opped |
-| `e` | ban exceptions | overrides `+b` |
+| `b` | bans | matching users cannot join, and members who match cannot speak unless voiced or opped. With `~m:`, they can join |
+| `e` | ban exceptions | overrides `+b`; with `~m:`, only as far as speaking goes |
 | `I` | invite exceptions | may join through `+i` without an `INVITE` |
 
 **Mask forms** accepted in all three lists:
@@ -66,7 +67,10 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 - `nick!user@host` glob (`*`, `?`) — bare hosts normalize to `*!*@host`,
   bare nicks to `nick!*@*`;
 - `~a:<glob>` — **account extban**: matches the sender's logged-in account
-  name instead of the hostmask. [Guide](/guide/channels#account-extbans-a).
+  name instead of the hostmask. [Guide](/guide/channels#account-extbans-a);
+- `~m:<mask>` — **mute**, in `+b` and `+e` only: `+b` silences who matches,
+  but lets them join; `+e` exempts them from being silenced. `<mask>` is one
+  of the forms above, `~m:~a:<glob>` included. [Guide](/guide/channels#mutes-m).
 
 ## User modes
 
@@ -86,12 +90,12 @@ What ferrixd advertises at registration, and what each token promises:
 | `NETWORK` | from config | network name |
 | `CASEMAPPING` | `ascii` \| `rfc1459` | how nicks/channels case-fold |
 | `CHANTYPES` | `server.chantypes` (default `#&`) | accepted channel prefixes — see [Channel types](#channel-types-chantypes) |
-| `CHANMODES` | `beI,k,l,aimnpqst` | mode classes as above |
+| `CHANMODES` | `beI,k,l,Caimnpqst` | mode classes as above |
 | `PREFIX` | `(ov)@+` | member modes and their prefixes |
 | `MODES` | `6` | max mode changes per `MODE` |
 | `EXCEPTS` | `e` | ban exceptions supported |
 | `INVEX` | `I` | invite exceptions supported |
-| `EXTBAN` | `~,a` | extended bans: the `~a:<account>` account extban, honoured in `+b`/`+e`/`+I` |
+| `EXTBAN` | `~,am` | extended bans: `~a:<account>`, honoured in `+b`/`+e`/`+I`, and the mute `~m:<mask>`, in `+b`/`+e` |
 | `MAXLIST` | `b:100,e:100,I:100` | list-mode caps |
 | `NICKLEN` | `30` | max nick length |
 | `CHANNELLEN` | `50` | max channel-name length |
@@ -100,7 +104,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `AWAYLEN` | `200` | advertised away-reason length |
 | `CHANLIMIT` | `<chantypes>:<max_channels>` | per-client channel cap (config) |
 | `MAXCHANNELS` | `<max_channels>` | legacy spelling of the same |
-| `TARGMAX` | `PRIVMSG:1,NOTICE:1` | one target per message command |
+| `TARGMAX` | `JOIN:,KICK:4,LIST:,NAMES:10,NOTICE:1,PART:,PRIVMSG:1,TAGMSG:1,WHOIS:` | targets per command; a command without a number takes as many as fit in the line. `KICK` and `NAMES` ignore further targets |
 | `MONITOR` | `100` | MONITOR list capacity |
 | `WATCH` | `100` | legacy `WATCH` presence-list capacity (accepted as a `MONITOR` alias) |
 | `SILENCE` | `32` | server-side ignore-list capacity |

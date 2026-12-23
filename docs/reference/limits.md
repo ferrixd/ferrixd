@@ -45,7 +45,9 @@ collected in [Known Limitations](/guide/known-limitations).
 | Topic length | 390 | fixed | `TOPICLEN` — enforced (truncated) |
 | Kick-reason length | 300 | fixed | `KICKLEN` — enforced (truncated) |
 | Away-reason length | 200 | fixed | `AWAYLEN` — enforced (truncated) |
-| Targets per PRIVMSG/NOTICE | 1 | fixed | `TARGMAX=PRIVMSG:1,NOTICE:1` |
+| Targets per PRIVMSG/NOTICE/TAGMSG | 1 | fixed | `TARGMAX` |
+| Users per KICK | 4 | fixed | `TARGMAX=KICK:4` — further ones are ignored |
+| Channels per NAMES | 10 | fixed | `TARGMAX=NAMES:10` — further ones are ignored |
 | Mode changes per MODE | 6 | fixed | `MODES=6` |
 | Ban/exception/invite entries | 100 per list | fixed | `MAXLIST` |
 | Channels per client | 50 | `max_channels` | `CHANLIMIT`; opers exempt |

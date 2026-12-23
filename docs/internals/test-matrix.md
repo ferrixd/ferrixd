@@ -53,6 +53,7 @@ Test references are `<file>::<test>`:
 | 16 | Update check, reporting | Unreachable service | Client connections | P1 | covered | `outbound::a_failed_update_check_is_only_noted`, `outbound::a_source_that_hangs_holds_up_nothing`, `outbound::failed_reports_back_off_and_recover` |
 | 17 | Release archives | Every supported platform | Persistence | P1 | covered | `ci/smoke/smoke.py`, on each release ([which platforms](/guide/installation)) |
 | 18 | WASM plugins | Version change | Hooks, actions and queries | P1 | covered | `plugin_abi::plugins_of_every_level_can_veto`, `plugin_abi::actions_work_for_plugins_of_every_level`, `plugin_abi::queries_answer_plugins_of_every_level`, `plugin_abi::the_llm_assistant_of_1_4_0_works` (plugins compiled for earlier levels, never rebuilt), `ci/plugins/plugins.py` (today's examples and the SDK's ten languages in a running server) |
+| 19 | Channel modes (`+l`, `+C`, mutes) | Invitations | Federation, TS6 | P1 | covered | `federation::limits_invites_mutes_and_no_ctcp_hold_across_links`, `integration::an_operators_invite_lifts_the_limit_once`, `integration::a_mute_silences_without_keeping_out`, `integration::no_ctcp_lets_only_actions_through`, `ci/federation/interop.py` with solanum |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover

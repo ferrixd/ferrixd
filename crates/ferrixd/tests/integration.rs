@@ -1631,6 +1631,11 @@ async fn help_lists_topics_and_details() {
     assert!(index.contains("704"), "no RPL_HELPSTART: {index}");
     assert!(index.contains("JOIN"), "JOIN missing from index: {index}");
 
+    a.send("HELPOP").await;
+    assert!(a.expect("End of /HELP").await.contains(" 704 "));
+    a.send("HELPOP nope").await;
+    assert!(a.sync().await.contains(" 524 "));
+
     a.send("HELP JOIN").await;
     let topic = a.expect("End of /HELP").await;
     assert!(topic.contains("JOIN <#chan>"), "no JOIN usage: {topic}");
@@ -2313,6 +2318,229 @@ async fn kick_accepts_comma_lists() {
         kicks.contains("KICK #k bob") && kicks.contains("KICK #k carl"),
         "comma-list KICK did not kick both: {kicks}"
     );
+}
+
+/// `TARGMAX` is what `KICK` and `NAMES` do: the targets up to it are served,
+/// the others ignored.
+#[tokio::test]
+async fn targmax_is_enforced() {
+    let ctx = test_context();
+    let mut op = Conn::spawn(ctx.clone(), 9978);
+    let welcome = op.register("opal").await + &op.sync().await;
+    assert!(
+        welcome.contains(
+            "TARGMAX=JOIN:,KICK:4,LIST:,NAMES:10,NOTICE:1,PART:,PRIVMSG:1,TAGMSG:1,WHOIS:"
+        ),
+        "{welcome}"
+    );
+    op.send("JOIN #k,#l").await;
+    op.sync().await;
+    let mut users = Vec::new();
+    for i in 1..=5 {
+        let mut user = Conn::spawn(ctx.clone(), 9980 + i);
+        user.register(&format!("u{i}")).await;
+        user.send("JOIN #k").await;
+        user.sync().await;
+        users.push(user);
+    }
+
+    // Two channels, one terminator, naming the list as it was sent.
+    op.sync().await;
+    op.send("NAMES #k,#l,#none").await;
+    let names = op.sync().await;
+    assert!(names.contains(" 353 opal = #k :"), "{names}");
+    assert!(names.contains(" 353 opal = #l :@opal"), "{names}");
+    assert_eq!(names.matches(" 366 ").count(), 1, "{names}");
+    assert!(names.contains(" 366 opal #k,#l,#none :"), "{names}");
+    // One channel is still named as it is spelled there.
+    op.send("NAMES #K").await;
+    assert!(op.sync().await.contains(" 366 opal #k :"));
+    // The eleventh is not looked at.
+    op.send("NAMES #1,#2,#3,#4,#5,#6,#7,#8,#9,#10,#k").await;
+    let names = op.sync().await;
+    assert!(!names.contains(" 353 "), "{names}");
+    assert!(names.contains("#9,#10 :"), "{names}");
+
+    op.send("KICK #k u1,u2,u3,u4,u5 :out").await;
+    let kicks = op.sync().await;
+    assert_eq!(kicks.matches(" KICK #k ").count(), 4, "{kicks}");
+    assert!(!kicks.contains("u5"), "{kicks}");
+}
+
+#[tokio::test]
+async fn an_operators_invite_lifts_the_limit_once() {
+    let ctx = test_context();
+    let mut op = Conn::spawn(ctx.clone(), 9986);
+    let mut member = Conn::spawn(ctx.clone(), 9987);
+    let mut bob = Conn::spawn(ctx.clone(), 9988);
+    op.register("opal").await;
+    member.register("mel").await;
+    bob.register("bob").await;
+    op.send("JOIN #full").await;
+    op.sync().await;
+    member.send("JOIN #full").await;
+    member.sync().await;
+    op.send("MODE #full +l 2").await;
+    op.sync().await;
+
+    bob.send("JOIN #full").await;
+    assert!(bob.sync().await.contains(" 471 "));
+    // Any member may invite without +i, but only an operator set the limit.
+    member.send("INVITE bob #full").await;
+    member.sync().await;
+    bob.send("JOIN #full").await;
+    assert!(bob.sync().await.contains(" 471 "));
+
+    // The key and bans still apply; a refused attempt keeps the invitation.
+    op.send("INVITE bob #full").await;
+    op.send("MODE #full +kb key bob!*@*").await;
+    op.sync().await;
+    bob.send("JOIN #full key").await;
+    assert!(bob.sync().await.contains(" 474 "));
+    op.send("MODE #full -b bob!*@*").await;
+    op.sync().await;
+    bob.send("JOIN #full").await;
+    assert!(bob.sync().await.contains(" 475 "));
+    // A member's later invitation does not weaken the operator's.
+    member.send("INVITE bob #full").await;
+    member.sync().await;
+    bob.send("JOIN #full key").await;
+    assert!(bob.sync().await.contains("JOIN #full"));
+
+    // It was good for one join.
+    bob.send("PART #full").await;
+    bob.send("JOIN #full key").await;
+    // bob's place is free again only if the limit counts bob: 2 of 2 are in.
+    assert!(bob.sync().await.contains(" 471 "));
+}
+
+#[tokio::test]
+async fn a_mute_silences_without_keeping_out() {
+    let ctx = test_context_with_account("bob", "secret");
+    let mut op = Conn::spawn(ctx.clone(), 9990);
+    let mut bob = Conn::spawn(ctx.clone(), 9991);
+    op.register("opal").await;
+    bob.send("CAP REQ :sasl batch draft/multiline message-tags")
+        .await;
+    bob.expect("ACK").await;
+    bob.send("NICK bob").await;
+    bob.send("USER bob 0 * :Bob").await;
+    bob.send("AUTHENTICATE PLAIN").await;
+    bob.expect("AUTHENTICATE +").await;
+    bob.send(&format!("AUTHENTICATE {}", plain_payload("bob", "secret")))
+        .await;
+    bob.expect(" 903 ").await;
+    bob.send("CAP END").await;
+    bob.sync().await;
+    op.send("JOIN #m").await;
+    op.send("MODE #m +b ~m:bob").await;
+    let mode = op.sync().await;
+    assert!(mode.contains("MODE #m +b ~m:bob!*@*"), "{mode}");
+
+    // Joining works, every way of speaking does not.
+    bob.send("JOIN #m").await;
+    assert!(bob.sync().await.contains("JOIN #m"));
+    op.sync().await;
+    for line in [
+        "PRIVMSG #m :hi",
+        "PRIVMSG @#m :hi",
+        "@+typing=active TAGMSG #m",
+    ] {
+        bob.send(line).await;
+        let refused = bob.sync().await;
+        assert!(refused.contains(" 404 bob #m "), "{line}: {refused}");
+    }
+    bob.send("BATCH +1 draft/multiline #m").await;
+    bob.send("@batch=1 PRIVMSG #m :hi").await;
+    bob.send("BATCH -1").await;
+    assert_eq!(bob.sync().await.matches(" 404 ").count(), 1);
+    bob.send("NOTICE #m :hi").await;
+    assert!(!bob.sync().await.contains(" 404 "));
+    assert!(!op.sync().await.contains("hi"));
+
+    // Voice, an exception from mutes, and a plain exception each lift it.
+    for (lift, back) in [
+        ("+v bob", "-v bob"),
+        ("+e ~m:*!*@*", "-e ~m:*!*@*"),
+        ("+e bob", "-e bob"),
+    ] {
+        op.send(&format!("MODE #m {lift}")).await;
+        op.sync().await;
+        bob.send("PRIVMSG #m :now").await;
+        assert!(!bob.sync().await.contains(" 404 "), "{lift}");
+        assert!(op.sync().await.contains("PRIVMSG #m :now"), "{lift}");
+        op.send(&format!("MODE #m {back}")).await;
+        op.sync().await;
+        bob.send("PRIVMSG #m :now").await;
+        assert!(bob.sync().await.contains(" 404 "), "{back}");
+    }
+
+    // By account; and an exception from mutes does not let a banned user in.
+    op.send("MODE #m -b+b ~m:bob ~m:~a:b*").await;
+    op.sync().await;
+    bob.send("PRIVMSG #m :hi").await;
+    assert!(bob.sync().await.contains(" 404 "));
+    op.send("MODE #m -b+be ~m:~a:b* bob ~m:bob").await;
+    op.sync().await;
+    bob.send("PRIVMSG #m :hi").await;
+    assert!(!bob.sync().await.contains(" 404 "));
+    bob.send("PART #m").await;
+    bob.send("JOIN #m").await;
+    assert!(bob.sync().await.contains(" 474 "));
+
+    // Nothing to mute, mutes of mutes, and +I are refused.
+    for bad in ["+b ~m:", "+b ~m:~m:x", "+I ~m:x"] {
+        op.send(&format!("MODE #m {bad}")).await;
+        let refused = op.sync().await;
+        assert!(refused.contains(" 696 opal #m "), "{bad}: {refused}");
+    }
+}
+
+#[tokio::test]
+async fn no_ctcp_lets_only_actions_through() {
+    let ctx = test_context();
+    let mut op = Conn::spawn(ctx.clone(), 9994);
+    let mut bob = Conn::spawn(ctx.clone(), 9995);
+    op.register("opal").await;
+    bob.register_caps("bob", "batch draft/multiline message-tags")
+        .await;
+    op.send("JOIN #c").await;
+    op.sync().await;
+    bob.send("JOIN #c").await;
+    bob.sync().await;
+    op.send("MODE #c +C").await;
+    assert!(op.sync().await.contains("MODE #c +C"));
+
+    for line in [
+        "PRIVMSG #c :\x01VERSION\x01",
+        "PRIVMSG @#c :\x01VERSION\x01",
+        "PRIVMSG #c :\x01",
+        "PRIVMSG #c :\x01ACTIONS\x01",
+    ] {
+        bob.send(line).await;
+        let refused = bob.sync().await;
+        assert!(
+            refused.contains(" 404 bob #c :Cannot send to channel (+C)"),
+            "{refused}"
+        );
+    }
+    // An answer is dropped, but never answered itself.
+    bob.send("NOTICE #c :\x01VERSION x\x01").await;
+    assert!(!bob.sync().await.contains(" 404 "));
+    // Hidden behind the first line of a batch.
+    bob.send("BATCH +1 draft/multiline #c").await;
+    bob.send("@batch=1 PRIVMSG #c :fine").await;
+    bob.send("@batch=1 PRIVMSG #c :\x01VERSION\x01").await;
+    bob.send("BATCH -1").await;
+    assert_eq!(bob.sync().await.matches(" 404 ").count(), 1);
+
+    bob.send("PRIVMSG #c :\x01ACTION waves\x01").await;
+    bob.send("PRIVMSG opal :\x01VERSION\x01").await;
+    assert!(!bob.sync().await.contains(" 404 "));
+    let got = op.sync().await;
+    assert_eq!(got.matches("PRIVMSG #c").count(), 1, "{got}");
+    assert!(got.contains("ACTION waves") && got.contains("PRIVMSG opal :\x01VERSION"));
+    assert!(!got.contains("NOTICE"), "{got}");
 }
 
 #[tokio::test]

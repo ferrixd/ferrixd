@@ -144,6 +144,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "INFO" => "INFO",
         "LINKS" => "LINKS",
         "HELP" => "HELP",
+        "HELPOP" => "HELPOP",
         "WHOWAS" => "WHOWAS",
         "STATS" => "STATS",
         "KNOCK" => "KNOCK",
@@ -330,7 +331,8 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("ADMIN") => session.cmd_admin(),
         Some("INFO") => session.cmd_info(),
         Some("LINKS") => session.cmd_links(),
-        Some("HELP") => session.cmd_help(params),
+        // HELPOP is what several IRC servers and clients call it.
+        Some("HELP" | "HELPOP") => session.cmd_help(params),
         Some("WHOWAS") => session.cmd_whowas(params),
         Some("STATS") => session.cmd_stats(params),
         Some("KNOCK") => session.cmd_knock(params),
@@ -559,6 +561,7 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         ],
     ),
     ("HELP", &["HELP [topic]", "This help."]),
+    ("HELPOP", &["HELPOP [topic]", "The same as HELP."]),
     (
         "BATCH",
         &[
@@ -1059,24 +1062,36 @@ fn sanitize_username(raw: &str) -> String {
 /// Minimum time between two delivered `KNOCK`s on one channel.
 pub(crate) const KNOCK_DELAY_MS: u64 = 30_000;
 
-/// Whether a ban keeps this sender from speaking in a channel: it matches a
-/// `+b` mask, no `+e` exception, and the sender holds neither op nor voice
-/// there.
+/// Whether a ban or a mute keeps this sender from speaking in a channel: it
+/// matches a `+b` mask, no `+e` exception, and the sender holds neither op nor
+/// voice there.
 fn banned_from_speaking(
     data: &state::ChannelData,
     member: Option<&state::Member>,
     hostmask: &str,
     account: Option<&str>,
 ) -> bool {
-    !member.is_some_and(|m| m.prefix.op || m.prefix.voice)
-        && data.is_banned(hostmask, account)
-        && !data.is_excepted(hostmask, account)
+    !member.is_some_and(|m| m.prefix.op || m.prefix.voice) && data.is_silenced(hostmask, account)
+}
+
+/// Whether `+C` stops this text: a CTCP query or answer, but not an `ACTION`
+/// (`/me`), which is ordinary conversation.
+fn is_blocked_ctcp(text: &str) -> bool {
+    let Some(ctcp) = text.strip_prefix('\x01') else {
+        return false;
+    };
+    let verb = ctcp.split([' ', '\x01']).next().unwrap_or_default();
+    !verb.eq_ignore_ascii_case("ACTION")
 }
 
 /// Limits advertised in `RPL_ISUPPORT` and enforced here, so what the server
 /// promises and what it accepts cannot drift (see `Session::send_isupport`).
 /// Mode changes applied per `MODE` command (`MODES=6`).
 pub(crate) const MAX_MODE_CHANGES: usize = 6;
+/// Users one `KICK` removes (`TARGMAX=KICK:4`); the ones after are ignored.
+pub(crate) const MAX_KICK_TARGETS: usize = 4;
+/// Channels one `NAMES` lists (`TARGMAX=NAMES:10`); the ones after are ignored.
+pub(crate) const MAX_NAMES_TARGETS: usize = 10;
 /// Topic length in characters (`TOPICLEN`).
 pub(crate) const MAX_TOPIC_LEN: usize = 390;
 /// Kick-reason length in characters (`KICKLEN`).
@@ -1328,6 +1343,12 @@ fn channel_hides_members(channel: &ChannelEntry) -> bool {
 /// Normalise a ban/K-Line mask to full `nick!user@host` glob form. Extended
 /// bans (`~a:…`) and IP masks are left untouched.
 pub fn normalize_ban_mask(mask: &str) -> String {
+    // A mute (`~m:…`) wraps any of the other forms.
+    if let Some(inner) = mask.strip_prefix(state::MUTE_PREFIX)
+        && !inner.is_empty()
+    {
+        return format!("{}{}", state::MUTE_PREFIX, normalize_ban_mask(inner));
+    }
     if mask.starts_with('~') {
         return mask.to_owned();
     }
@@ -2222,8 +2243,10 @@ impl Session {
                 .then(|| self.server.find_channel(&self.server.fold(channel_name)))
                 .flatten(),
         };
+        // Any line: those without the cap get each as a message of its own.
+        let ctcp = batch.lines.iter().any(|(line, _)| is_blocked_ctcp(line));
         if let Some(channel) = &batch_channel
-            && let Some((display, reason)) = self.channel_send_refusal(channel)
+            && let Some((display, reason)) = self.channel_send_refusal(channel, ctcp)
         {
             if !batch.is_notice {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
@@ -2686,7 +2709,12 @@ impl Session {
     /// recipients that negotiated `draft/multiline` (nobody else may see it).
     /// Why this client may not speak in `channel` right now (its display
     /// name and the `404` text), or `None` if it may.
-    fn channel_send_refusal(&self, channel: &ChannelEntry) -> Option<(String, &'static str)> {
+    /// `ctcp` says whether the message is a CTCP `+C` stops.
+    fn channel_send_refusal(
+        &self,
+        channel: &ChannelEntry,
+        ctcp: bool,
+    ) -> Option<(String, &'static str)> {
         let hostmask = self.entry.hostmask();
         let account = self.account();
         let data = channel.data.lock();
@@ -2700,6 +2728,8 @@ impl Session {
             // channel) is silenced until voiced, opped or excepted: a ban
             // must not leave its target talking.
             "Cannot send to channel (+b)"
+        } else if ctcp && data.modes.no_ctcp {
+            "Cannot send to channel (+C)"
         } else {
             return None;
         };
@@ -3321,7 +3351,8 @@ impl Session {
         let (channel, created, _join_guard) = self.server.begin_join(&folded, name);
 
         // Enforce join restrictions (never for the creator of a fresh channel).
-        // Operators bypass all; an invite bypasses `+i`.
+        // IRC operators bypass bans and `+i`; an invite bypasses `+i`, and one
+        // from a channel operator `+l` as well.
         let hostmask = self.entry.hostmask();
         let folded_nick = self.server.fold(&self.entry.nick());
         let (is_oper, account) = {
@@ -3330,21 +3361,21 @@ impl Session {
         };
         if !created {
             let mut data = channel.data.lock();
-            let invited = data.invited.contains(&folded_nick);
+            let invite = data.invited.get(&folded_nick).copied();
             let rejection: Option<(u16, &str)> = if !is_oper
                 && data.is_banned(&hostmask, account.as_deref())
                 && !data.is_excepted(&hostmask, account.as_deref())
             {
                 Some((ERR_BANNEDFROMCHAN, "Cannot join channel (+b)"))
             } else if data.modes.invite_only
-                && !invited
+                && invite.is_none()
                 && !is_oper
                 && !data.matches_invex(&hostmask, account.as_deref())
             {
                 Some((ERR_INVITEONLYCHAN, "Cannot join channel (+i)"))
             } else if data.modes.key.is_some() && data.modes.key.as_deref() != key {
                 Some((ERR_BADCHANNELKEY, "Cannot join channel (+k)"))
-            } else if data.modes.limit.is_some_and(|l| data.members.len() >= l) {
+            } else if data.is_full() && invite != Some(state::Invite::ByOperator) {
                 Some((ERR_CHANNELISFULL, "Cannot join channel (+l)"))
             } else {
                 None
@@ -3790,7 +3821,9 @@ impl Session {
                 }
                 return;
             };
-            if let Some((display, reason)) = self.channel_send_refusal(&channel) {
+            if let Some((display, reason)) =
+                self.channel_send_refusal(&channel, is_blocked_ctcp(text))
+            {
                 if !is_notice {
                     self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
                 }
@@ -4417,18 +4450,24 @@ impl Session {
             self.numeric(RPL_ENDOFNAMES, &["*"], Some("End of /NAMES list"));
             return;
         };
-        for name in target.split(',') {
-            let folded = self.server.fold(name);
-            match self.server.find_channel(&folded) {
-                Some(channel) if self.may_list_channel(&channel) => {
-                    let display = channel.data.lock().name.clone();
-                    self.send_names(&channel, &display);
-                }
-                // Unknown channel, or a secret channel the requester cannot see:
-                // reveal nothing beyond the terminator.
-                _ => self.numeric(RPL_ENDOFNAMES, &[name], Some("End of /NAMES list")),
+        let names: Vec<&str> = target.split(',').take(MAX_NAMES_TARGETS).collect();
+        let mut display = String::new();
+        for name in &names {
+            // Of an unknown channel, or a secret one the requester cannot see,
+            // reveal nothing beyond the terminator.
+            if let Some(channel) = self.server.find_channel(&self.server.fold(name))
+                && self.may_list_channel(&channel)
+            {
+                display = channel.data.lock().name.clone();
+                self.send_name_list(&channel, &display);
             }
         }
+        // One terminator per command, for the list as it was sent.
+        let ended = match names.as_slice() {
+            [_] if !display.is_empty() => display,
+            _ => names.join(","),
+        };
+        self.numeric(RPL_ENDOFNAMES, &[&ended], Some("End of /NAMES list"));
     }
 
     /// A channel's topic and (unless `no-implicit-names`) member list, as
@@ -4454,6 +4493,12 @@ impl Session {
     }
 
     fn send_names(&self, channel: &Arc<ChannelEntry>, display: &str) {
+        self.send_name_list(channel, display);
+        self.numeric(RPL_ENDOFNAMES, &[display], Some("End of /NAMES list"));
+    }
+
+    /// The `353` lines of a channel, without the terminating `366`.
+    fn send_name_list(&self, channel: &Arc<ChannelEntry>, display: &str) {
         let multi = self.caps().has(Cap::MultiPrefix);
         let userhost = self.caps().has(Cap::UserhostInNames);
         // Channel status symbol: `@` secret (+s), `*` private (+p), `=` public.
@@ -4508,7 +4553,6 @@ impl Session {
         if !chunk.is_empty() {
             self.numeric(RPL_NAMREPLY, &[symbol, display], Some(&chunk));
         }
-        self.numeric(RPL_ENDOFNAMES, &[display], Some("End of /NAMES list"));
     }
 
     fn cmd_who(&mut self, params: &[&str]) {
@@ -5300,6 +5344,18 @@ impl Session {
                     'b' | 'e' | 'I' => {
                         let Some(raw) = rest.next() else { continue };
                         let mask = normalize_ban_mask(raw);
+                        if adding && !state::valid_list_mask(c, &mask) {
+                            self.numeric(
+                                ERR_INVALIDMODEPARAM,
+                                &[
+                                    display,
+                                    &c.to_string(),
+                                    if raw.is_empty() { "*" } else { raw },
+                                ],
+                                Some("Invalid mask: a mute (~m:) takes one mask, in +b or +e"),
+                            );
+                            continue;
+                        }
                         let by = self.entry.nick();
                         let list = match c {
                             'b' => &mut data.bans,
@@ -5425,8 +5481,14 @@ impl Session {
             self.need_more_params("KICK");
             return;
         };
-        let channels: Vec<&str> = chanlist.split(',').filter(|c| !c.is_empty()).collect();
-        let users: Vec<&str> = userlist.split(',').filter(|u| !u.is_empty()).collect();
+        let targets = |list| -> Vec<&str> {
+            str::split(list, ',')
+                .filter(|t| !t.is_empty())
+                .take(MAX_KICK_TARGETS)
+                .collect()
+        };
+        let channels = targets(chanlist);
+        let users = targets(userlist);
         if channels.len() == 1 {
             for user in users {
                 self.kick_one(channels[0], user, params);
@@ -5594,7 +5656,7 @@ impl Session {
             for channel in self.server.channels_snapshot() {
                 let name = {
                     let d = channel.data.lock();
-                    d.invited.contains(&folded_nick).then(|| d.name.clone())
+                    d.invited.contains_key(&folded_nick).then(|| d.name.clone())
                 };
                 if let Some(name) = name {
                     self.numeric(RPL_INVITELIST, &[&name], None);
@@ -5674,18 +5736,9 @@ impl Session {
         }
 
         {
-            // Bound the pending-invite set so a rapid INVITE flood cannot grow a
-            // channel's memory without limit (invites are consumed on JOIN; any
-            // that are never accepted would otherwise persist for the channel's
-            // whole lifetime). When full, drop an arbitrary older pending invite.
-            const MAX_PENDING_INVITES: usize = 256;
-            let mut data = channel.data.lock();
-            if data.invited.len() >= MAX_PENDING_INVITES
-                && let Some(victim) = data.invited.iter().next().cloned()
-            {
-                data.invited.remove(&victim);
-            }
-            data.invited.insert(self.server.fold(&target_nick_display));
+            let folded = self.server.fold(&target_nick_display);
+            let invite = state::Invite::by(is_op);
+            channel.data.lock().add_invite(folded, invite);
         }
         self.numeric(RPL_INVITING, &[&target_nick_display, &display], None);
 

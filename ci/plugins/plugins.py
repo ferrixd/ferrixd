@@ -32,6 +32,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import ClassVar
 
 REPO = Path(__file__).resolve().parents[2]
 EXAMPLES = REPO / "examples/plugins"
@@ -136,9 +137,9 @@ def build(crate: Path, dest: Path) -> str:
 class Api(http.server.BaseHTTPRequestHandler):
     """Stands in for the chat API the llm-assistant asks."""
 
-    requests: list[tuple[str, dict]] = []
+    requests: ClassVar[list[tuple[str, dict]]] = []
 
-    def do_POST(self) -> None:  # noqa: N802  -- the base class's name
+    def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.requests.append((self.headers["Authorization"], body))
         answer = json.dumps({"choices": [{"message": {"content": "Forty-two."}}]}).encode()

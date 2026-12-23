@@ -512,6 +512,49 @@ async fn three_servers_agree_through_a_partition_and_a_reconnect() {
     }
 }
 
+/// `+l` counts the whole channel, an operator's invitation lifts it on the
+/// invited user's server, and mutes and `+C` hold wherever their target is.
+#[tokio::test]
+async fn limits_invites_mutes_and_no_ctcp_hold_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    net.converged().await;
+    let mut bob = net.client(1, "bob").await;
+    bob.run("JOIN #hall").await;
+    net.converged().await;
+    // Two members on two servers, neither of them s2.
+    alice.run("MODE #hall +l 2").await;
+    net.converged().await;
+    let mut carol = net.client(2, "carol").await;
+    net.converged().await;
+    assert!(carol.run("JOIN #hall").await.contains(" 471 "));
+    // A member's invitation is not enough, an operator's is.
+    bob.run("INVITE carol #hall").await;
+    carol.expect("INVITE carol").await;
+    assert!(carol.run("JOIN #hall").await.contains(" 471 "));
+    alice.run("INVITE carol #hall").await;
+    carol.expect("INVITE carol").await;
+    assert!(carol.run("JOIN #hall").await.contains("JOIN #hall"));
+    net.converged().await;
+
+    alice.run("MODE #hall +bC ~m:carol").await;
+    let state = net.converged().await;
+    assert!(state["#hall lists"].contains("~m:carol!*@*"), "{state:?}");
+    assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
+    let refused = bob.run("PRIVMSG #hall :\x01VERSION\x01").await;
+    assert!(refused.contains(" 404 "), "{refused}");
+
+    // Both are in a burst, too.
+    net.cut(1, 2).await;
+    net.converged_in(&[0, 1]).await;
+    net.link(2, 0).await;
+    net.converged().await;
+    assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
+}
+
 /// `WHOIS` and `WHO` name a remote user's server, however far away it is, and
 /// `WHO` marks a remote operator.
 #[tokio::test]

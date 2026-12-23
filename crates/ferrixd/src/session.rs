@@ -1478,8 +1478,9 @@ impl Session {
             format!("MODES={}", crate::command::MAX_MODE_CHANGES),
             "EXCEPTS=e".to_owned(),
             "INVEX=I".to_owned(),
-            // Account extban (`~a:<account>`), honoured in +b/+e/+I matching.
-            "EXTBAN=~,a".to_owned(),
+            // `~a:<account>` matches an account (+b/+e/+I), `~m:<mask>` mutes
+            // instead of banning (+b/+e).
+            "EXTBAN=~,am".to_owned(),
             // IRCv3 account-extban: `a` is the extban that matches accounts.
             "ACCOUNTEXTBAN=a".to_owned(),
             "MAXLIST=b:100,e:100,I:100".to_owned(),
@@ -1497,7 +1498,12 @@ impl Session {
             format!("MAXCHANNELS={max_ch}"),
             "CHATHISTORY=100".to_owned(),
             "MSGREFTYPES=timestamp,msgid".to_owned(),
-            "TARGMAX=PRIVMSG:1,NOTICE:1".to_owned(),
+            // An empty limit means that the command takes as many as fit.
+            format!(
+                "TARGMAX=JOIN:,KICK:{},LIST:,NAMES:{},NOTICE:1,PART:,PRIVMSG:1,TAGMSG:1,WHOIS:",
+                crate::command::MAX_KICK_TARGETS,
+                crate::command::MAX_NAMES_TARGETS,
+            ),
             "SAFELIST".to_owned(),
             "ELIST=CMNTU".to_owned(),
             "KNOCK".to_owned(),

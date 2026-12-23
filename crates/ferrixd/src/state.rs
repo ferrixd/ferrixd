@@ -4968,7 +4968,7 @@ impl Server {
             }
             // Outstanding invitations, so a `+i` channel stays joinable for
             // someone invited before the link came up.
-            for invited in &d.invited {
+            for invited in d.invited.keys() {
                 link.send(
                     LinkMessage::Sinvite {
                         source: "*".to_owned(),
@@ -8858,16 +8858,13 @@ impl Server {
             (target.nick(), name)
         };
         {
-            // Same bound as local INVITE: the pending set must not grow without
-            // limit under an invite flood.
-            const MAX_PENDING_INVITES: usize = 256;
+            let folded = self.fold(&target_nick);
             let mut data = channel.data.lock();
-            if data.invited.len() >= MAX_PENDING_INVITES
-                && let Some(victim) = data.invited.iter().next().cloned()
-            {
-                data.invited.remove(&victim);
-            }
-            data.invited.insert(self.fold(&target_nick));
+            let by_op = data
+                .remote_members
+                .get(source_uid)
+                .is_some_and(|m| m.prefix.op);
+            data.add_invite(folded, Invite::by(by_op));
         }
         let body = Line::user(&source.nick, &source.user, &source.host)
             .command("INVITE")
@@ -8888,12 +8885,12 @@ impl Server {
         let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
             return;
         };
-        const MAX_PENDING_INVITES: usize = 256;
         let mut data = channel.data.lock();
         if data.invited.len() >= MAX_PENDING_INVITES {
             return;
         }
-        data.invited.insert(folded_nick.to_owned());
+        // The burst does not say who invited them.
+        data.add_invite(folded_nick.to_owned(), Invite::ByMember);
     }
 
     /// Apply a network-wide ban (G-Line) arriving over a link.
@@ -10849,7 +10846,7 @@ impl ChannelEntry {
                 bans: Vec::new(),
                 exceptions: Vec::new(),
                 invex: Vec::new(),
-                invited: HashSet::new(),
+                invited: HashMap::new(),
                 metadata: HashMap::new(),
                 created_at: now_unix(),
                 last_knock_ms: 0,
@@ -10914,8 +10911,9 @@ pub struct ChannelData {
     pub exceptions: Vec<Ban>,
     /// `+I` invite-exception list — a match bypasses `+i` like a standing invite.
     pub invex: Vec<Ban>,
-    /// Folded nicks currently invited (for `+i` bypass); consumed on join.
-    pub invited: HashSet<String>,
+    /// Folded nicks currently invited, and by whom (see [`Invite`]); consumed
+    /// on join.
+    pub invited: HashMap<String, Invite>,
     /// `draft/metadata-2` key/value pairs on this channel.
     pub metadata: HashMap<String, String>,
     /// Creation time (Unix seconds).
@@ -10937,8 +10935,47 @@ impl ChannelData {
         self.members.get(&id)
     }
 
-    /// Whether the user matches any `+b` ban. Extended masks `~a:<glob>` match on
-    /// account; all others are `nick!user@host` globs.
+    /// Whether `+l` keeps further users out. Members on linked servers count:
+    /// the limit is the channel's, not one server's.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.modes
+            .limit
+            .is_some_and(|limit| self.members.len() + self.remote_members.len() >= limit)
+    }
+
+    /// Record a pending invitation. An invite flood must not grow the channel's
+    /// memory without limit (one that is never accepted stays as long as the
+    /// channel does): when full, an arbitrary older one goes. An invitation
+    /// from an operator is not weakened by a later one from a member.
+    pub fn add_invite(&mut self, folded_nick: String, invite: Invite) {
+        if self.invited.len() >= MAX_PENDING_INVITES
+            && !self.invited.contains_key(&folded_nick)
+            && let Some(victim) = self.invited.keys().next().cloned()
+        {
+            self.invited.remove(&victim);
+        }
+        let held = self.invited.entry(folded_nick).or_insert(invite);
+        if invite == Invite::ByOperator {
+            *held = invite;
+        }
+    }
+
+    /// Whether a ban or mute that matches the user, and no exception, stops
+    /// them from speaking. `+e` with a plain mask lifts both, `+e ~m:<mask>`
+    /// only this one. Status (`@`, `+`) is up to the caller.
+    #[must_use]
+    pub fn is_silenced(&self, hostmask: &str, account: Option<&str>) -> bool {
+        let matches = |ban: &Ban| {
+            let mask = ban.mask.strip_prefix(MUTE_PREFIX).unwrap_or(&ban.mask);
+            ban_matches(mask, hostmask, account)
+        };
+        self.bans.iter().any(matches) && !self.exceptions.iter().any(matches)
+    }
+
+    /// Whether the user matches any `+b` ban that keeps them out (a mute does
+    /// not). Extended masks `~a:<glob>` match on account; all others are
+    /// `nick!user@host` globs.
     #[must_use]
     pub fn is_banned(&self, hostmask: &str, account: Option<&str>) -> bool {
         self.bans
@@ -11028,8 +11065,52 @@ pub(crate) fn apply_list_mode(
     }
 }
 
+/// Pending invitations kept per channel.
+const MAX_PENDING_INVITES: usize = 256;
+
+/// Who issued a pending invitation, which decides what it lifts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Invite {
+    /// A member without operator status (possible without `+i` only), or
+    /// someone a peer's burst does not name: lifts `+i`.
+    ByMember,
+    /// A channel operator: lifts `+i` and `+l`.
+    ByOperator,
+}
+
+impl Invite {
+    /// The invitation of a member who is a channel operator, or is not.
+    #[must_use]
+    pub fn by(operator: bool) -> Self {
+        if operator {
+            Self::ByOperator
+        } else {
+            Self::ByMember
+        }
+    }
+}
+
+/// The mute extended ban: `~m:<mask>` in `+b` silences who matches `<mask>`
+/// (any other form, `~a:` included) but lets them join; in `+e` it exempts
+/// them from being silenced.
+pub const MUTE_PREFIX: &str = "~m:";
+
+/// Whether a (normalised) mask may be added to list mode `letter`: a mute
+/// needs one mask inside, and means nothing in `+I`.
+#[must_use]
+pub(crate) fn valid_list_mask(letter: char, mask: &str) -> bool {
+    match mask.strip_prefix(MUTE_PREFIX) {
+        Some(inner) => letter != 'I' && !inner.is_empty() && !inner.starts_with(MUTE_PREFIX),
+        None => true,
+    }
+}
+
 /// Match a `+b` ban mask against a user (supporting the `~a:` account extban).
+/// A mute matches nobody here: see [`ChannelData::is_silenced`].
 fn ban_matches(mask: &str, hostmask: &str, account: Option<&str>) -> bool {
+    if mask.starts_with(MUTE_PREFIX) {
+        return false;
+    }
     if let Some(pattern) = mask.strip_prefix("~a:") {
         return account.is_some_and(|a| crate::mask::matches(pattern, a));
     }
@@ -11314,6 +11395,8 @@ pub struct ChannelModes {
     /// changes as coming from `anonymous!anonymous@anonymous.`. Only on `&`
     /// (server-local) channels, where nothing leaks over S2S.
     pub anonymous: bool,
+    /// `+C`: no CTCP, except `ACTION`.
+    pub no_ctcp: bool,
     /// `+k`: channel key (password).
     pub key: Option<String>,
     /// `+l`: member limit.
@@ -11331,6 +11414,7 @@ impl Default for ChannelModes {
             private: false,
             quiet: false,
             anonymous: false,
+            no_ctcp: false,
             key: None,
             limit: None,
         }
@@ -11362,11 +11446,17 @@ pub(crate) struct BoolMode {
     /// Set the mode's state.
     pub set: fn(&mut ChannelModes, bool),
     /// Persistence bit in a [`RegisteredChannel`] `mode_flags`.
-    pub persist_bit: u8,
+    pub persist_bit: u32,
 }
 
 /// Every simple boolean channel mode, in canonical (advertised) order.
 pub(crate) const BOOL_MODES: &[BoolMode] = &[
+    BoolMode {
+        letter: 'C',
+        get: |m| m.no_ctcp,
+        set: |m, v| m.no_ctcp = v,
+        persist_bit: chanreg::MODE_NO_CTCP,
+    },
     BoolMode {
         letter: 'a',
         get: |m| m.anonymous,
@@ -11432,7 +11522,7 @@ pub(crate) fn bool_mode_allowed(name: &str, letter: char) -> bool {
     letter != 'a' || crate::casemap::is_local_channel(name)
 }
 
-/// The boolean channel-mode letters as a string (e.g. `aimnpqst`), for the
+/// The boolean channel-mode letters as a string (e.g. `Caimnpqst`), for the
 /// `ISUPPORT CHANMODES` type-D group and `RPL_MYINFO`.
 #[must_use]
 pub(crate) fn bool_mode_letters() -> String {
@@ -11489,7 +11579,7 @@ fn seed_from_registration(channel: &ChannelEntry, record: &RegisteredChannel) {
 /// Build a registration record from a channel's current topic and modes.
 fn build_registration(folded: &str, founder: &str, channel: &ChannelEntry) -> RegisteredChannel {
     let d = channel.data.lock();
-    let mut flags = 0u8;
+    let mut flags = 0u32;
     for mode in BOOL_MODES {
         if (mode.get)(&d.modes) {
             flags |= mode.persist_bit;
@@ -13090,7 +13180,7 @@ mod tests {
     fn bool_mode_table_drives_letters_and_render() {
         // Single source of truth: the advertised letters and a full render match
         // the table exactly, so ISUPPORT/MYINFO/apply/render cannot drift.
-        assert_eq!(bool_mode_letters(), "aimnpqst");
+        assert_eq!(bool_mode_letters(), "Caimnpqst");
         // Explicit all-off state (channels default to +nt, so don't use Default).
         let mut modes = ChannelModes {
             no_external: false,
@@ -13101,6 +13191,7 @@ mod tests {
             private: false,
             quiet: false,
             anonymous: false,
+            no_ctcp: false,
             key: None,
             limit: None,
         };
@@ -13109,7 +13200,7 @@ mod tests {
             assert!((bm.get)(&modes), "get/set mismatch for +{}", bm.letter);
         }
         let (flags, _) = modes.render(false);
-        assert_eq!(flags, "+aimnpqst");
+        assert_eq!(flags, "+Caimnpqst");
     }
 
     #[test]
