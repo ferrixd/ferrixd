@@ -77,8 +77,10 @@ jobs:
           path: docs/.vitepress/dist
       - name: Install the browser
         working-directory: docs
-        timeout-minutes: 6
-        run: npm ci && npx playwright install --with-deps ${{ matrix.browser }}
+        timeout-minutes: 12
+        # The runner has the libraries of Chromium and Firefox. The package
+        # mirror can be very slow, so only WebKit, which needs it, asks it.
+        run: npm ci && npx playwright install ${{ matrix.browser == 'webkit' && '--with-deps' || '' }} ${{ matrix.browser }}
       - name: Check every page
         working-directory: docs
         run: npm run check:site -- --browser ${{ matrix.browser }}
