@@ -91,7 +91,9 @@ flood protection never triggers.
 - `client.send('JOIN', ['#rust'])` queues a line; it returns `false` without
   a connection.
 - `client.request(…)` sends a labelled line and resolves with the server's
-  complete answer (`labeled-response`).
+  complete answer (`labeled-response`). It resolves with an empty list when
+  no answer came: after 15 seconds, without a connection, or on a server
+  without `labeled-response`.
 - `client.onMessage(…)` and `client.onBatch(…)` deliver parsed messages.
   `Chat.handle` and `CallManager.handle` are two such listeners.
 - `client.has('draft/chathistory')` says whether a capability was
@@ -151,6 +153,12 @@ You need Node 24 and a ferrixd with `[web]` on `https://localhost:8443`
 cd web
 npm ci
 npm run dev        # live reload; /irc, /upload, … go to the local ferrixd
+```
+
+It keeps running. In another terminal:
+
+```sh
+cd web
 npm run typecheck
 npm test           # unit tests; npx vitest watches
 npm run build      # → web/dist
@@ -250,8 +258,10 @@ it('marks a channel as a favourite', () => {
 });
 ```
 
-**5. The sidebar** sorts by `chat.isFavourite(buffer)` in its existing effect
-in `ui/app.ts`, which then runs again whenever a favourite changes. Finish
+**5. The sidebar.** In its existing effect in `ui/app.ts`, sort the buffers by
+`chat.isFavourite(buffer)` *before* the check that nothing changed (it compares
+the order with what is shown). The effect then runs again whenever a favourite
+changes, and redraws only when the order did. Finish
 with the user documentation and a changelog entry.
 
 If a feature needs the server, start in the IRC layer instead: check the

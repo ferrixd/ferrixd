@@ -56,14 +56,16 @@ It stayed the same call every time; nobody had to join again.
 ## Cost {#cost}
 
 Everyone in a mesh call sends their picture to everyone else, on the *home
-broadband* network. One person's browser is measured.
+broadband* network. One person's browser is measured. The simulated bandwidth
+applies to each connection between two people, not to a person's line as a whole.
+*Picture frozen* is the average over the pictures received.
 
 | People | Processor | Sends | Receives | Round trip | Picture frozen | Sound patched |
 | --- | --- | --- | --- | --- | --- | --- |
 | 2 | 0.4 cores | 2.7 Mbit/s | 2.3 Mbit/s | 35 ms | 0 % | 0.1 % |
 | 3 | 0.7 cores | 6.8 Mbit/s | 4.6 Mbit/s | 33 ms | 0 % | 0.2 % |
 | 4 | 1.0 cores | 9.3 Mbit/s | 5.9 Mbit/s | 51 ms | 0 % | 0.2 % |
-| 6 | 1.2 cores | 12.3 Mbit/s | 6.7 Mbit/s | 305 ms | 16.3 % | 3.3 % |
+| 6 | 1.2 cores | 12.3 Mbit/s | 6.7 Mbit/s | 305 ms | 3.3 % | 3.3 % |
 
 All browsers shared the 4 cores and encoded in software. With six people the
 machine itself was at its limit, so that row says more about the machine than

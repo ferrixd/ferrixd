@@ -48,7 +48,7 @@ engine below Safari, on Linux. Reports from real devices are welcome as
 | Chat, history, search, reactions, replies | yes (T) | yes (T) | yes (E) | yes (E) | yes (D) | yes (E) |
 | Encrypted files | yes (T) | yes (T) | yes (E) | yes (D) | yes (D) | yes (D) |
 | Voice messages | yes (D) | yes (D) | yes (D) | yes (D) | yes (D) | yes (D) |
-| Reconnecting without losing messages | yes (T) | yes (T) | yes (E) | yes (D) | yes (D) | yes (D) |
+| Reconnecting without losing messages (up to 550 per conversation) | yes (T) | yes (T) | yes (E) | yes (D) | yes (D) | yes (D) |
 | Audio and video calls | yes (T) | yes (T) | yes (D) | yes (D) | yes (D) | yes (D) |
 | End-to-end encrypted calls | yes (T) | 117 (T) | 15.4 (D) | yes (D) | 117 (D) | 15.4 (D) |
 | Sharing the screen | yes (T) | yes (D) | yes (D) | **no** | **no** | 27 (D) |

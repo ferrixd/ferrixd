@@ -1,7 +1,7 @@
 import { composer, connect, expect, line, open, register, say, test, unique } from './fixtures.ts';
 import { IrcUser } from './irc.ts';
 
-test('comes back after a server restart, without losing anything', async ({ page, server }) => {
+test('comes back after a server restart, without losing anything', async ({ page, server, context }) => {
   const channel = `#${unique('back')}`;
   await register(page, server, unique('ann'), 'correct horse battery staple', true);
   await open(page, channel);
@@ -13,11 +13,13 @@ test('comes back after a server restart, without losing anything', async ({ page
   await expect(page.locator('.offline-note')).toBeVisible();
   // One can go on reading and typing.
   await expect(composer(page, channel)).toHaveValue('still typing');
-  await server.start();
-
   // Said while the browser was away: filled in from the history.
+  await context.setOffline(true);
+  await server.start();
   const bob = await IrcUser.connect(server.ircPort, unique('bob'), channel);
   await bob.say(channel, 'said meanwhile');
+  await expect(page.locator('.offline-note')).toBeVisible();
+  await context.setOffline(false);
   await expect(line(page, 'said meanwhile')).toHaveCount(1, { timeout: 30_000 });
   await expect(line(page, 'before the restart')).toHaveCount(1);
   await expect(composer(page, channel)).toHaveValue('still typing');

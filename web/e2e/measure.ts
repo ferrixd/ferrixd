@@ -10,13 +10,15 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 
-import { type CDPSession, type Page, chromium } from '@playwright/test';
+import { type Browser, type CDPSession, type Page, chromium } from '@playwright/test';
 
 import { IrcUser } from './irc.ts';
 import { Ferrixd } from './server.ts';
 
 const { values: args } = parseArgs({ options: { throttle: { type: 'string', default: '4' }, rounds: { type: 'string', default: '3' }, out: { type: 'string' } } });
 const LINES = 200;
+/** Said before the first round: in the channel as well. */
+const EARLIER = 60;
 
 const median = (list: number[]) => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)] ?? 0;
 
@@ -83,16 +85,18 @@ async function round(page: Page, server: Ferrixd, bob: IrcUser, n: number): Prom
     );
     await serverBuffer.click();
   }
-  out[`opening a channel with ${LINES} messages (main-thread ms)`] = median(switches);
+  // (Each round adds its own.)
+  out[`opening a channel with ${EARLIER + LINES} or more messages (main-thread ms)`] = median(switches);
   return out;
 }
 
 const server = new Ferrixd(23_900, '');
-await server.start();
-const browser = await chromium.launch();
+let browser: Browser | undefined;
 try {
+  await server.start();
+  browser = await chromium.launch();
   const bob = await IrcUser.connect(server.ircPort, 'bob', '#load');
-  for (let i = 0; i < 60; i++) bob.send(`PRIVMSG #load :earlier ${i}`);
+  for (let i = 0; i < EARLIER; i++) bob.send(`PRIVMSG #load :earlier ${i}`);
   const results: Record<string, number>[] = [];
   for (let n = 0; n < Number(args.rounds); n++) {
     const page = await browser.newPage();
@@ -108,6 +112,6 @@ try {
   if (args.out) writeFileSync(args.out, `${JSON.stringify(report, null, 2)}\n`);
   bob.close();
 } finally {
-  await browser.close();
+  await browser?.close();
   await server.destroy();
 }

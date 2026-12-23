@@ -98,7 +98,7 @@ test('everything can be done from the keyboard alone', async ({ page, server, ir
   await page.keyboard.press('Control+,');
   for (let i = 0; i < 25; i++) {
     await page.keyboard.press('Tab');
-    expect(await page.evaluate(() => document.activeElement === document.body || !!document.activeElement?.closest('dialog'))).toBe(true);
+    expect(await page.evaluate(() => !!document.activeElement?.closest('dialog'))).toBe(true);
   }
   await page.keyboard.press('Escape');
   await expect(composer(page, channel)).toBeFocused();

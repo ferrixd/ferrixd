@@ -18,7 +18,8 @@ export interface Profile {
   jitter: number;
   /** Share of packets lost, 0 to 1. */
   loss: number;
-  /** Per browser and direction. */
+  /** Per media port and direction: in a mesh call a browser has one for
+   * each other person, so its connections do not share this. */
   kbps: number;
 }
 

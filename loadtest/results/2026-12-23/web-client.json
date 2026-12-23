@@ -9,7 +9,7 @@
     "login screen shown (ms)": 187,
     "connected after login (ms)": 508,
     "200 messages arriving (main-thread ms)": 5634,
-    "opening a channel with 200 messages (main-thread ms)": 124
+    "opening a channel with 260 or more messages (main-thread ms)": 124
   },
   "1.14.0": {
     "browser": "Chromium 159.0.8154.112",
@@ -21,6 +21,6 @@
     "login screen shown (ms)": 186,
     "connected after login (ms)": 486,
     "200 messages arriving (main-thread ms)": 256,
-    "opening a channel with 200 messages (main-thread ms)": 61
+    "opening a channel with 260 or more messages (main-thread ms)": 61
   }
 }

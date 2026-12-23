@@ -7,7 +7,7 @@
  */
 
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -120,6 +120,8 @@ export class Ferrixd {
     if (await listening(this.port)) throw new Error(`Port ${this.port} is in use`);
     const log = openSync(join(this.dir, 'server.log'), 'a');
     const child = spawn(binary(), ['-c', this.file, '--log', 'info'], { cwd: this.dir, stdio: ['ignore', log, log] });
+    // The child has its own copy.
+    closeSync(log);
     this.process = child;
     for (let i = 0; i < 100; i++) {
       if (child.exitCode !== null) throw new Error(`ferrixd exited:\n${this.log()}`);

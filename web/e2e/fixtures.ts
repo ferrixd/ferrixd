@@ -1,6 +1,6 @@
 /** What the browser tests share: a server per worker, and the ways into the app. */
 
-import { type Page, expect, test as base } from '@playwright/test';
+import { type BrowserContext, type Page, expect, test as base } from '@playwright/test';
 
 import { IrcUser } from './irc.ts';
 import { Ferrixd } from './server.ts';
@@ -12,6 +12,8 @@ export const unique = (name: string): string => `${name}${process.pid.toString(3
 interface Fixtures {
   /** Connects other people over plain IRC, and closes them afterwards. */
   irc: (nick: string, ...channels: string[]) => Promise<IrcUser>;
+  /** Watches every page of a test, also those it opens itself. */
+  noErrors: void;
 }
 
 export const test = base.extend<Fixtures, { server: Ferrixd }>({
@@ -34,13 +36,18 @@ export const test = base.extend<Fixtures, { server: Ferrixd }>({
     });
     for (const user of users) user.close();
   },
-  page: async ({ page }, use) => {
-    const errors: string[] = [];
-    page.on('pageerror', (e) => errors.push(e.message));
-    await use(page);
-    // Whatever a test looks at: nothing may throw meanwhile.
-    expect(errors).toEqual([]);
-  },
+  noErrors: [
+    async ({ browser }, use) => {
+      const errors: string[] = [];
+      const watch = (context: BrowserContext) => context.on('page', (page) => page.on('pageerror', (e) => errors.push(e.message)));
+      browser.on('context', watch);
+      await use();
+      browser.off('context', watch);
+      // Whatever a test looks at: nothing may throw meanwhile.
+      expect(errors).toEqual([]);
+    },
+    { auto: true },
+  ],
 });
 
 export { expect };

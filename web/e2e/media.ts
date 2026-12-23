@@ -86,10 +86,11 @@ async function call(browser: Browser, network: Network, size: number): Promise<{
   return { pages, setup };
 }
 
-/** Totals of what a page received and sent, over all its connections. */
+/** Totals of what a page received and sent, over all its connections
+ * (`videos`: how many pictures it receives). */
 const totals = (page: Page) =>
   page.evaluate(async () => {
-    const out: Record<string, number> = { frames: 0, dropped: 0, freezes: 0, frozen: 0, width: 0, height: 0, bytesIn: 0, bytesOut: 0, samples: 0, concealed: 0, packets: 0, lost: 0, buffer: 0, emitted: 0, rtt: 0 };
+    const out: Record<string, number> = { videos: 0, frames: 0, dropped: 0, freezes: 0, frozen: 0, width: 0, height: 0, bytesIn: 0, bytesOut: 0, samples: 0, concealed: 0, packets: 0, lost: 0, buffer: 0, emitted: 0, rtt: 0 };
     const add = (key: string, value: unknown) => (out[key] = (out[key] ?? 0) + (Number(value) || 0));
     for (const pc of (window as unknown as { __connections: RTCPeerConnection[] }).__connections) {
       if (pc.connectionState === 'closed') continue;
@@ -99,6 +100,7 @@ const totals = (page: Page) =>
           add('packets', s.packetsReceived);
           add('lost', s.packetsLost);
           if (s.kind === 'video') {
+            add('videos', s.framesDecoded ? 1 : 0);
             add('frames', s.framesDecoded);
             add('dropped', s.framesDropped);
             add('freezes', s.freezeCount);
@@ -130,7 +132,8 @@ async function quality(page: Page): Promise<Record<string, number | string>> {
     'round trip (ms)': round(b.rtt! * 1000),
     'video size': `${b.width}x${b.height}`,
     'video frames per second': round(d('frames') / s, 1),
-    'video frozen (share of time, %)': round((d('frozen') / s) * 100, 1),
+    // Of one picture, on average.
+    'video frozen (share of time, %)': round((d('frozen') / s / Math.max(1, b.videos!)) * 100, 1),
     'audio concealed (%)': round((d('concealed') / Math.max(1, d('samples'))) * 100, 1),
     'audio buffer (ms)': round((d('buffer') / Math.max(1, d('emitted'))) * 1000),
     'received (kbit/s)': round((d('bytesIn') * 8) / s / 1000),

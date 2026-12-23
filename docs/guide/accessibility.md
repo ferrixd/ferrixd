@@ -42,7 +42,8 @@ reduced motion.
 
 | What | How | When |
 | --- | --- | --- |
-| Names, roles, structure, contrast as rendered | axe-core's rules for WCAG 2.0, 2.1 and 2.2 A and AA, on every main view, in light and dark, on a desktop and an emulated phone (`web/e2e/a11y.spec.ts`), and on a running call | every push, in Chromium, Firefox and WebKit |
+| Names, roles, structure, contrast as rendered | axe-core's rules for WCAG 2.0, 2.1 and 2.2 A and AA, on every main view, in light and dark, on a desktop and an emulated phone (`web/e2e/a11y.spec.ts`) | every push, in Chromium, Firefox and WebKit |
+| The same on a running call | axe-core again (`web/e2e/calls.spec.ts`) | every push, in Chromium and Firefox (WebKit's test build has no camera) |
 | Contrast of every colour pair in use | calculated from the design tokens (`web/test/contrast.test.ts`) | every push |
 | Keyboard use | a test that logs in, joins, reads, replies and opens settings without a pointer | every push |
 | Focus in dialogs | the same test | every push |

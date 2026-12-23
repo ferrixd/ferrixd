@@ -200,7 +200,7 @@
       "round trip (ms)": 305,
       "video size": "960x540",
       "video frames per second": 73,
-      "video frozen (share of time, %)": 16.3,
+      "video frozen (share of time, %)": 3.3,
       "audio concealed (%)": 3.3,
       "audio buffer (ms)": 316,
       "received (kbit/s)": 6735,
