@@ -21,6 +21,8 @@ const picker = () => document.querySelector<HTMLElement>('.emoji-picker');
 const emojiButton = (char: string) => picker()?.querySelector<HTMLButtonElement>(`button.emoji[data-emoji="${char}"]`);
 
 afterEach(() => {
+  // Drafts are kept for the tab.
+  sessionStorage.clear();
   closeEmojiPicker();
   localStorage.clear();
 });

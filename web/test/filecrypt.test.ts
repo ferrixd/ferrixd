@@ -41,7 +41,8 @@ describe('file encryption', () => {
     const sealed = new Uint8Array(await body.arrayBuffer());
     const text = new TextDecoder('latin1').decode(sealed);
     expect(text).not.toContain('secret');
-    expect(text).not.toContain('pdf');
+    // (Not `pdf`: three letters turn up in random bytes now and then.)
+    expect(text).not.toContain('application');
     // Padded: two files of nearby sizes give the same ciphertext length.
     const a = await encryptFile(new Blob([bytes(1000)]), 'a', 'x/y');
     const b = await encryptFile(new Blob([bytes(1013)]), 'a', 'x/y');

@@ -5,7 +5,7 @@ the platform features arrived in December 2026. *Implemented* is not the
 same as *proven in production*. This page gives every major feature a
 maturity status, separately from whether it exists.
 
-**Last reviewed:** 1.13.0 (2026-12-22). The status is reviewed for every
+**Last reviewed:** 1.14.0 (2026-12-23). The status is reviewed for every
 minor release as part of the
 [release checklist](/internals/release-policy#release-checklist).
 
@@ -95,12 +95,12 @@ behaviour is solid, but the name and details follow upstream.
 
 | Feature | Status | Since | Notes |
 | --- | --- | --- | --- |
-| Web client | Beta | 1.4 | no automated end-to-end tests yet ([#132](https://github.com/ferrixd/ferrixd/issues/132)) |
+| Web client | Beta | 1.4, reworked 1.14 | tested in [three engines](/reference/browser-compatibility), not on physical phones |
 | Admin dashboard | Beta | 1.4, rebuilt 1.8 | |
 | File uploads (`soju.im/FILEHOST`), local or S3 | Beta | 1.4 | |
 | End-to-end encrypted uploads | Beta | 1.7 | [scope](/guide/encryption#encrypted-file-storage) |
 | Web Push (`draft/webpush`) | Beta | 1.7 | follows an unmerged upstream proposal |
-| Voice and video calls — 1:1, channel (mesh or SFU), across links, screen sharing | Beta | 1.4–1.6 | not validated under realistic network conditions ([#135](https://github.com/ferrixd/ferrixd/issues/135)) |
+| Voice and video calls — 1:1, channel (mesh or SFU), across links, screen sharing | Beta | 1.4–1.6 | quality [measured](/reference/media-quality) on emulated networks only |
 | End-to-end encrypted call media | Beta | 1.5, post-quantum 1.6 | [limits](/guide/encryption#media-of-calls) |
 | E2EE key directory (`ferrix.chat/e2ee`) | <Badge type="warning" text="Experimental" /> | 1.4 | no first-party client uses it; wire format may change |
 
@@ -120,7 +120,7 @@ behaviour is solid, but the name and details follow upstream.
 
 ### Deprecated
 
-None at 1.13.0.
+None at 1.14.0.
 
 ### Planned
 

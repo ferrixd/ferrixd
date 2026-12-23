@@ -1,0 +1,211 @@
+{
+  "about": {
+    "browser": "Chromium 159.0.8154.112",
+    "cores": 4,
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "camera": "1280x720, 30 frames per second, noisy film",
+    "profiles": {
+      "local network": {
+        "delay": 1,
+        "jitter": 0,
+        "loss": 0,
+        "kbps": 100000
+      },
+      "home broadband": {
+        "delay": 15,
+        "jitter": 3,
+        "loss": 0.001,
+        "kbps": 20000
+      },
+      "busy Wi-Fi": {
+        "delay": 25,
+        "jitter": 20,
+        "loss": 0.02,
+        "kbps": 5000
+      },
+      "mobile, 4G": {
+        "delay": 40,
+        "jitter": 15,
+        "loss": 0.01,
+        "kbps": 3000
+      },
+      "mobile, 3G": {
+        "delay": 100,
+        "jitter": 30,
+        "loss": 0.02,
+        "kbps": 750
+      },
+      "very slow": {
+        "delay": 150,
+        "jitter": 40,
+        "loss": 0.03,
+        "kbps": 250
+      },
+      "10 % packet loss": {
+        "delay": 40,
+        "jitter": 10,
+        "loss": 0.1,
+        "kbps": 3000
+      }
+    },
+    "seconds": 10
+  },
+  "networks": {
+    "local network": {
+      "picture after (ms)": 535,
+      "round trip (ms)": 2,
+      "video size": "960x540",
+      "video frames per second": 30,
+      "video frozen (share of time, %)": 0,
+      "audio concealed (%)": 0,
+      "audio buffer (ms)": 30,
+      "received (kbit/s)": 1668,
+      "sent (kbit/s)": 1671,
+      "packets lost (%)": 0
+    },
+    "home broadband": {
+      "picture after (ms)": 526,
+      "round trip (ms)": 29,
+      "video size": "640x360",
+      "video frames per second": 30,
+      "video frozen (share of time, %)": 0,
+      "audio concealed (%)": 0.1,
+      "audio buffer (ms)": 35,
+      "received (kbit/s)": 3298,
+      "sent (kbit/s)": 2250,
+      "packets lost (%)": 0.1
+    },
+    "busy Wi-Fi": {
+      "picture after (ms)": 739,
+      "round trip (ms)": 0,
+      "video size": "640x360",
+      "video frames per second": 29.8,
+      "video frozen (share of time, %)": 0,
+      "audio concealed (%)": 3.5,
+      "audio buffer (ms)": 99,
+      "received (kbit/s)": 3618,
+      "sent (kbit/s)": 1474,
+      "packets lost (%)": 2.2
+    },
+    "mobile, 4G": {
+      "picture after (ms)": 704,
+      "round trip (ms)": 115,
+      "video size": "640x360",
+      "video frames per second": 30,
+      "video frozen (share of time, %)": 0,
+      "audio concealed (%)": 1.9,
+      "audio buffer (ms)": 48,
+      "received (kbit/s)": 2339,
+      "sent (kbit/s)": 2344,
+      "packets lost (%)": 0.9
+    },
+    "mobile, 3G": {
+      "picture after (ms)": 1453,
+      "round trip (ms)": 287,
+      "video size": "640x360",
+      "video frames per second": 30,
+      "video frozen (share of time, %)": 0,
+      "audio concealed (%)": 2,
+      "audio buffer (ms)": 118,
+      "received (kbit/s)": 584,
+      "sent (kbit/s)": 540,
+      "packets lost (%)": 1.9
+    },
+    "very slow": {
+      "picture after (ms)": 1486,
+      "round trip (ms)": 375,
+      "video size": "320x180",
+      "video frames per second": 29.4,
+      "video frozen (share of time, %)": 23.1,
+      "audio concealed (%)": 1.7,
+      "audio buffer (ms)": 228,
+      "received (kbit/s)": 155,
+      "sent (kbit/s)": 166,
+      "packets lost (%)": 2.3
+    },
+    "10 % packet loss": {
+      "picture after (ms)": 674,
+      "round trip (ms)": 104,
+      "video size": "640x360",
+      "video frames per second": 30,
+      "video frozen (share of time, %)": 2.7,
+      "audio concealed (%)": 5.2,
+      "audio buffer (ms)": 43,
+      "received (kbit/s)": 490,
+      "sent (kbit/s)": 1570,
+      "packets lost (%)": 8.2
+    }
+  },
+  "reconnect": {
+    "interrupted for 2 seconds": {
+      "pictures again after (ms)": 1640,
+      "still the same call": true
+    },
+    "interrupted for 10 seconds": {
+      "pictures again after (ms)": 2487,
+      "still the same call": true
+    },
+    "new network, announced by the browser": {
+      "pictures again after (ms)": 4438,
+      "still the same call": true
+    },
+    "new network, not announced": {
+      "pictures again after (ms)": 9441,
+      "still the same call": true
+    }
+  },
+  "load": {
+    "2 people": {
+      "CPU of one browser (% of one core)": 42,
+      "JavaScript memory (MB)": 10,
+      "round trip (ms)": 35,
+      "video size": "640x360",
+      "video frames per second": 30.1,
+      "video frozen (share of time, %)": 0,
+      "audio concealed (%)": 0.1,
+      "audio buffer (ms)": 31,
+      "received (kbit/s)": 2313,
+      "sent (kbit/s)": 2704,
+      "packets lost (%)": 0.2
+    },
+    "3 people": {
+      "CPU of one browser (% of one core)": 68,
+      "JavaScript memory (MB)": 10,
+      "round trip (ms)": 33,
+      "video size": "960x540",
+      "video frames per second": 60,
+      "video frozen (share of time, %)": 0,
+      "audio concealed (%)": 0.2,
+      "audio buffer (ms)": 33,
+      "received (kbit/s)": 4579,
+      "sent (kbit/s)": 6827,
+      "packets lost (%)": 0.2
+    },
+    "4 people": {
+      "CPU of one browser (% of one core)": 103,
+      "JavaScript memory (MB)": 10,
+      "round trip (ms)": 51,
+      "video size": "960x540",
+      "video frames per second": 88.2,
+      "video frozen (share of time, %)": 0,
+      "audio concealed (%)": 0.2,
+      "audio buffer (ms)": 51,
+      "received (kbit/s)": 5853,
+      "sent (kbit/s)": 9266,
+      "packets lost (%)": 0.1
+    },
+    "6 people": {
+      "CPU of one browser (% of one core)": 120,
+      "JavaScript memory (MB)": 10,
+      "round trip (ms)": 305,
+      "video size": "960x540",
+      "video frames per second": 73,
+      "video frozen (share of time, %)": 3.3,
+      "audio concealed (%)": 3.3,
+      "audio buffer (ms)": 316,
+      "received (kbit/s)": 6735,
+      "sent (kbit/s)": 12297,
+      "packets lost (%)": 0.1
+    }
+  }
+}

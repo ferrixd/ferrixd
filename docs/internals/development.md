@@ -46,7 +46,11 @@ npm ci
 npm run typecheck   # tsc --noEmit
 npm test            # vitest: protocol, SCRAM, chat model, accessibility
 npm run build       # → web/dist
+npm run e2e         # browser tests; need the build and target/release/ferrixd
 ```
+
+Install the browsers for the last one with `npx playwright install`. More in
+[Web Client Architecture](/internals/web-client#working-on-it).
 
 Two lint policies deserve a call-out, because they're unusual and
 non-negotiable:

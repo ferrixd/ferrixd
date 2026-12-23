@@ -1,0 +1,152 @@
+/**
+ * Message search (Ctrl+Shift+F): the server searches the channels one is in
+ * and one's own conversations. A result opens where it stands in the
+ * conversation, or, when that part is not loaded, with the messages around
+ * it here in the dialog.
+ */
+
+import { signal } from '@bquery/bquery/reactive';
+
+import { formatDateTime } from '../dates';
+import { t } from '../i18n';
+import type { Message } from '../irc/message';
+import { SEARCH_LIMIT, parseSearch, searchAttributes, searchAvailable } from '../search';
+import type { Buffer, Chat, Line } from '../state';
+import { openSheet } from './dialog';
+import { type Scope, h, icon } from './dom';
+import { previewText } from './format';
+import { nickColour } from './messages';
+
+/** Messages shown around a result. */
+const CONTEXT = 21;
+
+/** `text` with the parts that match `words` marked. */
+function marked(text: string, words: string[]): Node[] {
+  const wanted = words.filter(Boolean).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (!wanted.length) return [document.createTextNode(text)];
+  return text.split(new RegExp(`(${wanted.join('|')})`, 'gi')).map((part, i) => (i % 2 ? h('mark', {}, part) : document.createTextNode(part)));
+}
+
+export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = ''): void {
+  const { client } = chat;
+  const input = h('input', { type: 'search', id: 'search-text', autocomplete: 'off', spellcheck: 'false', value: initial, 'aria-describedby': 'search-help', autofocus: true });
+  const here = signal(active.kind !== 'server');
+  const status = h('p', { class: 'muted small', role: 'status' });
+  const results = h('ol', { class: 'search-results', 'aria-label': t('search.results') });
+  const context = h('div', { class: 'search-context', hidden: true, tabindex: '-1' });
+  let run = 0;
+
+  openSheet(t('search.heading'), 'search', ({ scope, close }) => {
+    /** Go to the message in its conversation, if it is loaded there. */
+    const jump = (buffer: Buffer | undefined, line: Line): boolean => {
+      if (!buffer?.lines.peek().some((l) => l.msgid === line.msgid)) return false;
+      close();
+      chat.select(chat.key(buffer.name.peek()));
+      buffer.jump.value = line.msgid ?? null;
+      return true;
+    };
+
+    const row = (name: string, line: Line, words: string[], open?: () => void) => {
+      const content = [
+        h('span', { class: 'result-head' }, h('strong', { class: `c${nickColour(line.nick)}` }, chat.profiles.displayName(line.nick)), h('span', { class: 'muted small' }, name), h('time', { class: 'muted small', datetime: new Date(line.time).toISOString() }, formatDateTime(line.time))),
+        h('span', { class: 'result-text' }, ...marked(line.voice ? t('voice.message') : previewText(line.text, true, 400), words)),
+      ];
+      return h('li', {}, open ? h('button', { type: 'button', class: 'result', onclick: open }, ...content) : h('div', { class: 'result' }, ...content));
+    };
+
+    const showContext = async (name: string, line: Line) => {
+      const mine = ++run;
+      status.textContent = t('search.loading');
+      const messages = await client.request('CHATHISTORY', ['AROUND', name, `msgid=${line.msgid}`, String(CONTEXT)], {}, { quiet: true });
+      if (mine !== run || !scope.alive) return;
+      const lines = chat.historyLines(messages);
+      if (!lines.length) {
+        status.textContent = t('search.failed');
+        return;
+      }
+      status.textContent = '';
+      const list = h('ol', { class: 'search-results', 'aria-label': t('search.context', { target: name }) });
+      for (const l of lines) {
+        const item = row('', l, []);
+        if (l.msgid === line.msgid) item.classList.add('found');
+        list.append(item);
+      }
+      context.replaceChildren(
+        h('button', { type: 'button', class: 'link', onclick: () => {
+          context.hidden = true;
+          results.hidden = false;
+          results.querySelector<HTMLElement>(`[data-msgid="${CSS.escape(line.msgid ?? '')}"] button`)?.focus();
+        } }, t('search.back')),
+        h('p', { class: 'muted small' }, t('search.context', { target: name })),
+        list,
+      );
+      results.hidden = true;
+      context.hidden = false;
+      context.focus();
+      list.querySelector('.found')?.scrollIntoView({ block: 'center' });
+    };
+
+    const search = async () => {
+      const query = parseSearch(input.value);
+      const mine = ++run;
+      context.hidden = true;
+      results.hidden = false;
+      if (!query.text && !query.from) {
+        results.replaceChildren();
+        status.textContent = '';
+        return;
+      }
+      if (client.state.peek() !== 'connected') {
+        status.textContent = t('upgrade.offline');
+        return;
+      }
+      if (!query.in && here.peek()) query.in = active.name.peek();
+      status.textContent = t('search.loading');
+      let lost = false;
+      const answer: Message[] = await client.request('SEARCH', [searchAttributes(query)], {}, { quiet: true, lost: () => (lost = true) });
+      if (mine !== run || !scope.alive) return;
+      const refusal = answer.find((m) => m.command === 'FAIL');
+      // (No answer is not the same as no match.)
+      if (refusal || lost) {
+        results.replaceChildren();
+        status.textContent = refusal?.params.at(-1) ?? t('search.failed');
+        return;
+      }
+      const words = query.text.split(/\s+/);
+      const found = answer.filter((m) => m.command === 'PRIVMSG' || m.command === 'NOTICE').reverse();
+      const rows = found.flatMap((m) => {
+        const [line] = chat.historyLines([m]);
+        if (!line) return [];
+        // The conversation a private message belongs to is its other side.
+        const target = m.params[0] ?? '';
+        const name = client.isChannel(target) || line.self ? target : line.nick;
+        const buffer = chat.find(name);
+        const item = row(name, line, words, () => {
+          if (!jump(buffer, line)) void showContext(name, line);
+        });
+        item.dataset.msgid = line.msgid ?? '';
+        return [item];
+      });
+      results.replaceChildren(...rows);
+      status.textContent = !rows.length ? t('search.none') : rows.length >= SEARCH_LIMIT ? t('search.many', { count: rows.length }) : t(rows.length === 1 ? 'search.one' : 'search.count', { count: rows.length });
+    };
+
+    const form = h(
+      'form',
+      { class: 'row', role: 'search', onsubmit: (e: Event) => { e.preventDefault(); void search(); } },
+      h('label', { class: 'sr-only', for: 'search-text' }, t('search.label')),
+      input,
+      h('button', { type: 'submit', class: 'primary' }, icon('search'), t('search.button')),
+    );
+    const only = h('input', { type: 'checkbox', id: 'search-here', checked: here.peek() });
+    only.addEventListener('change', () => {
+      here.value = only.checked;
+      if (input.value.trim()) void search();
+    });
+    const field = active.kind === 'server' ? null : h('div', { class: 'field inline' }, only, h('label', { for: 'search-here' }, t('search.here', { target: active.name.peek() })));
+    if (!searchAvailable(client)) return [h('p', { class: 'hint' }, icon('alert'), t('search.unavailable'))];
+    if (initial) queueMicrotask(() => void search());
+    return [form, field, h('p', { class: 'muted small', id: 'search-help' }, t('search.help')), status, results, context];
+  }, owner);
+  input.focus();
+}

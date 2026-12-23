@@ -10,7 +10,7 @@
 // The build stamps its ID here, so every release has a different sw.js (which
 // is how a browser notices it) and a cache of its own.
 const CACHE = 'ferrix-shell-__FERRIX_BUILD__';
-const SHELL = ['/', '/manifest.webmanifest', '/icon.svg'];
+const SHELL = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/badge-96.png'];
 
 // Remembers which build was active last; the order of the caches does not
 // tell (a rollback uses an old one again, and an installation can fail).
@@ -134,8 +134,9 @@ self.addEventListener('push', (event) => {
       return self.registration.showNotification(note.title, {
         body: note.body,
         tag: note.tag,
-        icon: '/icon.svg',
-        badge: '/icon.svg',
+        icon: '/icon-192.png',
+        // Only its shape is shown (Android's status bar).
+        badge: '/badge-96.png',
         data: { target: note.target },
       });
     }),

@@ -15,6 +15,9 @@ import type { Buffer, Chat, Member } from '../state';
 import { callButtons, callPanel, ringingView } from './call';
 import { Scope, h, icon } from './dom';
 import { messagePane, nickColour } from './messages';
+import { openSearch } from './search';
+import { commandKey, openShortcuts } from './shortcuts';
+import { openSwitcher } from './switcher';
 import { avatar, openProfileCard } from './profile';
 import { type Density, type SettingsTab, type Theme, settingsView } from './settings';
 
@@ -55,10 +58,18 @@ const markdown = persistedSignal('ferrix.markdown', true);
 /** Whether messages are shown with Markdown (for previews outside the app). */
 export const markdownEnabled = (): boolean => markdown.peek();
 
+/** The surface of the top bar (`--surface`). */
+const THEME_COLOURS = { light: '#ffffff', dark: '#151820' } as const;
+
 export function applyTheme(value: Theme): void {
   if (value === 'system') delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = value;
   document.documentElement.dataset.density = density.peek();
+  // The browser's (or the app window's) own bar follows a chosen theme, too.
+  for (const meta of document.head.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
+    const own = meta.media.includes('dark') ? 'dark' : 'light';
+    meta.content = THEME_COLOURS[value === 'system' ? own : value];
+  }
 }
 
 function prefixRank(member: Member, prefixes: string): number {
@@ -78,9 +89,36 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
 
   // ----- sidebar ------------------------------------------------------------
 
+  /** Into the conversation: its text field, or on a touch device (where that
+   * opens the keyboard) the messages. */
+  const focusConversation = () => {
+    const input = shell.querySelector<HTMLElement>('.composer textarea');
+    if (input && !matchMedia('(pointer: coarse)').matches) input.focus();
+    else document.getElementById('messages')?.focus();
+  };
+  // A channel asked for is there: on to writing in it, unless the user went
+  // elsewhere meanwhile.
+  let opened = chat.opened.peek();
+  scope.effect(() => {
+    if (chat.opened.value === opened) return;
+    opened = chat.opened.value;
+    requestAnimationFrame(() => {
+      const at = document.activeElement;
+      if (!at || at === document.body || at.id === 'messages' || at.closest('.quick')) focusConversation();
+    });
+  });
+  const switcher = () => openSwitcher(chat, scope, () => {
+    sidebarOpen.value = false;
+    focusConversation();
+  });
+  const search = (text = '') => openSearch(chat, active.peek(), scope, text);
+  const help = () => openShortcuts(scope);
+
   const bufferButton = (buffer: Buffer) => {
     const key = () => chat.key(buffer.name.value);
-    const badge = h('span', { class: 'badge' });
+    const badge = h('span', { class: 'badge', 'aria-hidden': 'true' });
+    // The badge in words, for screen readers.
+    const count = h('span', { class: 'sr-only' });
     const b = h(
       'button',
       {
@@ -89,18 +127,21 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
         onclick: () => {
           chat.select(key());
           sidebarOpen.value = false;
-          document.getElementById('messages')?.focus();
+          focusConversation();
         },
       },
       icon(buffer.kind === 'channel' ? 'hash' : buffer.kind === 'query' ? 'at' : 'server'),
       h('span', { class: 'name' }, buffer.kind === 'server' ? t('nav.server') : buffer.name.peek()),
       badge,
+      count,
     );
     scope.effect(() => {
       const unread = buffer.unread.value;
       const hl = buffer.highlights.value;
       badge.textContent = unread ? String(unread > 99 ? '99+' : unread) : '';
       badge.hidden = unread === 0;
+      const away = buffer.kind === 'channel' && !buffer.joined.value;
+      count.textContent = [unread ? t(hl ? 'nav.unreadMentions' : 'nav.unread', { count: unread, mentions: hl }) : '', away ? t('nav.notJoined') : ''].filter(Boolean).map((x) => `, ${x}`).join('');
       b.classList.toggle('unread', unread > 0);
       b.classList.toggle('mention', hl > 0 || (buffer.kind === 'query' && unread > 0));
       b.classList.toggle('parted', buffer.kind === 'channel' && !buffer.joined.value);
@@ -157,6 +198,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     'nav',
     { class: 'sidebar', id: 'sidebar', 'aria-label': t('nav.menu') },
     h('header', {}, h('strong', { class: 'network' }, options.network), stateBadge),
+    h('button', { type: 'button', class: 'find', 'aria-keyshortcuts': 'Control+K', onclick: switcher }, icon('search'), h('span', {}, t('switcher.open')), h('kbd', { 'aria-hidden': 'true' }, 'Ctrl+K')),
     serverList,
     h('h2', {}, t('nav.channels')),
     channelsList,
@@ -245,7 +287,17 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     reason.title = reason.textContent;
   });
   const calling = callButtons(scope, options.calls, () => active.value, chat);
-  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reason, reconnect, calling, membersButton, leaveButton);
+  const searchButton = h('button', { type: 'button', class: 'icon-button', 'aria-label': t('search.heading'), title: t('search.heading'), 'aria-keyshortcuts': 'Control+Shift+F', onclick: () => search() }, icon('search'));
+  // The connection is gone: say so where one reads, with what still works.
+  const offline = h('p', { class: 'offline-note' }, icon('offline'), h('span', {}));
+  let wasConnected = client.state.peek() === 'connected';
+  scope.effect(() => {
+    const { value: state } = client.state;
+    if (state === 'connected') wasConnected = true;
+    offline.hidden = state === 'connected' || !wasConnected;
+    offline.lastElementChild!.textContent = t(state === 'disconnected' ? 'state.offline' : 'state.recovering');
+  });
+  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reason, reconnect, calling, searchButton, membersButton, leaveButton);
 
   // ----- members ------------------------------------------------------------
 
@@ -308,7 +360,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     paneScope = new Scope();
     paneFor = buf;
     paneHost.replaceChildren(
-      messagePane(paneScope, { chat, showEvents: () => showEvents.value, markdown: () => markdown.value, canUpload: options.canUpload, uploadTarget: options.uploadTarget }, buf),
+      messagePane(paneScope, { chat, showEvents: () => showEvents.value, markdown: () => markdown.value, canUpload: options.canUpload, uploadTarget: options.uploadTarget, search, help }, buf),
     );
     chat.markRead(buf);
   });
@@ -316,8 +368,48 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
 
   // ----- toasts -------------------------------------------------------------
 
-  const toasts = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' });
-  scope.children(toasts, () => chat.toasts.value.map((toast) => h('div', { class: `toast ${toast.kind}` }, toast.text)));
+  // Each toast is added and removed on its own, so a live region reads it
+  // once, and errors at once.
+  const politeToasts = h('div', { role: 'status' });
+  const errorToasts = h('div', { role: 'alert' });
+  const toasts = h('div', { class: 'toasts' }, politeToasts, errorToasts);
+  const shown = new Map<number, HTMLElement>();
+  scope.effect(() => {
+    const wanted = chat.toasts.value;
+    for (const [id, el] of shown) {
+      if (wanted.some((toast) => toast.id === id)) continue;
+      el.remove();
+      shown.delete(id);
+    }
+    for (const toast of wanted) {
+      if (shown.has(toast.id)) continue;
+      const el = h('div', { class: `toast ${toast.kind}` }, h('span', {}, toast.text), h('button', { type: 'button', class: 'icon-button', 'aria-label': t('nav.dismiss'), title: t('nav.dismiss'), onclick: () => chat.dismissToast(toast.id) }, icon('close')));
+      shown.set(toast.id, el);
+      (toast.kind === 'error' ? errorToasts : politeToasts).append(el);
+    }
+  });
+
+  // ----- first steps --------------------------------------------------------
+
+  // Nowhere yet: what one can do, instead of the server's log alone.
+  const step = (iconName: Parameters<typeof icon>[0], text: string, hint: string, act: () => void) =>
+    h('li', {}, h('button', { type: 'button', class: 'step', onclick: act }, icon(iconName), h('span', {}, h('strong', {}, text), h('span', { class: 'muted small' }, hint))));
+  const welcome = h(
+    'section',
+    { class: 'welcome', 'aria-labelledby': 'welcome-heading' },
+    h('h2', { id: 'welcome-heading' }, t('welcome.heading', { network: options.network })),
+    h(
+      'ul',
+      {},
+      step('hash', t('welcome.join'), t('welcome.joinHint'), switcher),
+      step('user', t('welcome.profile'), t('welcome.profileHint'), () => openSettings('profile')),
+      step('bell', t('welcome.notifications'), t('welcome.notificationsHint'), () => openSettings('notifications')),
+      step('keyboard', t('welcome.shortcuts'), t('welcome.shortcutsHint'), help),
+    ),
+  );
+  scope.effect(() => {
+    welcome.hidden = active.value.kind !== 'server' || chat.buffers.value.some((b) => b.kind !== 'server');
+  });
 
   // ----- settings -----------------------------------------------------------
 
@@ -330,7 +422,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     settings.replaceChildren(
       settingsView(
         settingsScope,
-        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.accountOffer ? { accountOffer: options.accountOffer } : {}), ...(options.relocalize ? { relocalize: options.relocalize } : {}) },
+        { chat, calls: options.calls, shortcuts: help, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.accountOffer ? { accountOffer: options.accountOffer } : {}), ...(options.relocalize ? { relocalize: options.relocalize } : {}) },
         () => settings.close(),
         tab,
       ),
@@ -361,12 +453,13 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   // ----- layout and drawers ---------------------------------------------------
 
   const scrim = h('div', { class: 'scrim', onclick: () => { sidebarOpen.value = false; if (narrow.peek()) membersOpen.value = false; } });
+  const main = h('main', { class: 'main' }, header, offline, callPanel(scope, options.calls, chat), welcome, paneHost);
   const shell = h(
     'div',
     { class: 'shell' },
     h('a', { class: 'skip', href: '#messages' }, t('app.skip')),
     sidebar,
-    h('main', { class: 'main' }, header, callPanel(scope, options.calls, chat), paneHost),
+    main,
     membersPanel,
     scrim,
     ringingView(scope, options.calls),
@@ -381,22 +474,60 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     shell.classList.toggle('members-open', showMembers);
     scrim.hidden = !(isNarrow && (sidebarOpen.value || showMembers));
   });
+  // Closed drawers are off screen: not for the keyboard or a screen reader
+  // either. An open one takes the focus, and gives it back.
+  let opener: HTMLElement | null = null;
+  scope.effect(() => {
+    const isNarrow = narrow.value;
+    const left = isNarrow && sidebarOpen.value;
+    const right = isNarrow && membersOpen.value && active.value.kind === 'channel';
+    const within = document.activeElement;
+    sidebar.inert = isNarrow && !left;
+    membersPanel.inert = isNarrow && !right;
+    main.inert = left || right;
+    if (left || right) {
+      if (within instanceof HTMLElement && main.contains(within)) opener = within;
+      (left ? sidebar : membersPanel).querySelector<HTMLElement>('button')?.focus();
+    } else if (opener) {
+      if (opener.isConnected && (!document.activeElement || document.activeElement === document.body)) opener.focus();
+      opener = null;
+    }
+  });
   // On phones the member drawer starts closed.
   if (narrow.peek()) membersOpen.value = false;
 
+  /** What Ctrl (or ⌘) with this key does. */
+  const shortcut = (e: KeyboardEvent): (() => void) | undefined => {
+    const key = `${e.shiftKey ? 'shift+' : ''}${e.key.toLowerCase()}`;
+    // On some keyboards `/` itself takes Shift.
+    if (e.key === '/') return help;
+    return new Map<string, () => void>([['k', switcher], ['shift+f', () => search()], [',', () => openSettings()]]).get(key);
+  };
+  /** Go `by` conversations on; with `unread`, only where something is. */
+  const goBy = (by: 1 | -1, unread: boolean) => {
+    const list = chat.buffers.peek();
+    const at = list.indexOf(active.peek());
+    const order = list.map((_, i) => list[(at + by * (i + 1) + 2 * list.length) % list.length]);
+    const next = order.find((b) => b && (!unread || b.unread.peek() > 0));
+    if (next) chat.select(chat.key(next.name.peek()));
+  };
+  const closePanels = () => {
+    // Focus can leave the dialog (e.g. after a passkey prompt).
+    if (settings.open) settings.close();
+    sidebarOpen.value = false;
+    if (narrow.peek()) membersOpen.value = false;
+  };
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      // Focus can leave the dialog (e.g. after a passkey prompt).
-      if (settings.open) settings.close();
-      sidebarOpen.value = false;
-      if (narrow.peek()) membersOpen.value = false;
-    }
-    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    if (e.key === 'Escape') closePanels();
+    // An open dialog keeps the keyboard to itself.
+    if (document.querySelector('dialog[open]')) return;
+    const act = commandKey(e) && !e.altKey ? shortcut(e) : undefined;
+    if (act) {
       e.preventDefault();
-      const list = chat.buffers.peek();
-      const idx = list.indexOf(active.peek());
-      const next = list[(idx + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length];
-      if (next) chat.select(chat.key(next.name.peek()));
+      act();
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      goBy(e.key === 'ArrowDown' ? 1 : -1, e.shiftKey);
     }
   };
   document.addEventListener('keydown', onKey);

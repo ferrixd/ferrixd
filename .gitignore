@@ -38,3 +38,8 @@ __pycache__/
 /loadtest-run
 /soak-run
 /restore-run
+
+# Browser tests: traces, reports, screenshots
+/web/test-results
+/web/playwright-report
+/web/media-results

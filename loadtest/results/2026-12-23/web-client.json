@@ -1,0 +1,26 @@
+{
+  "1.13.0": {
+    "browser": "Chromium 159.0.8154.112",
+    "startupCpuThrottling": 4,
+    "rounds": 3,
+    "first load JavaScript (gzip bytes)": 121757,
+    "first load CSS (gzip bytes)": 10457,
+    "everything (gzip bytes)": 349918,
+    "login screen shown (ms)": 187,
+    "connected after login (ms)": 508,
+    "200 messages arriving (main-thread ms)": 5634,
+    "opening a channel with 260 or more messages (main-thread ms)": 124
+  },
+  "1.14.0": {
+    "browser": "Chromium 159.0.8154.112",
+    "startupCpuThrottling": 4,
+    "rounds": 3,
+    "first load JavaScript (gzip bytes)": 140599,
+    "first load CSS (gzip bytes)": 13725,
+    "everything (gzip bytes)": 372031,
+    "login screen shown (ms)": 186,
+    "connected after login (ms)": 486,
+    "200 messages arriving (main-thread ms)": 256,
+    "opening a channel with 260 or more messages (main-thread ms)": 61
+  }
+}

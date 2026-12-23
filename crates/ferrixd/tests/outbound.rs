@@ -24,7 +24,7 @@ use ferrixd::update;
 use serde_json::{Value, json};
 use sha2::Digest;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::mpsc;
 
 /// Names that must never show up in a request.
@@ -352,10 +352,11 @@ async fn a_newer_release_shows_in_status_metrics_and_to_operators() {
 /// Offline, rate limited, broken: an error to look up, and the server goes on.
 #[tokio::test]
 async fn a_failed_update_check_is_only_noted() {
-    let closed = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    // Bound but not listening: it refuses connections, and no other server
+    // of these tests can be given the port meanwhile.
+    let refusing = TcpSocket::new_v4().unwrap();
+    refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = format!("http://{}", refusing.local_addr().unwrap());
     let (limited, _a) = http("429 Too Many Requests", String::new()).await;
     let (broken, _b) = http("200 OK", "<html>not a manifest</html>".into()).await;
     for (source, expected) in [
