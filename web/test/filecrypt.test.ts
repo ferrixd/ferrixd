@@ -393,6 +393,8 @@ describe('upload', () => {
     const list = uploadList(scope, buffer, target);
     const links: string[] = [];
     startUpload(buffer, target, new Blob(['a']), 'a.txt', (url) => links.push(url));
+    // Each is encrypted first, and the second could be done before the first.
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
     startUpload(buffer, target, new Blob(['b']), 'b.txt', (url) => links.push(url));
     await vi.waitFor(() => expect(requests).toHaveLength(2));
     requests[0]?.upload.onprogress?.({ lengthComputable: true, loaded: 1, total: 2 });
