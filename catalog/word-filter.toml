@@ -1,0 +1,22 @@
+name = "word-filter"
+summary = "Blocks channel messages that contain listed words"
+kind = "official"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+maintainer = "ferrixd"
+source = "https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/word-filter"
+abi = 3
+ferrixd = "1.4.0"
+capabilities = []
+description = """
+The smallest useful plugin, and the one to read first: one file, no SDK, no
+dependencies. A listed word blocks a message when it occurs as a whole word,
+in any case. The sender sees the configured reason."""
+config = """
+[plugins.config.word-filter]
+words = "casino, lottery"
+reason = "No advertising, please\""""
+
+[settings]
+words = "comma-separated words; empty blocks nothing"
+reason = "what the sender is told"

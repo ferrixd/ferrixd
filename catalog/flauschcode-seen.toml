@@ -1,0 +1,27 @@
+name = "flauschcode-seen"
+summary = "Answers !seen with when and where somebody was last active"
+kind = "community"
+version = "1.0.0"
+license = "MIT"
+maintainer = "FlauschCode"
+source = "https://github.com/ferrixd/ferrixd-plugins"
+revision = "d7d559967120f7c4adff889953a8fac3c2edff1e"
+language = "German"
+abi = 3
+ferrixd = "1.4.0"
+tested = "1.15.0"
+capabilities = ["send_message"]
+description = """
+Never repeats what was said, and keeps quiet about secret and private channels. Needs `[plugins] tick_secs = 1` to answer."""
+config = '''
+[plugins]
+tick_secs = 1
+
+[plugins.grants]
+"50-seen" = ["send_message"]
+
+[plugins.config."50-seen"]
+hide_channels = "#ops, #staff"'''
+
+[settings]
+hide_channels = "channels it says nothing about (#ops)"
