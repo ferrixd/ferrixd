@@ -2174,6 +2174,7 @@ async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
     ctx.server.history.load(
         "#private",
         std::sync::Arc::new(ferrixd::history::StoredMessage {
+            withheld_from: None,
             msgid: "reloaded".to_owned(),
             time_ms: 1,
             source: "alice!a@h".to_owned(),
@@ -10172,4 +10173,197 @@ async fn a_metadata_sync_that_does_not_fit_is_postponed() {
     a.send("METADATA #small SYNC").await;
     a.expect(" metadata #small").await;
     a.expect("BATCH -").await;
+}
+
+/// A registered client with `caps` (may be empty) that joined `channels`.
+async fn client(ctx: &ConnContext, port: u16, nick: &str, caps: &str, channels: &[&str]) -> Conn {
+    let mut conn = Conn::spawn(ctx.clone(), port);
+    if caps.is_empty() {
+        conn.register(nick).await;
+    } else {
+        conn.register_caps(nick, caps).await;
+    }
+    for channel in channels {
+        conn.send(&format!("JOIN {channel}")).await;
+        conn.expect(" 366 ").await;
+    }
+    conn.sync().await;
+    conn
+}
+
+/// Send `line` and return everything received up to the next barrier.
+async fn reply(conn: &mut Conn, line: &str) -> String {
+    conn.sync().await;
+    conn.send(line).await;
+    conn.sync().await
+}
+
+fn context_with_casemapping(casemapping: CaseMapping) -> ConnContext {
+    let mut ctx = test_context();
+    let info = ServerInfo {
+        casemapping,
+        ..ctx.server.info.clone()
+    };
+    ctx.server = Server::new(info);
+    ctx
+}
+
+#[tokio::test]
+async fn tagmsg_obeys_the_moderated_mode() {
+    let ctx = test_context();
+    let mut op = client(&ctx, 13001, "opal", "message-tags", &["#m"]).await;
+    let mut usr = client(&ctx, 13002, "usr", "message-tags", &["#m"]).await;
+    reply(&mut op, "MODE #m +m").await;
+    let refused = reply(&mut usr, "@+draft/react=x;+draft/reply=1 TAGMSG #m").await;
+    assert!(refused.contains(" 404 usr #m "), "{refused}");
+    assert!(!op.sync().await.contains("TAGMSG"));
+    reply(&mut op, "MODE #m +v usr").await;
+    let sent = reply(&mut usr, "@+draft/react=x;+draft/reply=1 TAGMSG #m").await;
+    assert!(!sent.contains(" 404 "), "{sent}");
+    assert!(op.sync().await.contains("TAGMSG #m"));
+}
+
+#[tokio::test]
+async fn tagmsg_reaches_a_statusmsg_audience_only() {
+    let ctx = test_context();
+    let caps = "message-tags draft/chathistory batch draft/event-playback";
+    let mut op = client(&ctx, 13003, "opal", caps, &["#m"]).await;
+    let mut usr = client(&ctx, 13004, "usr", caps, &["#m"]).await;
+    let mut other = client(&ctx, 13005, "other", caps, &["#m"]).await;
+    let sent = reply(&mut usr, "@+draft/react=x TAGMSG @#m").await;
+    assert!(!sent.contains(" 401 "), "{sent}");
+    assert!(op.sync().await.contains("TAGMSG @#m"));
+    assert!(!other.sync().await.contains("TAGMSG"));
+    let history = reply(&mut other, "CHATHISTORY LATEST #m * 50").await;
+    assert!(!history.contains("TAGMSG"), "{history}");
+}
+
+#[tokio::test]
+async fn a_nick_ban_covers_the_rfc1459_spellings() {
+    let ctx = context_with_casemapping(CaseMapping::Rfc1459);
+    let mut op = client(&ctx, 13006, "opal", "", &["#m"]).await;
+    reply(&mut op, "MODE #m +b us[r]!*@*").await;
+    let mut same = client(&ctx, 13007, "us{r}", "", &[]).await;
+    let joined = reply(&mut same, "JOIN #m").await;
+    assert!(joined.contains(" 474 "), "{joined}");
+    ctx.server
+        .add_kline("k{x}!*@*".into(), "no".into(), "test".into());
+    assert!(ctx.server.matches_kline("K[X]!u@h").is_some());
+
+    let ascii = test_context();
+    let mut op = client(&ascii, 13008, "opal", "", &["#m"]).await;
+    reply(&mut op, "MODE #m +b us[r]!*@*").await;
+    let mut other = client(&ascii, 13009, "us{r}", "", &[]).await;
+    let joined = reply(&mut other, "JOIN #m").await;
+    assert!(joined.contains(" JOIN "), "{joined}");
+}
+
+#[tokio::test]
+async fn an_ipv4_client_on_a_dual_stack_listener_is_an_ipv4_client() {
+    let ctx = test_context();
+    let mut mapped = Conn::spawn_from(ctx.clone(), "[::ffff:192.0.2.7]:4000", false);
+    let welcome = mapped.register("mapped").await;
+    assert!(welcome.contains("mapped!~mapped@192.0.2.7"), "{welcome}");
+    ctx.server
+        .add_dline("192.0.2.*".into(), "range".into(), "test".into());
+    let mut banned = Conn::spawn_from(ctx.clone(), "[::ffff:192.0.2.8]:4001", false);
+    banned.expect("D-Lined: range").await;
+
+    // An address never starts a parameter with a colon.
+    let mut local = Conn::spawn_from(ctx, "[::1]:4002", false);
+    let welcome = local.register("local").await;
+    assert!(welcome.contains("local!~local@0::1"), "{welcome}");
+}
+
+#[tokio::test]
+async fn a_kick_on_an_anonymous_channel_names_nobody() {
+    let ctx = test_context();
+    let caps = "message-tags draft/chathistory batch draft/event-playback";
+    let mut op = client(&ctx, 13010, "opal", caps, &["&an"]).await;
+    let mut wit = client(&ctx, 13011, "wit", caps, &["&an"]).await;
+    let _usr = client(&ctx, 13012, "usr", caps, &["&an"]).await;
+    reply(&mut op, "MODE &an +a").await;
+    wit.sync().await;
+    reply(&mut op, "KICK &an usr").await;
+    let seen = wit.sync().await;
+    assert!(seen.contains("KICK &an anonymous :anonymous"), "{seen}");
+    assert!(!seen.contains("opal"), "{seen}");
+    let history = reply(&mut wit, "CHATHISTORY LATEST &an * 50").await;
+    let kick = history.lines().find(|l| l.contains(" KICK ")).unwrap();
+    assert!(kick.contains("KICK &an anonymous :anonymous"), "{kick}");
+}
+
+#[tokio::test]
+async fn read_markers_end_with_their_guest_and_never_lie_ahead() {
+    let ctx = test_context();
+    let mut usr = client(&ctx, 13013, "usr", "draft/read-marker", &[]).await;
+    let set = reply(&mut usr, "MARKREAD #m timestamp=2999-01-01T00:00:00.000Z").await;
+    assert!(set.contains("MARKREAD #m timestamp="), "{set}");
+    assert!(!set.contains("2999"), "{set}");
+    // Kept through a nick change …
+    reply(&mut usr, "NICK moved").await;
+    let kept = reply(&mut usr, "MARKREAD #m").await;
+    assert!(kept.contains("MARKREAD #m timestamp="), "{kept}");
+    // … which leaves nothing at the old nick, and gone with the user.
+    let mut next = client(&ctx, 13014, "usr", "draft/read-marker", &[]).await;
+    let none = reply(&mut next, "MARKREAD #m").await;
+    assert!(none.contains("MARKREAD #m *"), "{none}");
+    usr.send("QUIT").await;
+    usr.expect("ERROR").await;
+    reply(&mut next, "NICK moved").await;
+    let none = reply(&mut next, "MARKREAD #m").await;
+    assert!(none.contains("MARKREAD #m *"), "{none}");
+    let long = "x".repeat(300);
+    let refused = reply(&mut next, &format!("MARKREAD {long}")).await;
+    assert!(
+        refused.contains("FAIL MARKREAD INVALID_PARAMS"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn read_markers_are_bounded_and_deleted_with_the_account() {
+    let ctx = test_context();
+    let mut alice = client(&ctx, 13017, "alice", "draft/account-registration", &[]).await;
+    let made = reply(&mut alice, "REGISTER * * password1").await;
+    assert!(made.contains("REGISTER SUCCESS"), "{made}");
+    let server = &ctx.server;
+    for i in 0..1100 {
+        server.read_marker_advance("a\0alice", &format!("#c{i}"), 1000 + i);
+    }
+    assert_eq!(server.read_marker_get("a\0alice", "#c99"), None);
+    assert_eq!(server.read_marker_get("a\0alice", "#c100"), Some(1100));
+    let dropped = reply(&mut alice, "ACCOUNT DROP password1").await;
+    assert!(dropped.contains("DROPPED"), "{dropped}");
+    assert_eq!(server.read_marker_get("a\0alice", "#c1000"), None);
+}
+
+#[tokio::test]
+async fn silence_covers_tagmsg_invite_and_the_history() {
+    let ctx = test_context();
+    let caps = "message-tags draft/chathistory batch draft/event-playback";
+    let mut bad = client(&ctx, 13015, "bad", caps, &["#i"]).await;
+    let mut usr = client(&ctx, 13016, "usr", caps, &[]).await;
+    reply(&mut bad, "PRIVMSG usr :before").await;
+    reply(&mut usr, "SILENCE +bad!*@*").await;
+    for line in [
+        "PRIVMSG usr :hidden",
+        "@+typing=active TAGMSG usr",
+        "@+draft/react=x TAGMSG usr",
+        "INVITE usr #i",
+    ] {
+        reply(&mut bad, line).await;
+    }
+    let seen = usr.sync().await;
+    for word in ["hidden", "TAGMSG", "INVITE"] {
+        assert!(!seen.contains(word), "{word}: {seen}");
+    }
+    reply(&mut usr, "SILENCE -bad!*@*").await;
+    let history = reply(&mut usr, "CHATHISTORY LATEST bad * 50").await;
+    assert!(history.contains("before"), "{history}");
+    assert!(!history.contains("hidden"), "{history}");
+    assert!(!history.contains("TAGMSG"), "{history}");
+    // The sender's own history shows what it sent.
+    let own = reply(&mut bad, "CHATHISTORY LATEST usr * 50").await;
+    assert!(own.contains("hidden"), "{own}");
 }

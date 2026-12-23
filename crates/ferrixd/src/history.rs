@@ -227,6 +227,18 @@ pub struct StoredMessage {
     pub target: String,
     /// The message text.
     pub text: String,
+    /// The recipient (its direct-message identity) this message was not
+    /// delivered to, because it had silenced the sender: it stays out of that
+    /// user's history, and in the sender's.
+    pub withheld_from: Option<String>,
+}
+
+impl StoredMessage {
+    /// Whether `identity` may see this message in its history.
+    #[must_use]
+    pub fn visible_to(&self, identity: &str) -> bool {
+        self.withheld_from.as_deref() != Some(identity)
+    }
 }
 
 /// The longest text a line `:<source> <COMMAND> <target> :<text>` can carry
@@ -825,7 +837,7 @@ impl History {
     /// conversation (see [`pair_key`]), which the stored `target` alone cannot
     /// give (it names whoever received the last message).
     #[must_use]
-    pub fn targets(&self, after: &Selector, before: &Selector) -> Vec<(String, u64)> {
+    pub fn targets(&self, me: &str, after: &Selector, before: &Selector) -> Vec<(String, u64)> {
         let lo = selector_time(after).unwrap_or(0);
         let hi = selector_time(before).unwrap_or(u64::MAX);
         let (lo, hi) = (lo.min(hi), lo.max(hi));
@@ -835,7 +847,10 @@ impl History {
             // A target belongs to the window by its *latest* message (one that
             // has newer messages after the window is not listed); the bounds
             // are exclusive.
-            if let Some(last) = ring.iter().rev().find(|m| m.kind.is_message())
+            if let Some(last) = ring
+                .iter()
+                .rev()
+                .find(|m| m.kind.is_message() && m.visible_to(me))
                 && last.time_ms > lo
                 && last.time_ms < hi
             {
@@ -930,6 +945,7 @@ mod tests {
 
     fn msg(id: u64, t: u64) -> Arc<StoredMessage> {
         Arc::new(StoredMessage {
+            withheld_from: None,
             msgid: format!("{id:016x}"),
             time_ms: t,
             source: "n!u@h".to_owned(),

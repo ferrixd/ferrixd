@@ -143,6 +143,12 @@ impl TokenBucket {
     }
 }
 
+/// `peer` with an IPv4-mapped IPv6 address turned into the IPv4 one.
+#[must_use]
+pub fn canonical_peer(peer: SocketAddr) -> SocketAddr {
+    SocketAddr::new(peer.ip().to_canonical(), peer.port())
+}
+
 /// Drive a single client connection to completion. `cert_fp` is the SHA-256
 /// fingerprint of the client's TLS certificate, if it presented one (SASL
 /// EXTERNAL); `None` for plaintext or certless connections. `secure` records
@@ -159,6 +165,9 @@ pub async fn serve<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let started = Instant::now();
+    // An IPv4 client on a dual-stack listener arrives as `::ffff:192.0.2.1`.
+    // It is the IPv4 address everywhere: limits, bans, blocklists, cloaks.
+    let peer = canonical_peer(peer);
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = FramedRead::new(read_half, IrcCodec::new(ctx.max_line));
     let writer = FramedWrite::new(write_half, IrcCodec::new(ctx.max_line));
@@ -174,7 +183,7 @@ pub async fn serve<S>(
     }
 
     // D-Line: refuse a banned IP before doing any further work.
-    if let Some(reason) = ctx.server.matches_dline(&peer.ip().to_string()) {
+    if let Some(reason) = ctx.server.matches_dline(&crate::mask::ip_text(peer.ip())) {
         info!(event = "connection.rejected", %peer, cause = "dline", "connection rejected: D-Lined");
         let bytes = Line::bare()
             .command("ERROR")
@@ -205,7 +214,8 @@ pub async fn serve<S>(
         .dnsbl
         .check(
             peer.ip(),
-            ctx.server.is_webirc_gateway_ip(&peer.ip().to_string()),
+            ctx.server
+                .is_webirc_gateway_ip(&crate::mask::ip_text(peer.ip())),
             &ctx.server.metrics,
         )
         .await
@@ -228,7 +238,7 @@ pub async fn serve<S>(
 
     // Create the client's registry entry and bounded outbound mailbox.
     let id = ctx.server.alloc_id();
-    let (entry, rx) = ClientEntry::new(id, peer.ip().to_string(), ctx.sendq_lines);
+    let (entry, rx) = ClientEntry::new(id, crate::mask::ip_text(peer.ip()), ctx.sendq_lines);
     {
         let mut d = entry.data.lock();
         d.secure = secure;

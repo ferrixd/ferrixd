@@ -34,6 +34,9 @@ pub struct Query {
     pub text: Option<String>,
     /// Maximum results.
     pub limit: usize,
+    /// The identity that searches: messages withheld from it (their sender
+    /// was silenced) are left out.
+    pub reader: String,
 }
 
 /// The read side of the search index.
@@ -98,6 +101,9 @@ impl SearchIndex {
             args.push(Value::Text(expr));
         }
 
+        sql.push_str(" AND h.withheld_from IS NOT ?");
+        args.push(Value::Text(query.reader.clone()));
+
         // Visibility scope.
         let mut scope: Vec<String> = Vec::new();
         if !query.targets.is_empty() {
@@ -156,6 +162,7 @@ impl SearchIndex {
         let mut stmt = connection.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(args), |row| {
             Ok(StoredMessage {
+                withheld_from: None,
                 msgid: row.get(0)?,
                 time_ms: row.get::<_, i64>(1)? as u64,
                 source: row.get(2)?,
@@ -217,6 +224,7 @@ mod tests {
         let (_, sink) = crate::persist::open(&path.display().to_string(), 10).unwrap();
         let msg = |n: u64, src: &str, target: &str, text: &str| {
             Arc::new(StoredMessage {
+                withheld_from: None,
                 msgid: format!("m{n}"),
                 time_ms: n,
                 source: format!("{src}!u@h"),
@@ -320,6 +328,7 @@ mod tests {
                 ("#busy", "deploy again")
             };
             let m = Arc::new(StoredMessage {
+                withheld_from: None,
                 msgid: format!("m{n}"),
                 time_ms: n,
                 source: "a!u@h".to_owned(),

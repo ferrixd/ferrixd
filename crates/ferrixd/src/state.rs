@@ -1569,7 +1569,7 @@ pub struct Server {
     /// `draft/read-marker` state: `owner\0folded_target` → last-read time in
     /// epoch milliseconds. Owners are accounts when logged in (so markers sync
     /// across a user's connections), otherwise folded nicks.
-    read_markers: DashMap<String, u64>,
+    read_markers: DashMap<String, HashMap<String, u64>>,
     /// Trusted WEBIRC gateways (swappable by `REHASH`). Empty disables `WEBIRC`.
     webirc: RwLock<Vec<crate::config::WebircConfig>>,
     /// Configured S2S link definitions (refreshed by `REHASH`), so operator
@@ -1730,8 +1730,11 @@ impl Server {
             // password compare runs in constant time; we deliberately test every
             // matching gateway (no early return) so timing does not reveal which
             // gateway name or which host entry matched.
-            let host_ok =
-                gw.name == gateway && gw.hosts.iter().any(|h| crate::mask::matches(h, source_ip));
+            let host_ok = gw.name == gateway
+                && gw
+                    .hosts
+                    .iter()
+                    .any(|h| crate::mask::matches_ip(h, source_ip));
             let pass_ok = crate::s2s::tokens_match(&gw.password, password);
             ok |= host_ok & pass_ok;
         }
@@ -2141,6 +2144,7 @@ impl Server {
         if let Some(store) = self.chanreg.get() {
             store.save_device(account, device, json.as_deref(), updated_ms);
         }
+        self.forget_evicted_devices();
         if !self.links.is_empty() {
             let msg = crate::s2s::LinkMessage::KeySync {
                 account: account.to_owned(),
@@ -2150,6 +2154,22 @@ impl Server {
             };
             self.propagate_to_links(&msg.to_line());
         }
+    }
+
+    /// Delete the stored removal records the key directory no longer keeps.
+    fn forget_evicted_devices(&self) {
+        for (account, device) in self.keys.take_evicted() {
+            if let Some(store) = self.chanreg.get() {
+                store.delete_device(&account, &device);
+            }
+        }
+    }
+
+    /// Drop removal records of devices older than
+    /// [`crate::e2ee::TOMBSTONE_TTL_MS`].
+    pub fn expire_device_tombstones(&self) {
+        self.keys.expire_tombstones(now_millis());
+        self.forget_evicted_devices();
     }
 
     /// Load or create the VAPID key once Web Push is enabled (saved with
@@ -2487,6 +2507,7 @@ impl Server {
                 updated_ms,
             );
         }
+        self.forget_evicted_devices();
         true
     }
 
@@ -2519,7 +2540,7 @@ impl Server {
         self.webirc
             .read()
             .iter()
-            .any(|gw| gw.hosts.iter().any(|h| crate::mask::matches(h, ip)))
+            .any(|gw| gw.hosts.iter().any(|h| crate::mask::matches_ip(h, ip)))
     }
 
     /// Check a client's `PASS` credential against the configured connection
@@ -2627,10 +2648,18 @@ impl Server {
         } else {
             source_mask
         };
+        // A KICK names its victim first (`victim reason`).
+        let text = if anonymous && kind == crate::history::MessageKind::Kick {
+            let reason = text.split_once(' ').map_or("", |(_, reason)| reason);
+            format!("{} {reason}", ANONYMOUS.0)
+        } else {
+            text
+        };
         self.record_channel_history(
             folded,
             None,
             Arc::new(crate::history::StoredMessage {
+                withheld_from: None,
                 msgid,
                 time_ms,
                 source: source_mask.to_owned(),
@@ -2745,7 +2774,7 @@ impl Server {
         masks.is_empty()
             || masks
                 .iter()
-                .any(|m| crate::mask::matches(m, hostmask) || crate::mask::matches(m, ip))
+                .any(|m| self.user_matches(m, hostmask) || crate::mask::matches_ip(m, ip))
     }
 
     /// `(servers, users)` reachable through the directly-linked peer `sid`,
@@ -3317,6 +3346,7 @@ impl Server {
                 &folded,
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
+                    withheld_from: None,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: self.info.name.clone(),
@@ -3360,6 +3390,7 @@ impl Server {
             self.history.record(
                 &self.dm_key(&self.info.name, &folded),
                 Arc::new(crate::history::StoredMessage {
+                    withheld_from: None,
                     msgid,
                     time_ms: now_ms,
                     source: self.info.name.clone(),
@@ -5141,6 +5172,12 @@ impl Server {
             // message is identical on every server (cross-server msgid refs).
             let msgid = msgid.unwrap_or_else(|| self.history.next_msgid());
             let now_ms = time_ms.unwrap_or_else(now_millis);
+            // The recipient's SILENCE list applies to remote senders too: what
+            // it withholds is not in the recipient's history either (the
+            // sender's own server keeps the sender's copy).
+            if client.silences(source, self.info.casemapping) {
+                return;
+            }
             // The conversation of the user it is delivered to, not of
             // whoever holds its nick once the plugins ran.
             let key = crate::history::pair_key(
@@ -5150,6 +5187,7 @@ impl Server {
             self.history.record(
                 &key,
                 Arc::new(crate::history::StoredMessage {
+                    withheld_from: None,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: source.to_owned(),
@@ -5173,10 +5211,6 @@ impl Server {
                 .with_oper(oper);
             if let Some(tags) = tags {
                 event = event.with_client_tags(tags);
-            }
-            // The recipient's SILENCE list applies to remote senders too.
-            if client.silences(source) {
-                return;
             }
             crate::deliver::to_client(&client, &event);
             if !notice && crate::webpush::pushable(text) {
@@ -5874,6 +5908,7 @@ impl Server {
                 &folded,
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
+                    withheld_from: None,
                     msgid: msgid.to_owned(),
                     time_ms: batch.time_ms,
                     source: batch.source.clone(),
@@ -5986,12 +6021,18 @@ impl Server {
             if lines.iter().all(|(text, _)| text.is_empty()) {
                 return;
             }
+            // The recipient's SILENCE list applies to remote senders too, and
+            // to its history.
+            if client.silences(&batch.source, self.info.casemapping) {
+                return;
+            }
             batch.lines = lines;
             let target_nick = client.nick();
             let joined = join_batch_lines(&batch.lines);
             self.history.record(
                 &key,
                 Arc::new(crate::history::StoredMessage {
+                    withheld_from: None,
                     msgid: msgid.to_owned(),
                     time_ms: batch.time_ms,
                     source: batch.source.clone(),
@@ -6001,10 +6042,6 @@ impl Server {
                     text: joined.clone(),
                 }),
             );
-            // The recipient's SILENCE list applies to remote senders too.
-            if client.silences(&batch.source) {
-                return;
-            }
             let message = RemoteMultiline {
                 msgid,
                 source: &batch.source,
@@ -6173,8 +6210,9 @@ impl Server {
                 return;
             }
         }
-        if self.is_channel(target) {
-            let folded = self.fold(target);
+        let (status, channel_name) = crate::command::split_status(self, target);
+        if self.is_channel(channel_name) {
+            let folded = self.fold(channel_name);
             let Some(channel) = self.find_channel(&folded) else {
                 return;
             };
@@ -6187,14 +6225,21 @@ impl Server {
             let (msgid, now_ms) = origin
                 .clone()
                 .unwrap_or_else(|| (self.history.next_msgid(), now_millis()));
-            let event = crate::deliver::Event::new(format!(":{source} TAGMSG {display}"))
+            let wire_target = crate::command::status_target(status, &display);
+            let event = crate::deliver::Event::new(format!(":{source} TAGMSG {wire_target}"))
                 .with_client_tags(tags.to_owned())
                 .with_time(format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account.clone())
                 .with_bot(bot)
                 .with_oper(oper);
-            crate::deliver::to_channel_capped(&channel, &event, crate::cap::Cap::MessageTags, None);
+            crate::deliver::to_channel_capped_status(
+                &channel,
+                &event,
+                crate::cap::Cap::MessageTags,
+                status,
+                None,
+            );
             // Kept like on the sender's server: reactions, their withdrawal
             // and `+draft/persist` replay to event-playback clients here too
             // (typing and other ephemeral tags do not).
@@ -6204,11 +6249,12 @@ impl Server {
                     Some("+draft/persist" | "+draft/react" | "+draft/unreact")
                 )
             });
-            if persist && !hides_members {
+            if persist && !hides_members && status.is_none() {
                 self.record_channel_history(
                     &folded,
                     Some(&channel),
                     Arc::new(crate::history::StoredMessage {
+                        withheld_from: None,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source.to_owned(),
@@ -6221,12 +6267,15 @@ impl Server {
             }
             self.relay_tagmsg(
                 source,
-                &display,
+                &wire_target,
                 tags,
                 Some(origin_sid),
                 Some((msgid.as_str(), now_ms)),
             );
         } else if let Some(client) = self.find_client(&self.fold(target)) {
+            if client.silences(source, self.info.casemapping) {
+                return;
+            }
             // The origin's id and time where it sent them (a 1.8 server), so a
             // redaction of the event finds this copy too.
             let (msgid, now_ms) = origin
@@ -6245,6 +6294,7 @@ impl Server {
                 self.history.record(
                     &self.dm_key(source_nick, &self.fold(target)),
                     Arc::new(crate::history::StoredMessage {
+                        withheld_from: None,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source.to_owned(),
@@ -6279,7 +6329,7 @@ impl Server {
     }
 
     /// Relay a `TAGMSG` to each peer that has a member of `channel_display`
-    /// (except `origin_sid`), mirroring [`Server::relay_channel_message`].
+    /// (a STATUSMSG sigil included, except `origin_sid`), mirroring [`Server::relay_channel_message`].
     pub fn relay_tagmsg(
         &self,
         source: &str,
@@ -6291,20 +6341,9 @@ impl Server {
         if self.links.is_empty() {
             return;
         }
-        let Some(channel) = self.find_channel(&self.fold(channel_display)) else {
+        let Some(peers) = self.channel_link_peers(channel_display) else {
             return;
         };
-        let sids: HashSet<String> = channel
-            .data
-            .lock()
-            .remote_members
-            .values()
-            .map(|m| m.server_sid.clone())
-            .collect();
-        if sids.is_empty() {
-            return;
-        }
-        let peers: HashSet<String> = sids.iter().filter_map(|sid| self.route_for(sid)).collect();
         let bytes = crate::s2s::LinkMessage::TagMessage {
             source: source.to_owned(),
             target: channel_display.to_owned(),
@@ -6369,7 +6408,7 @@ impl Server {
         self.ip_bans
             .lock()
             .iter()
-            .find(|b| crate::mask::matches(&b.mask, ip))
+            .find(|b| crate::mask::matches_ip(&b.mask, ip))
             .map(|b| b.reason.clone())
     }
 
@@ -6968,8 +7007,7 @@ impl Server {
         for channel in founded {
             self.drop_channel_registration(&channel);
         }
-        let prefix = format!("{folded}\0");
-        self.read_markers.retain(|k, _| !k.starts_with(&prefix));
+        self.read_markers.remove(&format!("a\0{folded}"));
         self.history.erase_account_dms(name);
         if let Some(host) = self.filehost.get().cloned() {
             let account = folded.clone();
@@ -7116,13 +7154,19 @@ impl Server {
         bans.len() != before
     }
 
+    /// [`crate::mask::matches_user`] with this network's casemapping.
+    #[must_use]
+    pub fn user_matches(&self, mask: &str, hostmask: &str) -> bool {
+        crate::mask::matches_user(mask, hostmask, self.info.casemapping)
+    }
+
     /// The ban reason if `hostmask` (`nick!user@host`) matches any K-Line.
     #[must_use]
     pub fn matches_kline(&self, hostmask: &str) -> Option<String> {
         self.server_bans
             .lock()
             .iter()
-            .find(|b| crate::mask::matches(&b.mask, hostmask))
+            .find(|b| self.user_matches(&b.mask, hostmask))
             .map(|b| b.reason.clone())
     }
 
@@ -7131,7 +7175,7 @@ impl Server {
     pub fn kill_matching(&self, mask: &str, reason: &str) -> usize {
         let mut count = 0;
         for entry in self.clients.iter() {
-            if crate::mask::matches(mask, &entry.real_hostmask()) {
+            if self.user_matches(mask, &entry.real_hostmask()) {
                 entry.request_kill(reason);
                 count += 1;
             }
@@ -7144,7 +7188,7 @@ impl Server {
         let mut count = 0;
         for entry in self.clients.iter() {
             let ip = entry.data.lock().real_ip.clone();
-            if crate::mask::matches(mask, &ip) {
+            if crate::mask::matches_ip(mask, &ip) {
                 entry.request_kill(reason);
                 count += 1;
             }
@@ -7318,20 +7362,41 @@ impl Server {
     /// The stored read marker for `owner` on `folded_target`, if any.
     #[must_use]
     pub fn read_marker_get(&self, owner: &str, folded_target: &str) -> Option<u64> {
-        self.read_markers
-            .get(&format!("{owner}\0{folded_target}"))
-            .map(|v| *v)
+        self.read_markers.get(owner)?.get(folded_target).copied()
     }
 
     /// Advance the read marker (markers only move forward — an older timestamp
     /// leaves the stored one untouched). Returns the effective marker.
+    ///
+    /// Nothing was read in the future, so a later time counts as now. An owner
+    /// has at most [`MAX_READ_MARKERS`]; beyond that the oldest one goes.
     pub fn read_marker_advance(&self, owner: &str, folded_target: &str, time_ms: u64) -> u64 {
-        let mut slot = self
-            .read_markers
-            .entry(format!("{owner}\0{folded_target}"))
-            .or_insert(time_ms);
-        *slot = (*slot).max(time_ms);
-        *slot
+        let time_ms = time_ms.min(now_millis());
+        let mut markers = self.read_markers.entry(owner.to_owned()).or_default();
+        if let Some(slot) = markers.get_mut(folded_target) {
+            *slot = (*slot).max(time_ms);
+            return *slot;
+        }
+        if markers.len() >= MAX_READ_MARKERS
+            && let Some(oldest) = markers
+                .iter()
+                .min_by_key(|(_, time)| **time)
+                .map(|(target, _)| target.clone())
+        {
+            markers.remove(&oldest);
+        }
+        markers.insert(folded_target.to_owned(), time_ms);
+        time_ms
+    }
+
+    /// A user without an account keeps its read markers through a nick change.
+    pub fn read_marker_rename(&self, old_folded: &str, new_folded: &str) {
+        if old_folded != new_folded
+            && let Some((_, markers)) = self.read_markers.remove(&format!("n\0{old_folded}"))
+        {
+            self.read_markers
+                .insert(format!("n\0{new_folded}"), markers);
+        }
     }
 
     // ------------------------------------------------------------- MONITOR ---
@@ -7546,6 +7611,9 @@ impl Server {
 
     /// Release a folded nickname from the registry.
     pub fn release_nick(&self, folded: &str) {
+        // Markers of a user without an account belong to that user, not to
+        // whoever takes the nick next.
+        self.read_markers.remove(&format!("n\0{folded}"));
         self.clients.remove(folded);
     }
 
@@ -7558,7 +7626,7 @@ impl Server {
         match self.channels.entry(folded.to_owned()) {
             Entry::Occupied(o) => (o.get().clone(), false),
             Entry::Vacant(v) => {
-                let channel = Arc::new(ChannelEntry::new(display_name));
+                let channel = Arc::new(ChannelEntry::new(display_name, self.info.casemapping));
                 // A registered channel is re-seeded with its saved topic + modes.
                 if let Some(record) = self.registered_channels.get(folded) {
                     seed_from_registration(&channel, &record);
@@ -7590,7 +7658,7 @@ impl Server {
                 (channel, false)
             }
             Entry::Vacant(v) => {
-                let channel = Arc::new(ChannelEntry::new(display_name));
+                let channel = Arc::new(ChannelEntry::new(display_name, self.info.casemapping));
                 if let Some(record) = self.registered_channels.get(folded) {
                     seed_from_registration(&channel, &record);
                 } else {
@@ -7753,18 +7821,10 @@ impl Server {
             // A running channel call moves with its channel, and so do read
             // markers (history and registration moved above).
             self.calls.rename_channel(old_folded, &new_folded, new_name);
-            let suffix = format!("\0{old_folded}");
-            let moved: Vec<(String, u64)> = self
-                .read_markers
-                .iter()
-                .filter(|e| e.key().ends_with(&suffix))
-                .map(|e| (e.key().clone(), *e.value()))
-                .collect();
-            for (key, value) in moved {
-                self.read_markers.remove(&key);
-                let owner = &key[..key.len() - suffix.len()];
-                self.read_markers
-                    .insert(format!("{owner}\0{new_folded}"), value);
+            for mut markers in self.read_markers.iter_mut() {
+                if let Some(time) = markers.remove(old_folded) {
+                    markers.insert(new_folded.clone(), time);
+                }
             }
         }
         announce(&channel);
@@ -8944,7 +9004,9 @@ impl Server {
         let event = crate::deliver::Event::new(body)
             .with_time(format_server_time(now_millis()))
             .with_account(source.account.clone());
-        crate::deliver::to_client(&target, &event);
+        if !target.silences(&source.hostmask(), self.info.casemapping) {
+            crate::deliver::to_client(&target, &event);
+        }
         crate::deliver::to_channel_capped(&channel, &event, crate::cap::Cap::InviteNotify, None);
     }
 
@@ -9990,6 +10052,7 @@ impl Server {
                 &folded,
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
+                    withheld_from: None,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: source.to_owned(),
@@ -10651,11 +10714,11 @@ impl ClientEntry {
     /// Whether this client has silenced `source_mask` (`SILENCE`), so a private
     /// message from it must not be delivered.
     #[must_use]
-    pub fn silences(&self, source_mask: &str) -> bool {
+    pub fn silences(&self, source_mask: &str, casemapping: crate::casemap::CaseMapping) -> bool {
         let d = self.data.lock();
         d.silence
             .iter()
-            .any(|mask| crate::mask::matches(mask, source_mask))
+            .any(|mask| crate::mask::matches_user(mask, source_mask, casemapping))
     }
 }
 
@@ -10919,7 +10982,7 @@ pub struct ChannelEntry {
 }
 
 impl ChannelEntry {
-    fn new(display_name: &str) -> Self {
+    fn new(display_name: &str, casemapping: crate::casemap::CaseMapping) -> Self {
         let modes = if crate::casemap::is_modeless_channel(display_name) {
             ChannelModes::modeless()
         } else {
@@ -10928,6 +10991,7 @@ impl ChannelEntry {
         Self {
             data: Mutex::new(ChannelData {
                 name: display_name.to_owned(),
+                casemapping,
                 topic: None,
                 members: HashMap::new(),
                 remote_members: HashMap::new(),
@@ -10981,6 +11045,8 @@ impl ChannelEntry {
 pub struct ChannelData {
     /// Display name (original case of first creator).
     pub name: String,
+    /// How the network folds nicks, for the masks of the lists below.
+    pub casemapping: crate::casemap::CaseMapping,
     /// Current topic, if set.
     pub topic: Option<Topic>,
     /// Local members, keyed by client id (stable across nick changes).
@@ -11058,7 +11124,7 @@ impl ChannelData {
     pub fn is_silenced(&self, hostmask: &str, account: Option<&str>) -> bool {
         let matches = |ban: &Ban| {
             let mask = ban.mask.strip_prefix(MUTE_PREFIX).unwrap_or(&ban.mask);
-            ban_matches(mask, hostmask, account)
+            ban_matches(mask, hostmask, account, self.casemapping)
         };
         self.bans.iter().any(matches) && !self.exceptions.iter().any(matches)
     }
@@ -11070,7 +11136,7 @@ impl ChannelData {
     pub fn is_banned(&self, hostmask: &str, account: Option<&str>) -> bool {
         self.bans
             .iter()
-            .any(|b| ban_matches(&b.mask, hostmask, account))
+            .any(|b| ban_matches(&b.mask, hostmask, account, self.casemapping))
     }
 
     /// Whether the user matches any `+e` ban exception (overrides a `+b` ban).
@@ -11078,7 +11144,7 @@ impl ChannelData {
     pub fn is_excepted(&self, hostmask: &str, account: Option<&str>) -> bool {
         self.exceptions
             .iter()
-            .any(|b| ban_matches(&b.mask, hostmask, account))
+            .any(|b| ban_matches(&b.mask, hostmask, account, self.casemapping))
     }
 
     /// Whether the user matches any `+I` invite exception (bypasses `+i`).
@@ -11086,7 +11152,7 @@ impl ChannelData {
     pub fn matches_invex(&self, hostmask: &str, account: Option<&str>) -> bool {
         self.invex
             .iter()
-            .any(|b| ban_matches(&b.mask, hostmask, account))
+            .any(|b| ban_matches(&b.mask, hostmask, account, self.casemapping))
     }
 }
 
@@ -11155,6 +11221,9 @@ pub(crate) fn apply_list_mode(
     }
 }
 
+/// Read markers kept per account (or, without one, per connected nick).
+pub(crate) const MAX_READ_MARKERS: usize = 1000;
+
 /// Pending invitations kept per channel.
 const MAX_PENDING_INVITES: usize = 256;
 
@@ -11197,14 +11266,19 @@ pub(crate) fn valid_list_mask(letter: char, mask: &str) -> bool {
 
 /// Match a `+b` ban mask against a user (supporting the `~a:` account extban).
 /// A mute matches nobody here: see [`ChannelData::is_silenced`].
-fn ban_matches(mask: &str, hostmask: &str, account: Option<&str>) -> bool {
+fn ban_matches(
+    mask: &str,
+    hostmask: &str,
+    account: Option<&str>,
+    casemapping: crate::casemap::CaseMapping,
+) -> bool {
     if mask.starts_with(MUTE_PREFIX) {
         return false;
     }
     if let Some(pattern) = mask.strip_prefix("~a:") {
         return account.is_some_and(|a| crate::mask::matches(pattern, a));
     }
-    crate::mask::matches(mask, hostmask)
+    crate::mask::matches_user(mask, hostmask, casemapping)
 }
 
 /// A channel `+b` ban entry.
@@ -12977,6 +13051,7 @@ mod tests {
         let server = test_server();
         let dm = |account: &str, text: &str| {
             Arc::new(crate::history::StoredMessage {
+                withheld_from: None,
                 msgid: server.history.next_msgid(),
                 time_ms: now_millis(),
                 source: format!("{account}!u@h"),
@@ -13651,6 +13726,7 @@ mod tests {
             folded: server.dm_key("alice", "bob"),
             destination: crate::session::HistoryDestination::Private,
             message: crate::history::StoredMessage {
+                withheld_from: None,
                 msgid: "B1".to_owned(),
                 time_ms: 1,
                 source: source.to_owned(),
@@ -14039,6 +14115,7 @@ mod tests {
         server.register_link(link);
         let stored = |msgid: &str| {
             Arc::new(crate::history::StoredMessage {
+                withheld_from: None,
                 msgid: msgid.to_owned(),
                 time_ms: 1,
                 source: "n!u@h".to_owned(),
@@ -14132,6 +14209,7 @@ mod tests {
         let (link, mut rx) = link_handle("2BB", "irc.b");
         server.register_link(link);
         let stored = crate::history::StoredMessage {
+            withheld_from: None,
             msgid: "B".to_owned(),
             time_ms: 1,
             source: "n!u@h".to_owned(),
@@ -14144,6 +14222,7 @@ mod tests {
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2"]);
         // A single-line message names only itself.
         let single = crate::history::StoredMessage {
+            withheld_from: None,
             text: "one".to_owned(),
             ..stored.clone()
         };
@@ -14153,6 +14232,7 @@ mod tests {
         // than 1.9.1): every line removed is named.
         let line = |id: &str| {
             Arc::new(crate::history::StoredMessage {
+                withheld_from: None,
                 msgid: id.to_owned(),
                 ..single.clone()
             })
@@ -15489,6 +15569,7 @@ mod tests {
         let server = test_server();
         let msg = |id: &str| {
             Arc::new(crate::history::StoredMessage {
+                withheld_from: None,
                 msgid: id.to_owned(),
                 time_ms: 1,
                 source: "n!u@h".to_owned(),

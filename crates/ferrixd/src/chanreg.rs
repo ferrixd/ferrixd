@@ -427,6 +427,17 @@ impl ChanRegStore {
         }
     }
 
+    /// Delete a device's row: a removal that need not be remembered any more.
+    pub fn delete_device(&self, account: &str, device: &str) {
+        let result = self.connection.lock().execute(
+            "DELETE FROM e2ee_devices WHERE account = ?1 AND device = ?2 AND record = '*'",
+            params![account, device],
+        );
+        if let Err(err) = result {
+            warn!(%err, %account, %device, "deleting an E2EE removal record failed");
+        }
+    }
+
     /// The stored VAPID key (PKCS#8): `Ok(None)` when there is none.
     ///
     /// # Errors

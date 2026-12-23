@@ -288,7 +288,7 @@ pub async fn serve<S: Service>(
     let slots = Arc::new(Slots::default());
     loop {
         let (stream, peer) = match listener.accept().await {
-            Ok(pair) => pair,
+            Ok((stream, peer)) => (stream, crate::connection::canonical_peer(peer)),
             Err(err) => {
                 debug!(%err, "http accept failed");
                 tokio::time::sleep(Duration::from_millis(50)).await;

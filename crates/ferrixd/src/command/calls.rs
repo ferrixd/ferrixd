@@ -52,7 +52,10 @@ impl Session {
     /// an unreachable user, so nobody learns they were blocked.
     fn call_permitted(&self, dest: &Arc<state::ClientEntry>) -> bool {
         let (nick, user, host) = self.identity();
-        if dest.silences(&format!("{nick}!{user}@{host}")) {
+        if dest.silences(
+            &format!("{nick}!{user}@{host}"),
+            self.server.info.casemapping,
+        ) {
             return false;
         }
         match self.server.calls.privacy(dest.id) {

@@ -581,6 +581,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                         "always-on sessions expired"
                     );
                 }
+                housekeeping.expire_device_tombstones();
                 housekeeping.nicks.purge_expired();
                 housekeeping.registration.purge();
                 housekeeping.auth_throttle.purge();

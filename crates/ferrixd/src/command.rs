@@ -980,11 +980,21 @@ fn render_stored_line(
 
 /// A STATUSMSG target (`@#chan`, `+#chan`) split into whether only ops
 /// (`Some(true)`) or ops and voiced (`Some(false)`) get it, and the channel.
-fn split_status<'a>(server: &state::Server, target: &'a str) -> (Option<bool>, &'a str) {
+pub(crate) fn split_status<'a>(server: &state::Server, target: &'a str) -> (Option<bool>, &'a str) {
     match target.split_at_checked(1) {
         Some(("@", rest)) if server.is_channel(rest) => (Some(true), rest),
         Some(("+", rest)) if server.is_channel(rest) => (Some(false), rest),
         _ => (None, target),
+    }
+}
+
+/// The target of a message to `channel`, limited to its operators
+/// (`Some(true)`) or its operators and voiced members (`Some(false)`).
+pub(crate) fn status_target(status: Option<bool>, channel: &str) -> String {
+    match status {
+        Some(true) => format!("@{channel}"),
+        Some(false) => format!("+{channel}"),
+        None => channel.to_owned(),
     }
 }
 
@@ -1376,6 +1386,10 @@ pub fn normalize_ban_mask(mask: &str) -> String {
         format!("{mask}!*@*")
     }
 }
+
+/// The longest target `MARKREAD` takes, in bytes: longer than any channel,
+/// nick or account name.
+const MAX_MARKER_TARGET_LEN: usize = 256;
 
 impl Session {
     // ----------------------------------------------------------------- CAP ---
@@ -2769,6 +2783,13 @@ impl Session {
         Some((data.name.clone(), reason))
     }
 
+    /// The identity a message of ours to `dest` is withheld from: the
+    /// recipient's, if it silenced us (`SILENCE`).
+    fn withheld_from(&self, dest: &ClientEntry, source_mask: &str) -> Option<String> {
+        dest.silences(source_mask, self.server.info.casemapping)
+            .then(|| self.server.client_dm_identity(dest))
+    }
+
     fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
         // A STATUSMSG batch (`@#chan`) goes to the members its lines reach.
         let (status, channel_name) = split_status(&self.server, target);
@@ -2839,12 +2860,17 @@ impl Session {
                 // its own replies (a labeled batch keeps its label): as the
                 // lines do.
                 let mask = format!("{nick}!{user}@{host}");
-                let echo = self.caps().has(Cap::EchoMessage) || !dest.silences(&mask);
+                let echo = self.caps().has(Cap::EchoMessage)
+                    || !dest.silences(&mask, self.server.info.casemapping);
                 self.deliver_own_capped(&event, echo, Cap::Multiline);
                 return;
             }
-            // Of a multiclient recipient, only the devices with the cap.
-            deliver::to_client_capped(&dest, &event, Cap::Multiline);
+            // Of a multiclient recipient, only the devices with the cap; to
+            // someone who silenced us as little as the lines.
+            let mask = format!("{nick}!{user}@{host}");
+            if !dest.silences(&mask, self.server.info.casemapping) {
+                deliver::to_client_capped(&dest, &event, Cap::Multiline);
+            }
         }
         // The sender sees its own batch frames only with echo-message; its
         // other devices see them as they see its lines, each if it reads
@@ -3121,6 +3147,7 @@ impl Session {
             return false;
         }
         if !current_folded.is_empty() {
+            self.server.read_marker_rename(&current_folded, &folded);
             self.server.release_nick(&current_folded);
         }
         // The owner is back: its hold has done its job.
@@ -3921,6 +3948,7 @@ impl Session {
                     &folded,
                     HistoryDestination::Channel(channel.clone()),
                     StoredMessage {
+                        withheld_from: None,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source_mask.clone(),
@@ -3933,11 +3961,7 @@ impl Session {
                 );
             }
 
-            let wire_target = match status {
-                Some(true) => format!("@{display}"),
-                Some(false) => format!("+{display}"),
-                None => display.clone(),
-            };
+            let wire_target = status_target(status, &display);
             let body = Line::user(&nick, &user, &host)
                 .command(command)
                 .param(&wire_target)
@@ -4081,6 +4105,7 @@ impl Session {
                         &key,
                         HistoryDestination::Private,
                         StoredMessage {
+                            withheld_from: None,
                             msgid: msgid.clone(),
                             time_ms: now_ms,
                             source: source_mask.clone(),
@@ -4159,10 +4184,15 @@ impl Session {
                 &self.server.dm_identity(&nick),
                 &self.server.client_dm_identity(&dest),
             );
+            // A SILENCE'd sender is dropped without telling either side (the
+            // point of a server-side ignore).
+            let withheld_from = self.withheld_from(&dest, &source_mask);
+            let silenced = withheld_from.is_some();
             self.record_message(
                 &key,
                 HistoryDestination::Private,
                 StoredMessage {
+                    withheld_from,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: source_mask.clone(),
@@ -4193,9 +4223,6 @@ impl Session {
             if let Some(reference) = batch_ref {
                 event = event.with_batch(Cap::Multiline, reference.to_owned());
             }
-            // A SILENCE'd sender is dropped without telling either side (the
-            // point of a server-side ignore).
-            let silenced = dest.silences(&source_mask);
             // A line of a batch to oneself goes to every device once, as its
             // recipient, by the sender's own path below (this connection's
             // copy keeps the batch's label).
@@ -4320,32 +4347,24 @@ impl Session {
             )
         });
 
-        if self.server.is_channel(target) {
-            let folded = self.server.fold(target);
+        let (status, channel_name) = split_status(&self.server, target);
+        if self.server.is_channel(channel_name) {
+            let folded = self.server.fold(channel_name);
             let Some(channel) = self.server.find_channel(&folded) else {
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
                 return;
             };
-            let hostmask = self.entry.hostmask();
-            let account = self.account();
-            let (display, blocked, anonymous) = {
-                let d = channel.data.lock();
-                let member = d.member(self.entry.id);
-                (
-                    d.name.clone(),
-                    (d.modes.no_external && member.is_none())
-                        || banned_from_speaking(&d, member, &hostmask, account.as_deref()),
-                    d.modes.anonymous,
-                )
-            };
-            if blocked {
-                self.numeric(
-                    ERR_CANNOTSENDTOCHAN,
-                    &[&display],
-                    Some("Cannot send to channel"),
-                );
+            // The same rules as for PRIVMSG: tags are shown to the channel
+            // and hold text, so whoever may not speak may not send them.
+            if let Some((display, reason)) = self.channel_send_refusal(&channel, false) {
+                self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
                 return;
             }
+            let (display, anonymous) = {
+                let d = channel.data.lock();
+                (d.name.clone(), d.modes.anonymous)
+            };
+            let wire_target = status_target(status, &display);
             // RFC 2811 `+a`: typing notices and reactions must not unmask the
             // sender either.
             let (shown, account, is_bot, is_oper) = if anonymous {
@@ -4354,22 +4373,30 @@ impl Session {
             } else {
                 (source_mask.clone(), self.account(), is_bot, is_oper)
             };
-            let event = Event::new(format!(":{shown} TAGMSG {display}"))
+            let event = Event::new(format!(":{shown} TAGMSG {wire_target}"))
                 .with_client_tags(tagstr.clone())
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account)
                 .with_bot(is_bot)
                 .with_oper(is_oper);
-            deliver::to_channel_capped(&channel, &event, Cap::MessageTags, Some(self.entry.id));
+            deliver::to_channel_capped_status(
+                &channel,
+                &event,
+                Cap::MessageTags,
+                status,
+                Some(self.entry.id),
+            );
             if echo && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
             }
-            if persist && !channel_hides_members(&channel) {
+            // Not for STATUSMSG: the whole channel reads the history.
+            if persist && status.is_none() && !channel_hides_members(&channel) {
                 self.server.record_channel_history(
                     &folded,
                     Some(&channel),
                     Arc::new(StoredMessage {
+                        withheld_from: None,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: shown.clone(),
@@ -4384,7 +4411,7 @@ impl Session {
             // useless if they stop at the server boundary).
             self.server.relay_tagmsg(
                 &source_mask,
-                &display,
+                &wire_target,
                 &tagstr,
                 None,
                 Some((msgid.as_str(), now_ms)),
@@ -4400,6 +4427,7 @@ impl Session {
                         self.server.history.record(
                             &self.server.dm_key(&nick, &folded),
                             Arc::new(StoredMessage {
+                                withheld_from: None,
                                 msgid: msgid.clone(),
                                 time_ms: now_ms,
                                 source: source_mask.clone(),
@@ -4439,10 +4467,13 @@ impl Session {
                 .with_account(self.account())
                 .with_bot(is_bot)
                 .with_oper(is_oper);
+            let withheld_from = self.withheld_from(&dest, &source_mask);
+            let silenced = withheld_from.is_some();
             if persist {
                 self.server.history.record(
                     &self.server.dm_key(&nick, &dest.nick()),
                     Arc::new(StoredMessage {
+                        withheld_from,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source_mask.clone(),
@@ -4455,7 +4486,7 @@ impl Session {
             }
             // To oneself as to anyone: the delivered copy, plus the (labeled)
             // echo with echo-message — like PRIVMSG to oneself.
-            if dest.caps().has(Cap::MessageTags) {
+            if !silenced && dest.caps().has(Cap::MessageTags) {
                 deliver::to_client(&dest, &event);
             }
             if echo && self.caps().has(Cap::MessageTags) {
@@ -5595,9 +5626,16 @@ impl Session {
         }
 
         let kicker = self.entry.nick();
+        // The default reason is the kicker's nick, except where RFC 2811 `+a`
+        // hides who that is.
+        let default_reason = if channel.data.lock().modes.anonymous {
+            state::ANONYMOUS.0
+        } else {
+            kicker.as_str()
+        };
         // KICKLEN is advertised, so it is enforced.
         let reason = truncate_chars(
-            params.get(2).copied().unwrap_or(kicker.as_str()),
+            params.get(2).copied().unwrap_or(default_reason),
             MAX_KICK_LEN,
         );
         let (nick, user, host) = self.identity();
@@ -5787,7 +5825,11 @@ impl Session {
             .param(&display)
             .body();
         let event = self.event(body);
-        deliver::to_client(&target, &event);
+        // Not to someone who silenced the inviter, who is not told either.
+        let mask = format!("{nick}!{user}@{host}");
+        if !target.silences(&mask, self.server.info.casemapping) {
+            deliver::to_client(&target, &event);
+        }
         // invite-notify: let capable channel members see the invitation —
         // except where RFC 2811 hides members from each other (+q, +a).
         if !channel_hides_members(&channel) {
@@ -6351,7 +6393,9 @@ impl Session {
         let events = self.caps().has(Cap::EventPlayback);
         // One snapshot for resolving the cursor and selecting the page: a
         // message appended between the two must not evict the cursor.
-        let view = self.server.history.view(&folded, events);
+        let mut view = self.server.history.view(&folded, events);
+        let me = self.server.dm_identity(&self.entry.nick());
+        view.retain(|m| m.visible_to(&me));
         // A cursor the history cannot find gives an empty answer, which is
         // not the end of the history.
         let resolves = |sel: &Selector| History::resolves_in(&view, sel);
@@ -6599,7 +6643,7 @@ impl Session {
         let mine = self.entry.data.lock().channels.clone();
         let me = self.server.dm_identity(&self.entry.nick());
         let mut found: Vec<(String, u64)> = Vec::new();
-        for (key, time_ms) in self.server.history.targets(&after, &before) {
+        for (key, time_ms) in self.server.history.targets(&me, &after, &before) {
             if found.len() >= limit {
                 break;
             }
@@ -7609,7 +7653,7 @@ impl Session {
         };
         // The address that must be allow-listed is the genuine peer (the
         // gateway), never a value the gateway supplied.
-        let source_ip = self.peer.ip().to_string();
+        let source_ip = crate::mask::ip_text(self.peer.ip());
         if !self.server.webirc_authorize(&source_ip, gateway, password) {
             self.quit = Some("WEBIRC authentication failed".to_owned());
             return;
@@ -7620,7 +7664,7 @@ impl Session {
             self.quit = Some("WEBIRC: invalid IP address".to_owned());
             return;
         };
-        let real_ip = parsed_ip.to_string();
+        let real_ip = crate::mask::ip_text(parsed_ip);
         // The gateway passed its own D-Line at connect; now enforce the *real*
         // client's IP against the D-Line list too.
         if let Some(reason) = self.server.matches_dline(&real_ip) {
@@ -7628,7 +7672,14 @@ impl Session {
             return;
         }
         // `secure` in the options marks the client↔gateway leg as TLS.
-        let secure = params.get(4..).is_some_and(|opts| opts.contains(&"secure"));
+        let secure = params.get(4..).is_some_and(|opts| {
+            opts.iter()
+                .flat_map(|o| o.split_ascii_whitespace())
+                .any(|o| {
+                    let o = o.trim_start_matches(':');
+                    o == "secure" || o.starts_with("secure=")
+                })
+        });
         // The host name goes into every hostmask and ban match: only a
         // plain DNS name is taken, anything else (`!`, `@`, `*`, a leading
         // `:`) falls back to the address.
@@ -8638,6 +8689,11 @@ impl Session {
             self.fail("MARKREAD", "NEED_MORE_PARAMS", &["*"], "Missing parameters");
             return;
         };
+        // Only what can be a conversation: a channel, a nick or an account.
+        if target.len() > MAX_MARKER_TARGET_LEN || target.contains(' ') || target.starts_with(':') {
+            self.fail("MARKREAD", "INVALID_PARAMS", &["*"], "Invalid target");
+            return;
+        }
         let folded = self.server.fold(target);
         let owner = self.server.read_marker_owner(&self.entry);
         let stored = match params.get(1) {
@@ -8826,6 +8882,7 @@ mod stored_lines_tests {
 
     fn stored(text: &str) -> StoredMessage {
         StoredMessage {
+            withheld_from: None,
             msgid: "m1".to_owned(),
             time_ms: 0,
             source: "a!b@c".to_owned(),

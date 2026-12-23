@@ -2353,7 +2353,10 @@ pub fn remote_may_call(
     from: &crate::state::RemoteUser,
     dest: &Arc<ClientEntry>,
 ) -> bool {
-    if dest.silences(&format!("{}!{}@{}", from.nick, from.user, from.host)) {
+    if dest.silences(
+        &format!("{}!{}@{}", from.nick, from.user, from.host),
+        server.info.casemapping,
+    ) {
         return false;
     }
     match server.calls.privacy(dest.id) {
