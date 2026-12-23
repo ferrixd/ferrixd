@@ -2,7 +2,7 @@
 name = "ferrix-protocol-fuzz"
 version = "0.0.0"
 publish = false
-edition = "2021"
+edition = "2024"
 
 # Detach from the main workspace: cargo-fuzz builds on nightly with libFuzzer
 # and its own profiles, which must not perturb the stable workspace.
@@ -14,10 +14,55 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 ferrix-protocol = { path = "../crates/ferrix-protocol" }
+ferrixd = { path = "../crates/ferrixd" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+base64 = "0.23"
 
 [[bin]]
 name = "parse_message"
 path = "fuzz_targets/parse_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s2s_frame"
+path = "fuzz_targets/s2s_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ts6_frame"
+path = "fuzz_targets/ts6_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "websocket"
+path = "fuzz_targets/websocket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scram"
+path = "fuzz_targets/scram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webauthn"
+path = "fuzz_targets/webauthn.rs"
 test = false
 doc = false
 bench = false

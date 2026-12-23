@@ -1,0 +1,5 @@
+GET /%41 HTTP/1.1
+Host: a
+Forwarded: for="[2001:db8::1]:47";by=a, for=1.1.1.1
+Range: bytes=-7
+

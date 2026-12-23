@@ -69,7 +69,7 @@ pub fn valid_sid(s: &str) -> bool {
 pub fn valid_uid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 9
-        && valid_sid(&s[..3])
+        && s.get(..3).is_some_and(valid_sid)
         && b[3..]
             .iter()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -1583,6 +1583,7 @@ mod tests {
         assert!(valid_uid("42XA0B3CZ"));
         assert!(!valid_uid("1AA17")); // a ferrix UID is not TS6-shaped
         assert!(!valid_uid("1AAaaaaaa"));
+        assert!(!valid_uid("12\u{37d}AAAAA")); // nine bytes, cut inside a letter
     }
 
     #[test]

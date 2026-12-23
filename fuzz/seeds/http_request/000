@@ -1,0 +1,7 @@
+GET /files/a?x=1 HTTP/1.1
+Host: a
+Range: bytes=1-5
+If-Range: "a"
+Accept-Encoding: gzip;q=0, br
+Cookie: a=b
+

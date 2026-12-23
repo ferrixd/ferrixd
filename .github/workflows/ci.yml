@@ -459,8 +459,25 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
-      - name: Build fuzz target
-        run: cargo fuzz build parse_message
+      # What earlier runs found interesting, so that each run goes further.
+      - uses: actions/cache@v5
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
 
-      - name: Short fuzz run
-        run: cargo fuzz run parse_message -- -max_total_time=60 -runs=2000000
+      - name: Build the fuzz targets
+        run: cargo fuzz build
+
+      - name: Short fuzz runs
+        run: ci/fuzz/run.sh 40
+
+      - name: Keep only the inputs that add coverage
+        if: success()
+        run: ci/fuzz/run.sh minimize
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
