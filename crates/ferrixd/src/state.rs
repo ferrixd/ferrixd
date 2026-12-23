@@ -1380,6 +1380,8 @@ pub struct Server {
     /// The `[tls]` section last applied, for certificate reloads that do not
     /// re-read the whole file (file watch, ACME renewal).
     tls_config: RwLock<Option<crate::config::TlsConfig>>,
+    /// Tells the ACME manager that `REHASH` applied a `[tls]` section.
+    pub(crate) tls_changed: tokio::sync::Notify,
     /// Serializes `REHASH` and TLS-only reloads (file watch, ACME), so a
     /// reload that read the `[tls]` section before a `REHASH` cannot install
     /// that stale policy after it.
@@ -1646,6 +1648,7 @@ impl Server {
             monitors: DashMap::new(),
             bans: Mutex::new(Vec::new()),
             tls_config: RwLock::new(None),
+            tls_changed: tokio::sync::Notify::new(),
             tls_reload: Mutex::new(()),
             search: OnceLock::new(),
             registration: crate::verify::Registration::default(),
@@ -6634,6 +6637,7 @@ impl Server {
         *self.webirc.write() = config.webirc.clone();
         self.services.set_configs(config.services.clone());
         *self.tls_config.write() = Some(config.tls.clone());
+        self.tls_changed.notify_one();
         self.nicks.set_policy(config.nicks.clone());
         self.dnsbl.set_config(config.dnsbl.clone());
         self.host_names.set_config(config.dns.clone());
@@ -13256,6 +13260,7 @@ mod tests {
             dev_hostnames: vec!["localhost".to_owned()],
             reload_interval_secs: 0,
             acme: None,
+            hsts_max_age_secs: None,
             post_quantum: Default::default(),
         };
         let server = test_server();

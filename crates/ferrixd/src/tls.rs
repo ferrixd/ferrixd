@@ -128,30 +128,31 @@ pub fn leaf_not_after(cfg: &TlsConfig) -> Option<u64> {
     cert_not_after(certs.first()?.as_ref())
 }
 
+/// Split one TLV off `input`: (tag, contents, rest).
+fn tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first & 0x80 == 0 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 || rest.len() < n {
+            return None;
+        }
+        let len = rest[..n]
+            .iter()
+            .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+        (len, &rest[n..])
+    };
+    Some((tag, rest.get(..len)?, rest.get(len..)?))
+}
+
 /// Read `notAfter` (Unix seconds) out of a DER X.509 certificate.
 ///
 /// A deliberately tiny DER walk — Certificate → tbsCertificate → validity —
 /// rather than a full X.509 parser: it only needs to find one field.
 #[must_use]
 pub fn cert_not_after(der: &[u8]) -> Option<u64> {
-    /// Split one TLV off `input`: (tag, contents, rest).
-    fn tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-        let (&tag, rest) = input.split_first()?;
-        let (&first, rest) = rest.split_first()?;
-        let (len, rest) = if first & 0x80 == 0 {
-            (usize::from(first), rest)
-        } else {
-            let n = usize::from(first & 0x7f);
-            if n == 0 || n > 4 || rest.len() < n {
-                return None;
-            }
-            let len = rest[..n]
-                .iter()
-                .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
-            (len, &rest[n..])
-        };
-        Some((tag, rest.get(..len)?, rest.get(len..)?))
-    }
     let (_, cert, _) = tlv(der)?; // Certificate SEQUENCE
     let (_, tbs, _) = tlv(cert)?; // tbsCertificate SEQUENCE
     let mut rest = tbs;
@@ -180,6 +181,47 @@ pub fn cert_not_after(der: &[u8]) -> Option<u64> {
     let (month, day, hour, min, sec) = (field(0)?, field(2)?, field(4)?, field(6)?, field(8)?);
     let iso = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.000Z");
     crate::state::parse_server_time(&iso).map(|ms| ms / 1000)
+}
+
+/// The DNS names (`subjectAltName`) of a DER X.509 certificate, in lower
+/// case.
+#[must_use]
+pub fn cert_dns_names(der: &[u8]) -> Option<Vec<String>> {
+    /// `id-ce-subjectAltName`, 2.5.29.17.
+    const SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x11];
+    let (_, cert, _) = tlv(der)?;
+    let (_, mut tbs, _) = tlv(cert)?;
+    // The extensions are the explicit [3] field.
+    let extensions = loop {
+        let (tag, field, rest) = tlv(tbs)?;
+        if tag == 0xa3 {
+            break field;
+        }
+        tbs = rest;
+    };
+    let (_, mut extensions, _) = tlv(extensions)?;
+    while let Some((_, extension, rest)) = tlv(extensions) {
+        extensions = rest;
+        let (_, oid, mut value) = tlv(extension)?;
+        if oid != SUBJECT_ALT_NAME {
+            continue;
+        }
+        let (tag, _, after) = tlv(value)?;
+        if tag == 0x01 {
+            value = after; // the `critical` flag
+        }
+        let (_, octets, _) = tlv(value)?;
+        let (_, mut names, _) = tlv(octets)?;
+        let mut found = Vec::new();
+        while let Some((tag, name, rest)) = tlv(names) {
+            names = rest;
+            if tag == 0x82 {
+                found.push(std::str::from_utf8(name).ok()?.to_ascii_lowercase());
+            }
+        }
+        return Some(found);
+    }
+    Some(Vec::new())
 }
 
 /// TLS 1.2 + 1.3, or TLS 1.3 alone when post-quantum key exchange is
@@ -470,6 +512,7 @@ pub(crate) mod tests {
             dev_hostnames: vec!["localhost".to_owned()],
             reload_interval_secs: 0,
             acme: None,
+            hsts_max_age_secs: None,
             post_quantum: Default::default(),
         }
     }
@@ -514,6 +557,7 @@ pub(crate) mod tests {
             dev_hostnames: Vec::new(),
             reload_interval_secs: 0,
             acme: None,
+            hsts_max_age_secs: None,
             post_quantum: Default::default(),
         };
         assert!(shared.reload(&bad).is_err());

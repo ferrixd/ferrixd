@@ -61,6 +61,8 @@ ml-kem = { version = "0.3", default-features = false, features = ["hazmat", "zer
 # Reverse DNS: a safe wrapper of the system's `getnameinfo`, which the
 # standard library does not offer.
 dns-lookup = "4"
+# gzip for the answers of the dashboard API (in Rust: miniz_oxide).
+flate2 = "1"
 # Listening sockets that can share a port between IPv4 and IPv6 — already in
 # the tree through tokio.
 socket2 = "0.6"

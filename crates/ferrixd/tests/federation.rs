@@ -53,6 +53,7 @@ impl Node {
             dev_hostnames: Vec::new(),
             reload_interval_secs: 0,
             acme: None,
+            hsts_max_age_secs: None,
             post_quantum: Default::default(),
         }
     }

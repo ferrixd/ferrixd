@@ -445,14 +445,8 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     }
 
     // Built-in ACME certificate management.
-    if let Some(acme) = config.tls.acme.clone() {
-        let acme_server = server.clone();
-        tokio::spawn(async move {
-            if let Err(err) = crate::acme::run(acme, acme_server).await {
-                error!(event = "tls.acme_failed", err = %format!("{err:#}"), "ACME manager stopped");
-            }
-        });
-    }
+    // Idle without `[tls.acme]`, which a REHASH may add.
+    tokio::spawn(crate::acme::run(server.clone()));
     info!(
         accounts = server.accounts.len(),
         operators = server.opers.len(),

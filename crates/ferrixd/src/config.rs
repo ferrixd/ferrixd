@@ -2130,6 +2130,41 @@ pub struct TlsConfig {
     /// (TLS 1.3 only), `off` keeps classical ECDHE only.
     #[serde(default)]
     pub post_quantum: crate::pqtls::PostQuantum,
+    /// Seconds for which browsers are to open the server's name over HTTPS
+    /// only (`Strict-Transport-Security`, sent by the web client and the
+    /// dashboard over TLS). Unset: not sent. `0`: browsers forget it.
+    #[serde(default)]
+    pub hsts_max_age_secs: Option<u64>,
+}
+
+impl AcmeConfig {
+    fn validate(&self) -> Result<(), String> {
+        let by_dns = self.challenge == AcmeChallenge::Dns01;
+        if self.domains.is_empty() {
+            return Err("tls.acme.domains must list DNS names".to_owned());
+        }
+        for domain in &self.domains {
+            let plain = domain.strip_prefix("*.").unwrap_or(domain);
+            if plain.is_empty() || plain.contains(['/', ' ', '*', ':']) {
+                return Err(format!("tls.acme.domains: {domain:?} is not a DNS name"));
+            }
+            if plain != domain && !by_dns {
+                return Err(format!(
+                    "tls.acme.domains: {domain:?} needs challenge = \"dns-01\""
+                ));
+            }
+        }
+        if by_dns && self.dns_command.is_empty() {
+            return Err("tls.acme.challenge = \"dns-01\" needs a dns_command".to_owned());
+        }
+        if !by_dns && self.http_bind.is_none() {
+            return Err("tls.acme.challenge = \"http-01\" needs http_bind".to_owned());
+        }
+        if self.eab_key_id.is_some() != self.eab_hmac_key_env.is_some() {
+            return Err("tls.acme: eab_key_id and eab_hmac_key_env belong together".to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// Built-in ACME certificate management (`[tls.acme]`), see [`crate::acme`].
@@ -2146,10 +2181,32 @@ pub struct AcmeConfig {
     pub contact: Vec<String>,
     /// Directory for the account key, certificate and private key.
     pub dir: PathBuf,
+    /// How the CA checks that the domains are yours.
+    #[serde(default)]
+    pub challenge: AcmeChallenge,
     /// Where the HTTP-01 challenge responder listens. The CA connects to
     /// port 80 of every domain, so this must be reachable as such (directly,
-    /// or forwarded).
-    pub http_bind: SocketAddr,
+    /// or forwarded). Required for `http-01`, unused for `dns-01`.
+    #[serde(default)]
+    pub http_bind: Option<SocketAddr>,
+    /// The program that publishes the TXT record for `dns-01`: argv, run
+    /// with `FERRIXD_ACME_ACTION` (`present` or `cleanup`),
+    /// `FERRIXD_ACME_DOMAIN`, `FERRIXD_ACME_RECORD` and `FERRIXD_ACME_VALUE`
+    /// in its environment.
+    #[serde(default)]
+    pub dns_command: Vec<String>,
+    /// Seconds to wait after publishing the record, until every name server
+    /// of the zone has it.
+    #[serde(default = "default_dns_wait_secs")]
+    pub dns_wait_secs: u64,
+    /// The key id of an external account, for CAs that demand one (ZeroSSL,
+    /// Google Trust Services).
+    #[serde(default)]
+    pub eab_key_id: Option<String>,
+    /// Name of the environment variable holding the external account's HMAC
+    /// key (base64url, as the CA shows it).
+    #[serde(default)]
+    pub eab_hmac_key_env: Option<String>,
     /// You must accept the CA's terms of service.
     #[serde(default)]
     pub accept_terms: bool,
@@ -2158,6 +2215,23 @@ pub struct AcmeConfig {
     pub renew_before_days: u64,
 }
 
+/// How the CA checks control over a domain (`[tls.acme] challenge`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcmeChallenge {
+    /// It fetches a file from port 80 of the domain.
+    #[default]
+    #[serde(rename = "http-01")]
+    Http01,
+    /// It looks up a TXT record. Needs no open port, and the only way to a
+    /// wildcard certificate.
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+fn default_dns_wait_secs() -> u64 {
+    30
+}
 fn default_tls_reload_interval() -> u64 {
     60
 }
@@ -3012,17 +3086,7 @@ impl Config {
                         .to_owned(),
                 ));
             }
-            if acme.domains.is_empty()
-                || acme
-                    .domains
-                    .iter()
-                    .any(|d| d.is_empty() || d.contains(['/', ' ', '*']))
-            {
-                return Err(ConfigError::Invalid(
-                    "tls.acme.domains must list plain DNS names (no wildcards: HTTP-01 cannot validate them)"
-                        .to_owned(),
-                ));
-            }
+            acme.validate().map_err(ConfigError::Invalid)?;
         }
         if !has_files && !self.tls.self_signed_dev && self.tls.acme.is_none() {
             return Err(ConfigError::Invalid(

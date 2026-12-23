@@ -16,5 +16,5 @@
     "skipLibCheck": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "test", "vite.config.ts", "build-id.ts"]
+  "include": ["src", "test", "vite.config.ts", "build-id.ts", "compress.ts"]
 }

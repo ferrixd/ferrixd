@@ -320,6 +320,7 @@ async fn tls_registration_end_to_end() {
         dev_hostnames: vec!["localhost".to_owned()],
         reload_interval_secs: 0,
         acme: None,
+        hsts_max_age_secs: None,
         post_quantum: Default::default(),
     })
     .expect("server TLS config");
@@ -5387,6 +5388,24 @@ async fn filehost_uploads_over_http() {
             .starts_with("inline")
     );
 
+    // Only a part, and nothing at all if the client has it.
+    assert_eq!(got.header("accept-ranges"), Some("bytes"));
+    let etag = got.header("etag").unwrap().to_owned();
+    let with = async |name: &str, value: &str| {
+        request("GET", &location, &[(name, value)], None, Limits::default())
+            .await
+            .unwrap()
+    };
+    let part = with("Range", "bytes=1-3").await;
+    assert_eq!((part.status, &part.body[..]), (206, &b"PNG"[..]));
+    assert_eq!(part.header("content-range"), Some("bytes 1-3/9"));
+    assert_eq!(part.header("content-length"), Some("3"));
+    let past = with("Range", "bytes=9-").await;
+    assert_eq!(past.status, 416);
+    assert_eq!(past.header("content-range"), Some("bytes */9"));
+    let known = with("If-None-Match", &etag).await;
+    assert_eq!((known.status, known.body.len()), (304, 0));
+
     let options = request("OPTIONS", &upload, &[], None, Limits::default())
         .await
         .unwrap();
@@ -5557,7 +5576,7 @@ async fn filehost_is_zero_knowledge_by_default() {
             .unwrap()
             .contains("default-src 'self'")
     );
-    assert_eq!(page.header("vary"), Some("Sec-Fetch-Dest"));
+    assert_eq!(page.header("vary"), Some("Accept-Encoding, Sec-Fetch-Dest"));
 }
 
 #[tokio::test]
@@ -5911,6 +5930,7 @@ impl LinkNode {
             dev_hostnames: Vec::new(),
             reload_interval_secs: 0,
             acme: None,
+            hsts_max_age_secs: None,
             post_quantum: Default::default(),
         }
     }
@@ -7034,6 +7054,7 @@ fn leaf_identity(dir: &std::path::Path, tag: &str) -> (ferrixd::config::TlsConfi
         dev_hostnames: Vec::new(),
         reload_interval_secs: 0,
         acme: None,
+        hsts_max_age_secs: None,
         post_quantum: Default::default(),
     };
     (tls, generated.fingerprint)
@@ -11543,4 +11564,49 @@ async fn a_cloak_hides_the_host_name() {
         own.contains("~alice@host7.office.example.org 192.0.2.7 "),
         "{own}"
     );
+}
+
+#[tokio::test]
+async fn hsts_is_sent_over_https_only() {
+    use tokio::io::AsyncReadExt;
+    let config = "[tls]\nself_signed_dev = true\nhsts_max_age_secs = 86400\n";
+    let config = ferrixd::config::Config::from_toml(&format!(
+        "[server]\nname = \"irc.test\"\ntls_bind = \"127.0.0.1:0\"\n{config}"
+    ))
+    .unwrap();
+    let ctx = test_context();
+    ctx.server.apply_config(&config).unwrap();
+    let web = ferrixd::web::WebService::new(
+        ctx.clone(),
+        ferrixd::config::WebConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            tls: true,
+            public_url: None,
+            irc: true,
+            client: false,
+            root: String::new(),
+        },
+    );
+    let get = async |secure: bool| {
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        tokio::spawn(ferrixd::httpd::connection(
+            server,
+            "127.0.0.1:9".parse().unwrap(),
+            secure,
+            web.clone(),
+        ));
+        client
+            .write_all(b"GET /config.json HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        answer
+    };
+    assert!(
+        get(true)
+            .await
+            .contains("Strict-Transport-Security: max-age=86400\r\n")
+    );
+    assert!(!get(false).await.contains("Strict-Transport-Security"));
 }

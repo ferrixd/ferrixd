@@ -142,7 +142,7 @@ impl AdminService {
             } else {
                 request.path.as_str()
             };
-            crate::httpd::static_file(&self.root, path, "admin.html", Some("admin.html"))
+            crate::httpd::static_file(&request, &self.root, path, "admin.html", Some("admin.html"))
                 .await
                 .unwrap_or_else(|| Response::text(404, "not found"))
         } else {
@@ -398,6 +398,10 @@ fn command_privilege(cmd: &str, args: &[String]) -> Privilege {
 impl Service for AdminService {
     fn proxies(&self) -> crate::proxy::Proxies {
         self.server.proxies.clone()
+    }
+
+    fn hsts_max_age(&self) -> Option<u64> {
+        self.server.tls_config().and_then(|t| t.hsts_max_age_secs)
     }
 
     fn body_limit(&self, method: &str, path: &str) -> usize {
