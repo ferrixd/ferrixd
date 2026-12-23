@@ -580,7 +580,7 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "STATS",
         &[
-            "STATS u|o|k|d",
+            "STATS u|o|k|g|d",
             "Server statistics (most letters are operator-only).",
         ],
     ),
@@ -638,8 +638,8 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "ACCOUNT",
         &[
-            "ACCOUNT INFO|PASSWORD|CERT|EMAIL|DROP …",
-            "Manage your account: PASSWORD <old> <new>, CERT ADD [fp]|DEL <fp>|LIST, EMAIL <addr|*>, DROP <password>. Operators: ACCOUNT SET <account> …",
+            "ACCOUNT INFO|PASSWORD|RESET|CERT|EMAIL|DROP …",
+            "Manage your account: PASSWORD <old> <new>, RESET <account> [<code> <new>], CERT ADD [fp]|DEL <fp>|LIST, EMAIL <addr|*>, DROP <password>. Operators: ACCOUNT SET <account> …",
         ],
     ),
     (

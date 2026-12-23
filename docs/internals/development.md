@@ -91,16 +91,20 @@ non-negotiable:
 - **Spec drift**: `ci/ircv3-drafts.toml` pins every implemented draft spec;
   the weekly `spec-watch` workflow reports upstream changes and likely
   ratifications ([policy](/reference/capabilities#draft-specifications-and-ratification)).
-- **Fuzzing** the protocol parser (nightly toolchain):
+- **Fuzzing** the parsers (nightly toolchain):
 
   ```sh
   cargo install cargo-fuzz
-  cargo +nightly fuzz run parse_message
+  cargo +nightly fuzz list                    # one target per parser
+  mkdir -p fuzz/corpus/parse_message          # what a run found, git ignores it
+  cargo +nightly fuzz run parse_message fuzz/corpus/parse_message fuzz/seeds/parse_message
   ```
 
-  The harness asserts the parser never panics and respects its length
-  budgets on arbitrary input. If you touch `ferrix-protocol`, run the
-  fuzzer for a while before opening a PR.
+  The targets assert that nothing panics and that length budgets hold on
+  arbitrary input. If you touch a parser, run its target for a while before
+  opening a PR. `ci/fuzz/run.sh 40` runs all of them for 40 seconds each, as CI
+  does. A new parser for input from the network needs a target, with seeds of
+  real traffic in `fuzz/seeds/`.
 
 ## Load testing
 

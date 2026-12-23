@@ -48,9 +48,8 @@ Three deliberate exceptions:
 
 ## What ferrixd contains
 
-- **Protocol surface**: the RFC core plus 30 IRCv3 capabilities (34 with
-  search, calls, E2EE and Web Push enabled)
-  ([list](/reference/capabilities)) — what the server advertises, it enforces —
+- **Protocol surface**: the RFC core plus IRCv3
+  ([list of capabilities](/reference/capabilities)) — what the server advertises, it enforces —
   plus non-capability features (bot-mode, WEBIRC, UTF8ONLY, network-icon) and
   IRC over WebSockets (`ws://`/`wss://`).
 - **Federation**: complete state synchronization across multi-hop link trees
@@ -61,10 +60,10 @@ Three deliberate exceptions:
 - **Persistence**: message history (with `msgid` continuity), channel
   registrations, and self-registered accounts survive restarts; the write-behind
   queue is drained on graceful shutdown.
-- **Security**: zero `unsafe`, a fuzzed parser, TLS-first transport, Argon2id
+- **Security**: zero `unsafe`, fuzzed parsers, TLS-first transport, Argon2id
   credentials, and the DoS controls in [Limits](/reference/limits).
 - **Density**: ~100k concurrent connections per node demonstrated.
-- **Releases**: prebuilt binaries for 7 targets with a checksum-verifying
+- **Releases**: prebuilt binaries for many platforms with a checksum-verifying
   installer ([installation](/guide/installation)).
 
 ## Since 1.0

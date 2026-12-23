@@ -14,9 +14,13 @@ been reviewed, and how, is in [Security Reviews](/internals/security-reviews).
   advisories with `cargo-deny`.
 - **No `panic!`/`unwrap`/`expect` in the data path** — clippy lints
   promoted to errors in CI. A malformed input is an `Err`, not an abort.
-- The parser is **fuzzed** (`cargo-fuzz`, a 60-second smoke run on every CI
-  build) and lives in an isolated crate with separate tag/body length
-  budgets, so a pathological frame is rejected by explicit bounds checks.
+- Everything that parses input from the network is **fuzzed** (`cargo-fuzz`):
+  client lines, frames of server links and of the TS6 bridge, HTTP requests,
+  WebSocket frames, SCRAM and passkey data. CI runs each target for 40 seconds
+  on every build.
+- The parser for client lines lives in an isolated crate with separate tag and
+  body length budgets, so a pathological frame is rejected by explicit bounds
+  checks.
 
 ## Transport security
 

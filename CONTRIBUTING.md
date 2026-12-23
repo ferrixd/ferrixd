@@ -16,8 +16,9 @@ These are enforced by CI, not by taste:
   `crates/ferrixd/tests/integration.rs`, which drives the real `serve` loop over
   in-memory sockets — a unit test on a helper is not enough to prove a client
   sees the right thing.
-- **The parser is fuzzed.** A change to `crates/ferrix-protocol` must survive
-  `cargo +nightly fuzz run parse_message` locally.
+- **Parsers are fuzzed.** A change to one that reads from the network must
+  survive its target locally, e.g. `cargo +nightly fuzz run parse_message`
+  (`cargo +nightly fuzz list` shows them).
 
 ## Getting set up
 

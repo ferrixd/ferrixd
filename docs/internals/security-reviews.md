@@ -29,6 +29,7 @@ tooling, or by automated services. An external assessment is
 | 2026-12-10 | `dev` between 1.7.1 and 1.8.0 | internal, AI-assisted — **five rounds** | whole project: server (SASL/SCRAM, throttling, history visibility, channels, bans, S2S listener), HTTP server, uploads, admin dashboard, control socket, web client | fixes with regression tests, shipped in 1.8.0 | commits [7f498b1](https://github.com/ferrixd/ferrixd/commit/7f498b1), [d1ae350](https://github.com/ferrixd/ferrixd/commit/d1ae350), [bbe6de4](https://github.com/ferrixd/ferrixd/commit/bbe6de4), [44a7d84](https://github.com/ferrixd/ferrixd/commit/44a7d84), [e5d9569](https://github.com/ferrixd/ferrixd/commit/e5d9569); [CHANGELOG 1.8.0 → Security](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md#180--2026-12-12) |
 | 2026-12-10 … 12 | the 1.8.0 release branch | automated AI code review, eleven rounds | the full diff of the release pull request | findings checked one by one; valid ones fixed before release | [pull request #94](https://github.com/ferrixd/ferrixd/pull/94) |
 | 2026-12-16 | 1.9.1 | automated AI code review (CodeRabbit, Codacy) | the release diff (multiline messages in history and over S2S) | findings addressed in follow-up commits | [pull request #108](https://github.com/ferrixd/ferrixd/pull/108) |
+| 2026-12-23 | 1.15.0 (`dev`) | internal, AI-assisted | whole project, looking for bugs, missing features and gaps: server, links, plugins, web client, the plugin and SDK repositories | six security findings and about 90 other issues; fixed for 1.16 with regression tests | [CHANGELOG 1.16 → Security](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md#unreleased), issues [#169](https://github.com/ferrixd/ferrixd/issues/169) to [#250](https://github.com/ferrixd/ferrixd/issues/250) |
 
 Issues fixed from round 1 of the December audit were prepared as private
 GitHub security advisories to be published with 1.8.0. Published
@@ -46,7 +47,7 @@ on every push and pull request:
 | clippy with `unwrap_used`, `expect_used`, `panic`, `todo` denied | no explicit panics outside tests | panics from indexing, arithmetic overflow in debug, or dependencies are not excluded by lints |
 | `cargo test` (unit and integration suites) | the tested behaviour, including regression tests for every audit fix | untested paths |
 | `cargo-deny` | known advisories (RustSec), licences, banned and duplicate crates | unknown vulnerabilities in dependencies |
-| fuzz smoke run of the parser (60 s, `parse_message`) | the parser survives a short fuzzing run on every change | long-running fuzzing; other inputs (S2S frames, HTTP, WebSocket) are not fuzzed |
+| fuzz smoke runs (7 targets, 40 s each: client lines, S2S and TS6 frames, HTTP, WebSocket, SCRAM, WebAuthn) | the parsers survive a short fuzzing run on every change; what they find is kept as the start of the next run | long-running fuzzing |
 | irctest conformance | protocol behaviour against an external suite, with a list of expected failures | security properties as such |
 | web client tests (incl. accessibility checks) | tested UI behaviour | browser security of the deployed client |
 
@@ -79,7 +80,7 @@ Anyone relying on these reviews should know their limits:
 | Item | Status |
 | --- | --- |
 | Independent external security assessment | [prepared](/internals/security-assessment): scope, documents, candidates, publication; not commissioned |
-| Longer and broader fuzzing (S2S, HTTP, WebSocket) | not yet planned |
+| Longer fuzzing (hours per target, before a release) | not yet planned |
 | Review of the call E2EE and upload encryption design by a cryptographer | not yet planned |
 
 New reviews are added to the log above when they are completed, with the

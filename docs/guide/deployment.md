@@ -1,5 +1,5 @@
 ---
-keywords: [systemd, production, hardening, reverse proxy]
+keywords: [systemd, production, hardening, reverse proxy, load balancer, PROXY protocol, HAProxy, X-Forwarded-For]
 ---
 
 # Production Deployment
@@ -146,6 +146,8 @@ Wants=network-online.target
 User=ferrixd
 Group=ferrixd
 ExecStart=/usr/local/bin/ferrixd -c /etc/ferrixd/ferrixd.toml
+# `systemctl reload ferrixd` reads the configuration again, like REHASH.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 # One descriptor per client; the default of 1,024 ends at about 1,000 users.
@@ -255,7 +257,7 @@ docker run --rm -it ferrixd hash-password
 | --- | --- | --- | --- |
 | `/etc/ferrixd/ferrixd.toml` | `-c` | the configuration, with password hashes and link passwords | write it again |
 | `/etc/ferrixd/*.pem` | `[tls]` | certificate and private key | issue them again |
-| `/var/lib/ferrixd/ferrixd.db` (and `-wal`, `-shm` beside it) | `[persistence] path` | history, accounts, registered channels, passkeys, push subscriptions | **gone**: back it up |
+| `/var/lib/ferrixd/ferrixd.db` (and `-wal`, `-shm` beside it) | `[persistence] path` | history, accounts, registered channels, bans set at runtime, passkeys, push subscriptions | **gone**: back it up |
 | `/var/lib/ferrixd/uploads/` | `[filehost.storage]` | uploaded files and their `index.db` | **gone**: back it up |
 | `/var/lib/ferrixd/overrides.json` | `[admin] overrides` | runtime switches | falls back to the configuration |
 | `/var/lib/ferrixd/acme/` | `[tls.acme] dir` | ACME account and certificate | issued again (mind the CA's rate limits) |
@@ -314,6 +316,63 @@ outbound link, so the reloaded certificate is presented on the next (re)connect
 | `6666/tcp` (`link_bind`) | linked peers only — allowlist their addresses         |
 | `9090/tcp` (metrics)     | Prometheus only — bind loopback/private, never public |
 | `8080/tcp` (`[admin]`)   | **nobody** — loopback only; reach it over SSH         |
+
+## Behind a proxy
+
+<Maturity since="1.16" />
+
+ferrixd terminates TLS itself and can face the internet directly. If a load
+balancer or a reverse proxy stands before it, tell ferrixd about it. Otherwise
+everybody has the address of the proxy: ten of them reach
+`max_clients_per_ip`, and a ban on one is a ban on all.
+
+There are two ways, depending on what the proxy forwards:
+
+| The proxy forwards | Set | For |
+| --- | --- | --- |
+| connections (HAProxy in TCP mode, nginx `stream`, cloud load balancers) | `protocol_from` | IRC, WebSocket, web client, dashboard |
+| HTTP requests (nginx, Caddy, HAProxy in HTTP mode) | `headers_from` | WebSocket, web client, uploads, dashboard |
+
+```toml
+[proxy]
+protocol_from = ["10.0.0.5"]      # the PROXY protocol, version 1 or 2
+headers_from = ["127.0.0.1"]      # an HTTP header names the client
+header = "x-forwarded-for"        # or "forwarded" (RFC 7239)
+```
+
+A connection from `protocol_from` **must** begin with the header, so switch it
+on at both ends together. In HAProxy:
+
+```text
+backend ferrixd
+    mode tcp
+    server irc1 10.0.0.10:6697 send-proxy-v2 check-send-proxy check
+```
+
+In nginx, for the web client:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8443;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 1h;
+    client_max_body_size 30m;
+}
+```
+
+::: warning List only what is yours
+Whoever is listed can claim any address, and with it get around bans and
+limits. The range of a whole cloud provider or `0.0.0.0/0` is a mistake.
+ferrixd reads only the header you name, because proxies pass others on as the
+client wrote them. With several proxies in a row, it takes the last address
+that is not one of `headers_from`.
+:::
+
+Server links (`link_bind`) take no PROXY header: let peers connect directly.
 
 ## Monitoring and logging
 

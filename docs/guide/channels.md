@@ -84,7 +84,14 @@ MODE #forge +b                        # view the ban list (367/368)
 ```
 
 Masks are `nick!user@host` globs. Bare words are normalized: a bare host
-becomes `*!*@host`, a bare nick becomes `nick!*@*`.
+becomes `*!*@host`, a bare nick becomes `nick!*@*`. The host may be an address
+range (`*!*@203.0.113.0/24`, `*!*@2001:db8::/32`). Channel lists compare with
+the host everybody sees, so on a server with
+[cloaking](/guide/operators#host-cloaking) an address or a range matches
+nobody: ban the cloak or the account there.
+
+A change that needs a parameter and has none (`MODE #forge +k`) answers `696`,
+and an entry for a full list answers `478`.
 
 ### Account extbans: `~a:`
 
@@ -150,11 +157,11 @@ REGISTER #forge
 ```
 
 Registration records the caller's account as the channel **founder** and —
-with `[persistence]` enabled — persists the channel's topic, modes, key and
-limit to SQLite. From then on:
+with `[persistence]` enabled — persists the channel's topic, modes, key, limit,
+creation time and its `+b`, `+e` and `+I` lists to SQLite. From then on:
 
-- the channel's topic and modes are **restored after a server restart**,
-  even if the channel was empty;
+- the channel's topic, modes and lists are **restored after a server
+  restart**, even if the channel was empty;
 - its **history is kept** while the channel is empty and across restarts.
   An unregistered channel's history ends with the channel: it leaves
   memory when the channel empties. Its rows on disk are queued for
@@ -179,6 +186,27 @@ limit to SQLite. From then on:
 Requirements: you must be logged in (any [SASL mechanism](/guide/accounts))
 and hold `+o` in the channel. Failure cases arrive as `standard-replies`
 (`FAIL REGISTER ACCOUNT_REQUIRED`, `FAIL REGISTER CHANOPRIVSNEEDED`, …).
+
+### Sharing and handing over
+
+<Maturity since="1.16" />
+
+The founder does this without the help of an operator:
+
+```text
+CHANNEL #forge ACCESS ADD bob OP       # bob gets +o when joining
+CHANNEL #forge ACCESS ADD carol VOICE  # carol gets +v
+CHANNEL #forge ACCESS                  # who is on the list
+CHANNEL #forge ACCESS DEL bob
+CHANNEL #forge TRANSFER alice          # alice is the founder from now on
+UNREGISTER #forge                      # end the registration
+```
+
+The list holds up to 100 accounts and decides at the next join; it does not
+change the status somebody has now. After `UNREGISTER` (or
+`CHANNEL #forge DROP`) the channel is an ordinary one: it lives as long as
+somebody is in it. Registrations are kept by each server for itself, so do
+this on the server where the channel was registered.
 
 ::: tip Registration + extbans = services, without services
 Founder auto-op, account bans (`~a:`), and persisted modes cover most of

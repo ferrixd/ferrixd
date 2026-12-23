@@ -47,6 +47,7 @@ fuel = 5000000                   # per-call instruction budget (optional)
 max_memory = 16777216            # per-instance linear-memory cap in bytes (optional)
 state_dir = "/var/lib/ferrixd/plugin-state"  # optional: persist plugin KV stores
 expose_private_messages = false  # optional: feed DMs to plugins (privacy: your call)
+expose_typing = false            # optional: feed typing notices to them, too
 tick_secs = 0                    # optional: >0 calls ferrix_on_timer that often
 
 [plugins.grants]                 # optional: per-plugin capabilities
@@ -88,6 +89,7 @@ to load is logged and skipped; the server still starts.
 | --- | --- | --- |
 | `ferrix_on_message` / `_v2` | every channel `PRIVMSG`/`NOTICE` (local and federated) | message blocked |
 | `ferrix_on_private_message` | user-to-user `PRIVMSG`/`NOTICE` (only if `expose_private_messages`) | message blocked |
+| `ferrix_on_tagmsg` | reactions and other messages that consist of tags only (ABI 5); typing only if `expose_typing` | dropped |
 | `ferrix_on_join` | every channel join attempt (local and federated) | join rejected |
 | `ferrix_on_nick` | a registered local client's nick change | nick change rejected |
 | `ferrix_on_topic` | a local `TOPIC` that sets a new topic | topic change rejected |
@@ -103,8 +105,9 @@ to load is logged and skipped; the server still starts.
 | `ferrix_on_load` | once at load, with your granted capabilities | *(observe-only)* |
 | `ferrix_on_http_response` | an `http_request` you made finished (ABI 4) | *(observe-only, may act)* |
 | `ferrix_on_bot_message` | your bot was mentioned or messaged (ABI 4) | *(observe-only, may act)* |
+| `ferrix_on_bot_status` | your bot came up or was disconnected (ABI 5) | *(observe-only, may act)* |
 
-The `message` and `join` hooks run for **local and federated traffic alike**, so policy is uniform
+The `message`, `tagmsg` and `join` hooks run for **local and federated traffic alike**, so policy is uniform
 for everything this node delivers. The moderation hooks (`nick`, `topic`, `part`, `kick`, `mode`,
 `invite`) run for local session commands, always *after* the channel's own permission checks —
 plugin policy narrows authority, never widens it. `ferrix_on_timer` is the one hook with no
@@ -177,7 +180,9 @@ process — and without giving up the sandbox:
   server (bot-mode `+B`), so it joins channels, gets banned and moderated,
   and threads its replies (`+reply`) like any user. When someone
   mentions it by name or messages it privately, the plugin's
-  `ferrix_on_bot_message` hook fires; it answers with `ferrix.bot_say`.
+  `ferrix_on_bot_message` hook fires; it answers with `ferrix.bot_say`. A bot
+  that was killed comes back by itself. To keep it out, ban it, or set
+  `reconnect = false` in its `[plugins.bots]` entry.
 - **`http`** lets the plugin make outbound HTTP requests — but only to
   hosts you list for it, asynchronously, with a timeout, a size cap and at
   most four in flight. The response comes back through

@@ -6,6 +6,143 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The results of a review of the whole project, about 90 issues: six security
+fixes, bans that last and end, operators with limited rights, clients behind
+proxies, forgotten passwords, and a web client for moderators and long
+histories.
+
+### Upgrading from 1.15
+
+- **Replace the binary and restart**, and replace the web client (`[web] root`).
+  The database gets new tables by itself. All new
+  [settings](https://ferrixd.github.io/ferrixd/reference/config#keys-by-version) are optional.
+- **Run `ferrixd check` first.** It now finds settings that cannot work, such as
+  two listeners on one address, and the server refuses to start or to `REHASH`
+  with them. Before, they failed at some later time or silently.
+- **New passwords need 8 characters**; existing ones stay valid. `[account_registration]
+  min_password_length = 1` brings the old behaviour back.
+- **Bans set with `KLINE`, `GLINE` and `DLINE` stay after a restart** if
+  `[persistence]` is set. Lift those you no longer want, or give them an end:
+  `KLINE 1d *!*@host :reason`.
+- **A ban that matches everybody or more than half of the users is refused.**
+  `KLINE -force` sets it anyway, and so does `ferrixd ctl bans add kline -force`.
+- **Address ranges in bans work.** `*!*@203.0.113.0/24` was accepted before but
+  matched no one: look through your configuration for such masks.
+- **`SIGHUP` reloads the configuration** instead of ending the server, and
+  `systemctl reload` works with the new
+  [unit file](https://ferrixd.github.io/ferrixd/guide/deployment).
+- **Clients that send too fast wait** and are disconnected only when more than
+  `recv_queue` lines are waiting. Nick changes have a limit of their own.
+- **Users with `+i` are hidden** from people who share no channel with them, also
+  in `NAMES` and in `WHO` of a channel, and across links.
+- **`CHGHOST <nick> [<user>] <host>`** checks the host. `STATS` lists G-Lines
+  under `g` instead of `k`. `OPER` answers a wrong name like a wrong password.
+- **Plugins**: the ABI is 5, and all plugins that worked keep working. A bot that
+  was killed comes back by itself; ban it or set `reconnect = false` to keep it
+  out.
+- **In a network with older servers**, a lifted or ended G-Line is lifted there as
+  before, but they do not know when it ends, and they keep sessions open after
+  a password reset. Details:
+  [Server Compatibility](https://ferrixd.github.io/ferrixd/reference/server-compatibility).
+- **Rolling back** to 1.15 needs no conversion, but the older server refuses the
+  new settings and does not know stored bans, channel lists and access lists.
+
+### Security
+
+- **Read markers could fill the memory**: there was no limit on `MARKREAD`. Now
+  there are at most 1,000 per user, those of guests end with the session, and
+  deleting an account deletes its markers.
+- **`TAGMSG` got around `+m`**: people without voice could send reactions and
+  typing notices, and other client tags, to a moderated channel.
+- **Bans could be evaded with other spellings of a nick** under
+  `casemapping = "rfc1459"`: a ban on `us[r]` did not match `us{r}`.
+- **Bans on IPv4 addresses did not match** clients that connected to a listener on
+  an IPv6 address that also takes IPv4 (`[::]`).
+- **`KICK` in an anonymous channel (`+a`)** named the operator in the default
+  reason, and the history named the person kicked.
+- **Removal records of end-to-end encryption devices** were kept without limit.
+- **`SILENCE` covers tag messages and invitations** (#183), and messages it
+  withheld no longer come back through the history or search (#184).
+
+### Added
+
+- **Bans** can have an end and survive a restart (#177), take address ranges
+  (#198), exist once per mask (#199) and are checked before they lock everybody
+  out (#200).
+- **[Operator classes](https://ferrixd.github.io/ferrixd/guide/operators#operator-classes)**:
+  `[[operator_classes]]` names what an operator may do (#204).
+- **Server notices** by category for operators, `MODE <nick> +s` (#203), and
+  `SAMODE` and `SAJOIN`, which the channel is told about (#205).
+- **Founders manage their channel**: hand it over, end its registration and share
+  it with others, `CHANNEL <#channel> TRANSFER|DROP|ACCESS` (#206). Ban,
+  exception and invitation lists of registered channels are kept (#175).
+- **[Forgotten passwords](https://ferrixd.github.io/ferrixd/guide/accounts#forgotten-password)**: `ACCOUNT
+  RESET` sends a code by e-mail (#214). New passwords have a minimum length
+  (#215).
+- **[Proxies](https://ferrixd.github.io/ferrixd/guide/deployment#behind-a-proxy)**: `[proxy]` takes the client's
+  address from the PROXY protocol, `X-Forwarded-For` or `Forwarded` (#218).
+- **Host names of clients**, `[dns] resolve_clients` (#217), and several addresses
+  per listener (#219).
+- **ACME** with DNS records, so without port 80 and with wildcards
+  ([`dns-01`](https://ferrixd.github.io/ferrixd/guide/tls#dns-01)), and with accounts linked to a CA (#221).
+- **HTTP**: compression (#222), parts of files and "not modified" answers for
+  uploads (#223), and [HSTS](https://ferrixd.github.io/ferrixd/guide/tls#hsts) (#224).
+- **Limits** for nick changes (#211) and for waiting input (#210). `ADMIN`
+  answers what you configure (#213).
+- **Plugin ABI 5**: `ferrix_on_tagmsg` sees and stops reactions and other tag
+  messages (#228), `ferrix_on_bot_status` tells a plugin about its bot (#227).
+- **Web client**
+  - Moderation on the profile card, by command and in the channel settings
+    (#238); operators can delete messages of others (#239).
+  - An ignore list (#240), a switch for typing notices (#245), a list of channels
+    (#241), and a member list that can be searched and has no end (#246).
+  - Change password and e-mail address, log out other devices, delete the account
+    (#242), reset a forgotten password (#214).
+  - Uploads show their progress and can be cancelled and tried again (#247).
+- **Admin dashboard**: type, end and range of bans.
+- **Fuzzing** for server links, TS6, HTTP, WebSocket, SCRAM and passkeys (#248).
+
+### Changed
+
+- **`+i` hides people** in `NAMES` and `WHO` from everybody they share no channel
+  with (#186), also those on linked servers (#172).
+- **`INFO` and `--help`** say what the server is instead of praising it (#212).
+- **The documentation** describes `OPER` as it answers (#202), and counts of
+  capabilities and platforms no longer contradict each other (#249).
+
+### Fixed
+
+- **Links**: a dead peer is noticed after two minutes (#169), an attempt to
+  connect ends after some seconds instead of never (#170), and `connect` takes
+  host names (#171).
+- **Stopping the server** tells clients and linked servers (#207), `SIGHUP` reloads
+  (#208), and `ferrixd check` finds more mistakes (#209).
+- **Long answers** no longer end the connection of who asked: `LIST` on large
+  networks (#178). `LIST` takes several names (#179). Lines stay within 512
+  bytes (#191).
+- **Channel modes**: `-k` together with other changes (#180), a missing parameter
+  (#181) and a full ban list (#182) are handled and answered.
+- **Replies**: `TAGMSG` to `@#channel` (#185), `CAP` versions above 302 (#187) and
+  without a subcommand (#188), invalid `CHATHISTORY` limits (#189), `CHGHOST`
+  (#190), refused `MONITOR` targets (#192), `RENAME` for older clients (#193),
+  targets with spaces (#194), a network name with spaces (#195), `WEBIRC` flags
+  (#196).
+- **Remote users** in `WHOIS` and `USERHOST` (#173). `STATS g` (#201). G-Lines of
+  plugins (#230).
+- **Message IDs** are not repeated after a restart without `[persistence]` (#174).
+  A registered channel keeps its age (#176).
+- **ACME** requests a new certificate when `domains` changed (#220). Verification
+  mails carry the server's name and a message ID (#216). `uploads_per_hour = 0`
+  means no limit (#225).
+- **Plugins**: data is written when the server stops (#226), bots come back (#227),
+  and a refused `JOIN` does not use up an invitation (#229). Reading a UID of a
+  TS6 server could panic on a malformed line (#248).
+- **Web client**: endless requests in conversations above 1,000 lines (#231);
+  reactions (#232), direct conversations (#233), channels with a key (#235)
+  and the nick (#236) are there after a reload; who is away (#234); invitations
+  of others (#237); notifications on Android (#243); `WALLOPS` and server
+  notes (#244).
+
 ## [1.15.0] — 2026-12-23
 
 The developer ecosystem release: writing a plugin is documented from the first

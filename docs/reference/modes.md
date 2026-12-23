@@ -58,7 +58,7 @@ TS-based netjoin already resolves.
 
 Each list holds at most **100** entries (`MAXLIST=b:100,e:100,I:100`);
 querying without a parameter returns the list (`367/368`, `348/349`,
-`346/347`).
+`346/347`). An entry too many is refused with `478`.
 
 | Mode | List | Effect |
 | --- | --- | --- |
@@ -69,7 +69,8 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 **Mask forms** accepted in all three lists:
 
 - `nick!user@host` glob (`*`, `?`) — bare hosts normalize to `*!*@host`,
-  bare nicks to `nick!*@*`;
+  bare nicks to `nick!*@*`; the host may be an address range such as
+  `203.0.113.0/24`;
 - `~a:<glob>` — **account extban**: matches the sender's logged-in account
   name instead of the hostmask. [Guide](/guide/channels#account-extbans-a);
 - `~m:<mask>` — **mute**, in `+b` and `+e` only: `+b` silences who matches,
@@ -80,7 +81,8 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 
 | Mode | Set by | Meaning |
 | --- | --- | --- |
-| `i` | user | invisible (hidden from `WHO`/`NAMES` scans by non-common-channel users) |
+| `i` | user | invisible: hidden from `WHO` and `NAMES` of people who share no channel with the user, also on other servers |
+| `s` | operator | receives [server notices](/guide/operators#server-notices); takes topics as a parameter |
 | `w` | user | receives `WALLOPS` |
 | `B` | user | bot (IRCv3 bot-mode): shown in `WHOIS` (`RPL_WHOISBOT`, 335) and `WHO` flags, and tags the bot's messages with a bare `@bot` — advertised as `BOT=B` |
 | `o` | server | IRC operator — granted only by `OPER`; a user may remove it (`-o`) but never set it |
@@ -99,6 +101,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `MODES` | `6` | max mode changes per `MODE` |
 | `EXCEPTS` | `e` | ban exceptions supported |
 | `INVEX` | `I` | invite exceptions supported |
+| `ACCOUNTEXTBAN` | `a` | which extban matches accounts (IRCv3 account-extban) |
 | `EXTBAN` | `~,am` | extended bans: `~a:<account>`, honoured in `+b`/`+e`/`+I`, and the mute `~m:<mask>`, in `+b`/`+e` |
 | `MAXLIST` | `b:100,e:100,I:100` | list-mode caps |
 | `NICKLEN` | `30` | max nick length |
@@ -106,6 +109,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `TOPICLEN` | `390` | advertised topic length |
 | `KICKLEN` | `300` | advertised kick-reason length |
 | `AWAYLEN` | `200` | advertised away-reason length |
+| `NAMELEN` | `150` | longest realname |
 | `CHANLIMIT` | `<chantypes>:<max_channels>` | per-client channel cap (config) |
 | `MAXCHANNELS` | `<max_channels>` | legacy spelling of the same |
 | `TARGMAX` | `JOIN:,KICK:4,LIST:,NAMES:10,NOTICE:1,PART:,PRIVMSG:1,TAGMSG:1,WHOIS:` | targets per command; a command without a number takes as many as fit in the line. `KICK` and `NAMES` ignore further targets |
@@ -121,10 +125,19 @@ What ferrixd advertises at registration, and what each token promises:
 | `STATUSMSG` | `@+` | `PRIVMSG @#chan` / `+#chan` reach only prefixed members |
 | `UTF8ONLY` | — | the server expects UTF-8 |
 | `BOT` | `B` | user mode letter that marks a bot (IRCv3 bot-mode) |
+| `soju.im/FILEHOST` | URL | where to [upload files](/guide/uploads), with `[filehost]` |
+| `ferrix.chat/FILEHOST-E2EE` | `required` \| `optional` | whether uploads must be end-to-end encrypted |
+| `ferrix.chat/MULTILINE-COST` | `0.1` | what a line of a `draft/multiline` batch counts in the inbound flood limit (a command counts 1) |
+| `VAPID` | public key | the key pushes are signed with, with `[webpush]` |
 | `draft/ICON` | from config | network icon URL, when `server.icon` is set (IRCv3 `draft/network-icon`) |
 
 ::: info Advertised vs. enforced
 `TOPICLEN`, `KICKLEN`, and `AWAYLEN` are advisory values for clients; the
 hard limit that is always enforced is the 512-byte message body budget on
 the wire. Nick and channel lengths *are* enforced exactly as advertised.
+User names are cut to 10 characters. No ISUPPORT token says so: `USERLEN`
+is not sent.
+
+A character that cannot stand in a token is escaped as `\xHH`, for example
+the space in `NETWORK=Example\x20Net`.
 :::

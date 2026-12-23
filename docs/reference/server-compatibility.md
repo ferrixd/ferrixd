@@ -70,6 +70,8 @@ them** knows it. A server in between that does not know a frame drops it.
 | Agreement after a netsplit in all cases | 1.12 | see below |
 | Mutes (`+b ~m:`) and no CTCP (`+C`) | 1.15 | users of an older server are not held to them. It passes both on, but does not remember `+C`: a server that links to it later is not told |
 | Member limit over the whole network, invitations that lift it | 1.15 | an older server counts its own users only, and an invitation does not lift the limit for its users |
+| The end of a G-Line | 1.16 | the ban stays until the server it was set on lifts it over the link |
+| A password reset ends all sessions | 1.16 | the new password arrives; sessions there stay logged in |
 
 ### Rolling updates
 

@@ -201,6 +201,10 @@ Outcomes are reported as `standard-replies`, e.g.
   linked servers, so you can log in anywhere on the network.
 - Registrations are rate-limited per source address
   (`max_per_ip_per_hour`, default 5).
+- A password needs at least 8 characters
+  (`[account_registration] min_password_length`), else
+  `FAIL REGISTER WEAK_PASSWORD`. This counts for new passwords; existing ones
+  keep working.
 
 ### E-mail verification: `VERIFY`
 
@@ -239,7 +243,8 @@ told and the registration is rolled back.
 
 With `verification = "command"` ferrixd runs your program instead of
 speaking SMTP — a mailer script, a webhook, an SMS gateway. It receives
-`FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK` and
+`FERRIXD_PURPOSE` (`verify`, or `reset` for a
+[forgotten password](#forgotten-password)), `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK` and
 `FERRIXD_VERIFY_URL` in its environment and must exit `0` within 30 seconds:
 
 ```toml
@@ -247,6 +252,37 @@ speaking SMTP — a mailer script, a webhook, an SMS gateway. It receives
 verification = "command"
 command = ["/usr/local/bin/ferrixd-send-code"]
 ```
+
+::: tip If the mails do not arrive
+The server greets the relay with its own name (`EHLO irc.example.org`). Some
+relays refuse a name that does not exist in the DNS: set `helo_name` in
+`[account_registration.smtp]`. Failed deliveries are in the log.
+:::
+
+### Forgotten password
+
+<Maturity since="1.16" />
+
+With verification on, whoever knows the account name can have a code sent to
+the account's address, also before logging in:
+
+```text
+ACCOUNT RESET alice
+« NOTE ACCOUNT RESET_REQUESTED alice :If this account has an e-mail address, a code was sent to it; …
+ACCOUNT RESET alice K7PQ2M9X my-new-password
+```
+
+The web client offers this on its login screen. The first answer is always
+the same, so it does not tell whether an account or an address exists. The code
+is valid for one hour and on the server it was asked from. Setting the password
+logs out every session of the account and ends its login and upload tokens, on
+all linked servers from 1.16 on. Older servers take the new password, but leave
+sessions there connected.
+
+[Limits](/reference/limits#connection-lifecycle) apply to requests, mails and
+wrong codes. An operator can always help with
+`ACCOUNT SET <account> PASSWORD <new>`. `password_reset = false` switches the
+command off.
 
 ## Managing your account: `ACCOUNT`
 
@@ -256,7 +292,8 @@ Self-registered accounts are managed from IRC. Replies are standard replies
 | Command | What it does |
 | --- | --- |
 | `ACCOUNT INFO` | your account's type, registration time, e-mail and certificate fingerprints |
-| `ACCOUNT PASSWORD <old> <new>` | change the password (re-derives both the Argon2id hash and the SCRAM credentials); the new one is 1–256 bytes, like at `REGISTER` |
+| `ACCOUNT PASSWORD <old> <new>` | change the password (re-derives both the Argon2id hash and the SCRAM credentials); the new one has at least 8 characters and at most 256 bytes, like at `REGISTER` |
+| `ACCOUNT RESET <account> [<code> <new>]` | set a new password with a code sent [by e-mail](#forgotten-password) |
 | `ACCOUNT CERT ADD [fingerprint]` | allow a client certificate for SASL EXTERNAL — without an argument, the one you are connected with. At most 16 per account; a fingerprint belongs to one account |
 | `ACCOUNT CERT DEL <fingerprint>` / `ACCOUNT CERT LIST` | remove / list them |
 | `ACCOUNT EMAIL <address\|*>` | change (or with `*` remove) the address; with verification on, the new address takes effect after `VERIFY` |

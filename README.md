@@ -349,7 +349,7 @@ reload when they change, or come from the built-in **ACME** client.
 `ferrix.chat/calls` · `ferrix.chat/e2ee`
 
 Plus `sts` (strict transport security): advertised per connection when a policy
-is configured, but never `REQ`able — so it is not counted among the 34. The
+is configured, but never `REQ`able — so it is not counted above. The
 last four are offered only when their feature is enabled.
 
 Beyond the negotiable set, ferrixd also implements the IRCv3 server features that
@@ -509,7 +509,7 @@ ferrixd/
 ├── examples/plugins/      # example plugins and the template for new ones
 ├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # documentation site (VitePress → GitHub Pages)
-├── fuzz/                  # cargo-fuzz harness for the parser (nightly)
+├── fuzz/                  # cargo-fuzz targets for everything that parses input (nightly)
 ├── loadtest/              # density + message-latency load generator (excluded crate)
 ├── scripts/               # one-line install/update/uninstall (sh + PowerShell)
 └── .github/workflows/     # CI (fmt, clippy, test, cargo-deny) + release builds

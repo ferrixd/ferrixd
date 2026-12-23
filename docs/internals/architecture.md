@@ -20,7 +20,7 @@ shape everything:
    Shared state lives in concurrent maps; each connection owns a private
    outbound mailbox. The dispatcher is the single authorization
    chokepoint.
-4. **Adversarial testing from day one.** The parser is fuzzed; an
+4. **Adversarial testing from day one.** The parsers are fuzzed; an
    end-to-end integration suite drives real connections; clippy lints
    promoting `panic!`/`unwrap` to errors gate CI.
 
@@ -71,7 +71,7 @@ ferrixd/
 ├── examples/plugins/      # example plugins and the template for new ones
 ├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # this documentation (VitePress)
-├── fuzz/                  # cargo-fuzz harness for the parser (nightly)
+├── fuzz/                  # cargo-fuzz targets, one per parser (nightly)
 ├── loadtest/              # density + message-latency load generator (excluded crate)
 ├── scripts/               # install/update/uninstall (sh + PowerShell)
 └── .github/workflows/     # CI, docs, spec-watch + release build matrix
@@ -84,7 +84,7 @@ ferrixd/
 | `ferrix-protocol` | library crate (workspace) | the IRC/IRCv3 message model: zero-copy parser, tag escaping, encoder, length budgets — no I/O, no async | `smallvec`, `memchr`, `thiserror` only |
 | `ferrixd` | binary + library crate (workspace) | the daemon: everything else on this page | `ferrix-protocol`, tokio, rustls/ring, rusqlite, wasmi, dashmap, parking_lot, … |
 | `web/` | npm package (TypeScript, bQuery, Vite) | the web client and the admin dashboard, built to static files that `ferrixd` serves | the server's HTTP and IRC interfaces only — no shared code |
-| `fuzz/` | excluded crate (nightly) | `cargo-fuzz` targets for the parser | `ferrix-protocol` |
+| `fuzz/` | excluded crate (nightly) | `cargo-fuzz` targets for every parser of network input | `ferrix-protocol`, `ferrixd` |
 | `loadtest/` | excluded crate | density and traffic load generator | talks IRC to a running server; no code dependency |
 | `examples/plugins/` | WASM crates | example plugins (`word-filter`, `greeter`, `llm-assistant`) and the project template | the [Plugin ABI](/reference/plugin-abi) only |
 
@@ -101,7 +101,7 @@ crate**, where it can be fuzzed and reviewed in isolation:
   it.
 - **Total by design** — malformed frames return `Result::Err` rather than
   panicking. The fuzz harness (`cargo +nightly fuzz run parse_message`)
-  checks this; CI runs it for 60 seconds on every build.
+  checks this; CI runs it on every build.
 - **Budgeted** — tags and body (512 B) have separate length budgets, per
   IRCv3: the parser's own ceiling for tags is the 8,191-byte IRCv3 total,
   and the daemon holds client input to the 4,094-byte client limit
