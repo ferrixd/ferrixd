@@ -123,6 +123,32 @@ describe('messages on their way', () => {
     expect(document.querySelector('.line.outgoing')).toBeNull();
   });
 
+  it('sends a last line that looks like a command again as it was', () => {
+    vi.useFakeTimers();
+    const { chat, feed, sent, buffer } = open();
+    (chat.client as unknown as { caps: Set<string> }).caps.delete('draft/multiline');
+    chat.say(buffer, 'one\n/me literal');
+    const lines = () => sent.filter((l) => l.includes('PRIVMSG #rust'));
+    feed(`@label=${label(lines()[0]!)};msgid=1 :me!u@h PRIVMSG #rust :one`);
+    vi.advanceTimersByTime(31_000);
+    expect(buffer.outgoing.peek()[0]?.text).toBe('/me literal');
+    chat.retry(buffer, buffer.outgoing.peek()[0]!.id);
+    expect(lines()).toHaveLength(3);
+    expect(lines()[2]).toMatch(/PRIVMSG #rust :\/me literal\s*$/);
+  });
+
+  it('finds the lost part of a message in the history when another was refused', () => {
+    const { chat, feed, sent, key, buffer } = parted();
+    key('Enter');
+    const parts = actions(sent);
+    feed(`@label=${label(parts[0]!)} :srv 404 me #rust :Too fast`);
+    chat.client.disconnect();
+    expect(buffer.outgoing.peek()[0]).toMatchObject({ reason: 'Too fast', unconfirmed: true });
+    feed(...history(...parts.slice(1).map((l, i) => `msgid=q${i};time=${now()} :me!u@h PRIVMSG #rust :${body(l)}`)));
+    expect(buffer.outgoing.peek()[0]?.missing).toHaveLength(1);
+    expect(buffer.outgoing.peek()[0]?.text).toBe(`/me ${body(parts[0]!).slice(8, -1)}`);
+  });
+
   it('keeps only the rest of a long message when the connection closes between its parts', () => {
     vi.useFakeTimers();
     const { chat, feed, sent, key, buffer } = parted();
@@ -411,7 +437,7 @@ describe('message list', () => {
 describe('after a reconnect', () => {
   it('fetches page after page until the messages from before are reached', () => {
     const { chat, feed, sent } = fakeChat();
-    feed(...JOIN, '@msgid=old;time=2026-01-01T00:00:00.000Z :alice!u@h PRIVMSG #rust :old');
+    feed(...JOIN, '@msgid=a0;time=2026-01-01T00:00:00.000Z :alice!u@h PRIVMSG #rust :old');
     chat.find('#rust')!.setLoading(false);
     feed(':me!u@h JOIN #rust');
     const page = (id: string, hour: number) => {
@@ -422,7 +448,7 @@ describe('after a reconnect', () => {
     page('b', 5);
     expect(sent.at(-1)).toContain('CHATHISTORY BEFORE #rust msgid=b0');
     page('a', 0);
-    // Reached (its first message is at 00:00): no more.
+    // Reached (its first message is the one from before): no more.
     expect(sent.filter((l) => l.includes('CHATHISTORY BEFORE'))).toHaveLength(1);
   });
 
@@ -447,6 +473,20 @@ describe('after a reconnect', () => {
     chat.loadOlder(buffer);
     expect(asked()).toHaveLength(before + 3);
     expect(asked().at(-1)).toContain('BEFORE #rust msgid=n0');
+  });
+
+  it('goes on until the very message from before, not only its moment', () => {
+    const { chat, feed, sent } = fakeChat();
+    const at = 'time=2026-01-01T00:00:00.000Z';
+    feed(...JOIN, `@msgid=old;${at} :alice!u@h PRIVMSG #rust :old`);
+    chat.requestHistory(chat.find('#rust')!);
+    const page = (...ids: string[]) => feed(':srv BATCH +h chathistory #rust', ...ids.map((id) => `@batch=h;msgid=${id};${at} :alice!u@h PRIVMSG #rust :${id}`), ':srv BATCH -h');
+    const many = (name: string, n: number) => Array.from({ length: n }, (_, i) => `${name}${i}`);
+    page(...many('b', 50));
+    expect(sent.at(-1)).toContain('BEFORE #rust msgid=b0');
+    page('old', ...many('a', 49));
+    expect(sent.filter((l) => l.includes('CHATHISTORY BEFORE'))).toHaveLength(1);
+    expect(chat.find('#rust')!.lines.peek().filter((l) => isMessage(l.kind)).map((l) => l.text)).toEqual(['old', ...many('a', 49), ...many('b', 50)]);
   });
 
   it('puts what was missed after what was there, also in the same millisecond', () => {

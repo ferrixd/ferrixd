@@ -677,7 +677,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       h(
         'div',
         { class: 'content' },
-        h('div', { class: 'body' }, ...renderText(message.text.startsWith('/me ') ? message.text.slice(4) : message.text, ctx.markdown())),
+        h('div', { class: 'body' }, ...renderText(message.action ? message.text.slice(4) : message.text, ctx.markdown())),
         failed
           ? h(
               'p',

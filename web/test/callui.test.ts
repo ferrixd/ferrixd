@@ -266,6 +266,66 @@ describe('call panel', () => {
     expect([...calls.hands.peek()]).toEqual(['bob']);
   });
 
+  it('goes back to the other camera when the new one cannot be sent', async () => {
+    const { calls, peers, sent } = await inCall();
+    const before = calls.facing.peek();
+    const states = () => sent.filter((l) => l.startsWith('CALL STATE'));
+    expect(peers.length).toBeGreaterThan(0);
+    let failures = 1;
+    for (const peer of peers) Object.defineProperty(peer, 'gate', { get: () => (failures-- > 0 ? Promise.reject(new Error('no')) : undefined) });
+    await calls.flipCamera();
+    expect(calls.facing.peek()).toBe(before);
+    expect(calls.local.peek().video).toBe(true);
+    expect(calls.local.peek().stream!.getVideoTracks().filter((x) => x.readyState === 'live')).toHaveLength(1);
+    // Lost, and no replacement can be sent: the others are told.
+    failures = 1;
+    const told = states().length;
+    lose(calls.local.peek().stream!.getVideoTracks()[0]);
+    await flush();
+    await flush();
+    expect(calls.local.peek().video).toBe(false);
+    expect([...calls.tiles.peek().values()].find((x) => x.self)?.video).toBe(false);
+    expect(states().length).toBeGreaterThan(told);
+  });
+
+  it('opens the camera once when it is turned on twice', async () => {
+    const waiting: (() => void)[] = [];
+    const opened: MediaStream[] = [];
+    let wait = false;
+    const { calls } = await inCall({
+      capture: async (a, v) => {
+        if (wait) await new Promise<void>((resolve) => waiting.push(resolve));
+        const stream = endable(a, v);
+        opened.push(stream);
+        return stream;
+      },
+    });
+    await calls.toggleVideo();
+    opened.length = 0;
+    wait = true;
+    const both = [calls.toggleVideo(), calls.toggleVideo()];
+    await flush();
+    // The later one is there first.
+    for (const release of waiting.reverse()) {
+      release();
+      await flush();
+    }
+    await Promise.all(both);
+    const live = calls.local.peek().stream!.getVideoTracks();
+    expect(live).toEqual(opened[0]!.getVideoTracks());
+    expect(live[0]!.readyState).toBe('live');
+    expect(opened[1]!.getVideoTracks()[0]!.readyState).toBe('ended');
+  });
+
+  it('keeps hands with their seats when names were passed on', async () => {
+    const { calls, feed } = await inCall();
+    feed(joined(one('bob~3', 'bob'), one('alice~2', 'alice')));
+    feed('@+ferrix.chat/call-hand=raised;+ferrix.chat/call-id=g1 :bob!u@h TAGMSG #c');
+    feed(joined(one('bob~3', 'alice'), one('alice~2', 'carol')));
+    await flush();
+    expect([...calls.hands.peek()]).toEqual(['alice']);
+  });
+
   it('leaves the camera of the next call alone when a flip ends late', async () => {
     let release: (() => void) | undefined;
     let wait = false;

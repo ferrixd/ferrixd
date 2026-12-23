@@ -489,13 +489,13 @@ export class CallManager {
     return this.hands.value.has(this.client.fold(nick));
   }
 
-  /** Counts the times the camera was turned off: what is still being opened
-   * from before is dropped. */
+  /** Counts the times the camera was turned off or on: what is still being
+   * opened from before is dropped. */
   private videoWish = 0;
 
   /** Whoever changes their nick keeps their hand up. */
   private moveHand(from: string, to: string): void {
-    if (from === to || !this.hands.peek().has(this.client.fold(from))) return;
+    if (!this.hands.peek().has(this.client.fold(from))) return;
     this.setHand(from, false);
     this.setHand(to, true);
   }
@@ -754,8 +754,6 @@ export class CallManager {
 
   /** Forget a participant of the channel call; `true` if it had a key. */
   private dropParticipant(sid: string): boolean {
-    const tile = this.tiles.peek().get(sid);
-    if (tile) this.setHand(tile.nick, false);
     this.remoteKeys.delete(sid);
     this.peers.get(sid)?.close();
     this.peers.delete(sid);
@@ -1008,18 +1006,27 @@ export class CallManager {
     return target !== null && (target === id || this.client.fold(target) === this.client.fold(channel));
   }
 
+  /** Hands belong to seats: whoever left while we were away has none any
+   * more, whoever was renamed keeps theirs (and names may have been swapped). */
+  private syncHands(participants: readonly ParticipantInfo[]): void {
+    const me = this.client.nick.peek();
+    const before = this.hands.peek();
+    const raised = participants.filter((p) => before.has(this.client.fold(this.tiles.peek().get(p.sid)?.nick ?? ''))).map((p) => p.nick);
+    if (before.has(this.client.fold(me))) raised.push(me);
+    this.hands.value = new Set(raised.map((nick) => this.client.fold(nick)));
+  }
+
   /** Make the tiles and keys those of `participants`; whether anyone was
    * dropped: whoever left while we were away (a resume) is gone. */
   private syncParticipants(participants: readonly ParticipantInfo[], e2ee: boolean): boolean {
     const present = new Set(participants.map((p) => p.sid));
+    this.syncHands(participants);
     let dropped = false;
     for (const sid of new Set([...this.tiles.peek().keys(), ...this.pubkeys.keys(), ...this.peers.keys()])) {
       if (!this.tiles.peek().get(sid)?.self && sid !== this.selfSid && !present.has(sid)) dropped = this.dropParticipant(sid) || dropped;
     }
     for (const p of participants) {
       const { key, screen, ...rest } = p;
-      // Renamed while we were away.
-      this.moveHand(this.tiles.peek().get(p.sid)?.nick ?? p.nick, p.nick);
       this.setTile(p.sid, (t) => ({ ...rest, self: false, speaking: t?.speaking ?? false, stream: t?.stream ?? null, screen: screen ? (t?.screen ?? null) : null }));
       if (e2ee && validPublicKey(key)) {
         this.pubkeys.set(p.sid, key);
@@ -1738,11 +1745,11 @@ export class CallManager {
     const { stream } = this.local.peek();
     if (!this.call.peek() || !stream?.getTracks().includes(track)) return;
     const kind = track.kind as 'audio' | 'video';
-    const { epoch } = this;
+    const { epoch, videoWish } = this;
     this.problem.value = null;
     // Muted or unmuted while the replacement opens: that counts.
     await this.addTrack(kind, () => kind !== 'audio' || this.local.peek().audio);
-    if (epoch !== this.epoch || (kind === 'video' && !this.local.peek().video)) return;
+    if (epoch !== this.epoch || (kind === 'video' && videoWish !== this.videoWish)) return;
     const replaced = this.local.peek().stream?.getTracks().some((t) => t.kind === kind && t.readyState === 'live') ?? false;
     if (!replaced) {
       // addTrack said why nothing else could be opened.
@@ -1762,12 +1769,12 @@ export class CallManager {
     this.facing.value = before === 'environment' ? 'user' : 'environment';
     const live = this.local.peek().stream?.getVideoTracks().find((t) => t.readyState === 'live');
     if (!this.call.peek() || !live) return;
-    const { epoch } = this;
+    const { epoch, videoWish } = this;
     // Phones open one camera at a time.
     live.stop();
     await this.addTrack('video');
     // Another call by now, or turned off: not ours to switch on.
-    const over = () => epoch !== this.epoch || !this.local.peek().video;
+    const over = () => epoch !== this.epoch || videoWish !== this.videoWish;
     const open = () => this.local.peek().stream?.getVideoTracks().some((t) => t.readyState === 'live') ?? false;
     if (over()) return;
     if (!open()) {
@@ -1856,6 +1863,7 @@ export class CallManager {
       // Hung up while the SFU was still connecting.
       if (epoch !== this.epoch) return;
     } else {
+      this.videoWish++;
       await this.addTrack('video');
     }
     this.setSelfTile();
