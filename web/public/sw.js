@@ -12,28 +12,29 @@
 const CACHE = 'ferrix-shell-__FERRIX_BUILD__';
 const SHELL = ['/', '/manifest.webmanifest', '/icon.svg'];
 
+// Remembers which build was active last; the order of the caches does not
+// tell (a rollback uses an old one again, and an installation can fail).
+const RECORD = 'ferrix-active';
+
 self.addEventListener('install', (event) => {
-  // A cache left from before a rollback is made anew: 'activate' relies on
-  // the order in which they were created.
-  event.waitUntil(
-    caches
-      .delete(CACHE)
-      .then(() => caches.open(CACHE))
-      .then((c) => c.addAll(SHELL))
-      .then(() => self.skipWaiting()),
-  );
+  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
 
+/** Delete the caches of old builds, except the one that was active until now:
+ * tabs that still run it may load parts of it that the server no longer has.
+ * Caches of anything else on this origin are not ours. */
+async function dropOldCaches() {
+  const others = (await caches.keys()).filter((k) => k.startsWith('ferrix-shell-') && k !== CACHE);
+  const record = await caches.open(RECORD);
+  const last = await (await record.match('/'))?.text();
+  // Without a record (builds before 1.13 kept none): the newest.
+  const previous = others.includes(last) ? last : others.at(-1);
+  await record.put('/', new Response(CACHE));
+  await Promise.all(others.filter((k) => k !== previous).map((k) => caches.delete(k)));
+}
+
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      // The previous build's cache stays: tabs that still run it may load
-      // parts of it that the server no longer has. (Keys come oldest first.)
-      // Caches of anything else on this origin are not ours.
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('ferrix-shell-') && k !== CACHE).slice(0, -1).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
-  );
+  event.waitUntil(dropOldCaches().then(() => self.clients.claim()));
 });
 
 self.addEventListener('fetch', (event) => {

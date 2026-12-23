@@ -5,8 +5,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine;
@@ -478,6 +480,65 @@ async fn closing_lines_are_counted() {
             let expected = format!("ferrixd_{name}_sent_total {value}\n");
             assert!(metrics.contains(&expected), "{expected}{metrics}");
         }
+    }
+}
+
+/// A socket whose first write fails.
+struct FailsOnce(tokio::io::DuplexStream, bool);
+
+impl tokio::io::AsyncRead for FailsOnce {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for FailsOnce {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if !std::mem::replace(&mut self.1, true) {
+            return Poll::Ready(Err(std::io::ErrorKind::Other.into()));
+        }
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// A line that only the flush on closing delivers counts too.
+#[tokio::test]
+async fn a_line_delivered_by_closing_is_counted() {
+    for allowed in [100, 0] {
+        let server = server();
+        let (mut client, end) = tokio::io::duplex(64 * 1024);
+        let mut context = context(&server);
+        context.max_clients_per_ip = allowed;
+        let peer = "127.0.0.1:4242".parse().unwrap();
+        let end = FailsOnce(end, false);
+        let task = tokio::spawn(ferrixd::connection::serve(
+            end, peer, context, None, false, None,
+        ));
+        client.write_all(b"PING :x\r\nQUIT\r\n").await.unwrap();
+        let mut seen = String::new();
+        client.read_to_string(&mut seen).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(seen.lines().count(), 1, "{seen}");
+        let metrics = ferrixd::metrics::render(&server);
+        let expected = format!("ferrixd_bytes_sent_total {}\n", seen.len());
+        assert!(metrics.contains(&expected), "{expected}{metrics}");
+        assert!(metrics.contains("ferrixd_lines_sent_total 1\n"));
     }
 }
 

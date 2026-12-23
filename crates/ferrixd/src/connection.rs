@@ -520,11 +520,38 @@ async fn turn_away<W>(
 ) where
     W: AsyncWrite + Unpin,
 {
+    let unsent = send_counted(&mut writer, bytes, server).await.err();
+    finish(writer, unsent, server).await;
+}
+
+/// Write a line. It is counted once written, so a queue nobody reads is not
+/// mistaken for throughput. The error is the length of an unsent line.
+async fn send_counted<W>(
+    writer: &mut FramedWrite<W, IrcCodec>,
+    bytes: bytes::Bytes,
+    server: &crate::state::Server,
+) -> Result<(), u64>
+where
+    W: AsyncWrite + Unpin,
+{
     let len = bytes.len() as u64;
-    if writer.send(bytes).await.is_ok() {
+    writer.send(bytes).await.map_err(|_| len)?;
+    server.metrics.note_line_sent(len);
+    Ok(())
+}
+
+/// Best-effort graceful shutdown (flush + TLS `close_notify`). The flush can
+/// still deliver a line whose first write failed.
+async fn finish<W>(
+    mut writer: FramedWrite<W, IrcCodec>,
+    unsent: Option<u64>,
+    server: &crate::state::Server,
+) where
+    W: AsyncWrite + Unpin,
+{
+    if let (Ok(()), Some(len)) = (writer.close().await, unsent) {
         server.metrics.note_line_sent(len);
     }
-    let _ = writer.close().await;
 }
 
 /// Drain the mailbox to the socket until it closes or a `Close` is processed.
@@ -535,28 +562,18 @@ async fn writer_loop<W>(
 ) where
     W: AsyncWrite + Unpin,
 {
+    let mut unsent = None;
     while let Some(message) = rx.recv().await {
-        match message {
-            Outbound::Line(bytes) => {
-                let len = bytes.len() as u64;
-                if writer.send(bytes).await.is_err() {
-                    break;
-                }
-                // Counted once written, so a queue nobody reads is not
-                // mistaken for throughput.
-                server.metrics.note_line_sent(len);
-            }
-            Outbound::Close(bytes) => {
-                let len = bytes.len() as u64;
-                if writer.send(bytes).await.is_ok() {
-                    server.metrics.note_line_sent(len);
-                }
-                break;
-            }
+        let (bytes, last) = match message {
+            Outbound::Line(bytes) => (bytes, false),
+            Outbound::Close(bytes) => (bytes, true),
+        };
+        unsent = send_counted(&mut writer, bytes, &server).await.err();
+        if last || unsent.is_some() {
+            break;
         }
     }
-    // Best-effort graceful shutdown (flush + TLS close_notify).
-    let _ = writer.close().await;
+    finish(writer, unsent, &server).await;
 }
 
 /// The (upper-cased) command of a raw line that failed to parse, or `*`:

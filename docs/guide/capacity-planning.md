@@ -62,7 +62,7 @@ To measure your own host:
 ```sh
 cargo build --release -p ferrixd
 (cd loadtest && cargo build --release)
-ulimit -n 20000     # two descriptors per client at 10,000 clients
+ulimit -Sn 20000    # two descriptors per client at 10,000 clients
 python3 loadtest/run-benchmarks.py --ferrixd target/release/ferrixd \
   --loadtest loadtest/target/release/loadtest --out results --only capacity \
   --host-label "what this host is"

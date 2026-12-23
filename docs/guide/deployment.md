@@ -144,7 +144,8 @@ RestartSec=2
 # One descriptor per client; the default of 1,024 ends at about 1,000 users.
 LimitNOFILE=65536
 # Stopping waits up to 2 seconds for queued messages to reach the database,
-# whatever is set here. `ferrixd ctl drain --wait` waits for all of them.
+# whatever is set here. `ferrixd ctl drain --wait` waits for all that were
+# queued when it began; for later ones from linked servers, 2 seconds apply.
 TimeoutStopSec=60
 # Creates /run/ferrixd (owned by ferrixd) for the [control] socket.
 RuntimeDirectory=ferrixd
