@@ -39,13 +39,13 @@ fn logins() -> Vec<(String, String)> {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/upgrade/accounts.txt"),
     )
     .unwrap();
-    let mut accounts = Vec::new();
+    let mut logins = Vec::new();
     for line in list.lines() {
         let (name, password) = line.split_once(' ').unwrap();
-        accounts.push((name.to_owned(), password.to_owned()));
+        logins.push((name.to_owned(), password.to_owned()));
     }
-    assert_eq!(accounts.len(), ACCOUNTS.len());
-    accounts
+    assert_eq!(logins.len(), ACCOUNTS.len());
+    logins
 }
 
 /// A private copy of a fixture (the checked-in file is never opened for

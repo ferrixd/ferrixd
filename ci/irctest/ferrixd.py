@@ -7,6 +7,7 @@ $FERRIXD_BIN). $FERRIXD_CASEMAPPING sets the case mapping (default: ascii).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import socket
@@ -239,12 +240,10 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
             command = ["faketime", "-f", faketime, *command]
             self.faketime_enabled = True
         self.proc = self.execute(command, stdin=subprocess.PIPE)
-        assert self.proc.stdin
-        try:
-            with self.proc.stdin as pipe:
+        if pipe := self.proc.stdin:
+            # (Broken when it exited at once, which _started notices.)
+            with contextlib.suppress(BrokenPipeError), pipe:
                 pipe.write(config.encode())
-        except BrokenPipeError:
-            pass  # it exited at once, which _started notices
 
     def _started(self, hostname: str, port: int) -> bool:
         """Whether the server came up: False only if it exited first. Up
