@@ -29,11 +29,12 @@ pub fn cloak_ip(secret: &str, ip: &str, network: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     #[test]
     fn deterministic_and_hides_ip() {
-        let a = cloak_ip("s3cret", "203.0.113.7", "net");
-        let b = cloak_ip("s3cret", "203.0.113.7", "net");
+        let a = cloak_ip(pw("s3cret"), "203.0.113.7", "net");
+        let b = cloak_ip(pw("s3cret"), "203.0.113.7", "net");
         assert_eq!(a, b, "same input must cloak identically");
         assert!(!a.contains("203.0.113.7"), "cloak leaked the IP: {a}");
         assert!(a.ends_with(".net"));
@@ -41,10 +42,13 @@ mod tests {
 
     #[test]
     fn different_ips_and_keys_differ() {
-        assert_ne!(cloak_ip("k", "1.1.1.1", "n"), cloak_ip("k", "2.2.2.2", "n"));
         assert_ne!(
-            cloak_ip("k1", "1.1.1.1", "n"),
-            cloak_ip("k2", "1.1.1.1", "n")
+            cloak_ip(pw("k"), "1.1.1.1", "n"),
+            cloak_ip(pw("k"), "2.2.2.2", "n")
+        );
+        assert_ne!(
+            cloak_ip(pw("k1"), "1.1.1.1", "n"),
+            cloak_ip(pw("k2"), "1.1.1.1", "n")
         );
     }
 }

@@ -15,7 +15,8 @@ NAMES #forge
 PART #forge :goodbye
 ```
 
-New channels are created on first join; the first member gets `+o`. Channels
+New channels are created on first join; the first member gets `+o` (not in a
+[registered channel](#channel-registration) that was empty). Channels
 default to `+nt` (no external messages, topic locked to ops). A client can
 be in at most `max_channels` channels (default 50; opers exempt).
 
@@ -184,6 +185,9 @@ creation time and its `+b`, `+e` and `+I` lists to SQLite. From then on:
   newest id reaches 100,001), and a quiet registered channel's oldest rows
   can be removed for good, not only left out of the replay;
 - the founder is **auto-opped** on join — identity-based, via their account.
+  Joining the empty channel first makes nobody an operator: only the founder
+  and accounts with `OP` access get `+o`. An IRC operator can help out with
+  `SAMODE`.
 
 Requirements: you must be logged in (any [SASL mechanism](/guide/accounts))
 and hold `+o` in the channel. Failure cases arrive as `standard-replies`
@@ -208,7 +212,11 @@ The list holds up to 100 accounts and decides at the next join; it does not
 change the status somebody has now. After `UNREGISTER` (or
 `CHANNEL #forge DROP`) the channel is an ordinary one: it lives as long as
 somebody is in it. Registrations are kept by each server for itself, so do
-this on the server where the channel was registered.
+this on the server where the channel was registered. That server also keeps
+operator status to the founder and the access list when somebody joins the
+empty channel on another server: it takes the `+o` that their server gave them
+back at once. While the two servers are not linked it cannot, and the
+operators the channel got meanwhile stay.
 
 ::: tip Registration + extbans = services, without services
 Founder auto-op, account bans (`~a:`), and persisted modes cover most of

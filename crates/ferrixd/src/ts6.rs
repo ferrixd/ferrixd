@@ -1590,8 +1590,8 @@ mod tests {
     fn mapper_allocates_stable_aliases_and_reverses() {
         let mut m = UidMapper::default();
         let a = m.to_ts6("1AA7").unwrap();
-        assert!(valid_uid(&a), "alias {a} is not a valid TS6 UID");
-        assert!(a.starts_with("1AA"), "alias keeps the origin SID: {a}");
+        assert!(valid_uid(&a));
+        assert!(a.starts_with("1AA"), "the alias keeps the origin SID");
         assert_eq!(m.to_ts6("1AA7").unwrap(), a, "aliases are stable");
         assert_ne!(m.to_ts6("1AA8").unwrap(), a, "aliases are distinct");
         assert_eq!(m.to_ferrix(&a), "1AA7", "alias maps back");

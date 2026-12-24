@@ -143,7 +143,7 @@ pub async fn run_tls(
                 .1
                 .peer_certificates()
                 .and_then(<[_]>::first)
-                .map(crate::tls::cert_fingerprint);
+                .map(crate::tls::fingerprint_of);
             let kx = crate::tls::kx_group(tls.get_ref().1);
             connection::serve(tls, peer, params, cert_fp, true, kx)
                 .instrument(info_span!("conn", %peer))
@@ -283,7 +283,7 @@ pub async fn run_wss(
                 .1
                 .peer_certificates()
                 .and_then(<[_]>::first)
-                .map(crate::tls::cert_fingerprint);
+                .map(crate::tls::fingerprint_of);
             let kx = crate::tls::kx_group(tls.get_ref().1);
             let max_line = params.max_line;
             let (ws, headers) = match tokio::time::timeout(

@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.16.0] — 2026-12-23
+## [1.16.0] — 2026-12-24
 
 The security and reliability release: the results of a review of the whole
 project, about 90 issues. Six security fixes, bans that last and end, operators
@@ -32,7 +32,8 @@ client for moderators and long histories.
   instead of a nick.
 - **An empty registered channel keeps people out**: its bans, `+i`, `+k` and `+l`
   hold for the first to join as well, except for the founder and accounts with
-  `OP` access.
+  `OP` access. Only these get `+o` there, so put everybody who should have it
+  on the access list: `CHANNEL <#channel> ACCESS ADD <account> OP`.
 - **`SIGHUP` reloads the configuration** instead of ending the server, and
   `systemctl reload` works with the new
   [unit file](https://ferrixd.github.io/ferrixd/guide/deployment).
@@ -64,8 +65,9 @@ client for moderators and long histories.
 - **Bans on IPv4 addresses did not match** clients that connected to a listener on
   an IPv6 address that also takes IPv4 (`[::]`).
 - **The first to join an empty registered channel** was let in whatever its bans
-  and modes said. The lists that come back with the channel now also reach the
-  linked servers.
+  and modes said, and became its operator. The latter also went for users of
+  linked servers without the registration. The lists that come back with the
+  channel now also reach these servers.
 - **`KICK` in an anonymous channel (`+a`)** named the operator in the default
   reason, and the history named the person kicked.
 - **Removal records of end-to-end encryption devices** were kept without limit.
@@ -117,6 +119,8 @@ client for moderators and long histories.
 - **`INFO` and `--help`** say what the server is instead of praising it (#212).
 - **The documentation** describes `OPER` as it answers (#202), and counts of
   capabilities and platforms no longer contradict each other (#249).
+- **Documentation**: every page compared with the code before this release. All
+  events of the log and all `FAIL` codes are listed now.
 
 ### Fixed
 
@@ -152,7 +156,8 @@ client for moderators and long histories.
   reactions (#232), direct conversations (#233), channels with a key (#235)
   and the nick (#236) are there after a reload; who is away (#234); invitations
   of others (#237); notifications on Android (#243); `WALLOPS` and server
-  notes (#244). `/mode` without arguments shows the modes.
+  notes (#244). `/mode` without arguments shows the modes. The security
+  settings no longer jump when the server's answer arrives.
 
 ## [1.15.0] — 2026-12-23
 

@@ -5,7 +5,7 @@
 | Version | Supported                                                   |
 | ------- | ----------------------------------------------------------- |
 | 1.16.x  | ✅ bug and security fixes (current minor line)               |
-| 1.15.x  | ✅ security and data-loss fixes until 2027-03-23             |
+| 1.15.x  | ✅ security and data-loss fixes until 2027-03-24             |
 | 1.14.x  | ✅ security and data-loss fixes until 2027-03-23             |
 | 1.13.x  | ✅ security and data-loss fixes until 2027-03-23             |
 | 1.12.x  | ✅ security and data-loss fixes until 2027-03-22             |

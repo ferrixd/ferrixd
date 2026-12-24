@@ -40,13 +40,12 @@ cargo deny check
 cargo build --release -p ferrixd && ./target/release/ferrixd --version
 docker build -t ferrixd:test . && docker run --rm ferrixd:test --version
 
-# 5. Commit and push, then publish the GitHub Release — publishing is what
-#    triggers release.yml; a bare tag push no longer does.
-git commit -am "Release vX.Y.Z"
-git push origin main
-gh release create vX.Y.Z --title "ferrixd vX.Y.Z" --generate-notes
-#   `gh release create` tags HEAD and publishes in one step — that publish is
-#   what starts release.yml. (You can also do it from the GitHub UI.)
+# 5. Bring that to dev with a pull request, then open the release pull request
+#    from dev to main. main changes in no other way.
+
+# 6. Once it is merged, publish the GitHub Release. That creates the tag and
+#    triggers release.yml; a bare tag push does not. (Or use the GitHub UI.)
+gh release create vX.Y.Z --target main --title "ferrixd vX.Y.Z" --notes-file notes.md
 ```
 
 A `workflow_dispatch` run of the release workflow builds every target and smoke-tests those

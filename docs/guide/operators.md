@@ -286,9 +286,9 @@ stays. What it reloads:
 | `[[accounts]]`, `[[operators]]`, `[[operator_classes]]`, `[[bans]]` (K-lines) | listeners (`tls_bind`, `plain_bind`, `link_bind`, `ws_bind`, `wss_bind`) |
 | `[[webirc]]`, `[[services]]`, `[proxy]`, `[dns]` | `[limits]`, except `nick_changes` and its window |
 | `server.motd`, `server.password`, `server.admin_*` | `[persistence]`, `[metrics]` |
-| `[tls]` certificate/key, `[tls.acme]` | `[web]`, `[admin]`, `[control]`, `[filehost.storage]` |
-| `[account_registration]`, `[nicks]`, `[dnsbl]`, `[multiclient]` | `[plugins]` — except `grants`, which are re-applied to the running plugins |
-| `[calls]`, `[e2ee]`, `[filehost]` limits and `encryption` | `sid`, `cloak_key`, `casemapping` |
+| `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]` | `[web]`, `[admin]`, `[control]`, `[filehost.storage]` |
+| `[account_registration]`, `[passkeys]`, `[nicks]`, `[dnsbl]`, `[multiclient]` | `[plugins]` — except `grants`, which are re-applied to the running plugins |
+| `[calls]`, `[e2ee]`, `[webpush]`, `[filehost]` limits and `encryption`, `[updates]`, `[reporting]` | `sid`, `cloak_key`, `casemapping` |
 | `[[links]]` definitions (for `CONNECT`, the existing dial loops and the peers the inbound link listener accepts — a newly added outbound peer gets no dial loop: `CONNECT` it, or restart) | |
 
 Runtime switches set with `ferrixd ctl set` or the dashboard

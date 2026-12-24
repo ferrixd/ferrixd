@@ -169,7 +169,7 @@ know your own window, alert on `ferrixd_persist_pending` and
 
 | Setting | Default | Effect on persistence |
 | --- | --- | --- |
-| `[persistence] path` | unset | no `[persistence]` block: nothing is written, history lives only in memory, registrations and self-registered accounts are not available |
+| `[persistence] path` | unset | no `[persistence]` block: nothing is written, history, channel registrations and self-registered accounts live only in memory, until the process ends; `SEARCH` is not offered |
 | `[persistence] load_limit` | `5000` | how many of the most recent rows are loaded back into the in-memory rings at startup — older rows stay on disk but are not served by `CHATHISTORY` |
 | `[persistence] search` | `true` | offers `SEARCH` to clients. The FTS5 index and its triggers are created and maintained either way, so `false` does not remove the write cost |
 | `[limits] history_len` / `history_max_targets` | `500` / `50000` | the in-memory rings that serve requests; independent of what is on disk |

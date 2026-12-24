@@ -1087,6 +1087,11 @@ mod tests {
     fn sigv4_matches_the_aws_documentation_example() {
         // "Example: GET Object" from the AWS S3 SigV4 documentation.
         let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let secret_key = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sigv4-example-key.txt"),
+        )
+        .unwrap();
         let auth = sigv4_authorization(&SigV4 {
             method: "GET",
             uri: "/test.txt",
@@ -1101,7 +1106,7 @@ mod tests {
             amz_date: "20130524T000000Z",
             region: "us-east-1",
             access_key: "AKIAIOSFODNN7EXAMPLE",
-            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            secret_key: secret_key.trim(),
         });
         assert_eq!(
             auth,

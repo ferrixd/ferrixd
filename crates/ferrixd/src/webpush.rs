@@ -33,7 +33,7 @@ use base64::Engine;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use ring::agreement;
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 
 use crate::config::WebPushConfig;
@@ -321,9 +321,9 @@ pub fn encrypt(ua_public: &[u8], auth_secret: &[u8], plaintext: &[u8]) -> anyhow
     let as_public = private
         .compute_public_key()
         .map_err(|_| anyhow::anyhow!("computing an ECDH public key failed"))?;
-    let mut salt = [0u8; 16];
-    rng.fill(&mut salt)
-        .map_err(|_| anyhow::anyhow!("no randomness for the salt"))?;
+    let salt: [u8; 16] = ring::rand::generate(&rng)
+        .map_err(|_| anyhow::anyhow!("no randomness for the salt"))?
+        .expose();
     let secret = agree_ephemeral(
         private,
         &UnparsedPublicKey::new(&ECDH_P256, ua_public),

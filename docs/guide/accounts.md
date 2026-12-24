@@ -183,7 +183,7 @@ With the `draft/account-registration` capability, users can create their own
 account:
 
 ```text
-REGISTER * your@email.example s3cret
+REGISTER * your@email.example correct-horse-battery
 ```
 
 (The first parameter is the account name; `*` means "use my current nick".)
@@ -230,7 +230,7 @@ from = "irc@example.org"
 The capability then advertises `email-required`, and the flow is:
 
 ```text
-REGISTER alice alice@example.org s3cret
+REGISTER alice alice@example.org correct-horse-battery
 « REGISTER VERIFICATION_REQUIRED alice :Account created; a verification code was sent to …
 VERIFY alice K7PQ2M9X
 « VERIFY SUCCESS alice :Account verified and logged in
@@ -298,6 +298,12 @@ Self-registered accounts are managed from IRC. Replies are standard replies
 | `ACCOUNT CERT DEL <fingerprint>` / `ACCOUNT CERT LIST` | remove / list them |
 | `ACCOUNT EMAIL <address\|*>` | change (or with `*` remove) the address; with verification on, the new address takes effect after `VERIFY` |
 | `ACCOUNT DROP <password>` | delete the account and everything tied to it: channel registrations it founded, its read markers, and the direct messages it wrote (right to erasure). Every session logged in to it is logged out, network-wide |
+
+A command that changed something answers with a note for programs
+(`NOTE ACCOUNT <code> <account>`): `PASSWORD_CHANGED`, `CERT_ADDED`, `CERT_REMOVED`,
+`EMAIL_CHANGED`, `DROPPED`, `RESET_REQUESTED`; for [passkeys](#passkeys-webauthn)
+`PASSKEY_ADDED`, `PASSKEY_RENAMED`, `PASSKEY_REMOVED`; for revoked tokens
+`LOGINTOKEN_REVOKED`, `TOKEN_REVOKED`.
 
 Operators manage other accounts without the password:
 `ACCOUNT INFO <account>` and

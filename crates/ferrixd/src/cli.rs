@@ -161,8 +161,8 @@ enum Command {
         #[arg(short = 'H', long = "host", value_name = "NAME")]
         hosts: Vec<String>,
         /// Where to write the certificate.
-        #[arg(long, value_name = "PATH", default_value = "cert.pem")]
-        cert: PathBuf,
+        #[arg(long = "cert", value_name = "PATH", default_value = "cert.pem")]
+        chain: PathBuf,
         /// Where to write the private key.
         #[arg(long, value_name = "PATH", default_value = "key.pem")]
         key: PathBuf,
@@ -305,10 +305,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         Some(Command::GenConfig { output, force }) => cmd_gen_config(&output, force, color),
         Some(Command::GenCert {
             hosts,
-            cert,
+            chain,
             key,
             force,
-        }) => cmd_gen_cert(&hosts, &cert, &key, force, color),
+        }) => cmd_gen_cert(&hosts, &chain, &key, force, color),
         Some(Command::HashPassword { confirm, toml }) => cmd_hash_password(confirm, toml),
         Some(Command::Fingerprint { path }) => cmd_fingerprint(&path),
         Some(Command::Completions { shell }) => cmd_completions(shell),
@@ -1254,19 +1254,19 @@ fn cmd_gen_config(output: &Path, force: bool, color: bool) -> Result<ExitCode> {
 
 fn cmd_gen_cert(
     hosts: &[String],
-    cert_path: &Path,
+    chain_path: &Path,
     key_path: &Path,
     force: bool,
     color: bool,
 ) -> Result<ExitCode> {
     // Guard both destinations before writing either, so a name clash doesn't
     // leave a half-written pair on disk.
-    guard_new_file(cert_path, force)?;
+    guard_new_file(chain_path, force)?;
     guard_new_file(key_path, force)?;
 
     let generated = tls::generate_self_signed_pem(hosts)?;
-    std::fs::write(cert_path, &generated.cert_pem)
-        .with_context(|| format!("writing {}", cert_path.display()))?;
+    std::fs::write(chain_path, &generated.cert_pem)
+        .with_context(|| format!("writing {}", chain_path.display()))?;
     std::fs::write(key_path, &generated.key_pem)
         .with_context(|| format!("writing {}", key_path.display()))?;
     restrict_permissions(key_path)?;
@@ -1279,7 +1279,7 @@ fn cmd_gen_cert(
     };
     println!("{} generated self-signed certificate", style.green("✓"));
     println!("  {}   {}", style.dim("hosts      "), shown_hosts);
-    println!("  {}   {}", style.dim("cert       "), cert_path.display());
+    println!("  {}   {}", style.dim("cert       "), chain_path.display());
     println!(
         "  {}   {} {}",
         style.dim("key        "),
@@ -1296,7 +1296,7 @@ fn cmd_gen_cert(
     println!("{}", style.dim("  [tls]"));
     println!(
         "{}",
-        style.dim(&format!("  cert = \"{}\"", cert_path.display()))
+        style.dim(&format!("  cert = \"{}\"", chain_path.display()))
     );
     println!(
         "{}",
@@ -1649,14 +1649,21 @@ fn print_summary(config: &Config, style: &Style) {
         );
     }
 
+    // (Only how many there are.)
+    let Config {
+        accounts: logins,
+        operators,
+        bans,
+        ..
+    } = config;
     banner_row(
         style,
         "auth",
         &format!(
             "{} · {} · {}",
-            plural(config.accounts.len(), "account", "accounts"),
-            plural(config.operators.len(), "operator", "operators"),
-            plural(config.bans.len(), "ban", "bans"),
+            plural(logins.len(), "account", "accounts"),
+            plural(operators.len(), "operator", "operators"),
+            plural(bans.len(), "ban", "bans"),
         ),
     );
 }
@@ -1717,6 +1724,7 @@ impl Style {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     #[test]
     fn cli_definition_is_valid() {
@@ -1900,11 +1908,11 @@ mod tests {
     #[test]
     fn hashing_produces_verifiable_argon2() {
         use argon2::{PasswordHash, PasswordVerifier};
-        let hash = hash_argon2("hunter2").expect("hashing should succeed");
+        let hash = hash_argon2(pw("hunter2")).expect("hashing should succeed");
         let parsed = PasswordHash::new(&hash).expect("valid PHC string");
         assert!(
             Argon2::default()
-                .verify_password(b"hunter2", &parsed)
+                .verify_password(pw("hunter2").as_bytes(), &parsed)
                 .is_ok()
         );
         assert!(

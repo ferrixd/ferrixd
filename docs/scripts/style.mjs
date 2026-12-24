@@ -27,8 +27,16 @@ function frontMatter(lines) {
 }
 
 /** What a reader sees of a line: no code, addresses, tags or anchors. */
-const visible = (line) =>
-  line.replace(/`[^`]*`/g, '').replace(/\]\([^)]*\)/g, ']').replace(/https?:\/\/\S+/g, '').replace(/<[^>]*>/g, '').replace(/\{#[^}]*\}/g, '');
+function visible(line) {
+  let text = line.replace(/`[^`]*`/g, '').replace(/\]\([^)]*\)/g, ']').replace(/https?:\/\/\S+/g, '');
+  // Until nothing changes: what is left of nested tags can be a tag again.
+  let before;
+  do {
+    before = text;
+    text = text.replace(/<[^>]*>/g, '');
+  } while (text !== before);
+  return text.replace(/\{#[^}]*\}/g, '');
+}
 
 function* inHeading(line, level) {
   const heading = /^(#{1,6}) +(.*)$/.exec(line);

@@ -107,9 +107,9 @@ What ferrixd advertises at registration, and what each token promises:
 | `MAXLIST` | `b:100,e:100,I:100` | list-mode caps |
 | `NICKLEN` | `30` | max nick length |
 | `CHANNELLEN` | `50` | max channel-name length |
-| `TOPICLEN` | `390` | advertised topic length |
-| `KICKLEN` | `300` | advertised kick-reason length |
-| `AWAYLEN` | `200` | advertised away-reason length |
+| `TOPICLEN` | `390` | maximum topic length in bytes; a longer one is cut |
+| `KICKLEN` | `300` | maximum kick-reason length in bytes; a longer one is cut |
+| `AWAYLEN` | `200` | maximum away-reason length in bytes; a longer one is cut |
 | `NAMELEN` | `150` | longest realname |
 | `CHANLIMIT` | `<chantypes>:<max_channels>` | per-client channel cap (config) |
 | `MAXCHANNELS` | `<max_channels>` | legacy spelling of the same |
@@ -133,9 +133,10 @@ What ferrixd advertises at registration, and what each token promises:
 | `draft/ICON` | from config | network icon URL, when `server.icon` is set (IRCv3 `draft/network-icon`) |
 
 ::: info Advertised vs. enforced
-`TOPICLEN`, `KICKLEN`, and `AWAYLEN` are advisory values for clients; the
-hard limit that is always enforced is the 512-byte message body budget on
-the wire. Nick and channel lengths *are* enforced exactly as advertised.
+The server holds to every length it advertises. A topic, kick reason or
+away reason that is too long is cut, between two characters; a nick or
+channel name that is too long is refused. In addition, a line may not have
+more than 512 bytes without its tags.
 User names are cut to 10 characters. No ISUPPORT token says so: `USERLEN`
 is not sent.
 

@@ -957,6 +957,7 @@ impl ChanRegStore {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     #[test]
     fn upsert_survives_reopen() {
@@ -1024,7 +1025,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("accreg.db").display().to_string();
 
-        let creds = crate::scram::derive("hunter2", b"0123456789abcdef", 4096);
+        let creds = crate::scram::derive(pw("hunter2"), pw("0123456789abcdef").as_bytes(), 4096);
         let record = AccountRecord {
             display: "Alice".to_owned(),
             password_hash: Some("$argon2id$fake".to_owned()),

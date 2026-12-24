@@ -45,8 +45,8 @@ other listeners) and file uploads.
 
 The bundle is plain static files, so it can also be hosted anywhere else
 (any web server, a CDN); users then enter the `wss://` address on the login
-screen. When you update ferrixd, unpack the matching bundle too; the
-installable PWA picks up the new version on its next start.
+screen. When you update ferrixd, unpack the matching bundle too; open
+tabs and installed apps then [offer to reload](/guide/updates).
 
 ### What the server should offer
 

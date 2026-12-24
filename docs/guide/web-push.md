@@ -56,7 +56,7 @@ The feature is off by default. `REHASH` turns it on or off; clients with
 | Messages sent by the same account (from another device) | no |
 | Messages from federated users | yes — like local ones |
 | A `draft/multiline` batch sent on this server | once per batch, not once per line; in a channel, mentions are matched on the whole reassembled text (concatenated lines joined) |
-| A multiline message relayed from a linked server | once per line (it arrives as separate lines), within `pushes_per_minute` |
+| A multiline message from a linked server | the same; once per line only if a server before 1.9.1, or a TS6 server, is on the path |
 
 At most `pushes_per_minute` messages per account trigger a push per
 minute; the rest are skipped (they are still in the history). The limit

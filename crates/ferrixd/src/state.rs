@@ -3550,25 +3550,30 @@ impl Server {
                 _ => {}
             }
         }
+        self.server_mode_on_wire(&display, flags, &wire);
+    }
+
+    /// [`Self::server_mode`] with UIDs, not nicks, as arguments of `o` and `v`.
+    fn server_mode_on_wire(&self, display: &str, flags: &str, wire: &[String]) {
         // Locally `*` renders as this server's own name; the propagated frame
         // names it explicitly so peers attribute it here and not to themselves.
         let Some((applied_flags, applied_args, applied_wire)) =
-            self.apply_mode_change(&display, "*", 0, flags, &wire)
+            self.apply_mode_change(display, "*", 0, flags, wire)
         else {
             return;
         };
         self.record_channel_event(
-            &self.fold(&display),
-            &display,
+            &self.fold(display),
+            display,
             &self.info.name,
             crate::history::MessageKind::Mode,
             mode_text(&applied_flags, &applied_args),
         );
         if !self.links.is_empty() {
             let msg = crate::s2s::LinkMessage::Smode {
-                channel: display.clone(),
+                channel: display.to_owned(),
                 source: self.info.name.clone(),
-                ts: self.channel_ts(&display),
+                ts: self.channel_ts(display),
                 flags: applied_flags,
                 args: applied_wire,
             };
@@ -8287,6 +8292,34 @@ impl Server {
         }
     }
 
+    /// A user of another server was the first to join a channel that is
+    /// registered here. Their server may not know the registration and made
+    /// them its operator, which only the founder and the access list may be:
+    /// take that back, network-wide. Not for a burst, whose channels lived on
+    /// while this server was away and have the operators they were given.
+    /// Call after [`Self::propagate_created_channel`].
+    pub fn hold_to_access_list(&self, channel: &ChannelEntry, uid: &str) {
+        let (display, op) = {
+            let d = channel.data.lock();
+            let op = d.remote_members.get(uid).is_some_and(|m| m.prefix.op);
+            (d.name.clone(), op)
+        };
+        let folded = self.fold(&display);
+        if !op || !self.is_channel_registered(&folded) {
+            return;
+        }
+        let Some(user) = self.remote_user_by_uid(uid) else {
+            return;
+        };
+        let allowed = user
+            .account
+            .as_deref()
+            .is_some_and(|account| self.channel_access(&folded, account).op);
+        if !allowed && self.netjoin_for(&user.server_sid).is_none() {
+            self.server_mode_on_wire(&display, "-o", &[uid.to_owned()]);
+        }
+    }
+
     /// The modes of a channel that was just created here, for the peers, and
     /// its topic and lists, if they were restored from a registration.
     pub(crate) fn created_channel_lines(&self, channel: &ChannelEntry) -> Vec<Bytes> {
@@ -11914,6 +11947,7 @@ fn build_registration(folded: &str, founder: &str, channel: &ChannelEntry) -> Re
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     fn test_server() -> Arc<Server> {
         Server::new(ServerInfo {
@@ -12347,7 +12381,7 @@ mod tests {
                 .is_none()
         );
         let first = server.dm_identity("bob");
-        assert!(first.starts_with("g:2BBAAAAAB."), "{first}");
+        assert!(first.starts_with("g:2BBAAAAAB."));
         assert_eq!(server.dm_party_display(&first), "bob");
         // A re-introduction (burst refresh) keeps the identity.
         assert!(
@@ -13076,7 +13110,7 @@ mod tests {
         let server = test_server();
         server
             .accounts
-            .register("Alice", "pw", None, None)
+            .register("Alice", pw("pw"), None, None)
             .expect("registers");
         let mine = server.accounts.record("alice").expect("managed");
 
@@ -13106,14 +13140,14 @@ mod tests {
         // A config-seeded account is never overwritten by the network.
         server
             .accounts
-            .set_password("root", "seed")
+            .set_password("root", pw("seed"))
             .expect("seeded");
         let hijack = crate::account::AccountRecord {
             updated_ms: u64::MAX,
             ..newer
         };
         assert!(!server.apply_remote_account("root", u64::MAX, &hijack.encode_fields()));
-        assert!(server.accounts.verify_password("root", "seed").is_ok());
+        assert!(server.accounts.verify_password("root", pw("seed")).is_ok());
     }
 
     #[test]
@@ -13121,7 +13155,7 @@ mod tests {
         let server = test_server();
         server
             .accounts
-            .register("Alice", "pw", None, None)
+            .register("Alice", pw("pw"), None, None)
             .expect("registers");
         server.accounts.update_managed("alice", |r| {
             r.user_handle = Some("aGFuZGxl".to_owned());
@@ -13181,7 +13215,7 @@ mod tests {
         let server = test_server();
         server
             .accounts
-            .register("Bob", "pw", None, None)
+            .register("Bob", pw("pw"), None, None)
             .expect("registers");
         let (b, mut b_rx) = link_handle("2BB", "irc.b");
         server.try_register_link(b).expect("link registers");
@@ -15796,7 +15830,10 @@ mod tests {
     #[test]
     fn a_peers_credential_removal_revokes_upload_tokens_here() {
         let server = test_server();
-        server.accounts.register("alice", "pw", None, None).unwrap();
+        server
+            .accounts
+            .register("alice", pw("pw"), None, None)
+            .unwrap();
         let created = server.accounts.info("alice").unwrap().created_ms;
         let (token, _) = server
             .web_tokens
@@ -15816,7 +15853,7 @@ mod tests {
         sync(&|r| r.email = Some("a@example.org".to_owned()));
         assert!(server.web_tokens.check(&token).is_some());
         // ...a new password from a linked server ends it.
-        let other = crate::account::AccountStore::hash_password_random("other").unwrap();
+        let other = crate::account::AccountStore::hash_password_random(pw("other")).unwrap();
         sync(&|r| r.password_hash = Some(other.clone()));
         assert!(server.web_tokens.check(&token).is_none());
     }
@@ -15824,7 +15861,10 @@ mod tests {
     #[test]
     fn an_older_record_with_a_newer_token_generation_revokes_upload_tokens() {
         let server = test_server();
-        server.accounts.register("alice", "pw", None, None).unwrap();
+        server
+            .accounts
+            .register("alice", pw("pw"), None, None)
+            .unwrap();
         let created = server.accounts.info("alice").unwrap().created_ms;
         let stale = server.accounts.record("alice").unwrap();
         // A local edit makes this server's record the newer one.

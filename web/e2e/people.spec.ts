@@ -144,6 +144,41 @@ test('a password change renews the login of this browser', async ({ page, server
   await expect(page.locator('#login-nick, #login-account').first()).toBeVisible();
 });
 
+test('the security settings do not move when the server has answered', async ({ page, server }) => {
+  await register(page, server, unique('ann'), PASSWORD, true);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('ferrix.login'))).toContain('token');
+  // A slow server: what it says after the question waits for `answer`.
+  let asked = false;
+  const waiting: (() => void)[] = [];
+  await page.routeWebSocket(/./, (ws) => {
+    const upstream = ws.connectToServer();
+    ws.onMessage((message) => {
+      asked ||= String(message).includes('WHOIS');
+      upstream.send(message);
+    });
+    upstream.onMessage((message) => {
+      if (asked) waiting.push(() => ws.send(message));
+      else ws.send(message);
+    });
+  });
+  const answer = () => {
+    asked = false;
+    for (const send of waiting.splice(0)) send();
+  };
+  await page.reload();
+  await expect(page.locator('.shell .state')).toHaveText('Connected');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Security' }).click();
+  await expect(page.locator('.security-status .spinner')).toBeVisible();
+  await expect.poll(() => waiting.length).toBeGreaterThan(0);
+  const place = () => page.locator('#account-delete summary').evaluate((x) => x.getBoundingClientRect().top);
+  const before = await place();
+  answer();
+  await expect(page.locator('.security-status .spinner')).toHaveCount(0);
+  await expect(page.locator('.security-status')).toContainText('Not encrypted');
+  expect(await place()).toBe(before);
+});
+
 test('direct conversations are back after a reload', async ({ page, server, irc }) => {
   const account = unique('ann');
   const bob = await irc(unique('bob'));

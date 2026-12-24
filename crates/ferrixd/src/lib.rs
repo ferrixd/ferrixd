@@ -56,6 +56,8 @@ pub mod search;
 pub mod service;
 pub mod session;
 pub mod state;
+#[cfg(test)]
+mod test_secret;
 pub mod tls;
 pub mod ts6;
 pub mod update;

@@ -3823,8 +3823,9 @@ impl Session {
         let folded_nick = self.server.fold(&self.entry.nick());
         let is_oper = self.may(Privilege::Override);
         let account = self.account();
+        let registered = self.server.is_channel_registered(&folded);
         let unrestricted = created
-            && (!self.server.is_channel_registered(&folded)
+            && (!registered
                 || account
                     .as_deref()
                     .is_some_and(|a| self.server.channel_access(&folded, a).op));
@@ -3874,8 +3875,9 @@ impl Session {
             }
         }
 
-        // The creator, or the registered founder, becomes channel operator —
-        // except on a modeless (`+`) channel, which has no operators at all.
+        // The creator of a new channel becomes channel operator. One that comes
+        // back from its registration belongs to somebody: there only the founder
+        // and the access list count. A modeless (`+`) channel has no operators.
         let modeless = casemap::is_modeless_channel(name);
         let created = created && !modeless;
         let prefix = match self.account() {
@@ -3883,8 +3885,8 @@ impl Session {
             _ => MemberPrefix::default(),
         };
         let prefix = MemberPrefix {
-            op: prefix.op || created,
-            voice: prefix.voice && !created,
+            op: prefix.op || (created && !registered),
+            voice: prefix.voice,
         };
         let display = {
             let mut data = channel.data.lock();

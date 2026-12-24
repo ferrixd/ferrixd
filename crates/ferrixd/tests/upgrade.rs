@@ -11,14 +11,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../src/test_secret.rs"]
+mod test_secret;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use test_secret::pw;
 
 use ferrixd::casemap::CaseMapping;
 use ferrixd::history::Selector;
 use ferrixd::state::{Server, ServerInfo};
 
-const ACCOUNTS: [(&str, &str); 2] = [("alice", "pw-alice-1"), ("bob", "pw-bob-2")];
+const ACCOUNTS: [&str; 2] = ["alice", "bob"];
 const CHANNEL: &str = "#upgrade";
 const SEEDED: usize = 20;
 
@@ -26,6 +30,22 @@ fn fixture(version: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/upgrade")
         .join(format!("{version}.db"))
+}
+
+/// The accounts in every reference database, with their passwords
+/// (`fixtures/upgrade/accounts.txt`; `ci/upgrade/upgrade.py` creates them).
+fn logins() -> Vec<(String, String)> {
+    let list = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/upgrade/accounts.txt"),
+    )
+    .unwrap();
+    let mut logins = Vec::new();
+    for line in list.lines() {
+        let (name, password) = line.split_once(' ').unwrap();
+        logins.push((name.to_owned(), password.to_owned()));
+    }
+    assert_eq!(logins.len(), ACCOUNTS.len());
+    logins
 }
 
 /// A private copy of a fixture (the checked-in file is never opened for
@@ -79,7 +99,7 @@ fn check_upgrade(version: &str) {
     let server = open(&db);
 
     // Accounts: both restored, and each logs in with its password.
-    for (name, password) in ACCOUNTS {
+    for (name, password) in &logins() {
         assert!(
             server.accounts.names().iter().any(|n| n == name),
             "{version}: account {name} not restored"
@@ -88,7 +108,7 @@ fn check_upgrade(version: &str) {
             .accounts
             .verify_login(name, password)
             .unwrap_or_else(|e| panic!("{version}: {name} cannot log in: {e:?}"));
-        assert!(server.accounts.verify_login(name, "wrong").is_err());
+        assert!(server.accounts.verify_login(name, pw("wrong")).is_err());
     }
 
     // The registered channel and its founder.
@@ -111,7 +131,7 @@ fn check_upgrade(version: &str) {
         .collect();
     let texts: Vec<String> = messages.iter().map(|m| m.text.clone()).collect();
     let want: Vec<String> = (0..SEEDED)
-        .map(|i| format!("seed message {i} from {}", ACCOUNTS[i % 2].0))
+        .map(|i| format!("seed message {i} from {}", ACCOUNTS[i % 2]))
         .collect();
     assert_eq!(texts, want, "{version}: channel history");
     let mut ids: Vec<&str> = messages.iter().map(|m| m.msgid.as_str()).collect();

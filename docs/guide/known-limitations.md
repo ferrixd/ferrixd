@@ -87,7 +87,7 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 
 ## Clients and compatibility
 
-- **Drafts change.** Twelve negotiated capabilities follow IRCv3 drafts or
+- **Drafts change.** Thirteen negotiated capabilities follow IRCv3 drafts or
   an unmerged proposal; their behaviour follows upstream and may change.
   [Capability matrix](/reference/capabilities#capability-matrix)
 - **Vendor features need ferrixd-aware clients.** Calls (`ferrix.chat/calls`)

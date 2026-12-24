@@ -229,7 +229,10 @@ ends up with it too.
 
 A server that recreates a channel from a registration it holds (registered
 channels are kept per server) restates the saved topic and modes the same
-way right after the first `SJOIN`.
+way right after the first `SJOIN`. If that `SJOIN` gives operator status to an
+account that is neither the founder nor on the access list with `OP`, the
+server takes it back with an `SMODE` in its own name (since 1.16). A burst is
+taken as it is.
 
 ## Routing & security invariants
 

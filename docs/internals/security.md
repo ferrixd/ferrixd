@@ -121,11 +121,12 @@ plaintext never needs to touch a production config.
 ## DoS controls
 
 Every per-client resource is bounded, and every bound has a defined
-consequence and a metric:
+consequence. Those that disconnect clients under load have a metric:
 
 | Control             | Bound                                    | Consequence                 | Metric                                |
 | ------------------- | ---------------------------------------- | --------------------------- | ------------------------------------- |
-| Inbound rate        | token bucket: `recv_burst` / `recv_rate` | disconnect `Excess Flood`   | `ferrixd_flood_disconnects_total`     |
+| Inbound rate        | token bucket: `recv_burst` / `recv_rate` | further commands wait       | —                                     |
+| Waiting input       | `recv_queue` lines, 256 KiB              | disconnect `Excess Flood`   | `ferrixd_flood_disconnects_total`     |
 | Outbound queue      | `sendq_lines`                            | disconnect `SendQ exceeded` | `ferrixd_sendq_drops_total`           |
 | Registration        | `registration_timeout_secs`              | disconnect                  | `ferrixd_registration_timeouts_total` |
 | TLS handshake       | `handshake_timeout_secs`                 | abort                       | —                                     |

@@ -503,7 +503,16 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
 /** How this connection is encrypted, from the server's WHOIS 671 line. */
 function connectionSection(scope: Scope, options: SettingsOptions): HTMLElement {
   const client = options.chat.client;
-  const status = h('div', { class: 'security-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }));
+  // The answer takes a moment. Its room is kept free (by a text as long as the
+  // longest one to expect), or everything below would jump when it arrives,
+  // away from under a click.
+  const [title, detail] = location.protocol === 'https:' ? [t('security.pq'), t('security.pqDetail', { group: 'X25519MLKEM768' })] : [t('security.plain'), t('security.plainDetail')];
+  const status = h(
+    'div',
+    { class: 'security-status waiting', role: 'status' },
+    h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+    h('div', { 'aria-hidden': 'true' }, h('strong', {}, title), h('p', {}, detail)),
+  );
   let alive = true;
   scope.onCleanup(() => (alive = false));
   void client.request('WHOIS', [client.nick.peek()]).then((reply) => {
@@ -528,6 +537,7 @@ function connectionSection(scope: Scope, options: SettingsOptions): HTMLElement 
       title = t('security.plain');
       detail = t('security.plainDetail');
     }
+    status.style.minHeight = `${status.offsetHeight}px`;
     status.className = `security-status ${tone}`;
     status.replaceChildren(icon(tone === 'none' ? 'unlock' : 'shield'), h('div', {}, h('strong', {}, title), h('p', {}, detail)));
   });
