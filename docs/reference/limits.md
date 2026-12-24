@@ -24,16 +24,19 @@ collected in [Known Limitations](/guide/known-limitations).
 | Registration time | 30 s | `registration_timeout_secs` | disconnect (`Registration timeout`) |
 | Idle ping interval | 120 s | `ping_interval_secs` | server PINGs; second miss disconnects (`Ping timeout`) |
 | Connections per source | 10 | `max_clients_per_ip` | further connections refused; an IPv6 /64 counts as one source |
-| Failed logins | 10 per source per 10 min; 3 per connection for SASL and `OPER` | fixed | the source (IPv4 address, IPv6 /64) is refused for the rest of the window — a check still running counts until it passes, so while ten checks from one source are in progress (all admitted), a further request from it gets a temporary refusal (HTTP 429) without any having failed. While the table of sources (100,000) is full, new sources share one window of 1,000 instead of getting their own ten. The windows are shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD` and the admin dashboard; web uploads count in separate windows of the same size (behind a reverse proxy they all come from the proxy's address, and must not lock IRC logins out). SASL and `OPER` close the connection after its third failure; `VERIFY` refuses further codes on a connection after five wrong ones, without closing it |
+| Password reset codes | 5 per source and 3 per account per hour; valid for 1 hour; void for a source after its 5th wrong code, and for all after 100 | fixed | `FAIL ACCOUNT TEMPORARILY_UNAVAILABLE` for the source; an account that had its three gets no further mail |
+| Failed logins | 10 per source per 10 min; 3 per connection for SASL and `OPER` | fixed | the source (IPv4 address, IPv6 /64) is refused for the rest of the window — a check still running counts until it passes, so while ten checks from one source are in progress (all admitted), a further request from it gets a temporary refusal (HTTP 429) without any having failed. While the table of sources (100,000) is full, new sources share one window of 1,000 instead of getting their own ten. The windows are shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD`, `ACCOUNT RESET` and the admin dashboard; web uploads count in separate windows of the same size (behind a reverse proxy that is not in [`[proxy]`](/reference/config#proxy-optional) they all come from the proxy's address, and must not lock IRC logins out). SASL and `OPER` close the connection after its third failure; `VERIFY` refuses further codes on a connection after five wrong ones, without closing it |
 | HTTP connections (web, admin) | 64 per source (64 + `max_clients_per_ip` on a web listener with `irc = true`), 8,192 per listener | fixed | further connections are closed at once |
 
 ## Flood & queue controls
 
 | Limit | Default | Adjustable | Consequence when hit |
 | --- | --- | --- | --- |
-| Inbound burst | 20 commands | `recv_burst` | token bucket — |
-| Inbound sustained rate | 10 commands/s | `recv_rate` | disconnect (`Excess Flood`) |
-| Outbound SendQ | 2,048 lines | `sendq_lines` | disconnect (`SendQ exceeded`) |
+| Inbound burst | 20 commands | `recv_burst` | further commands wait |
+| Inbound sustained rate | 10 commands/s | `recv_rate` | further commands wait |
+| Waiting input | 256 lines, 256 KiB | `recv_queue` (lines) | disconnect (`Excess Flood`) |
+| Nick changes | 5 in 20 s | `nick_changes`, `nick_change_window_secs` | `438` until the window has passed |
+| Outbound SendQ | 2,048 lines | `sendq_lines` | disconnect (`SendQ exceeded`). Long answers (`LIST`, `WHO`, `NAMES`, `WHOIS`, `STATS`, …) are sent as fast as the client reads and do not overflow it; a client that takes none of it for 60 s is disconnected |
 | S2S link mailbox | 4,096 frames | fixed | link dropped (`link.sendq_exceeded`; the peer resynchronises when it relinks). A burst is written ahead of the mailbox and never counts against it; lines forwarded from another peer (its netjoin) wait for room for 64 lines on each slower link in turn, up to 10 s per link, instead of overflowing a slower but healthy link. A TS6 `SJOIN` instead waits, up to 10 s in all, until every other link has room for every member it forwards, holds that room on all of them at once, and only then lets its members join here; a link still without room after 10 s is stalled, and the `SJOIN` is applied and relayed anyway, through ordinary sends on that link. A waiting producer holds no slots meanwhile, so the link's other lines still fit. A timeout alone never closes a link: a line sent into its full queue does. A dropped link's writer gets 5 s to flush, then the connection is closed (`link.writer_stalled`) |
 
 ## Names & content
@@ -41,6 +44,8 @@ collected in [Known Limitations](/guide/known-limitations).
 | Limit | Value | Adjustable | Notes |
 | --- | --- | --- | --- |
 | Nick length | 30 | fixed | `NICKLEN` — enforced |
+| User-name length | 10 | fixed | cut |
+| Displayed host | 63 | fixed | `CHGHOST` and resolved names |
 | Channel-name length | 50 | fixed | `CHANNELLEN` — enforced |
 | Topic length | 390 | fixed | `TOPICLEN` — enforced (truncated) |
 | Kick-reason length | 300 | fixed | `KICKLEN` — enforced (truncated) |
@@ -49,7 +54,8 @@ collected in [Known Limitations](/guide/known-limitations).
 | Users per KICK | 4 | fixed | `TARGMAX=KICK:4` — further ones are ignored |
 | Channels per NAMES | 10 | fixed | `TARGMAX=NAMES:10` — further ones are ignored |
 | Mode changes per MODE | 6 | fixed | `MODES=6` |
-| Ban/exception/invite entries | 100 per list | fixed | `MAXLIST` |
+| Ban/exception/invite entries | 100 per list | fixed | `MAXLIST`; `478` beyond |
+| Access list of a registered channel | 100 accounts | fixed | `FAIL CHANNEL ACCESS_FULL` |
 | Channels per client | 50 | `max_channels` | `CHANLIMIT`; opers exempt |
 | MONITOR entries | 100 | fixed | `ERR_MONLISTFULL` beyond |
 | SILENCE entries | 32 | fixed | `SILENCE=32`; `ERR_SILELISTFULL` beyond |
@@ -74,6 +80,8 @@ refuse control characters (`FAIL METADATA INVALID_VALUE`); see
 
 | Limit | Value | Notes |
 | --- | --- | --- |
+| New password | 8 characters to 256 bytes | the minimum is `[account_registration] min_password_length`; `FAIL … WEAK_PASSWORD` |
+| Read markers | 1,000 per account or guest | setting one more drops the oldest |
 | SASL buffer | 8,192 B | `ERR_SASLTOOLONG` beyond |
 | AUTHENTICATE chunk | 400 B | per spec |
 | Password hashing | Argon2id | constant-time verify |
@@ -118,7 +126,9 @@ Neither is made unless configured; see [Updates](/guide/updates) and
 | Plugin key-value store | 256 keys / 64 KiB per plugin | fixed | optionally persisted to `state_dir` |
 | Plugin actions | 4 per hook call, 120 per minute | fixed | granted actions beyond the budget are refused and logged |
 | Plugin log line | 4,096 B | fixed | truncated |
-| Link reconnect delay | 30 s | fixed | dial-side retry |
+| Plugin store writes | every second | fixed | and once more when the server stops |
+| Link reconnect delay | 30 s | fixed | dial-side retry; resolving and connecting have 10 s, the TLS and link handshake 10 s each |
+| Quiet link | `PING` after 60 s, closed after 60 s more | fixed | the link is down and dialled again |
 | Inbound link TLS handshake | 10 s; 64 at once | fixed | until a peer has shown a pinned certificate; excess connections are closed at once |
 
 ## Web, uploads, calls & E2EE
@@ -129,7 +139,7 @@ All of these are off by default; values are the defaults when enabled.
 | --- | --- | --- | --- |
 | Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413); for encrypted uploads this counts the whole container: Padmé padding (up to ~12 % of the file) plus the encrypted name/type header, IV and tag; the web client uploads and opens encrypted files of at most 128 MiB, whatever `max_bytes` allows |
 | Upload quota | 500 MiB per account | `[filehost] quota_bytes` | `0` = unlimited |
-| Upload rate | 60 per account per hour | `[filehost] uploads_per_hour` | |
+| Upload rate | 60 per account per hour | `[filehost] uploads_per_hour` | `0` = unlimited |
 | Upload retention | 30 days | `[filehost] retention_days` | `0` = keep forever |
 | Voice message length | 300 s | `[filehost] voice_max_secs` | plain Ogg/Opus uploads only — the server cannot read encrypted ones; the web client stops recordings at 10 min |
 | Upload encryption | required | `[filehost] encryption` | `optional` also accepts plain files (415 otherwise) |

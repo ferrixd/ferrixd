@@ -217,6 +217,8 @@ export class CallManager {
   readonly info = signal<CallInfo | null>(null);
   readonly devices = persistedSignal<DeviceChoice>('ferrix.callDevices', {});
   readonly privacy = persistedSignal<Privacy>('ferrix.callPrivacy', 'all');
+  /** Whose calls and invitations are dropped without a sound. */
+  ignores: (nick: string) => boolean = () => false;
   /** Start channel calls end-to-end encrypted (when the server allows). */
   readonly preferE2ee = persistedSignal<boolean>('ferrix.callE2ee', true);
   /** The current call's safety code, while it is end-to-end encrypted. */
@@ -594,6 +596,8 @@ export class CallManager {
   }
 
   private incomingOffer(frame: Frame, offer: SessionDescription): void {
+    // (Not even declined: they are not to learn of it.)
+    if (this.ignores(frame.from)) return;
     if (this.ringing.peek().some((r) => r.id === frame.callId)) return;
     if (this.call.peek()) {
       // Busy: decline right away.
@@ -648,6 +652,7 @@ export class CallManager {
   }
 
   private invited(from: string, id = '', channel = '', media = 'audio'): void {
+    if (this.ignores(from)) return;
     if (this.call.peek()?.id === id || this.ringing.peek().some((r) => r.id === id)) return;
     this.ringing.value = [...this.ringing.peek(), { id, kind: 'group', from, channel, video: media === 'video', at: Date.now() }];
   }

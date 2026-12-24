@@ -1,0 +1,253 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { Message } from '../src/irc/message';
+import { formatTime, parseTime } from '../src/irc/message';
+import { type Buffer, type Chat, MAX_LINES, isMessage } from '../src/state';
+import { Scope } from '../src/ui/dom';
+import { messagePane } from '../src/ui/messages';
+import { fakeChat, serve, settled } from './helpers';
+
+const START = Date.parse('2026-05-01T00:00:00.000Z');
+
+interface Stored {
+  id: string;
+  time: number;
+  line: string;
+}
+
+/** A server that keeps a history of #c and answers `CHATHISTORY` for it. */
+function withHistory(count: number) {
+  const fake = fakeChat();
+  const stored: Stored[] = [];
+  const store = (id: string, line: string, at = stored.length) => stored.push({ id, time: START + at * 1000, line });
+  for (let i = 0; i < count; i++) store(`m${i}`, `:bob!b@h PRIVMSG #c :line ${i}`);
+  const asked: string[][] = [];
+  let batches = 0;
+  const page = ({ params: [sub, , from = '', most = '100'] }: Message): string[] => {
+    const limit = Number(most);
+    const at = from.startsWith('msgid=') ? stored.findIndex((s) => s.id === from.slice(6)) : stored.findIndex((s) => s.time >= parseTime(from.slice(10)));
+    let rows: Stored[];
+    if (sub === 'BEFORE') rows = stored.slice(0, at).slice(-limit);
+    else if (sub === 'AFTER') rows = stored.slice(at + 1).slice(0, limit);
+    else rows = (from === '*' ? stored : stored.slice(at + 1)).slice(-limit);
+    const id = `h${++batches}`;
+    const end = rows.length < limit ? '@draft/chathistory-end ' : '';
+    return [`${end}:srv BATCH +${id} chathistory #c`, ...rows.map((r) => `@batch=${id};msgid=${r.id};time=${formatTime(r.time)}${r.line.startsWith('@') ? `;${r.line.slice(1)}` : ` ${r.line}`}`), `:srv BATCH -${id}`];
+  };
+  serve(fake, (msg) => {
+    if (msg.command !== 'CHATHISTORY' || msg.params[0] === 'TARGETS') return undefined;
+    asked.push([...msg.params]);
+    return page(msg);
+  });
+  fake.feed(':srv 001 me :Welcome', ':me!u@h JOIN #c');
+  fake.chat.select('#c');
+  const c = fake.chat.find('#c')!;
+  return { ...fake, c, stored, store, asked };
+}
+
+const texts = (c: Buffer) => c.lines.value.filter((l) => isMessage(l.kind)).map((l) => l.text);
+
+async function toTheTop(chat: Chat, c: Buffer): Promise<void> {
+  for (let i = 0; i < 100 && !c.historyDone.value; i++) {
+    chat.loadOlder(c);
+    await settled();
+  }
+}
+
+describe('a long history', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('is not asked for the log of the server, which goes on while it is read', () => {
+    const { chat, feed } = withHistory(0);
+    const { server } = chat;
+    server.reading = true;
+    for (let i = 0; i <= MAX_LINES; i++) feed(`:srv 371 me :info ${i}`);
+    expect(server.newer.value).toBeNull();
+    expect(server.lines.value).toHaveLength(MAX_LINES);
+    expect(server.lines.value.at(-1)?.text).toBe(`info ${MAX_LINES}`);
+  });
+
+  it('can be read up to its first message, and down again', async () => {
+    const { chat, c } = withHistory(3000);
+    await settled();
+    await toTheTop(chat, c);
+    expect(texts(c)[0]).toBe('line 0');
+    // The newest lines made room for the oldest.
+    expect(texts(c).length).toBeLessThanOrEqual(MAX_LINES);
+    expect(texts(c)).not.toContain('line 2999');
+    for (let i = 0; i < 100 && c.newer.value; i++) {
+      chat.loadNewer(c);
+      await settled();
+    }
+    expect(c.newer.value).toBeNull();
+    expect(texts(c).at(-1)).toBe('line 2999');
+    const numbers = texts(c).map((text) => Number(text.slice(5)));
+    expect(numbers.every((n, i) => i === 0 || n === numbers[i - 1]! + 1)).toBe(true);
+  });
+
+  it('goes on before a gap that was too big to close', async () => {
+    const { chat, c, store } = withHistory(20);
+    await settled();
+    expect(c.historyDone.value).toBe(true);
+    // A long absence.
+    for (let i = 20; i < 1000; i++) store(`m${i}`, `:bob!b@h PRIVMSG #c :line ${i}`);
+    chat.requestHistory(c);
+    for (let i = 0; i < 30; i++) await settled();
+    expect(texts(c)).not.toContain('line 19');
+    await toTheTop(chat, c);
+    expect(texts(c)[0]).toBe('line 0');
+  });
+
+  it('asks for nothing twice while nobody scrolls', async () => {
+    const { chat, c, asked } = withHistory(3000);
+    await settled();
+    await toTheTop(chat, c);
+    const before = asked.length;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const scope = new Scope();
+    host.append(messagePane(scope, { chat, showEvents: () => true, markdown: () => false, canUpload: () => false, uploadTarget: () => null }, c));
+    for (let i = 0; i < 20; i++) await settled();
+    expect(asked.length).toBe(before);
+    scope.dispose();
+    host.remove();
+  });
+
+  it('keeps what arrives meanwhile for the way down, and jumps there at once', async () => {
+    const { chat, c, feed, store } = withHistory(3000);
+    await settled();
+    await toTheTop(chat, c);
+    store('new', ':bob!b@h PRIVMSG #c :just now');
+    feed(`@msgid=new;time=${formatTime(START + 3000 * 1000)} :bob!b@h PRIVMSG #c :just now`);
+    expect(texts(c)).not.toContain('just now');
+    expect(c.newer.value).toHaveLength(1);
+    chat.toLatest(c);
+    await settled();
+    expect(texts(c).at(-1)).toBe('just now');
+    expect(c.newer.value).toBeNull();
+    // From there the older ones can be loaded again.
+    chat.loadOlder(c);
+    await settled();
+    expect(texts(c).length).toBe(100);
+  });
+
+  it('does not bring back what somebody wrote who is ignored since', async () => {
+    const { chat, c, feed } = withHistory(3000);
+    await settled();
+    await toTheTop(chat, c);
+    feed(`@msgid=new;time=${formatTime(START + 3000 * 1000)} :eve!e@h PRIVMSG #c :spam`);
+    expect(c.newer.value).toHaveLength(1);
+    chat.ignore('eve');
+    chat.toLatest(c);
+    await settled();
+    expect(texts(c).at(-1)).toBe('line 2999');
+  });
+
+  it('does not take an older page that is still coming for the newest one', async () => {
+    const { chat, c } = withHistory(3000);
+    await settled();
+    for (let i = 0; i < 12; i++) {
+      chat.loadOlder(c);
+      await settled();
+    }
+    chat.loadOlder(c);
+    chat.toLatest(c);
+    for (let i = 0; i < 3; i++) await settled();
+    expect(texts(c).at(-1)).toBe('line 2999');
+    // One page, and not two with a hole in between.
+    expect(texts(c)).toHaveLength(50);
+    expect(c.newer.value).toBeNull();
+  });
+
+  it('shows the end after a jump to the newest, whatever was scrolled meanwhile', async () => {
+    const { chat, c } = withHistory(3000);
+    await settled();
+    await toTheTop(chat, c);
+    const scope = new Scope();
+    const host = document.createElement('div');
+    document.body.append(host);
+    host.append(messagePane(scope, { chat, showEvents: () => true, markdown: () => false, canUpload: () => false, uploadTarget: () => null }, c));
+    const scroller = host.querySelector<HTMLElement>('.scroller')!;
+    let top = 300;
+    Object.defineProperties(scroller, {
+      scrollHeight: { get: () => 1000 },
+      clientHeight: { get: () => 200 },
+      scrollTop: { get: () => top },
+      scrollTo: { value: (to: { top: number }) => (top = Math.min(800, to.top)) },
+    });
+    scroller.dispatchEvent(new Event('scroll'));
+    host.querySelector<HTMLElement>('.jump-latest')!.click();
+    // The last of the user's own scrolling arrives after the click.
+    top = 100;
+    scroller.dispatchEvent(new Event('scroll'));
+    for (let i = 0; i < 3; i++) await settled();
+    expect(texts(c).at(-1)).toBe('line 2999');
+    expect(top).toBe(800);
+    scope.dispose();
+    host.remove();
+  });
+});
+
+describe('reactions and deletions in the history', () => {
+  const reactions = (c: Buffer, id: string) => c.lines.value.find((l) => l.msgid === id)?.reactions;
+
+  it('are there after loading, also when the message is on an older page', async () => {
+    const fake = withHistory(130);
+    fake.store('r1', '@+draft/react=👍;+draft/reply=m5 :ann!a@h TAGMSG #c');
+    fake.store('r2', '@+draft/react=👍;+draft/reply=m129 :ann!a@h TAGMSG #c');
+    fake.chat.requestHistory(fake.c);
+    await settled();
+    await settled();
+    expect(reactions(fake.c, 'm129')).toEqual({ '👍': ['ann'] });
+    await toTheTop(fake.chat, fake.c);
+    expect(reactions(fake.c, 'm5')).toEqual({ '👍': ['ann'] });
+  });
+
+  it('stay when the newest page is loaded again', async () => {
+    const { chat, c, feed, store } = withHistory(1200);
+    store('r1', '@+draft/react=👍;+draft/reply=m1199 :ann!a@h TAGMSG #c');
+    chat.requestHistory(c);
+    await settled();
+    await settled();
+    const thumbs = { '👍': ['ann'] };
+    expect(reactions(c, 'm1199')).toEqual(thumbs);
+    for (let i = 0; i < 2; i++) {
+      chat.toLatest(c);
+      await settled();
+      expect(reactions(c, 'm1199')).toEqual(thumbs);
+    }
+    // And on messages that waited while the user was reading further up.
+    await toTheTop(chat, c);
+    const at = formatTime(START + 5000 * 1000);
+    store('new', ':bob!b@h PRIVMSG #c :just now', 5000);
+    store('r2', '@+draft/react=👍;+draft/reply=new :ann!a@h TAGMSG #c', 5001);
+    feed(`@msgid=new;time=${at} :bob!b@h PRIVMSG #c :just now`, '@msgid=r2;+draft/react=👍;+draft/reply=new :ann!a@h TAGMSG #c');
+    chat.toLatest(c);
+    await settled();
+    expect(reactions(c, 'new')).toEqual(thumbs);
+  });
+
+  it('show a message deleted while this client was away as deleted', async () => {
+    const { chat, c, stored } = withHistory(20);
+    await settled();
+    stored.splice(17, 1);
+    // A reconnect.
+    chat.requestHistory(c);
+    await settled();
+    expect(c.lines.value.find((l) => l.msgid === 'm17')?.redacted).toBe(true);
+    expect(c.lines.value.filter((l) => l.redacted)).toHaveLength(1);
+  });
+
+  it('do not count events twice or as unread', async () => {
+    const { c, store, chat } = withHistory(3);
+    store('j1', ':ann!a@h JOIN #c');
+    store('p1', ':ann!a@h PART #c :bye');
+    await settled();
+    chat.toLatest(c);
+    await settled();
+    expect(c.lines.value.filter((l) => l.kind === 'join' && l.nick === 'ann')).toHaveLength(1);
+    expect(c.lines.value.filter((l) => l.kind === 'part')).toHaveLength(1);
+    expect(c.members.value.has('ann')).toBe(false);
+    expect(c.unread.value).toBe(0);
+  });
+});

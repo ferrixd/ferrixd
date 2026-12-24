@@ -7,7 +7,7 @@
 //! database or S2S leak does not reveal pending codes. Comparison is
 //! constant-time.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -42,6 +42,8 @@ pub struct Registration {
     /// Held while a new source is checked against [`MAX_SOURCES`] and
     /// added, so parallel new sources cannot overrun the table.
     admission: parking_lot::Mutex<()>,
+    /// Outstanding password reset codes.
+    pub resets: Resets,
 }
 
 impl Registration {
@@ -60,6 +62,21 @@ impl Registration {
     #[must_use]
     pub fn email_required(&self) -> bool {
         self.config.read().verification != VerificationMode::None
+    }
+
+    /// What a client must know to register (the capability's value).
+    #[must_use]
+    pub fn cap_policy(&self) -> crate::cap::RegistrationPolicy {
+        crate::cap::RegistrationPolicy {
+            email_required: self.email_required(),
+            min_password_length: self.config.read().min_password_length,
+        }
+    }
+
+    /// Whether a forgotten password can be reset by e-mail.
+    #[must_use]
+    pub fn reset_offered(&self) -> bool {
+        self.email_required() && self.config.read().password_reset
     }
 
     /// Count a registration attempt from `ip`; `false` when it exceeds the
@@ -160,7 +177,136 @@ impl Registration {
             times.retain(|&(t, _)| now.saturating_sub(t) < 3600);
             !times.is_empty()
         });
+        self.resets.purge();
     }
+}
+
+/// Password reset codes, on the server they were asked for. In memory only:
+/// a restart ends them, and the user asks again.
+#[derive(Debug, Default)]
+pub struct Resets {
+    state: parking_lot::Mutex<ResetState>,
+}
+
+#[derive(Debug, Default)]
+struct ResetState {
+    /// The code of each account (folded): one at a time, the latest.
+    codes: HashMap<String, ResetCode>,
+    /// When codes were asked for from a source network, and sent to an
+    /// account (epoch ms, the last hour).
+    sources: HashMap<IpAddr, Vec<u64>>,
+    sent: HashMap<String, Vec<u64>>,
+}
+
+#[derive(Debug)]
+struct ResetCode {
+    hash: String,
+    /// The registration it is for: not a later one of the same name.
+    created_ms: u64,
+    expires_ms: u64,
+    /// Wrong codes given meanwhile, by source network.
+    failures: HashMap<IpAddr, u32>,
+}
+
+impl Resets {
+    /// How long a code is good for.
+    pub const TTL_MS: u64 = 3_600_000;
+    /// Codes one source network may ask for within an hour.
+    const PER_SOURCE: usize = 5;
+    /// Codes sent to one account within an hour.
+    const PER_ACCOUNT: usize = 3;
+    /// Wrong codes after which the right one is void for their source: not
+    /// for everybody, or anybody could keep the owner from using it.
+    const MAX_FAILURES: u32 = 5;
+    /// Wrong codes of all sources after which it is void for good.
+    const MAX_FAILURES_TOTAL: u32 = 100;
+
+    /// Count a request from `ip`.
+    ///
+    /// # Errors
+    ///
+    /// The source asked too often, or the server tracks as many as it can.
+    pub fn ask(&self, ip: IpAddr) -> Result<(), Refusal> {
+        let now = crate::state::now_millis();
+        let mut state = self.state.lock();
+        let key = crate::authlimit::source_key(ip);
+        if state.sources.len() >= MAX_SOURCES && !state.sources.contains_key(&key) {
+            return Err(Refusal::Busy);
+        }
+        if within_hour(state.sources.entry(key).or_default(), now, Self::PER_SOURCE) {
+            Ok(())
+        } else {
+            Err(Refusal::Quota)
+        }
+    }
+
+    /// Make `code` the reset code of `account` (folded), registered at
+    /// `created_ms`. `false` if it was sent too many already.
+    pub fn issue(&self, account: &str, created_ms: u64, code: &str) -> bool {
+        let now = crate::state::now_millis();
+        let mut state = self.state.lock();
+        let sent = state.sent.entry(account.to_owned()).or_default();
+        if !within_hour(sent, now, Self::PER_ACCOUNT) {
+            return false;
+        }
+        state.codes.insert(
+            account.to_owned(),
+            ResetCode {
+                hash: hash_code(code),
+                created_ms,
+                expires_ms: now + Self::TTL_MS,
+                failures: HashMap::new(),
+            },
+        );
+        true
+    }
+
+    /// Whether `code`, given from `ip`, is the one of `account`: the
+    /// registration it is for.
+    pub fn check(&self, account: &str, code: &str, ip: IpAddr) -> Option<u64> {
+        let mut state = self.state.lock();
+        let issued = state.codes.get_mut(account)?;
+        let key = crate::authlimit::source_key(ip);
+        if issued.failures.get(&key).copied().unwrap_or(0) >= Self::MAX_FAILURES {
+            return None;
+        }
+        if issued.expires_ms > crate::state::now_millis() && code_matches(code, &issued.hash) {
+            return Some(issued.created_ms);
+        }
+        *issued.failures.entry(key).or_default() += 1;
+        if issued.failures.values().sum::<u32>() >= Self::MAX_FAILURES_TOTAL {
+            state.codes.remove(account);
+        }
+        None
+    }
+
+    /// The code of `account` was used.
+    pub fn spend(&self, account: &str) {
+        self.state.lock().codes.remove(account);
+    }
+
+    fn purge(&self) {
+        let now = crate::state::now_millis();
+        let mut state = self.state.lock();
+        state.codes.retain(|_, c| c.expires_ms > now);
+        let recent = |times: &mut Vec<u64>| {
+            times.retain(|&t| now.saturating_sub(t) < 3_600_000);
+            !times.is_empty()
+        };
+        state.sources.retain(|_, times| recent(times));
+        state.sent.retain(|_, times| recent(times));
+    }
+}
+
+/// Count something at `now` unless it happened `limit` times within the
+/// last hour.
+fn within_hour(times: &mut Vec<u64>, now: u64, limit: usize) -> bool {
+    times.retain(|&t| now.saturating_sub(t) < 3_600_000);
+    if times.len() >= limit {
+        return false;
+    }
+    times.push(now);
+    true
 }
 
 /// Why [`Registration::reserve`] refused a registration.
@@ -237,11 +383,24 @@ fn url_encode(value: &str) -> String {
     out
 }
 
+/// What a code is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Prove an e-mail address (`VERIFY`).
+    Verify,
+    /// Set a new password (`ACCOUNT RESET`).
+    Reset,
+}
+
 /// What a delivery needs to say.
 #[derive(Debug, Clone)]
 pub struct CodeMessage {
     /// Network name.
     pub network: String,
+    /// The name of this server.
+    pub server: String,
+    /// What the code is for.
+    pub purpose: Purpose,
     /// Account name.
     pub account: String,
     /// Destination address.
@@ -267,7 +426,9 @@ impl CodeMessage {
 /// Returns an error if delivery fails (SMTP error, command failure, timeout)
 /// or verification is disabled.
 pub async fn deliver(config: &RegistrationConfig, message: &CodeMessage) -> Result<()> {
-    let url = message.verify_url(config.verify_url.as_deref());
+    let url = message
+        .verify_url(config.verify_url.as_deref())
+        .filter(|_| message.purpose == Purpose::Verify);
     match config.verification {
         VerificationMode::None => bail!("e-mail verification is disabled"),
         VerificationMode::Smtp => {
@@ -275,25 +436,45 @@ pub async fn deliver(config: &RegistrationConfig, message: &CodeMessage) -> Resu
                 .smtp
                 .as_ref()
                 .context("no [account_registration.smtp]")?;
-            let mut body = format!(
-                "Hello {account},\n\nyour verification code for {network} is:\n\n    {code}\n\n\
-                 Send it from your IRC client with:\n\n    /VERIFY {account} {code}\n",
-                account = message.account,
-                network = message.network,
-                code = message.code,
-            );
-            if let Some(url) = &url {
-                body.push_str(&format!("\nor open: {url}\n"));
-            }
-            body.push_str(&format!(
-                "\nThe code expires in {} hours. If you did not register, ignore this mail.\n",
-                config.code_ttl_secs.div_ceil(3600)
-            ));
+            let CodeMessage {
+                account,
+                network,
+                code,
+                ..
+            } = message;
+            let (subject, body) = match message.purpose {
+                Purpose::Verify => {
+                    let mut body = format!(
+                        "Hello {account},\n\nyour verification code for {network} is:\n\n    {code}\n\n\
+                         Send it from your IRC client with:\n\n    /VERIFY {account} {code}\n"
+                    );
+                    if let Some(url) = &url {
+                        body.push_str(&format!("\nor open: {url}\n"));
+                    }
+                    body.push_str(&format!(
+                        "\nThe code expires in {} hours. If you did not register, ignore this mail.\n",
+                        config.code_ttl_secs.div_ceil(3600)
+                    ));
+                    (&config.subject, body)
+                }
+                Purpose::Reset => (
+                    &config.reset_subject,
+                    format!(
+                        "Hello {account},\n\nyour code to set a new password for {network} is:\n\n    {code}\n\n\
+                         Enter it in the web client, or send it from your IRC client:\n\n    \
+                         /ACCOUNT RESET {account} {code} <new password>\n\n\
+                         Setting the new password logs out everybody who is using the account.\n\n\
+                         The code expires in an hour. If you did not ask for it, ignore this mail:\n\
+                         your password stays as it is.\n"
+                    ),
+                ),
+            };
             crate::mail::send(
                 smtp,
+                &message.server,
                 &crate::mail::Mail {
                     to: message.email.clone(),
-                    subject: config.subject.replace("{network}", &message.network),
+                    subject: subject.replace("{network}", &message.network),
                     body,
                 },
             )
@@ -304,6 +485,13 @@ pub async fn deliver(config: &RegistrationConfig, message: &CodeMessage) -> Resu
             let mut command = tokio::process::Command::new(program);
             command
                 .args(args)
+                .env(
+                    "FERRIXD_PURPOSE",
+                    match message.purpose {
+                        Purpose::Verify => "verify",
+                        Purpose::Reset => "reset",
+                    },
+                )
                 .env("FERRIXD_ACCOUNT", &message.account)
                 .env("FERRIXD_EMAIL", &message.email)
                 .env("FERRIXD_CODE", &message.code)
@@ -329,6 +517,23 @@ pub async fn deliver(config: &RegistrationConfig, message: &CodeMessage) -> Resu
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrong_codes_do_not_void_the_code_for_its_owner() {
+        let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let resets = Resets::default();
+        assert!(resets.issue("alice", 7, "THECODE1"));
+        for _ in 0..Resets::MAX_FAILURES {
+            assert_eq!(resets.check("alice", "WRONGONE", ip(1)), None);
+        }
+        assert_eq!(resets.check("alice", "THECODE1", ip(1)), None);
+        assert_eq!(resets.check("alice", "THECODE1", ip(2)), Some(7));
+        // Many sources together do not get to guess on.
+        for n in 0..Resets::MAX_FAILURES_TOTAL {
+            resets.check("alice", "WRONGONE", ip(10 + n as u8));
+        }
+        assert_eq!(resets.check("alice", "THECODE1", ip(2)), None);
+    }
 
     #[test]
     fn codes_are_random_hashed_and_case_insensitive() {
@@ -439,6 +644,8 @@ mod tests {
         deliver(
             &config,
             &CodeMessage {
+                server: "irc.test".to_owned(),
+                purpose: Purpose::Verify,
                 network: "Net".to_owned(),
                 account: "al ice".to_owned(),
                 email: "a@b.test".to_owned(),

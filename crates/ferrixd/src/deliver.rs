@@ -192,7 +192,18 @@ pub struct Event {
 impl Event {
     /// Create an event from a rendered body (see [`crate::wire::Line::body`]).
     #[must_use]
-    pub fn new(body: String) -> Self {
+    pub fn new(mut body: String) -> Self {
+        // Events that end in free text: what one server accepts can be too
+        // long behind another user's mask. (A PRIVMSG is split instead.)
+        let max = crate::cap::MAX_LINE - 2;
+        if body.len() > max
+            && matches!(
+                body.split(' ').nth(1),
+                Some("TOPIC" | "PART" | "QUIT" | "KICK" | "AWAY" | "SETNAME" | "RENAME")
+            )
+        {
+            body.truncate(body.floor_char_boundary(max));
+        }
         Self {
             body,
             time: None,
@@ -429,6 +440,11 @@ fn to_connections(entry: &ClientEntry, event: &Event, required: Option<Cap>) {
 /// Deliver an event to every member of a channel, optionally skipping one
 /// client id. Results are cached by the variant-relevant cap bits.
 pub fn to_channel(channel: &ChannelEntry, event: &Event, except: Option<u64>) {
+    to_channel_filtered(channel, event, except.as_slice(), None, None);
+}
+
+/// Like [`to_channel`], skipping several client ids.
+pub fn to_channel_except(channel: &ChannelEntry, event: &Event, except: &[u64]) {
     to_channel_filtered(channel, event, except, None, None);
 }
 
@@ -440,7 +456,7 @@ pub fn to_channel_capped(
     required: Cap,
     except: Option<u64>,
 ) {
-    to_channel_filtered(channel, event, except, Some(required), None);
+    to_channel_filtered(channel, event, except.as_slice(), Some(required), None);
 }
 
 /// Like [`to_channel`], but only to members holding a channel status: ops for
@@ -451,7 +467,7 @@ pub fn to_channel_status(
     op_only: bool,
     except: Option<u64>,
 ) {
-    to_channel_filtered(channel, event, except, None, Some(op_only));
+    to_channel_filtered(channel, event, except.as_slice(), None, Some(op_only));
 }
 
 /// [`to_channel_capped`] limited to a STATUSMSG audience (`status`, see
@@ -464,13 +480,13 @@ pub fn to_channel_capped_status(
     status: Option<bool>,
     except: Option<u64>,
 ) {
-    to_channel_filtered(channel, event, except, Some(required), status);
+    to_channel_filtered(channel, event, except.as_slice(), Some(required), status);
 }
 
 fn to_channel_filtered(
     channel: &ChannelEntry,
     event: &Event,
-    except: Option<u64>,
+    except: &[u64],
     required: Option<Cap>,
     status: Option<bool>,
 ) {
@@ -482,7 +498,7 @@ fn to_channel_filtered(
     // case (this sits directly on the message fan-out path).
     let mut cache: SmallVec<[(u64, Bytes); 4]> = SmallVec::new();
     for member in data.members.values() {
-        if Some(member.entry.id) == except {
+        if except.contains(&member.entry.id) {
             continue;
         }
         let caps = member.entry.caps();

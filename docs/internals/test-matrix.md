@@ -38,7 +38,7 @@ Test references are `<file>::<test>`:
 | 1 | Multiline | Message history | Full-text search | P2 | covered | `integration::search_replays_a_multiline_message_as_one`, `integration::multiline_history_replays_one_message_and_redacts_by_batch_msgid`, `integration::a_history_page_of_multiline_messages_larger_than_the_sendq_is_streamed` |
 | 2 | Multiline | Message deletion | Federation | P1 | covered | `integration::multiline_messages_span_linked_servers`, `state::redacting_a_relayed_multiline_message_names_its_lines_too`, `state::a_server_that_received_a_batch_names_its_lines_when_redacting`, `state::a_batch_redacted_while_collected_is_neither_delivered_nor_stored` |
 | 3 | Message history | Reconnect | Read markers | P2 | covered | `integration::a_reconnect_resumes_at_the_read_marker_with_the_missed_messages`, `integration::read_marker_is_monotonic_and_replies`, `integration::rejoin_restores_an_accounts_channels` |
-| 4 | Federation | Version change | Channel synchronization | P1 | covered | `ci/federation/interop.py`: chains of this build and released binaries, on every push with seven releases and weekly with every minor line ([results](/reference/server-compatibility#ferrixd-releases)) |
+| 4 | Federation | Version change | Channel synchronization | P1 | covered | `ci/federation/interop.py`: chains of this build and released binaries, on every push with eight releases and weekly with every minor line ([results](/reference/server-compatibility#ferrixd-releases)) |
 | 5 | WASM plugins | Message processing | Persistence | P1 | covered | `integration::persistence_stores_what_the_plugins_let_through_as_they_left_it`, `integration::a_plugin_rewrite_is_cut_to_fit_the_line`, `plugin::observe_only_hooks_never_count_as_blocks` |
 | 6 | Web client | Push notifications | Multi-device use | P2 | partial | `integration::webpush_registers_and_pushes_dms_and_mentions_only`, `integration::devices_of_one_account_share_one_user`, `integration::a_batch_reaches_the_sender_s_other_devices_as_each_negotiated`, `webpush_persistence::an_endpoint_belongs_to_the_account_that_registered_it_last`. The web client's own push handling is tested in `web/` (`npm test`). Two tabs of one account in a real browser: `web/e2e/reconnect.spec.ts`. No test delivers a push to a browser. |
 | 7 | File uploads | Message history | Message deletion | P2 | partial | `integration::filehost_uploads_over_http`, `integration::redact_deletes_from_history_and_notifies`, `ci/restore/restore.py` (uploads and the messages that link them, restored together). Redacting a message does not delete the file it links to. That is by design (the link is a capability), but no test pins it down. |
@@ -54,6 +54,12 @@ Test references are `<file>::<test>`:
 | 17 | Release archives | Every supported platform | Persistence | P1 | covered | `ci/smoke/smoke.py`, on each release ([which platforms](/guide/installation)) |
 | 18 | WASM plugins | Version change | Hooks, actions and queries | P1 | covered | `plugin_abi::plugins_of_every_level_can_veto`, `plugin_abi::actions_work_for_plugins_of_every_level`, `plugin_abi::queries_answer_plugins_of_every_level`, `plugin_abi::the_llm_assistant_of_1_4_0_works` (plugins compiled for earlier levels, never rebuilt), `ci/plugins/plugins.py` (today's examples and the SDK's ten languages in a running server) |
 | 19 | Channel modes (`+l`, `+C`, mutes) | Invitations | Federation, TS6 | P1 | covered | `federation::limits_invites_mutes_and_no_ctcp_hold_across_links`, `integration::an_operators_invite_lifts_the_limit_once`, `integration::a_mute_silences_without_keeping_out`, `integration::no_ctcp_lets_only_actions_through`, `ci/federation/interop.py` with solanum |
+| 20 | Bans (end, ranges) | Persistence | Federation | P1 | covered | `integration::runtime_bans_survive_a_restart`, `integration::a_ban_exists_once_and_can_end`, `federation::a_lifted_gline_ends_on_linked_servers` |
+| 21 | Password reset | Sessions and tokens | Federation | P1 | covered | `integration::a_forgotten_password_is_reset_by_e_mail`, `integration::password_resets_are_limited`, `federation::a_password_reset_ends_sessions_on_other_servers` |
+| 22 | PROXY protocol, `X-Forwarded-For` | Bans, limits | WebSocket | P1 | covered | `integration::a_client_behind_a_proxy_has_its_own_address`, `integration::nobody_but_a_proxy_names_an_address`, `integration::a_reverse_proxy_names_websocket_clients` |
+| 23 | Host names of clients | Bans, operator hosts | Cloaking | P2 | covered | `integration::bans_and_operator_hosts_may_name_a_host`, `integration::a_cloak_hides_the_host_name` |
+| 24 | `SILENCE` | `TAGMSG`, `INVITE`, multiline | Message history, search | P1 | covered | `integration::silence_covers_tagmsg_invite_and_the_history` |
+| 25 | WASM plugins | Bots | `KILL` and bans | P2 | covered | `integration::a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban` |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover
@@ -77,6 +83,12 @@ it came back.
 | 1.12.0 | `WHOIS` and `WHO` showed a remote user's server by its SID, and `WHO` did not mark remote operators | `federation::remote_users_are_shown_with_their_server_s_name` |
 | 1.12.0 | A registered channel's saved topic and modes stayed on the server that held the registration | `federation::a_registered_channel_s_saved_state_reaches_the_others` |
 | 1.11.0 | A text search on a large archive sorted every match before applying its limit | `search::a_text_search_returns_the_newest_matches_of_its_scope` (result order). The speed is measured in [Benchmarks](/internals/benchmarks#sqlite-archive) |
+| 1.16.0 | A person without voice could send reactions and typing notices to a moderated channel | `integration::tagmsg_obeys_the_moderated_mode` |
+| 1.16.0 | Another spelling of a nick under `rfc1459` got around a ban | `integration::a_nick_ban_covers_the_rfc1459_spellings` |
+| 1.16.0 | An IPv4 client of an IPv6 listener got around bans on IPv4 addresses | `integration::an_ipv4_client_on_a_dual_stack_listener_is_an_ipv4_client` |
+| 1.16.0 | An invitation was used up by a `JOIN` that a plugin refused | `integration::an_invite_outlasts_a_join_a_plugin_refused` |
+| 1.16.0 | The first to join an empty registered channel became its operator, also from a linked server | `integration::an_empty_registered_channel_gives_nobody_operator_status`, `federation::joining_an_empty_registered_channel_elsewhere_makes_no_operator` |
+| 1.16.0 | `NAMES` and `WHO` showed `+i` users of linked servers | `federation::remote_users_are_as_visible_as_local_ones` |
 
 ## Keeping it current
 

@@ -69,7 +69,7 @@ pub fn valid_sid(s: &str) -> bool {
 pub fn valid_uid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 9
-        && valid_sid(&s[..3])
+        && s.get(..3).is_some_and(valid_sid)
         && b[3..]
             .iter()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -375,8 +375,9 @@ impl Ts6In {
     #[must_use]
     pub fn names_local_channel(&self) -> bool {
         let local = |name: &str| {
-            name.split(',')
-                .any(|name| crate::casemap::is_local_channel(name.trim_start_matches(['@', '+'])))
+            name.split(',').any(|name| {
+                crate::casemap::is_local_channel(name.trim_start_matches(['@', '+', ':']))
+            })
         };
         match self {
             Ts6In::Sjoin { channel, .. }
@@ -1350,7 +1351,7 @@ pub fn encode_outbound(
         },
         // Network bans are not bridged into a TS6 network (their KLINE model
         // is per-user-duration ENCAP; mapping ours would be lossy).
-        LinkMessage::Sban { .. } => Vec::new(),
+        LinkMessage::Sban { .. } | LinkMessage::SbanEnd { .. } => Vec::new(),
         LinkMessage::Sserver {
             name,
             sid,
@@ -1552,6 +1553,18 @@ mod tests {
         parse_ts6(&Message::parse(line.as_bytes()).unwrap())
     }
 
+    #[test]
+    fn local_channels_are_recognised_as_they_would_be_written() {
+        for (line, local) in [
+            (":1AAAAAAAB KICK &ops 1AAAAAAAC :bye", true),
+            (":1AAAAAAAB PART ::&ops", true),
+            (":1AAAAAAAB PART #a,&ops", true),
+            (":1AAAAAAAB PART #a :&bye", false),
+        ] {
+            assert_eq!(parse_line(line).names_local_channel(), local, "{line}");
+        }
+    }
+
     /// A plugin can change any number of modes at once.
     #[test]
     fn tmode_is_split_to_what_solanum_reads() {
@@ -1583,14 +1596,15 @@ mod tests {
         assert!(valid_uid("42XA0B3CZ"));
         assert!(!valid_uid("1AA17")); // a ferrix UID is not TS6-shaped
         assert!(!valid_uid("1AAaaaaaa"));
+        assert!(!valid_uid("12\u{37d}AAAAA")); // nine bytes, cut inside a letter
     }
 
     #[test]
     fn mapper_allocates_stable_aliases_and_reverses() {
         let mut m = UidMapper::default();
         let a = m.to_ts6("1AA7").unwrap();
-        assert!(valid_uid(&a), "alias {a} is not a valid TS6 UID");
-        assert!(a.starts_with("1AA"), "alias keeps the origin SID: {a}");
+        assert!(valid_uid(&a));
+        assert!(a.starts_with("1AA"), "the alias keeps the origin SID");
         assert_eq!(m.to_ts6("1AA7").unwrap(), a, "aliases are stable");
         assert_ne!(m.to_ts6("1AA8").unwrap(), a, "aliases are distinct");
         assert_eq!(m.to_ferrix(&a), "1AA7", "alias maps back");

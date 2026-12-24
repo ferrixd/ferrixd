@@ -29,6 +29,9 @@ pub struct Config {
     /// IRC operator credentials (used by the `OPER` command).
     #[serde(default)]
     pub operators: Vec<OperatorConfig>,
+    /// Sets of privileges for operators that shall not have them all.
+    #[serde(default)]
+    pub operator_classes: Vec<OperatorClassConfig>,
     /// Server bans (K-Lines) applied at startup.
     #[serde(default)]
     pub bans: Vec<BanConfig>,
@@ -59,6 +62,12 @@ pub struct Config {
     /// DNS blocklist checks at connect time.
     #[serde(default)]
     pub dnsbl: DnsblConfig,
+    /// Host names of clients.
+    #[serde(default)]
+    pub dns: DnsConfig,
+    /// Proxies that name the client behind a connection.
+    #[serde(default)]
+    pub proxy: ProxyConfig,
     /// The built-in HTTP(S) server (file uploads, web client).
     #[serde(default)]
     pub web: Option<WebConfig>,
@@ -445,6 +454,19 @@ pub struct RegistrationConfig {
     /// Subject line of the verification mail (`{network}` substituted).
     #[serde(default = "default_verify_subject")]
     pub subject: String,
+    /// Fewest characters a new password may have (`REGISTER`, `ACCOUNT
+    /// PASSWORD`, `ACCOUNT RESET`, `ACCOUNT SET`). Existing passwords stay
+    /// valid.
+    #[serde(default = "default_min_password_length")]
+    pub min_password_length: usize,
+    /// Whether a forgotten password can be reset with a code sent to the
+    /// account's address (`ACCOUNT RESET`). Needs `verification`.
+    #[serde(default = "default_true")]
+    pub password_reset: bool,
+    /// Subject line of the mail with a password reset code (`{network}`
+    /// substituted).
+    #[serde(default = "default_reset_subject")]
+    pub reset_subject: String,
     /// Registrations allowed per source IP (IPv6: per /64) per hour; `0`
     /// disables the limit.
     #[serde(default = "default_registrations_per_ip")]
@@ -457,8 +479,9 @@ pub struct RegistrationConfig {
     #[serde(default)]
     pub smtp: Option<SmtpConfig>,
     /// External delivery command (`verification = "command"`): argv, run
-    /// with `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`,
-    /// `FERRIXD_NETWORK` and `FERRIXD_VERIFY_URL` in its environment.
+    /// with `FERRIXD_PURPOSE` (`verify` or `reset`), `FERRIXD_ACCOUNT`,
+    /// `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK` and
+    /// `FERRIXD_VERIFY_URL` in its environment.
     #[serde(default)]
     pub command: Vec<String>,
 }
@@ -471,6 +494,9 @@ impl Default for RegistrationConfig {
             code_length: default_code_length(),
             verify_url: None,
             subject: default_verify_subject(),
+            min_password_length: default_min_password_length(),
+            password_reset: true,
+            reset_subject: default_reset_subject(),
             max_per_ip_per_hour: default_registrations_per_ip(),
             before_connect: true,
             smtp: None,
@@ -514,6 +540,10 @@ pub struct SmtpConfig {
     pub password_env: Option<String>,
     /// Envelope and header sender address.
     pub from: String,
+    /// The name this server greets the relay with (`EHLO`). Defaults to
+    /// `[server] name`.
+    #[serde(default)]
+    pub helo_name: Option<String>,
     /// Overall timeout for one delivery, in seconds.
     #[serde(default = "default_smtp_timeout")]
     pub timeout_secs: u64,
@@ -534,6 +564,12 @@ pub enum SmtpSecurity {
 
 fn default_code_ttl() -> u64 {
     86_400
+}
+fn default_min_password_length() -> usize {
+    8
+}
+fn default_reset_subject() -> String {
+    "Reset your password for {network}".to_owned()
 }
 fn default_code_length() -> usize {
     8
@@ -580,6 +616,117 @@ impl Default for DnsblConfig {
             max_inflight: default_dnsbl_inflight(),
             lists: Vec::new(),
         }
+    }
+}
+
+/// Host names of clients (`[dns]`), see [`crate::rdns`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsConfig {
+    /// Look up the host name of each client. It is shown instead of the
+    /// address unless hosts are cloaked, and bans can name it.
+    #[serde(default)]
+    pub resolve_clients: bool,
+    /// Longest wait for the answer when a client connects.
+    #[serde(default = "default_dns_timeout_ms")]
+    pub timeout_ms: u64,
+    /// How long an answer (also "no name") is remembered.
+    #[serde(default = "default_dns_cache_secs")]
+    pub cache_secs: u64,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            resolve_clients: false,
+            timeout_ms: default_dns_timeout_ms(),
+            cache_secs: default_dns_cache_secs(),
+        }
+    }
+}
+
+fn default_dns_timeout_ms() -> u64 {
+    2000
+}
+fn default_dns_cache_secs() -> u64 {
+    3600
+}
+
+/// Load balancers and reverse proxies in front of the server (`[proxy]`),
+/// see [`crate::proxy`]. Entries are addresses or ranges (`10.0.0.0/8`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyConfig {
+    /// Who starts each connection with a PROXY protocol header (version 1
+    /// or 2). Applies to the IRC, WebSocket, web and dashboard listeners.
+    #[serde(default)]
+    pub protocol_from: Vec<String>,
+    /// Whose HTTP `header` names the client.
+    #[serde(default)]
+    pub headers_from: Vec<String>,
+    /// The header those proxies set.
+    #[serde(default)]
+    pub header: ForwardedHeader,
+}
+
+/// The HTTP header a reverse proxy names the client in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForwardedHeader {
+    /// `X-Forwarded-For: <client>, <proxy>`.
+    #[default]
+    XForwardedFor,
+    /// `Forwarded: for=<client>` (RFC 7239).
+    Forwarded,
+}
+
+impl ForwardedHeader {
+    /// The header's name in lower case.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::XForwardedFor => "x-forwarded-for",
+            Self::Forwarded => "forwarded",
+        }
+    }
+}
+
+/// The addresses a listener is bound to: one, or a list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "OneOrMany")]
+pub struct Binds(Vec<SocketAddr>);
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "an address such as \"0.0.0.0:6697\" or a list of them"
+)]
+enum OneOrMany {
+    One(SocketAddr),
+    Many(Vec<SocketAddr>),
+}
+
+impl From<OneOrMany> for Binds {
+    fn from(value: OneOrMany) -> Self {
+        Self(match value {
+            OneOrMany::One(addr) => vec![addr],
+            OneOrMany::Many(addrs) => addrs,
+        })
+    }
+}
+
+impl std::ops::Deref for Binds {
+    type Target = [SocketAddr];
+
+    fn deref(&self) -> &[SocketAddr] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Binds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let all: Vec<String> = self.0.iter().map(SocketAddr::to_string).collect();
+        f.write_str(&all.join(", "))
     }
 }
 
@@ -724,7 +871,7 @@ pub struct FilehostConfig {
     /// Total bytes one account may keep stored (0 = unlimited).
     #[serde(default = "default_upload_quota")]
     pub quota_bytes: u64,
-    /// Uploads one account may make per hour.
+    /// Uploads one account may make per hour (0 = unlimited).
     #[serde(default = "default_uploads_per_hour")]
     pub uploads_per_hour: u32,
     /// Delete uploads after this many days (0 = keep forever).
@@ -1363,9 +1510,10 @@ pub struct ServiceConfig {
 pub struct LinkConfig {
     /// The peer server's name.
     pub name: String,
-    /// Address to connect to (outbound); omit for accept-only links.
+    /// `host:port` to connect to (outbound), with an IP address or a name;
+    /// omit for accept-only links.
     #[serde(default)]
-    pub connect: Option<SocketAddr>,
+    pub connect: Option<HostPort>,
     /// The peer's pinned TLS certificate SHA-256 fingerprint (lowercase hex).
     pub fingerprint: String,
     /// A successor pin for a planned certificate rotation: accepted *in
@@ -1387,6 +1535,78 @@ pub struct LinkConfig {
     /// (default), or `ts6` to bridge a charybdis-family IRCd (solanum, …).
     #[serde(default)]
     pub protocol: LinkProtocol,
+}
+
+/// A host and a port: `192.0.2.1:6666`, `[2001:db8::1]:6666` or
+/// `irc.example.org:6666`. A name is resolved when it is used.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct HostPort(Target);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    /// As a whole: an IPv6 address can name an interface (`fe80::1%2`).
+    Address(SocketAddr),
+    Name(String, u16),
+}
+
+impl HostPort {
+    /// The addresses it stands for now.
+    ///
+    /// # Errors
+    ///
+    /// If the name cannot be resolved.
+    pub async fn resolve(&self) -> std::io::Result<Vec<SocketAddr>> {
+        match &self.0 {
+            Target::Address(addr) => Ok(vec![*addr]),
+            Target::Name(host, port) => tokio::net::lookup_host((host.as_str(), *port))
+                .await
+                .map(Iterator::collect),
+        }
+    }
+}
+
+impl From<SocketAddr> for HostPort {
+    fn from(addr: SocketAddr) -> Self {
+        Self(Target::Address(addr))
+    }
+}
+
+impl TryFrom<String> for HostPort {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        if let Ok(addr) = text.parse::<SocketAddr>() {
+            return Ok(addr.into());
+        }
+        let name_ok = |host: &str| {
+            (1..=253).contains(&host.len())
+                && host.split('.').all(|label| {
+                    (1..=63).contains(&label.len())
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+        };
+        text.rsplit_once(':')
+            .and_then(|(host, port)| Some((host, port.parse::<u16>().ok().filter(|p| *p > 0)?)))
+            .filter(|(host, _)| name_ok(host))
+            .map(|(host, port)| Self(Target::Name(host.to_owned(), port)))
+            .ok_or_else(|| {
+                format!(
+                    "{text:?} is not host:port (irc.example.org:6666, 192.0.2.1:6666 or [2001:db8::1]:6666)"
+                )
+            })
+    }
+}
+
+impl std::fmt::Display for HostPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Target::Address(addr) => addr.fmt(f),
+            Target::Name(host, port) => write!(f, "{host}:{port}"),
+        }
+    }
 }
 
 /// Which pin a link handshake matched (see [`LinkConfig::pin_match`]).
@@ -1623,6 +1843,10 @@ pub struct PluginsConfig {
     /// privacy decision, never the plugin author's.
     #[serde(default)]
     pub expose_private_messages: bool,
+    /// Feed typing notices to `ferrix_on_tagmsg` too. They come every few
+    /// seconds from everyone who types, and carry no text.
+    #[serde(default)]
+    pub expose_typing: bool,
     /// Directory for host-managed per-plugin state files (the bounded
     /// key-value store's persistence). Unset → plugin state is in-memory only.
     #[serde(default)]
@@ -1679,6 +1903,10 @@ pub struct BotConfig {
     /// Channels joined at startup.
     #[serde(default)]
     pub channels: Vec<String>,
+    /// Whether it comes back after it was disconnected, for example by
+    /// `KILL`.
+    #[serde(default = "default_true")]
+    pub reconnect: bool,
 }
 
 fn default_bot_realname() -> String {
@@ -1713,6 +1941,21 @@ pub struct OperatorConfig {
     /// (`ERR_NOOPERHOST` otherwise). Empty (the default) allows any host.
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// The `[[operator_classes]]` entry with this operator's privileges.
+    /// Without one it has them all.
+    #[serde(default)]
+    pub class: Option<String>,
+}
+
+/// A named set of operator privileges.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorClassConfig {
+    /// The name [`OperatorConfig::class`] refers to.
+    pub name: String,
+    /// Names of [`crate::oper::Privilege`]s.
+    #[serde(default)]
+    pub privileges: Vec<String>,
 }
 
 /// A startup server ban (K-Line).
@@ -1794,12 +2037,13 @@ pub struct ServerConfig {
     pub sid: String,
     /// Optional listen address for inbound S2S links.
     #[serde(default)]
-    pub link_bind: Option<SocketAddr>,
-    /// TLS listen address (the primary, mandatory transport).
-    pub tls_bind: SocketAddr,
+    pub link_bind: Binds,
+    /// TLS listen address, or a list of them (the primary, mandatory
+    /// transport).
+    pub tls_bind: Binds,
     /// Optional plaintext listen address. Disabled unless set.
     #[serde(default)]
-    pub plain_bind: Option<SocketAddr>,
+    pub plain_bind: Binds,
     /// Guard rail: a plaintext bind to a non-loopback address is refused unless
     /// this is explicitly set to `true` (plaintext is loopback-only
     /// by default). Also governs `ws_bind`.
@@ -1808,11 +2052,21 @@ pub struct ServerConfig {
     /// Optional plaintext WebSocket (`ws://`) listen address. Like `plain_bind`,
     /// loopback-only unless `allow_plain_nonlocal = true` (prefer `wss_bind`).
     #[serde(default)]
-    pub ws_bind: Option<SocketAddr>,
+    pub ws_bind: Binds,
     /// Optional secure WebSocket (`wss://`) listen address, terminating TLS with
     /// the same certificate as `tls_bind` before the WebSocket handshake.
     #[serde(default)]
-    pub wss_bind: Option<SocketAddr>,
+    pub wss_bind: Binds,
+    /// Where the server is or who runs it, shown by `ADMIN`.
+    #[serde(default)]
+    pub admin_location: Option<String>,
+    /// The organisation behind the server, shown by `ADMIN`.
+    #[serde(default)]
+    pub admin_organization: Option<String>,
+    /// How to reach the administrators (an address or a URL), shown by
+    /// `ADMIN`.
+    #[serde(default)]
+    pub admin_contact: Option<String>,
     /// Optional connection password: clients must send a matching `PASS`
     /// before completing registration (`ERR_PASSWDMISMATCH` otherwise).
     #[serde(default)]
@@ -1884,6 +2138,41 @@ pub struct TlsConfig {
     /// (TLS 1.3 only), `off` keeps classical ECDHE only.
     #[serde(default)]
     pub post_quantum: crate::pqtls::PostQuantum,
+    /// Seconds for which browsers are to open the server's name over HTTPS
+    /// only (`Strict-Transport-Security`, sent by the web client and the
+    /// dashboard over TLS). Unset: not sent. `0`: browsers forget it.
+    #[serde(default)]
+    pub hsts_max_age_secs: Option<u64>,
+}
+
+impl AcmeConfig {
+    fn validate(&self) -> Result<(), String> {
+        let by_dns = self.challenge == AcmeChallenge::Dns01;
+        if self.domains.is_empty() {
+            return Err("tls.acme.domains must list DNS names".to_owned());
+        }
+        for domain in &self.domains {
+            let plain = domain.strip_prefix("*.").unwrap_or(domain);
+            if plain.is_empty() || plain.contains(['/', ' ', '*', ':']) {
+                return Err(format!("tls.acme.domains: {domain:?} is not a DNS name"));
+            }
+            if plain != domain && !by_dns {
+                return Err(format!(
+                    "tls.acme.domains: {domain:?} needs challenge = \"dns-01\""
+                ));
+            }
+        }
+        if by_dns && self.dns_command.is_empty() {
+            return Err("tls.acme.challenge = \"dns-01\" needs a dns_command".to_owned());
+        }
+        if !by_dns && self.http_bind.is_none() {
+            return Err("tls.acme.challenge = \"http-01\" needs http_bind".to_owned());
+        }
+        if self.eab_key_id.is_some() != self.eab_hmac_key_env.is_some() {
+            return Err("tls.acme: eab_key_id and eab_hmac_key_env belong together".to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// Built-in ACME certificate management (`[tls.acme]`), see [`crate::acme`].
@@ -1900,10 +2189,32 @@ pub struct AcmeConfig {
     pub contact: Vec<String>,
     /// Directory for the account key, certificate and private key.
     pub dir: PathBuf,
+    /// How the CA checks that the domains are yours.
+    #[serde(default)]
+    pub challenge: AcmeChallenge,
     /// Where the HTTP-01 challenge responder listens. The CA connects to
     /// port 80 of every domain, so this must be reachable as such (directly,
-    /// or forwarded).
-    pub http_bind: SocketAddr,
+    /// or forwarded). Required for `http-01`, unused for `dns-01`.
+    #[serde(default)]
+    pub http_bind: Option<SocketAddr>,
+    /// The program that publishes the TXT record for `dns-01`: argv, run
+    /// with `FERRIXD_ACME_ACTION` (`present` or `cleanup`),
+    /// `FERRIXD_ACME_DOMAIN`, `FERRIXD_ACME_RECORD` and `FERRIXD_ACME_VALUE`
+    /// in its environment.
+    #[serde(default)]
+    pub dns_command: Vec<String>,
+    /// Seconds to wait after publishing the record, until every name server
+    /// of the zone has it.
+    #[serde(default = "default_dns_wait_secs")]
+    pub dns_wait_secs: u64,
+    /// The key id of an external account, for CAs that demand one (ZeroSSL,
+    /// Google Trust Services).
+    #[serde(default)]
+    pub eab_key_id: Option<String>,
+    /// Name of the environment variable holding the external account's HMAC
+    /// key (base64url, as the CA shows it).
+    #[serde(default)]
+    pub eab_hmac_key_env: Option<String>,
     /// You must accept the CA's terms of service.
     #[serde(default)]
     pub accept_terms: bool,
@@ -1912,6 +2223,23 @@ pub struct AcmeConfig {
     pub renew_before_days: u64,
 }
 
+/// How the CA checks control over a domain (`[tls.acme] challenge`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcmeChallenge {
+    /// It fetches a file from port 80 of the domain.
+    #[default]
+    #[serde(rename = "http-01")]
+    Http01,
+    /// It looks up a TXT record. Needs no open port, and the only way to a
+    /// wildcard certificate.
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+fn default_dns_wait_secs() -> u64 {
+    30
+}
 fn default_tls_reload_interval() -> u64 {
     60
 }
@@ -1956,8 +2284,20 @@ pub struct LimitsConfig {
     #[serde(default = "default_recv_burst")]
     pub recv_burst: u32,
     /// Sustained inbound command rate per second (token-bucket refill).
+    /// Faster input waits.
     #[serde(default = "default_recv_rate")]
     pub recv_rate: u32,
+    /// Inbound lines that may wait for their turn. A client that sends more
+    /// is disconnected (`Excess Flood`).
+    #[serde(default = "default_recv_queue")]
+    pub recv_queue: usize,
+    /// Nick changes a client may make in `nick_change_window_secs`; `0` for
+    /// no limit.
+    #[serde(default = "default_nick_changes")]
+    pub nick_changes: usize,
+    /// See `nick_changes`.
+    #[serde(default = "default_nick_change_window_secs")]
+    pub nick_change_window_secs: u64,
     /// Maximum retained messages per target for `chathistory`.
     #[serde(default = "default_history_len")]
     pub history_len: usize,
@@ -1996,6 +2336,9 @@ impl Default for LimitsConfig {
             sendq_lines: default_sendq_lines(),
             recv_burst: default_recv_burst(),
             recv_rate: default_recv_rate(),
+            recv_queue: default_recv_queue(),
+            nick_changes: default_nick_changes(),
+            nick_change_window_secs: default_nick_change_window_secs(),
             history_len: default_history_len(),
             history_max_targets: default_history_max_targets(),
             ping_interval_secs: default_ping_interval_secs(),
@@ -2017,6 +2360,15 @@ fn default_sendq_lines() -> usize {
     2048
 }
 fn default_recv_burst() -> u32 {
+    20
+}
+fn default_recv_queue() -> usize {
+    256
+}
+fn default_nick_changes() -> usize {
+    5
+}
+fn default_nick_change_window_secs() -> u64 {
     20
 }
 fn default_recv_rate() -> u32 {
@@ -2182,7 +2534,317 @@ impl Config {
     }
 
     /// Check cross-field invariants that the type system cannot.
+    /// The privileges of `operator`: its class's, or all of them.
+    #[must_use]
+    pub fn oper_privileges(&self, operator: &OperatorConfig) -> crate::oper::Privileges {
+        let Some(class) = &operator.class else {
+            return crate::oper::Privileges::all();
+        };
+        self.operator_classes
+            .iter()
+            .filter(|c| c.name == *class)
+            .flat_map(|c| &c.privileges)
+            .filter_map(|p| crate::oper::Privilege::parse(p))
+            .collect()
+    }
+
+    fn validate_operators(&self) -> Result<(), String> {
+        for (i, class) in self.operator_classes.iter().enumerate() {
+            if self.operator_classes[..i]
+                .iter()
+                .any(|c| c.name == class.name)
+            {
+                return Err(format!("[[operator_classes]] {} exists twice", class.name));
+            }
+            for name in &class.privileges {
+                if crate::oper::Privilege::parse(name).is_none() {
+                    let known: Vec<&str> = crate::oper::Privilege::ALL
+                        .into_iter()
+                        .map(crate::oper::Privilege::as_str)
+                        .collect();
+                    return Err(format!(
+                        "[[operator_classes]] {}: unknown privilege {name:?} (known: {})",
+                        class.name,
+                        known.join(", ")
+                    ));
+                }
+            }
+        }
+        for oper in &self.operators {
+            if let Some(class) = &oper.class
+                && !self.operator_classes.iter().any(|c| c.name == *class)
+            {
+                return Err(format!(
+                    "[[operators]] {}: there is no [[operator_classes]] {class}",
+                    oper.name
+                ));
+            }
+            for mask in &oper.hosts {
+                if crate::mask::has_invalid_range(mask) {
+                    return Err(format!(
+                        "[[operators]] {}: {mask} is not a valid address range",
+                        oper.name
+                    ));
+                }
+            }
+        }
+        for ban in &self.bans {
+            if let Err(err) = crate::bans::normalize(crate::bans::BanKind::Kline, &ban.mask) {
+                return Err(format!("[[bans]] {}: {err}", ban.mask));
+            }
+        }
+        Ok(())
+    }
+
+    /// Names, credentials and limits a server cannot work with.
+    fn validate_basics(&self) -> Result<(), String> {
+        let limits = &self.limits;
+        for (key, value, effect) in [
+            (
+                "recv_burst",
+                u64::from(limits.recv_burst),
+                "no command would be read",
+            ),
+            (
+                "recv_rate",
+                u64::from(limits.recv_rate),
+                "no command would be read",
+            ),
+            (
+                "sendq_lines",
+                limits.sendq_lines as u64,
+                "nothing could be sent",
+            ),
+            (
+                "ping_interval_secs",
+                limits.ping_interval_secs,
+                "every client would time out",
+            ),
+            (
+                "registration_timeout_secs",
+                limits.registration_timeout_secs,
+                "every client would time out",
+            ),
+            (
+                "handshake_timeout_secs",
+                limits.handshake_timeout_secs,
+                "every client would time out",
+            ),
+        ] {
+            if value == 0 {
+                return Err(format!("[limits] {key} must not be 0: {effect}"));
+            }
+        }
+
+        let server = &self.server;
+        let word = |text: &str| {
+            !text.is_empty()
+                && !text.starts_with(':')
+                && !text.contains(|c: char| c.is_whitespace() || c.is_control())
+        };
+        if !word(&server.name) || server.name.contains(['!', '@', '*', '?']) {
+            return Err(format!(
+                "server.name {:?} must be a name such as irc.example.org",
+                server.name
+            ));
+        }
+        if server.sid.is_empty() || !server.sid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(format!(
+                "server.sid {:?} must consist of letters and digits, such as 1AB",
+                server.sid
+            ));
+        }
+
+        let fold = |name: &str| server.casemapping.fold(name);
+        let hash_ok =
+            |hash: &Option<String>| hash.as_deref().is_none_or(crate::account::is_password_hash);
+        let mut seen = std::collections::HashSet::new();
+        for oper in &self.operators {
+            let at = format!("[[operators]] {:?}", oper.name);
+            if !word(&oper.name) {
+                return Err(format!("{at}: the name must be one word"));
+            }
+            if !seen.insert(fold(&oper.name)) {
+                return Err(format!("{at} exists twice"));
+            }
+            if oper.password_hash.is_none() && oper.password.as_deref().is_none_or(str::is_empty) {
+                return Err(format!("{at}: needs a password_hash or a password"));
+            }
+            if !hash_ok(&oper.password_hash) {
+                return Err(format!(
+                    "{at}: password_hash is not a hash (see `ferrixd hash-password`)"
+                ));
+            }
+        }
+        seen.clear();
+        for account in &self.accounts {
+            let at = format!("[[accounts]] {:?}", account.name);
+            if !word(&account.name) {
+                return Err(format!("{at}: the name must be one word"));
+            }
+            if !seen.insert(fold(&account.name)) {
+                return Err(format!("{at} exists twice"));
+            }
+            if account.password.as_deref() == Some("") {
+                return Err(format!("{at}: password must not be empty"));
+            }
+            if !hash_ok(&account.password_hash) {
+                return Err(format!(
+                    "{at}: password_hash is not a hash (see `ferrixd hash-password`)"
+                ));
+            }
+            if let Some(token) = &account.scram
+                && crate::scram::ScramCreds::decode(token).is_none()
+            {
+                return Err(format!("{at}: malformed scram credential"));
+            }
+        }
+        seen.clear();
+        for link in &self.links {
+            let at = format!("[[links]] {:?}", link.name);
+            if !word(&link.name) {
+                return Err(format!("{at}: the name must be the peer's server name"));
+            }
+            if !seen.insert(link.name.to_ascii_lowercase()) {
+                return Err(format!("{at} exists twice"));
+            }
+            if link.password.is_empty() {
+                return Err(format!("{at}: password must not be empty"));
+            }
+        }
+        if let Some(ban) = self.bans.iter().find(|b| !word(&b.mask)) {
+            return Err(format!(
+                "[[bans]] {:?}: the mask must be one word",
+                ban.mask
+            ));
+        }
+
+        if self.server.tls_bind.is_empty() {
+            return Err("server.tls_bind needs an address".to_owned());
+        }
+        for (key, list) in [
+            ("protocol_from", &self.proxy.protocol_from),
+            ("headers_from", &self.proxy.headers_from),
+        ] {
+            if let Some(bad) = list.iter().find(|r| crate::mask::Cidr::parse(r).is_none()) {
+                return Err(format!(
+                    "[proxy] {key}: {bad:?} is not an address or a range such as 10.0.0.0/8"
+                ));
+            }
+        }
+        if !(100..=10_000).contains(&self.dns.timeout_ms) {
+            return Err("[dns] timeout_ms must be between 100 and 10000".to_owned());
+        }
+
+        let listeners = self.listeners();
+        for (i, (name, addr)) in listeners.iter().enumerate() {
+            let same = listeners[..i].iter().find(|(_, other)| {
+                let (a, b) = (addr.ip(), other.ip());
+                addr.port() != 0
+                    && addr.port() == other.port()
+                    && a.is_ipv4() == b.is_ipv4()
+                    && (a == b || a.is_unspecified() || b.is_unspecified())
+            });
+            if let Some((other, _)) = same {
+                return Err(if name == other {
+                    format!("{name} lists {addr} twice, or an address that includes it")
+                } else {
+                    format!("{name} and {other} use the same address {addr}")
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Every configured TCP listener with the name of its key.
+    #[must_use]
+    pub fn listeners(&self) -> Vec<(&'static str, SocketAddr)> {
+        let server = &self.server;
+        let many = [
+            ("server.tls_bind", &server.tls_bind),
+            ("server.plain_bind", &server.plain_bind),
+            ("server.ws_bind", &server.ws_bind),
+            ("server.wss_bind", &server.wss_bind),
+            ("server.link_bind", &server.link_bind),
+        ];
+        let many = many
+            .into_iter()
+            .flat_map(|(name, binds)| binds.iter().map(move |addr| (name, *addr)));
+        let one = [
+            ("web.bind", self.web.as_ref().map(|w| w.bind)),
+            ("admin.bind", self.admin.as_ref().map(|a| a.bind)),
+            ("metrics.bind", self.metrics.as_ref().map(|m| m.bind)),
+            ("control.bind", self.control.as_ref().and_then(|c| c.bind)),
+        ]
+        .into_iter()
+        .filter_map(|(name, addr)| Some((name, addr?)));
+        many.chain(one).collect()
+    }
+
+    /// Settings that work but are probably not meant (`ferrixd check` shows
+    /// them, a start and `REHASH` log them).
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.limits.sendq_lines < 128 {
+            out.push(format!(
+                "[limits] sendq_lines = {} is small: clients are disconnected by ordinary traffic",
+                self.limits.sendq_lines
+            ));
+        }
+        if self.limits.max_clients_per_ip == 0 {
+            out.push("[limits] max_clients_per_ip = 0 refuses every connection".to_owned());
+        }
+        if !self.server.name.contains('.') {
+            out.push(format!(
+                "server.name {:?} has no dot; clients expect a name such as irc.example.org",
+                self.server.name
+            ));
+        }
+        if self.server.sid.len() != 3 {
+            out.push(format!(
+                "server.sid {:?} is not three characters long, which TS6 links need",
+                self.server.sid
+            ));
+        }
+        for account in &self.accounts {
+            if account.password.is_none()
+                && account.password_hash.is_none()
+                && account.scram.is_none()
+                && account.fingerprints.is_empty()
+            {
+                out.push(format!(
+                    "[[accounts]] {}: nobody can log in, it has no password, scram or fingerprints",
+                    account.name
+                ));
+            }
+        }
+        for range in self
+            .proxy
+            .protocol_from
+            .iter()
+            .chain(&self.proxy.headers_from)
+        {
+            if crate::mask::Cidr::parse(range).is_some_and(|r| r.prefix() == 0) {
+                out.push(format!(
+                    "[proxy] {range} lets every client choose the address it is known by"
+                ));
+            }
+        }
+        for ban in &self.bans {
+            if crate::bans::is_too_wide(
+                crate::bans::BanKind::Kline,
+                &crate::command::normalize_ban_mask(&ban.mask),
+            ) {
+                out.push(format!("[[bans]] {} refuses everybody", ban.mask));
+            }
+        }
+        out
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_basics().map_err(ConfigError::Invalid)?;
+        self.validate_operators().map_err(ConfigError::Invalid)?;
         // Link pins: each block valid as a unit, and no certificate pinned by
         // two links (an inbound handshake must name exactly one peer).
         let mut pinned: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
@@ -2199,8 +2861,8 @@ impl Config {
         }
         // A plaintext listener on a non-loopback address is refused unless the
         // operator explicitly opts in.
-        if let Some(addr) = self.server.plain_bind
-            && !addr.ip().is_loopback()
+        let open = |binds: &Binds| binds.iter().copied().find(|a| !a.ip().is_loopback());
+        if let Some(addr) = open(&self.server.plain_bind)
             && !self.server.allow_plain_nonlocal
         {
             return Err(ConfigError::Invalid(format!(
@@ -2209,8 +2871,7 @@ impl Config {
             )));
         }
         // The plaintext WebSocket listener is held to the same rule.
-        if let Some(addr) = self.server.ws_bind
-            && !addr.ip().is_loopback()
+        if let Some(addr) = open(&self.server.ws_bind)
             && !self.server.allow_plain_nonlocal
         {
             return Err(ConfigError::Invalid(format!(
@@ -2334,6 +2995,11 @@ impl Config {
                 "account_registration.code_length must be between 6 and 32".to_owned(),
             ));
         }
+        if !(1..=64).contains(&reg.min_password_length) {
+            return Err(ConfigError::Invalid(
+                "account_registration.min_password_length must be between 1 and 64".to_owned(),
+            ));
+        }
         match reg.verification {
             VerificationMode::Smtp if reg.smtp.is_none() => {
                 return Err(ConfigError::Invalid(
@@ -2355,6 +3021,14 @@ impl Config {
             return Err(ConfigError::Invalid(format!(
                 "account_registration.smtp.from {:?} is not an e-mail address",
                 smtp.from
+            )));
+        }
+
+        if let Some(name) = reg.smtp.as_ref().and_then(|s| s.helo_name.as_deref())
+            && !crate::command::is_valid_host(name)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "account_registration.smtp.helo_name {name:?} is not a host name"
             )));
         }
 
@@ -2420,17 +3094,7 @@ impl Config {
                         .to_owned(),
                 ));
             }
-            if acme.domains.is_empty()
-                || acme
-                    .domains
-                    .iter()
-                    .any(|d| d.is_empty() || d.contains(['/', ' ', '*']))
-            {
-                return Err(ConfigError::Invalid(
-                    "tls.acme.domains must list plain DNS names (no wildcards: HTTP-01 cannot validate them)"
-                        .to_owned(),
-                ));
-            }
+            acme.validate().map_err(ConfigError::Invalid)?;
         }
         if !has_files && !self.tls.self_signed_dev && self.tls.acme.is_none() {
             return Err(ConfigError::Invalid(
@@ -2679,5 +3343,117 @@ mod tests {
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(config.check_socket_staging().unwrap(), None);
+    }
+
+    #[test]
+    fn a_link_address_is_an_address_or_a_name() {
+        for ok in [
+            "192.0.2.1:6666",
+            "[2001:db8::1]:6666",
+            "[fe80::1%2]:6666",
+            "irc1.example.org:6666",
+            "hub:1",
+        ] {
+            let parsed = HostPort::try_from(ok.to_owned()).unwrap();
+            assert_eq!(parsed.to_string(), ok);
+            // An address stays whole, with the interface it names.
+            if let Ok(addr) = ok.parse::<SocketAddr>() {
+                assert_eq!(parsed, addr.into());
+            }
+        }
+        for bad in [
+            "irc1.example.org",
+            "irc1.example.org:0",
+            ":6666",
+            "a b:6666",
+            "2001:db8::1:6666",
+            "irc..org:1",
+            "x:99999",
+        ] {
+            assert!(HostPort::try_from(bad.to_owned()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_work_is_refused() {
+        let check = |server: &str, more: &str| {
+            Config::from_toml(&format!(
+                "[server]\ntls_bind = \"127.0.0.1:6697\"\n{server}\n[tls]\nself_signed_dev = true\n{more}"
+            ))
+        };
+        let name = "name = \"irc.example.org\"";
+        check(name, "").unwrap();
+        for (server, more, says) in [
+            (name, "[limits]\nrecv_rate = 0", "recv_rate"),
+            (name, "[limits]\nrecv_burst = 0", "recv_burst"),
+            (name, "[limits]\nsendq_lines = 0", "sendq_lines"),
+            (
+                name,
+                "[limits]\nping_interval_secs = 0",
+                "ping_interval_secs",
+            ),
+            ("name = \"\"", "", "server.name"),
+            ("name = \"irc example\"", "", "server.name"),
+            (
+                "name = \"irc.example.org\"\nsid = \"A B:\"",
+                "",
+                "server.sid",
+            ),
+            ("name = \"irc.example.org\"\nsid = \"\"", "", "server.sid"),
+            (name, "[[operators]]\nname = \"a\"", "needs a password"),
+            (
+                name,
+                "[[operators]]\nname = \"a\"\npassword_hash = \"x\"",
+                "not a hash",
+            ),
+            (
+                name,
+                "[[operators]]\nname = \"a\"\npassword = \"p\"\n[[operators]]\nname = \"A\"\npassword = \"p\"",
+                "twice",
+            ),
+            (
+                name,
+                "[[accounts]]\nname = \"a b\"\npassword = \"p\"",
+                "one word",
+            ),
+            (
+                name,
+                "[[accounts]]\nname = \"a\"\npassword_hash = \"x\"",
+                "not a hash",
+            ),
+            (
+                name,
+                "[[accounts]]\nname = \"a\"\npassword = \"p\"\n[[accounts]]\nname = \"a\"\npassword = \"p\"",
+                "twice",
+            ),
+            (name, "[[bans]]\nmask = \"\"", "[[bans]]"),
+            (
+                name,
+                "[metrics]\nbind = \"127.0.0.1:6697\"",
+                "the same address",
+            ),
+        ] {
+            let err = check(server, more).expect_err(more).to_string();
+            assert!(err.contains(says), "{more}: {err}");
+        }
+        let link = |name: &str, password: &str, pin: char| {
+            let pin = pin.to_string().repeat(64);
+            format!(
+                "[[links]]\nname = \"{name}\"\nfingerprint = \"{pin}\"\npassword = \"{password}\"\n"
+            )
+        };
+        check(name, &link("irc.b", "x", 'a')).unwrap();
+        assert!(check(name, &link("irc.b", "", 'a')).is_err());
+        assert!(check(name, &(link("irc.b", "x", 'a') + &link("irc.b", "x", 'b'))).is_err());
+        // What may be meant is said, not refused.
+        let odd = check(
+            "name = \"irc\"",
+            "[[accounts]]\nname = \"a\"\n[[bans]]\nmask = \"*\"",
+        )
+        .unwrap();
+        let warnings = odd.warnings().join("\n");
+        for part in ["no dot", "nobody can log in", "refuses everybody"] {
+            assert!(warnings.contains(part), "{warnings}");
+        }
     }
 }

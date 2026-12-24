@@ -339,6 +339,28 @@ fn ls_tokens(cap: Cap, token: String, ratified: &[(Cap, &'static str)]) -> Vec<S
     }
 }
 
+/// What the operator demands of a new account, as the value of
+/// `draft/account-registration` says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationPolicy {
+    /// An e-mail address must be given (and proven).
+    pub email_required: bool,
+    /// Fewest characters a password may have.
+    pub min_password_length: usize,
+}
+
+impl RegistrationPolicy {
+    fn describe(self, token: &mut String) {
+        token.push_str(&format!(
+            ",min-password-length={}",
+            self.min_password_length
+        ));
+        if self.email_required {
+            token.push_str(",email-required");
+        }
+    }
+}
+
 /// `CAP NEW` / `CAP DEL` lines for a change in which capabilities are
 /// offered: `(new tokens, removed names)`, each space-separated, `None`
 /// when empty.
@@ -346,15 +368,15 @@ fn ls_tokens(cap: Cap, token: String, ratified: &[(Cap, &'static str)]) -> Vec<S
 pub fn availability_change(
     before: &[Cap],
     after: &[Cap],
-    email_required: bool,
+    policy: RegistrationPolicy,
 ) -> (Option<String>, Option<String>) {
     let added: Vec<String> = after
         .iter()
         .filter(|c| !before.contains(c))
         .flat_map(|c| {
             let mut token = c.ls_token();
-            if email_required && *c == Cap::AccountRegistration {
-                token.push_str(",email-required");
+            if *c == Cap::AccountRegistration {
+                policy.describe(&mut token);
             }
             ls_tokens(*c, token, RATIFIED)
         })
@@ -377,21 +399,18 @@ pub fn availability_change(
 #[must_use]
 pub fn ls_line(
     sts_token: Option<&str>,
-    email_required: bool,
+    policy: RegistrationPolicy,
     available: impl Fn(Cap) -> bool,
 ) -> String {
     let mut tokens: Vec<String> = Cap::ALL
         .iter()
         .filter(|c| available(**c))
         .map(|c| {
-            let token = c.ls_token();
-            // With e-mail verification on, REGISTER needs an address — the
-            // draft's `email-required` key says so.
-            if email_required && *c == Cap::AccountRegistration {
-                format!("{token},email-required")
-            } else {
-                token
+            let mut token = c.ls_token();
+            if *c == Cap::AccountRegistration {
+                policy.describe(&mut token);
             }
+            token
         })
         .zip(Cap::ALL.iter().filter(|c| available(**c)))
         .flat_map(|(token, c)| ls_tokens(*c, token, RATIFIED))
@@ -510,6 +529,13 @@ pub fn fit_ls(list: &str, budget: usize) -> String {
 mod tests {
     use super::*;
 
+    fn policy(email_required: bool) -> RegistrationPolicy {
+        RegistrationPolicy {
+            email_required,
+            min_password_length: 8,
+        }
+    }
+
     #[test]
     fn bits_are_unique() {
         let mut seen = 0u64;
@@ -531,7 +557,7 @@ mod tests {
 
     #[test]
     fn ls_line_includes_sasl_mechanisms() {
-        let line = ls_line(None, false, |_| true);
+        let line = ls_line(None, policy(false), |_| true);
         assert!(line.contains("sasl=PLAIN,EXTERNAL"));
         assert!(line.contains("server-time"));
         assert!(line.contains("echo-message"));
@@ -540,15 +566,15 @@ mod tests {
 
     #[test]
     fn ls_line_flags_email_required_when_verifying() {
-        assert!(!ls_line(None, false, |_| true).contains("email-required"));
-        assert!(ls_line(None, true, |_| true).contains(
-            "draft/account-registration=before-connect,custom-account-name,max-password-length=256,email-required"
+        assert!(!ls_line(None, policy(false), |_| true).contains("email-required"));
+        assert!(ls_line(None, policy(true), |_| true).contains(
+            "draft/account-registration=before-connect,custom-account-name,max-password-length=256,min-password-length=8,email-required"
         ));
     }
 
     #[test]
     fn ls_line_appends_sts_token() {
-        let line = ls_line(Some("sts=port=6697"), false, |_| true);
+        let line = ls_line(Some("sts=port=6697"), policy(false), |_| true);
         assert!(line.ends_with("sts=port=6697"));
         // sts must not be REQable.
         assert_eq!(parse_req("sts"), ReqParse::Unknown);
@@ -568,12 +594,15 @@ mod tests {
 
     #[test]
     fn availability_changes_become_new_and_del() {
-        let (new, del) =
-            availability_change(&[Cap::Batch, Cap::Calls], &[Cap::Batch, Cap::E2ee], false);
+        let (new, del) = availability_change(
+            &[Cap::Batch, Cap::Calls],
+            &[Cap::Batch, Cap::E2ee],
+            policy(false),
+        );
         assert_eq!(new.as_deref(), Some("ferrix.chat/e2ee"));
         assert_eq!(del.as_deref(), Some("ferrix.chat/calls"));
         assert_eq!(
-            availability_change(&[Cap::Batch], &[Cap::Batch], false),
+            availability_change(&[Cap::Batch], &[Cap::Batch], policy(false)),
             (None, None)
         );
     }
@@ -583,10 +612,10 @@ mod tests {
         assert_eq!(Cap::from_name("draft/webpush"), Some(Cap::WebPush));
         assert_eq!(Cap::from_name("soju.im/webpush"), Some(Cap::WebPush));
         assert_eq!(Cap::WebPush.ratified_alias(), Some("soju.im/webpush"));
-        let (new, del) = availability_change(&[], &[Cap::WebPush], false);
+        let (new, del) = availability_change(&[], &[Cap::WebPush], policy(false));
         assert_eq!(new.as_deref(), Some("draft/webpush soju.im/webpush"));
         assert_eq!(del, None);
-        let (_, del) = availability_change(&[Cap::WebPush], &[], false);
+        let (_, del) = availability_change(&[Cap::WebPush], &[], policy(false));
         assert_eq!(del.as_deref(), Some("draft/webpush soju.im/webpush"));
     }
 

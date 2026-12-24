@@ -7,7 +7,9 @@ import { signal } from '@bquery/bquery/reactive';
 
 import { t } from '../i18n';
 import type { ServerConfig } from '../config';
+import { resetPassword } from '../account';
 import { passkeySupported } from '../passkey';
+import { newPassword } from './account-settings';
 import { Scope, h, icon } from './dom';
 
 export interface LoginResult {
@@ -122,6 +124,18 @@ export function loginView(
   const accountField = field('account', t('login.account'), account);
   const passwordField = field('password', t('login.password'), password);
   const emailField = field('email', t('login.email'), email);
+  const forgot = h('button', { type: 'button', class: 'link forgot', onclick: () => {
+    if (!url.reportValidity()) return;
+    const reset = resetView(url.value.trim(), account.value.trim(), config.minPasswordLength, (name) => {
+      reset.replaceWith(view);
+      if (!name) return;
+      account.value = name;
+      password.value = '';
+      password.focus();
+    });
+    view.replaceWith(reset);
+    reset.querySelector('input')?.focus();
+  } }, t('account.forgot'));
 
   scope.effect(() => {
     const m = mode.value;
@@ -135,6 +149,9 @@ export function loginView(
     // Registration takes the nick from the account name: the hidden field
     // (and an error left on it) must not block the form.
     nick.disabled = m === 'register';
+    password.minLength = m === 'register' ? config.minPasswordLength : 0;
+    passwordField.firstElementChild!.textContent = m === 'register' && config.minPasswordLength > 1 ? t('account.passwordMin', { min: config.minPasswordLength }) : t('login.password');
+    forgot.hidden = m !== 'account' || !config.passwordReset;
     password.autocomplete = m === 'register' ? 'new-password' : 'current-password';
     noAccountHint.hidden = m !== 'nick';
     rememberLabel.textContent = m === 'nick' ? t('login.autoConnect') : t('login.remember');
@@ -227,6 +244,7 @@ export function loginView(
     nickField,
     accountField,
     passwordField,
+    forgot,
     emailField,
     h('div', { class: 'field inline' }, remember, rememberLabel),
     errorBox,
@@ -236,7 +254,56 @@ export function loginView(
     passkeyButton,
     h('p', { class: 'login-foot muted small' }, icon('shield'), t('login.secure')),
   );
-  return h('main', { class: 'login-screen' }, h('div', { class: 'login-art', 'aria-hidden': 'true' }), form);
+  const view = h('main', { class: 'login-screen' }, h('div', { class: 'login-art', 'aria-hidden': 'true' }), form);
+  return view;
+}
+
+/** For a forgotten password: ask for a code by e-mail, then set a new
+ * password with it. `leave` gets the account once that is done. */
+function resetView(url: string, name: string, min: number, leave: (account: string | null) => void): HTMLElement {
+  const account = h('input', { id: 'reset-account', required: true, value: name, autocomplete: 'username', autocapitalize: 'off', spellcheck: 'false', pattern: '\\S+' });
+  const code = h('input', { id: 'reset-code', autocomplete: 'one-time-code', autocapitalize: 'off', spellcheck: 'false', pattern: '\\s*\\S+\\s*' });
+  const next = newPassword('reset-password', min);
+  const second = h('fieldset', { class: 'plain', hidden: true, disabled: true }, h('div', { class: 'field' }, h('label', { for: 'reset-code' }, t('login.code')), code), ...next.fields);
+  code.required = true;
+  const help = h('p', { role: 'status' }, t('account.resetHelp'));
+  const error = h('p', { class: 'error', role: 'alert', hidden: true });
+  const submit = h('button', { type: 'submit', class: 'primary block' }, t('account.resetSend'));
+  const form = h(
+    'form',
+    {
+      class: 'card login',
+      onsubmit: async (e: Event) => {
+        e.preventDefault();
+        submit.disabled = true;
+        error.hidden = true;
+        const who = account.value.trim();
+        const last = !second.hidden;
+        const outcome = await (last ? resetPassword(url, who, code.value.trim(), next.value()) : resetPassword(url, who));
+        submit.disabled = false;
+        if (outcome.refused !== undefined) {
+          error.textContent = outcome.refused;
+          error.hidden = false;
+        } else if (last) {
+          leave(who);
+        } else {
+          help.textContent = t('account.resetSent', { account: who });
+          second.hidden = second.disabled = false;
+          account.readOnly = true;
+          submit.textContent = t('account.resetSave');
+          code.focus();
+        }
+      },
+    },
+    h('h1', {}, t('account.resetHeading')),
+    help,
+    h('div', { class: 'field' }, h('label', { for: 'reset-account' }, t('login.account')), account),
+    second,
+    error,
+    submit,
+    h('button', { type: 'button', class: 'link', onclick: () => leave(null) }, t('account.resetBack')),
+  );
+  return h('main', { class: 'login-screen' }, form);
 }
 
 /** The e-mail verification step after `REGISTER … VERIFICATION_REQUIRED`. */

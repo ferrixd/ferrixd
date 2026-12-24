@@ -45,8 +45,8 @@ other listeners) and file uploads.
 
 The bundle is plain static files, so it can also be hosted anywhere else
 (any web server, a CDN); users then enter the `wss://` address on the login
-screen. When you update ferrixd, unpack the matching bundle too; the
-installable PWA picks up the new version on its next start.
+screen. When you update ferrixd, unpack the matching bundle too; open
+tabs and installed apps then [offer to reload](/guide/updates).
 
 ### What the server should offer
 
@@ -56,7 +56,7 @@ as the server offers them:
 | For | Enable |
 | --- | --- |
 | history that survives restarts, search | `[persistence]` |
-| logins and sign-up | accounts; `REGISTER` is open unless you close it, `[account_registration]` for e-mail verification |
+| logins and sign-up | accounts; `REGISTER` is open unless you close it, `[account_registration]` for e-mail verification and forgotten passwords |
 | attachments and voice messages | `[filehost]` (logged-in users only) |
 | the same conversations on phone and laptop | `[multiclient]` (ideally with `always_on = true`) |
 | voice and video calls | `[calls]` with STUN/TURN; an SFU (`[calls.sfu]`) for channel calls beyond a few people |
@@ -66,7 +66,7 @@ as the server offers them:
 | Path | What it is |
 | --- | --- |
 | `/` | the web client (`client = true`) |
-| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL and upload encryption mode (`"filehost_encryption"`), and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
+| `/config.json` | discovery for the client: network and server name, version, WebSocket path, the least length of a password, whether forgotten ones can be reset, upload URL and upload encryption mode (`"filehost_encryption"`), and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
 | `/irc` | IRC over WebSocket (`irc = true`) |
 | `/upload`, `/files/…` | file uploads and downloads (`[filehost]`); a browser tab opening an encrypted upload gets the decrypting viewer `view.html` |
 
@@ -75,20 +75,11 @@ as the server offers them:
 ferrixd terminates TLS itself and can face the internet directly — that is
 the recommended setup. If you must put it behind nginx, Caddy or similar,
 bind `[web]` to loopback with `tls = false`, set `public_url` to the
-address users see, and pass WebSocket upgrades for `/irc` through. Two
-caveats:
+address users see, name the proxy in
+[`[proxy] headers_from`](/guide/deployment#behind-a-proxy) so that limits and
+bans see the users and not the proxy, and pass WebSocket upgrades for `/irc`
+through. Mind two more things:
 
-- ferrixd does **not** read `X-Forwarded-For`: every web user then appears
-  to come from the proxy's address. Per-IP limits (`max_clients_per_ip`,
-  registration and login limits), D-lines and host cloaks all see that one
-  address, so raise `max_clients_per_ip` and moderate by account instead.
-  The web listener lets one source hold 64 HTTP connections plus
-  `max_clients_per_ip` (with `irc = true`), so that setting also makes room
-  for the proxy's WebSocket sessions. The listener as a whole takes at most
-  8,192 connections: raising `max_clients_per_ip` reserves nothing, and
-  once WebSocket sessions fill the listener, further connections (page
-  loads, uploads and other HTTP requests too) are closed at once rather
-  than kept waiting for a free slot.
 - Uploads are capped by the proxy as well (nginx: `client_max_body_size`).
 - `/files/…` answers a browser tab (`Sec-Fetch-Dest: document`) with the
   decrypting viewer and everything else with the ciphertext, marked
@@ -113,24 +104,51 @@ caveats:
   site would see the reader's IP address). This server and its configured
   `[filehost]` count as trusted and always load, even when the file host
   is on another site, so that host receives the requests.
-- **Conversations**: channels and direct messages, member list with prefixes
-  and away state, topics, nick changes, `/join`, `/msg`, `/me`, `/topic`,
-  `/away`, `/nick`, `/quote` (`/help` lists them all, and Tab completes
-  commands and names). `Ctrl+K` goes to a conversation by a few letters. Each
-  one keeps its unsent text and its reading position.
+- **Conversations**: channels and direct messages, a member list with
+  prefixes and away state that can be searched, topics, nick changes, `/join`,
+  `/msg`, `/me`, `/topic`, `/away`, `/nick`, `/quote` (`/help` lists them all,
+  and Tab completes commands and names). `Ctrl+K` goes to a conversation by a
+  few letters. Each one keeps its unsent text and its reading position. After
+  a reload, the channels and the direct conversations are back, those with a
+  channel key too.
+- **Finding channels**: the magnifying glass next to *Channels*, or `/list`,
+  shows the public channels with topic and number of members. On a network
+  with more than 1,000 channels, the server does the searching.
+- **Moderation**, for channel operators: kick, ban, mute, give operator status
+  and voice on a member's profile card, or with `/kick`, `/ban`, `/unban`,
+  `/mute`, `/unmute`, `/op`, `/deop`, `/voice`, `/devoice`, `/mode` and
+  `/invite`. A ban names the account if there is one, else the host. The
+  button *Channel settings* changes the topic, modes, key and member limit,
+  and lifts bans. Messages of others can be deleted.
+- **Ignoring people**, on their profile card or with `/ignore` and
+  `/unignore`: their messages, reactions, typing notices, invitations and
+  calls stay away. The list names accounts where it can, so a new nick does
+  not get around it. It is kept in this browser for each account
+  (Settings → Security); for one that applies on every client, use
+  [`SILENCE`](/reference/commands#queries).
 - **Search** (`Ctrl+Shift+F`): messages in the channels you are in and your
   own direct messages, when the server has `[persistence]`. `from:alice` and
   `in:#rust` narrow it down.
 - **Sending** tells you when it failed, and why: the message stays below the
   conversation to be sent again, edited or discarded.
-- **Modern IRC**: history with infinite scroll (`draft/chathistory`),
-  unread counts and read markers synced across devices
+- **Modern IRC**: history with infinite scroll in both directions
+  (`draft/chathistory`; at most 1,000 lines are kept loaded), unread counts and read markers synced across devices
   (`draft/read-marker`), multi-line messages (`draft/multiline`; a line
   longer than one IRC line is sent in pieces joined with
   `draft/multiline-concat`, or as several messages without multiline), replies,
-  emoji reactions, typing indicators, deleting your own messages
-  (`draft/message-redaction`), `server-time`, `echo-message`.
-- **Files and voice messages**: attach, paste or drop files. The microphone
+  emoji reactions, typing indicators (yours can be switched off under Settings
+  → Appearance), deleting your own messages (`draft/message-redaction`),
+  `server-time`, `echo-message`. Broadcasts of operators (`WALLOPS`) are shown
+  to those who set `/mode <your nick> +w`.
+- **Your account** (Settings → Security): change password and e-mail address,
+  log out other devices, delete the account. A forgotten password can be
+  [reset](/guide/accounts#forgotten-password) from the login screen when the
+  server sends mail. The IRC command behind it cannot carry a *current*
+  password that contains a space or begins with a colon: reset such a password
+  by e-mail instead.
+- **Files and voice messages**: attach, paste or drop files, several at once.
+  Each shows its progress and can be cancelled, or tried again if it failed.
+  The microphone
   button records a voice message (Ogg/Opus where the browser can, else
   WebM/Opus) with a timer and a live waveform; Escape discards it, Enter
   sends it. Files, voice messages and avatars are **end-to-end encrypted in
@@ -173,7 +191,8 @@ caveats:
 - **Mobile-first**: single-pane layout with drawers and edge swipes on
   phones, safe-area insets, the composer stays above the on-screen keyboard,
   44 px touch targets.
-- **Push notifications** (opt-in, Settings → Notifications) for mentions
+- **Notifications** while the tab is in the background, for mentions and
+  direct messages; a click opens the conversation. **Push notifications** (opt-in, Settings → Notifications) for mentions
   and direct messages while the tab is closed, when the server enables
   [Web Push](/guide/web-push); payloads are encrypted for the browser.
 - **Installable** as an app (Settings → Appearance), which also starts
@@ -189,7 +208,8 @@ caveats:
 The client is served with a strict Content-Security-Policy (`script-src
 'self'`, no inline script, no framing). It renders messages as text — never
 HTML. Saved logins ("Remember me") live in the browser's local storage on
-that device only; leave the box unticked on shared computers.
+that device only; leave the box unticked on shared computers. Direct
+conversations and channel keys are kept there, too; logging out removes them.
 
 ## Admin dashboard
 
@@ -222,10 +242,9 @@ credential.
 - **Accounts**: create (with a password generator and optional e-mail),
   set password, delete, and who is online with each account.
 - **Bans**: all K/G/D-lines in one table with who set them and when, how many
-  local users each matches now, bulk removal, and purging everything a
-  plugin set. D-lines match the IP address with wildcards (`203.0.113.*`);
-  CIDR ranges are refused (by the form, the console and `ferrixd ctl`
-  alike) because the server does not evaluate them.
+  local users each matches now, when they end, bulk removal, and purging
+  everything a plugin set. A new ban can have a length, and its mask an address
+  range (`203.0.113.0/24`).
 - **Links**: the server tree, connect, SQUIT. **Plugins**: counters, revoke
   grants, jump to a plugin's bans.
 - **Server**: rehash, certificate reload, log filter, announcements to every
@@ -265,6 +284,8 @@ which stay on the local control socket.
 - Loopback-only unless `tls = true` (the config is refused otherwise).
 - Sessions are 256-bit random tokens in an `HttpOnly`, `SameSite=Strict`
   cookie (`Secure` with TLS), expiring after `session_secs`.
+- With an [operator class](/guide/operators#operator-classes), logging in needs
+  the `dashboard` privilege, and each action the one its command needs.
 - An operator block's `hosts` restriction applies to the dashboard too: the
   peer address must match (masks naming a nick or user never do).
 - Failed logins count towards the server-wide throttle (10 per IPv4 address

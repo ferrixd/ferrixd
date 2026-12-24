@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
 | 1.11 | `[persistence] retain_messages` |
 | 1.7 | `[webpush]`, `[filehost] encryption` |
@@ -49,17 +50,26 @@ Identity and listeners.
 | `motd` | array of string | `[]` | message of the day, one entry per line; `REHASH`-reloadable |
 | `cloak_key` | string | *unset* | HMAC key enabling [host cloaking](/guide/operators#host-cloaking); omit to disable; keep secret and identical on linked servers |
 | `sid` | string | `"42F"` | server ID for S2S; unique per network |
-| `link_bind` | socket address | *unset* | inbound S2S listener, e.g. `"0.0.0.0:6666"` |
-| `tls_bind` | socket address | **required** | primary TLS listener, e.g. `"0.0.0.0:6697"` |
-| `plain_bind` | socket address | *unset* | plaintext listener; loopback-only unless `allow_plain_nonlocal` |
+| `link_bind` | addresses | *unset* | inbound S2S listener, e.g. `"0.0.0.0:6666"` |
+| `tls_bind` | addresses | **required** | primary TLS listener, e.g. `"0.0.0.0:6697"` or `["203.0.113.5:6697", "[2001:db8::5]:6697"]` |
+| `plain_bind` | addresses | *unset* | plaintext listener; loopback-only unless `allow_plain_nonlocal` |
 | `allow_plain_nonlocal` | bool | `false` | permit a non-loopback `plain_bind` **or** `ws_bind` (e.g. behind a local TLS-terminating proxy) |
-| `wss_bind` | socket address | *unset* | secure WebSocket (`wss://`) listener; terminates TLS with the `[tls]` certificate, then negotiates the `text.ircv3.net`/`binary.ircv3.net` subprotocols |
-| `ws_bind` | socket address | *unset* | plaintext WebSocket (`ws://`) listener; loopback-only unless `allow_plain_nonlocal` (prefer `wss_bind`) |
+| `wss_bind` | addresses | *unset* | secure WebSocket (`wss://`) listener; terminates TLS with the `[tls]` certificate, then negotiates the `text.ircv3.net`/`binary.ircv3.net` subprotocols |
+| `ws_bind` | addresses | *unset* | plaintext WebSocket (`ws://`) listener; loopback-only unless `allow_plain_nonlocal` (prefer `wss_bind`) |
 | `password` | string | *unset* | connection password: clients must send a matching `PASS` before registration (464 otherwise); `REHASH`-reloadable |
 | `sts` | table | *unset* | IRCv3 strict transport security policy: `{ port = 6697, duration = 2592000, preload = false }`; plaintext connections are told the TLS `port`, TLS connections the `duration` (seconds; `0` clears the policy) |
+| `admin_location` | string | the network name | first line of the `ADMIN` answer: where the server is or who runs it; `REHASH`-reloadable, like the next two |
+| `admin_organization` | string | the server name | second line: the organisation behind it |
+| `admin_contact` | string | a general text | third line: an address or URL to reach you |
+
+*Addresses* are one `"ip:port"` or a list of them. A list opens a listener
+for each. An IPv6 address such as `"[::]:6697"` takes IPv4 clients too on
+most Linux systems; next to `"0.0.0.0:6697"` it takes IPv6 only.
 
 **Validation:** a non-loopback `plain_bind` or `ws_bind` with
-`allow_plain_nonlocal = false` is a configuration error.
+`allow_plain_nonlocal = false` is a configuration error. So are a `name` that
+is not one word, a `sid` with other characters than letters and digits, and
+two listeners on the same address.
 
 ## `[tls]` — required {#tls-required}
 
@@ -71,23 +81,30 @@ Identity and listeners.
 | `dev_hostnames` | array of string | `["localhost"]` | SANs for the dev certificate |
 | `reload_interval_secs` | int | `60` | how often the certificate/key files are checked; a changed, valid pair is installed live (a broken one is ignored). `0` disables |
 | `post_quantum` | `"prefer"` \| `"require"` \| `"off"` | `"prefer"` | hybrid post-quantum key exchange on every TLS endpoint (IRC, WebSocket, HTTPS, S2S links): `SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768`, as BSI TR-02102 recommends. `prefer` offers them first and falls back to classical ECDHE; `require` accepts nothing else and TLS 1.3 only; `off` disables them — [details](/guide/tls#post-quantum-key-exchange) |
+| `hsts_max_age_secs` | int | *unset* | send `Strict-Transport-Security` with this `max-age` from `[web]` and `[admin]` over TLS; `0` makes browsers forget it. Read [what it covers](/guide/tls#hsts) first |
 
 **Validation:** `cert` and `key` must be set together; if neither is set,
 `[tls.acme]` must be configured or `self_signed_dev` must be `true`.
 
 ### `[tls.acme]` — optional {#tls-acme-optional}
 
-Built-in certificate management (RFC 8555, HTTP-01). Replaces `cert`/`key`.
+Built-in certificate management (RFC 8555). Replaces `cert`/`key`.
+`REHASH`-reloadable: it starts, changes or stops the manager.
 See [TLS → built-in ACME](/guide/tls#option-b-built-in-acme-automatic-certificates).
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `domains` | array of string | **required** | DNS names on the certificate (no wildcards) |
+| `domains` | array of string | **required** | DNS names on the certificate; wildcards (`*.example.org`) only with `dns-01`. A certificate for other names than these is replaced |
 | `dir` | path | **required** | holds `account.key`, `cert.pem`, `key.pem` (created `0700`, keys `0600`) |
-| `http_bind` | socket address | **required** | HTTP-01 responder; must be reachable as port 80 of every domain |
+| `challenge` | `"http-01"` \| `"dns-01"` | `"http-01"` | how the CA checks that the names are yours: a request to port 80, or a DNS record |
+| `http_bind` | socket address | with `http-01` | the responder; must be reachable as port 80 of every domain |
+| `dns_command` | array of string | with `dns-01` | the program that publishes the record, with its arguments — [how it is called](/guide/tls#dns-01) |
+| `dns_wait_secs` | int | `30` | seconds to wait after publishing, until every name server of the zone has the record |
 | `accept_terms` | bool | `false` | must be `true` — agreement to the CA's terms of service |
 | `contact` | array of string | `[]` | account contacts, e.g. `mailto:admin@example.org` |
 | `directory` | string | Let's Encrypt production | the CA's ACME directory URL |
+| `eab_key_id` | string | *unset* | key id of an external account, for CAs that demand one (ZeroSSL, Google Trust Services); needs `eab_hmac_key_env` |
+| `eab_hmac_key_env` | string | *unset* | environment variable with that account's HMAC key (base64url) |
 | `renew_before_days` | int | `30` | renew when the certificate expires within this many days |
 
 ## `[limits]` — optional {#limits-optional}
@@ -107,9 +124,14 @@ All fields optional; defaults shown. See also
 | `max_channels` | int | `50` | channels per client (`CHANLIMIT`); opers exempt |
 | `sendq_lines` | int | `2048` | outbound queue depth in lines; overflow disconnects (`SendQ exceeded`) |
 | `recv_burst` | int | `20` | inbound token-bucket burst allowance |
-| `recv_rate` | int | `10` | sustained inbound commands/second; exhaustion disconnects (`Excess Flood`) |
-| `history_len` | int | `500` | retained messages per chathistory target; `0` = current-run only |
+| `recv_rate` | int | `10` | sustained inbound commands/second; faster input waits |
+| `recv_queue` | int | `256` | inbound lines that may wait (256 KiB at most); a client that sends more is disconnected (`Excess Flood`) |
+| `nick_changes` | int | `5` | nick changes a client may make in `nick_change_window_secs`; then `438` until the window has passed. `0` = no limit; `REHASH`-reloadable |
+| `nick_change_window_secs` | int | `20` | see `nick_changes` |
+| `history_len` | int | `500` | retained messages per chathistory target; at least 1 (`0` counts as 1) |
 | `history_max_targets` | int | `50000` | cap on distinct in-memory history targets; LRU-evicted beyond |
+
+**Validation:** the rates, timeouts and `sendq_lines` must not be `0`.
 
 ## `[[accounts]]` — optional, repeatable {#accounts-optional-repeatable}
 
@@ -136,10 +158,24 @@ IRC operator credentials for `OPER`. See
 | `name` | string | **required** | operator name |
 | `password` | string | *unset* | plaintext (dev only) |
 | `password_hash` | string | *unset* | Argon2 PHC string (production) |
-| `hosts` | array of string | `[]` | hostmask globs (`nick!user@host` or bare IP) allowed to use this block; anywhere else gets `491 ERR_NOOPERHOST`; empty = any host |
+| `hosts` | array of string | `[]` | hostmask globs (`nick!user@host` or bare IP) or address ranges (`*!*@203.0.113.0/24`) allowed to use this block; anywhere else gets `491 ERR_NOOPERHOST`; empty = any host |
+| `class` | string | *unset* | the `[[operator_classes]]` entry with this operator's privileges; without one, all of them |
 
-**Validation:** each operator needs `password` or `password_hash`.
-`REHASH`-reloadable.
+**Validation:** each operator needs `password` or `password_hash`, and the
+class must exist. `REHASH`-reloadable.
+
+## `[[operator_classes]]` — optional, repeatable {#operator-classes-optional-repeatable}
+
+Named sets of privileges. See
+[Operators → Classes](/guide/operators#operator-classes) for what each one
+allows.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | **required** | what `[[operators]] class` refers to |
+| `privileges` | array of string | `[]` | any of `kill`, `kline`, `gline`, `dline`, `chghost`, `wallops`, `rehash`, `die`, `link`, `accounts`, `override`, `inspect`, `dashboard`; another word is an error |
+
+`REHASH`-reloadable; it applies to operators already logged in.
 
 ## `[[bans]]` — optional, repeatable {#bans-optional-repeatable}
 
@@ -147,7 +183,7 @@ Startup K-lines, enforced at registration.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `mask` | string | **required** | `nick!user@host` glob (`*`, `?`) |
+| `mask` | string | **required** | `nick!user@host` glob (`*`, `?`); the host may be an address range such as `203.0.113.0/24` or `2001:db8::/32` |
 | `reason` | string | `"Banned"` | shown to the banned client |
 
 `REHASH`-reloadable. Runtime additions: `KLINE`/`DLINE`
@@ -203,7 +239,10 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 | `subject` | string | `"Your {network} verification code"` | mail subject |
 | `max_per_ip_per_hour` | int | `5` | registrations per source address (IPv6: per /64) per hour; `0` = unlimited |
 | `before_connect` | bool | `true` | allow `REGISTER` before connection registration completes (the cap's `before-connect` key); `false` answers it with `FAIL REGISTER COMPLETE_CONNECTION_REQUIRED` |
-| `command` | list of strings | `[]` | `verification = "command"`: argv of the delivery program; gets `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK`, `FERRIXD_VERIFY_URL` in its environment; must exit 0 within 30 s |
+| `min_password_length` | int | `8` | fewest characters of a new password (`REGISTER`, `ACCOUNT PASSWORD`, `RESET` and `SET`); existing passwords stay valid. Clients see it as `min-password-length` in the value of `draft/account-registration` |
+| `password_reset` | bool | `true` | a forgotten password can be reset with a code sent to the account's address ([`ACCOUNT RESET`](/guide/accounts#forgotten-password)); needs `verification` |
+| `reset_subject` | string | `"Reset your password for {network}"` | subject of that mail |
+| `command` | list of strings | `[]` | `verification = "command"`: argv of the delivery program; gets `FERRIXD_PURPOSE` (`verify` or `reset`), `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK`, `FERRIXD_VERIFY_URL` in its environment; must exit 0 within 30 s |
 
 `[account_registration.smtp]` (`verification = "smtp"`):
 
@@ -216,6 +255,33 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 | `password_env` | string | *unset* | name of the environment variable holding the SMTP password |
 | `from` | string | **required** | sender address |
 | `timeout_secs` | int | `20` | per-delivery timeout |
+| `helo_name` | string | `[server] name` | the name the server greets the relay with (`EHLO`); relays may refuse a name that does not exist |
+
+## `[dns]` — optional {#dns-optional}
+
+Host names of clients. `REHASH`-reloadable. See
+[Operators → Host names](/guide/operators#host-names).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `resolve_clients` | bool | `false` | look up the name of each client's address; it counts only if it resolves back to that address |
+| `timeout_ms` | int | `2000` | longest wait when a client connects (100–10000); without an answer in time, the address is used |
+| `cache_secs` | int | `3600` | how long an answer is remembered, also "no name" |
+
+## `[proxy]` — optional {#proxy-optional}
+
+Load balancers and reverse proxies that say which client a connection comes
+from. `REHASH`-reloadable. See
+[Deployment → Behind a proxy](/guide/deployment#behind-a-proxy).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `protocol_from` | array of string | `[]` | addresses or ranges that begin every connection with a PROXY protocol header (version 1 or 2). For the IRC, WebSocket, web and dashboard listeners, not for server links. A connection from there without the header is closed |
+| `headers_from` | array of string | `[]` | addresses or ranges whose HTTP header names the client: WebSocket, web client, uploads, dashboard |
+| `header` | `"x-forwarded-for"` \| `"forwarded"` | `"x-forwarded-for"` | which header they set. Only this one is read |
+
+Whoever is listed can claim any address. List only proxies you run, and make
+sure they set the header themselves instead of passing on the client's.
 
 ## `[dnsbl]` — optional {#dnsbl-optional}
 
@@ -294,7 +360,7 @@ File uploads (`soju.im/FILEHOST`); needs `[web]`. Limits are
 | `max_bytes` | int | `26214400` | largest upload (25 MiB) |
 | `allowed_types` | string list | images, audio, video, PDF, text/plain | accepted MIME types of plain uploads (`encryption = "optional"`); `type/*` wildcards |
 | `quota_bytes` | int | `524288000` | stored bytes per account (0 = unlimited) |
-| `uploads_per_hour` | int | `60` | uploads per account per hour |
+| `uploads_per_hour` | int | `60` | uploads per account per hour (0 = unlimited) |
 | `retention_days` | int | `30` | purge uploads older than this (0 = never) |
 | `voice_max_secs` | int | `300` | longest Ogg/Opus voice message (0 = no limit); plain uploads only |
 | `encryption` | `"required"` \| `"optional"` | `"required"` | `required`: only end-to-end encrypted uploads (zero knowledge — the server never holds a key, name, type or content); `optional`: plain files from other clients too, under `allowed_types` — [guide](/guide/uploads#end-to-end-encryption) |
@@ -511,13 +577,14 @@ WASM plugin host. See [WASM Plugins](/guide/plugins).
 | `fuel` | int | `5000000` | per-hook-call instruction budget |
 | `max_memory` | int | `16777216` | per-instance linear-memory cap, bytes |
 | `expose_private_messages` | bool | `false` | feed user-to-user DMs to the `ferrix_on_private_message` hook (a privacy decision — off unless you opt in) |
+| `expose_typing` | bool | `false` | feed typing notices to the `ferrix_on_tagmsg` hook too; those between two users need `expose_private_messages` as well |
 | `state_dir` | path | *unset* | directory for host-managed per-plugin KV state files; unset → in-memory only |
 | `tick_secs` | int | `0` | seconds between `ferrix_on_timer` calls; `0` disables the tick (as does no plugin exporting the hook) |
 | `grants` | table | `{}` | per-plugin capability grants, plugin name → list of capability names; deny-by-default (see below) |
 | `config` | table | `{}` | per-plugin operator settings, plugin name → string table, read back through `ferrix.config_get`; a `"$env:NAME"` value is read from the environment |
 | `on_missing_grants` | string | `"refuse"` | a plugin whose manifest requests ungranted capabilities is `"refuse"`d, or loaded with the granted subset (`"degrade"`) |
 | `http` | table | `{}` | plugin name → host names it may reach with `ferrix.http_request` (needs the `http` grant) |
-| `bots` | table | `{}` | plugin name → `{ nick, realname, channels }` bot pseudo-client (needs the `bot` grant) |
+| `bots` | table | `{}` | plugin name → `{ nick, realname, channels, reconnect }` bot pseudo-client (needs the `bot` grant); `reconnect` (default `true`): it comes back after it was disconnected |
 
 Capability names for `grants`: `send_notice`, `send_message`, `kick`, `mode`,
 `topic`, `kline`, `gline`, `connect`, `squit`, `http`, `bot`. An
@@ -542,7 +609,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | string | **required** | peer's advertised `server.name`; must match at handshake |
-| `connect` | socket address | *unset* | peer's `link_bind`; omit for accept-only links |
+| `connect` | `host:port` | *unset* | peer's `link_bind`, by name or address (`irc.example.org:6666`, `[2001:db8::1]:6666`). A name is resolved for each attempt; omit for accept-only links |
 | `fingerprint` | string | **required** | peer TLS cert SHA-256, lowercase hex (`ferrixd fingerprint`) — pinned |
 | `next_fingerprint` | string | *unset* | successor pin for a [planned rotation](/guide/federation#planned-rotation-overlapping-pins): accepted alongside `fingerprint` until `rotation_ends`, instead of it afterwards. Requires `rotation_ends` |
 | `rotation_ends` | UTC timestamp | *unset* | end of the transition, e.g. `2026-12-31T00:00:00Z` (TOML datetime or string; must be UTC). Requires `next_fingerprint` |
@@ -551,9 +618,11 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 ## What `REHASH` reloads
 
+`SIGHUP` does the same ([signals](/reference/cli#signals)).
+
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key and `post_quantum`, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[operator_classes]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dns]`, `[dnsbl]`, `[proxy]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `server.admin_*`, `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]`, `[updates]`, `[reporting]`, `nick_changes` and its window, `[[links]]` definitions | listener bind addresses, the rest of `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). A changed

@@ -234,6 +234,10 @@ fn plugins_of_every_level_can_veto() {
                 ("invite", host.on_invite("alice", "#general", "bob")),
             ]);
         }
+        if level >= 5 {
+            let tags = "+draft/react=x";
+            outcomes.push(("tagmsg", host.on_tagmsg("alice", "#general", tags, false)));
+        }
         for (hook, outcome) in outcomes {
             assert_eq!(outcome.verdict, Verdict::Block, "ABI {level}: {hook}");
         }
@@ -299,6 +303,10 @@ fn events_have_the_published_fields() {
             seen(&host, "ferrix_on_account");
             assert_eq!(host.on_timer(1).verdict, Verdict::Allow);
             seen(&host, "ferrix_on_timer");
+        }
+        if level >= 5 {
+            let _ = host.on_tagmsg("alice", "#general", "+draft/react=x", false);
+            seen(&host, "ferrix_on_tagmsg");
         }
     }
 }

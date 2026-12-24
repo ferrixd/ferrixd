@@ -6,9 +6,11 @@
 //! lines the server would have written to its socket arrive in its mailbox
 //! instead. From that mailbox the bot reports mentions and private messages
 //! to its plugin (`ferrix_on_bot_message`), which answers with `bot_say`.
+//! `ferrix_on_bot_status` tells the plugin when its bot comes and goes.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use ferrix_protocol::{Command, Message};
@@ -60,6 +62,12 @@ impl Bots {
             .is_some_and(|tx| tx.try_send(command).is_ok())
     }
 
+    /// Whether `plugin`'s bot is there.
+    #[must_use]
+    pub fn is_up(&self, plugin: &str) -> bool {
+        self.handles.contains_key(plugin)
+    }
+
     /// Plugins that currently run a bot.
     #[must_use]
     pub fn owners(&self) -> Vec<String> {
@@ -74,26 +82,81 @@ fn run(session: &mut Session, line: &str) {
     }
 }
 
-/// Start `plugin`'s bot with `config`. Returns once it is registered (or
-/// failed to), the bot itself keeps running on its own task.
+/// Pause before a bot that was disconnected comes back, doubled each time.
+const FIRST_RETURN: Duration = Duration::from_secs(2);
+/// Longest pause between two attempts.
+const LAST_RETURN: Duration = Duration::from_secs(300);
+/// A bot that stayed this long starts over with [`FIRST_RETURN`].
+const SETTLED: Duration = Duration::from_secs(600);
+
+/// Start `plugin`'s bot with `config`. It runs on its own task and, unless
+/// `reconnect` is off, comes back when it was disconnected: after a growing
+/// pause, to its configured channels and those it was in. A ban on it keeps
+/// it out like any user, until the ban ends.
 pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
-    let (tx, cmd_rx) = mpsc::channel(64);
+    let (tx, mut commands) = mpsc::channel(64);
     server.bots.handles.insert(plugin.to_owned(), tx);
     let server = server.clone();
     let plugin = plugin.to_owned();
-    let config = config.clone();
+    let mut config = config.clone();
     tokio::spawn(async move {
-        bot_task(server.clone(), plugin.clone(), config, cmd_rx).await;
-        server.bots.handles.remove(&plugin);
+        let mut pause = FIRST_RETURN;
+        loop {
+            let started = Instant::now();
+            let end = bot_task(&server, &plugin, &config, commands).await;
+            // From here on, commands are refused.
+            server.bots.handles.remove(&plugin);
+            for channel in end.channels {
+                if !config.channels.contains(&channel) {
+                    config.channels.push(channel);
+                }
+            }
+            if end.registered {
+                tell(&server, &plugin, &end.nick, Some(&end.reason));
+            }
+            if !config.reconnect || server.is_draining() {
+                return;
+            }
+            if started.elapsed() >= SETTLED {
+                pause = FIRST_RETURN;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(LAST_RETURN);
+            if server.is_draining() {
+                return;
+            }
+            let (tx, rx) = mpsc::channel(64);
+            server.bots.handles.insert(plugin.clone(), tx);
+            commands = rx;
+        }
     });
 }
 
+/// Tell the plugin that its bot came (`gone` is `None`) or went.
+fn tell(server: &Arc<Server>, plugin: &str, nick: &str, gone: Option<&str>) {
+    if let Some(plugins) = server.plugins() {
+        let event = json!({"nick": nick, "connected": gone.is_none(), "reason": gone});
+        let outcome = plugins.on_bot_status(plugin, &event.to_string());
+        server.apply_plugin_actions(outcome.actions);
+    }
+}
+
+/// How a bot's session ended.
+struct End {
+    /// Whether it had come up at all.
+    registered: bool,
+    nick: String,
+    reason: String,
+    /// The channels it was in.
+    channels: Vec<String>,
+}
+
 async fn bot_task(
-    server: Arc<Server>,
-    plugin: String,
-    config: BotConfig,
+    server: &Arc<Server>,
+    plugin: &str,
+    config: &BotConfig,
     mut commands: mpsc::Receiver<BotCommand>,
-) {
+) -> End {
     let id = server.alloc_id();
     let (entry, mut mailbox) = ClientEntry::new(id, "127.0.0.1".to_owned(), 4096);
     {
@@ -115,9 +178,18 @@ async fn bot_task(
     run(&mut session, &format!("USER bot 0 * :{}", config.realname));
     run(&mut session, "CAP END");
     if !session.registered {
-        warn!(%plugin, nick = %config.nick, "plugin bot failed to register");
-        server.disconnect(&entry, "Bot registration failed");
-        return;
+        let reason = session
+            .quit
+            .take()
+            .unwrap_or_else(|| "Bot registration failed".to_owned());
+        warn!(%plugin, nick = %config.nick, %reason, "plugin bot failed to register");
+        server.disconnect(&entry, &reason);
+        return End {
+            registered: false,
+            nick: config.nick.clone(),
+            reason,
+            channels: Vec::new(),
+        };
     }
     let nick = entry.nick();
     run(&mut session, &format!("MODE {nick} +B"));
@@ -125,6 +197,7 @@ async fn bot_task(
         run(&mut session, &format!("JOIN {channel}"));
     }
     info!(event = "plugin.bot_up", %plugin, %nick, "plugin bot connected");
+    tell(server, plugin, &nick, None);
 
     let reason = loop {
         tokio::select! {
@@ -142,7 +215,7 @@ async fn bot_task(
                 };
                 for payload in addressed_payloads(&bytes, &entry.nick()) {
                     if let Some(plugins) = server.plugins() {
-                        let outcome = plugins.on_bot_message(&plugin, &payload);
+                        let outcome = plugins.on_bot_message(plugin, &payload);
                         server.apply_plugin_actions(outcome.actions);
                     }
                 }
@@ -153,7 +226,18 @@ async fn bot_task(
         }
     };
     info!(event = "plugin.bot_down", %plugin, %reason, "plugin bot disconnected");
+    let (nick, channels) = (entry.nick(), entry.data.lock().channels.clone());
+    let channels = channels
+        .iter()
+        .filter_map(|folded| Some(server.find_channel(folded)?.data.lock().name.clone()))
+        .collect();
     server.teardown_user(&entry, &reason);
+    End {
+        registered: true,
+        nick,
+        reason,
+        channels,
+    }
 }
 
 fn execute(session: &mut Session, command: BotCommand) {

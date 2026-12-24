@@ -79,6 +79,13 @@ from different servers have no common order.
   and brought up with `CONNECT` gets one attempt and no dial loop — if it
   drops later, it is not re-dialled until the next restart (or another
   `CONNECT`).
+- `connect` takes a name or an address with a port. A name is resolved for
+  each attempt, so a peer may change its address. An attempt that gets no
+  answer is given up: after 10 seconds for finding and reaching the peer, and
+  10 more for each handshake.
+- A peer that vanished without a word (power cut, broken route) is noticed
+  after about two minutes: the server asks after 60 quiet seconds and ends the
+  link if nothing comes for another 60.
 - A link that drops splits off every server that was reachable only
   through it (see [Netsplits](#netsplits)). On reconnect both sides
   **burst** their full state again; nothing is replayed from before the
@@ -95,8 +102,8 @@ from different servers have no common order.
   the dialling side's configuration and `REHASH`.
 - A standby link is refused while another path exists. After a split it is
   accepted on its next attempt, which starts about 30 s after the previous
-  one ended. There is no deadline: an attempt that hangs in TCP connect or
-  the TLS handshake delays the takeover beyond that. Automatic takeover
+  one ended. An attempt that hangs is given up within half a minute. Automatic
+  takeover
   needs a running dial loop: a standby added later with `REHASH` and tried
   once with `CONNECT` is not retried after a split until a restart starts
   its loop.
@@ -491,5 +498,5 @@ These are enforced per-frame, not assumed:
 - [ ] `link_bind` firewalled to peer addresses — it speaks only the link
       protocol, but there's no reason to expose it.
 - [ ] Distinct `password` per link pair.
-- [ ] Watch `ferrixd_clients` on both sides after linking — a successful
+- [ ] Watch `ferrixd_remote_users` on both sides after linking — a successful
       burst shows the remote population immediately.

@@ -9,12 +9,14 @@ import { formatDate } from '../dates';
 import { LOCALES, type Locale, i18n, setLocale, t } from '../i18n';
 import { install, installWay } from '../install';
 import { type PasskeyInfo, cancelled, defaultPasskeyName, listPasskeys, passkeySupported, registerPasskey, removePasskey, renamePasskey } from '../passkey';
-import type { Chat } from '../state';
+import { minPasswordLength } from '../account';
+import { type Chat, sendTyping } from '../state';
 import type { UploadTarget } from '../upload';
 import type { CallManager } from '../calls/manager';
 import { disablePush, enablePush, pushRevokePending, pushSupported, pushWanted, serverVapidKey } from '../webpush';
 import { externalMedia } from '../trust';
 import { canChooseOutput } from '../calls/media';
+import { type AccountEvents, accountSettings } from './account-settings';
 import { privacyField } from './call';
 import { deviceSelects } from './call-preview';
 import { Scope, h, icon } from './dom';
@@ -39,6 +41,7 @@ export interface SettingsOptions {
   /** Show the keyboard shortcuts. */
   shortcuts?: () => void;
   accountOffer?: AccountOffer;
+  accountEvents?: AccountEvents;
   /** Show the app again in the current language (after a switch). */
   relocalize?: () => void;
 }
@@ -63,6 +66,7 @@ const INDEX: { tab: SettingsTab; id: string; text: string; also?: string[] }[] =
   { tab: 'appearance', id: 'set-lang', text: 'settings.language' },
   { tab: 'appearance', id: 'set-events', text: 'settings.showEvents' },
   { tab: 'appearance', id: 'set-markdown', text: 'settings.markdown' },
+  { tab: 'appearance', id: 'set-typing', text: 'settings.sendTyping', also: ['settings.privacy'] },
   { tab: 'appearance', id: 'set-external-media', text: 'settings.externalMedia', also: ['settings.externalMediaHelp'] },
   { tab: 'appearance', id: 'install-heading', text: 'install.heading' },
   { tab: 'notifications', id: 'settings-panel', text: 'settings.notifications' },
@@ -71,6 +75,8 @@ const INDEX: { tab: SettingsTab; id: string; text: string; also?: string[] }[] =
   { tab: 'calls', id: 'set-audio', text: 'call.microphone', also: ['call.devices'] },
   { tab: 'calls', id: 'set-video', text: 'call.camera', also: ['call.devices'] },
   { tab: 'security', id: 'settings-panel', text: 'security.connection', also: ['security.tls'] },
+  { tab: 'security', id: 'account-heading', text: 'account.heading', also: ['account.changePassword', 'account.changeEmail', 'account.devices', 'account.delete', 'login.password'] },
+  { tab: 'security', id: 'set-ignore', text: 'ignore.heading', also: ['ignore.add'] },
   { tab: 'security', id: 'passkey-label', text: 'passkey.heading', also: ['passkey.add'] },
 ];
 
@@ -140,6 +146,8 @@ export function settingsView(scope: Scope, options: SettingsOptions, close: () =
 
   scope.effect(() => {
     const current = tab.value;
+    // (Its contents are about the account: registered or gone meanwhile.)
+    if (current === 'security') void options.chat.client.account.value;
     panelScope?.dispose();
     panelScope = new Scope();
     panel.setAttribute('aria-labelledby', `settings-tab-${current}`);
@@ -189,7 +197,7 @@ function section(scope: Scope, options: SettingsOptions, tab: SettingsTab): HTML
     case 'calls':
       return callsSection(scope, options.calls);
     case 'security':
-      return h('div', {}, connectionSection(scope, options), passkeySection(scope, options));
+      return h('div', {}, connectionSection(scope, options), options.chat.client.account.peek() && options.accountEvents ? accountSettings(scope, options.chat, options.accountEvents) : null, passkeySection(scope, options), ignoreSection(scope, options.chat));
   }
 }
 
@@ -314,7 +322,7 @@ function accountOfferSection(scope: Scope, options: SettingsOptions): HTMLElemen
   if (offer.register && capability !== undefined) {
     const needsEmail = capability.split(',').includes('email-required');
     const email = h('input', { id: 'upgrade-email', type: 'email', autocomplete: 'email', required: needsEmail });
-    const password = h('input', { id: 'upgrade-password', type: 'password', autocomplete: 'new-password', required: true, minlength: 8 });
+    const password = h('input', { id: 'upgrade-password', type: 'password', autocomplete: 'new-password', required: true, minlength: minPasswordLength(client) });
     const confirmPassword = h('input', { id: 'upgrade-confirm', type: 'password', autocomplete: 'new-password', required: true });
     const remember = h('input', { id: 'upgrade-remember', type: 'checkbox', checked: true });
     const error = h('p', { class: 'field-error', role: 'alert', hidden: true });
@@ -402,6 +410,8 @@ function appearanceSection(scope: Scope, options: SettingsOptions): HTMLElement 
   events.addEventListener('change', () => (options.showEvents.value = events.checked));
   const markdown = h('input', { id: 'set-markdown', type: 'checkbox', role: 'switch', checked: options.markdown.peek(), 'aria-describedby': 'set-markdown-help' });
   markdown.addEventListener('change', () => (options.markdown.value = markdown.checked));
+  const typing = h('input', { id: 'set-typing', type: 'checkbox', role: 'switch', checked: sendTyping.peek(), 'aria-describedby': 'set-typing-help' });
+  typing.addEventListener('change', () => (sendTyping.value = typing.checked));
   const external = h('input', { id: 'set-external-media', type: 'checkbox', role: 'switch', checked: externalMedia.peek(), 'aria-describedby': 'set-external-media-help' });
   external.addEventListener('change', () => (externalMedia.value = external.checked));
   return h(
@@ -431,6 +441,8 @@ function appearanceSection(scope: Scope, options: SettingsOptions): HTMLElement 
     h('div', { class: 'field switch' }, events, h('label', { for: 'set-events' }, t('settings.showEvents'))),
     h('div', { class: 'field switch' }, markdown, h('label', { for: 'set-markdown' }, t('settings.markdown'))),
     h('p', { class: 'muted small', id: 'set-markdown-help' }, t('settings.markdownHelp')),
+    h('div', { class: 'field switch' }, typing, h('label', { for: 'set-typing' }, t('settings.sendTyping'))),
+    h('p', { class: 'muted small', id: 'set-typing-help' }, t('settings.sendTypingHelp')),
     h('div', { class: 'field switch' }, external, h('label', { for: 'set-external-media' }, t('settings.externalMedia'))),
     h('p', { class: 'muted small', id: 'set-external-media-help' }, t('settings.externalMediaHelp')),
     installField(scope),
@@ -491,7 +503,16 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
 /** How this connection is encrypted, from the server's WHOIS 671 line. */
 function connectionSection(scope: Scope, options: SettingsOptions): HTMLElement {
   const client = options.chat.client;
-  const status = h('div', { class: 'security-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }));
+  // The answer takes a moment. Its room is kept free (by a text as long as the
+  // longest one to expect), or everything below would jump when it arrives,
+  // away from under a click.
+  const [title, detail] = location.protocol === 'https:' ? [t('security.pq'), t('security.pqDetail', { group: 'X25519MLKEM768' })] : [t('security.plain'), t('security.plainDetail')];
+  const status = h(
+    'div',
+    { class: 'security-status waiting', role: 'status' },
+    h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+    h('div', { 'aria-hidden': 'true' }, h('strong', {}, title), h('p', {}, detail)),
+  );
   let alive = true;
   scope.onCleanup(() => (alive = false));
   void client.request('WHOIS', [client.nick.peek()]).then((reply) => {
@@ -516,10 +537,50 @@ function connectionSection(scope: Scope, options: SettingsOptions): HTMLElement 
       title = t('security.plain');
       detail = t('security.plainDetail');
     }
+    status.style.minHeight = `${status.offsetHeight}px`;
     status.className = `security-status ${tone}`;
     status.replaceChildren(icon(tone === 'none' ? 'unlock' : 'shield'), h('div', {}, h('strong', {}, title), h('p', {}, detail)));
   });
   return h('section', { class: 'settings-section' }, h('h3', {}, t('security.connection')), status);
+}
+
+/** Whose messages are hidden: to be added and removed. */
+function ignoreSection(scope: Scope, chat: Chat): HTMLElement {
+  const list = h('ul', { class: 'ignore-list', 'aria-labelledby': 'ignore-heading' });
+  const none = h('p', { class: 'muted' }, t('ignore.none'));
+  scope.effect(() => {
+    const people = chat.ignored.people.value;
+    none.hidden = people.length > 0;
+    list.replaceChildren(
+      ...people.map((p) => {
+        const label = t('ignore.removeOf', { nick: p.nick });
+        return h('li', {}, h('span', {}, p.nick, p.account && p.account !== p.nick ? h('span', { class: 'muted small' }, ` (${p.account})`) : null), h('button', { type: 'button', class: 'icon-button', title: label, 'aria-label': label, onclick: () => chat.ignore(p.nick, p.account, false) }, icon('close')));
+      }),
+    );
+  });
+  const nick = h('input', { id: 'set-ignore', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', required: true, pattern: '[^\\s!@*,]+' });
+  const form = h(
+    'form',
+    {
+      class: 'row',
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        chat.ignore(nick.value.trim(), undefined, true);
+        nick.value = '';
+      },
+    },
+    nick,
+    h('button', { type: 'submit' }, icon('plus'), t('ignore.add')),
+  );
+  return h(
+    'section',
+    { class: 'settings-section' },
+    h('h3', { id: 'ignore-heading' }, t('ignore.heading')),
+    h('p', { class: 'muted' }, t('ignore.help')),
+    none,
+    list,
+    h('div', { class: 'field' }, h('label', { for: 'set-ignore' }, t('ignore.nick')), form),
+  );
 }
 
 function passkeySection(scope: Scope, options: SettingsOptions): HTMLElement {

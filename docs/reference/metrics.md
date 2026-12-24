@@ -31,7 +31,7 @@ Monotonic since process start.
 | `ferrixd_lines_sent_total` | Lines written to local clients | a line was written to a client's socket: every recipient of a message counts, and so do replies (since 1.13) |
 | `ferrixd_bytes_sent_total` | Bytes of those lines | as above; before TLS and WebSocket framing (since 1.13) |
 | `ferrixd_sendq_drops_total` | SendQ-overflow disconnects | a client is dropped with `SendQ exceeded` |
-| `ferrixd_flood_disconnects_total` | Excess-flood disconnects | the token bucket kills a client (`Excess Flood`) |
+| `ferrixd_flood_disconnects_total` | Excess-flood disconnects | a client has more input waiting than `recv_queue` lines or 256 KiB (`Excess Flood`). Sending faster than `recv_rate` alone only makes it wait |
 | `ferrixd_registration_timeouts_total` | Registration-timeout disconnects | an unregistered connection exceeds `registration_timeout_secs` |
 | `ferrixd_persist_enqueued_total` | Operations accepted for persistence | a message, redaction, rename or DM erasure is queued (only with `[persistence]`) |
 | `ferrixd_persist_committed_total` | Operations committed to the database | the writer's transaction commits |
@@ -122,8 +122,8 @@ Since 1.13, for the [update check](/guide/updates) and [reporting](/guide/report
 ## Labelled counters
 
 Feature counters with one label, emitted once the first event happens.
-The label values come from your configuration, never from clients, so the
-series count is bounded.
+The label values come from your configuration or are fixed, never from
+clients, so the series count is bounded.
 
 | Metric | Label | Help |
 | --- | --- | --- |
@@ -131,6 +131,7 @@ series count is bounded.
 | `ferrixd_dnsbl_hits_total` | `zone` | addresses found listed |
 | `ferrixd_dnsbl_timeouts_total` | `zone` | lookups that exceeded `timeout_ms` (counted as not listed) |
 | `ferrixd_dnsbl_skipped_total` | `reason` | checks skipped (`inflight`: the `max_inflight` cap was reached) |
+| `ferrixd_reports_total` | `report` | [reports](/guide/reporting) to the directory service, by kind and outcome: `heartbeat_sent`, `heartbeat_failed`, `listing_sent`, `listing_failed` (since 1.13) |
 | `ferrixd_webpush_total` | `outcome` | Web Push requests: `delivered` (2xx), `gone` (404/410: removing the subscription is attempted; if the database deletion fails it stays registered and is retried at its next push), `failed` (anything else, incl. refused or unreachable endpoints), `dropped` (more than 256 pushes pending) |
 
 A rising timeout rate means a list is slow or unreachable — connections are

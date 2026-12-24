@@ -33,7 +33,7 @@ use serde_json::json;
 
 use crate::config::WebConfig;
 use crate::connection::ConnContext;
-use crate::httpd::{BoxFuture, Request, Response, Service, Upgraded};
+use crate::httpd::{BoxFuture, ByteRange, Request, Response, Service, Upgraded};
 use crate::state::Server;
 
 /// Time allowed for the WebSocket handshake.
@@ -75,6 +75,8 @@ impl WebService {
                     .get()
                     .map(|h| h.config().encryption.as_str()),
                 "registration": self.server.registration_open(),
+                "min_password_length": self.server.registration.config().min_password_length,
+                "password_reset": self.server.registration.reset_offered(),
                 "calls": self.server.cap_available(crate::cap::Cap::Calls),
                 "e2ee": self.server.cap_available(crate::cap::Cap::E2ee),
                 "passkeys": self.server.passkeys.rp().is_some(),
@@ -83,15 +85,20 @@ impl WebService {
         .with("Cache-Control", "no-cache")
     }
 
-    async fn client_file(&self, path: &str) -> Response {
-        self.client_file_or(path, Some("index.html")).await
+    async fn client_file(&self, request: &Request, path: &str) -> Response {
+        self.client_file_or(request, path, Some("index.html")).await
     }
 
     /// A web-client file with the page security headers; `fallback` is the
     /// single-page-app fallback for unknown paths.
-    async fn client_file_or(&self, path: &str, fallback: Option<&str>) -> Response {
+    async fn client_file_or(
+        &self,
+        request: &Request,
+        path: &str,
+        fallback: Option<&str>,
+    ) -> Response {
         let root = PathBuf::from(&self.config.root);
-        match crate::httpd::static_file(&root, path, "index.html", fallback).await {
+        match crate::httpd::static_file(request, &root, path, "index.html", fallback).await {
             Some(response) => {
                 let html = response
                     .headers
@@ -258,7 +265,7 @@ impl WebService {
             ("DELETE", ["files", id]) => self.delete(&request, id).await,
             (_, ["files", ..]) => Response::text(405, "method not allowed"),
             ("GET" | "HEAD", ["config.json"]) => self.client_config(),
-            ("GET" | "HEAD", _) if self.config.client => self.client_file(&path).await,
+            ("GET" | "HEAD", _) if self.config.client => self.client_file(&request, &path).await,
             _ => Response::text(404, "not found"),
         }
     }
@@ -343,24 +350,51 @@ impl WebService {
         {
             return viewer;
         }
-        let Some((upload, body)) = host.get(id).await else {
+        let Some(upload) = host.find(id) else {
             return cors(Response::text(404, "not found"));
         };
-        if upload.mime == crate::filehost::ENCRYPTED_MIME {
-            return encrypted_download(body);
+        // An upload never changes: its id names its content.
+        let etag = format!("\"{}\"", upload.id);
+        let encrypted = upload.mime == crate::filehost::ENCRYPTED_MIME;
+        let response = if request.has_version(&etag) {
+            Response::empty(304)
+        } else {
+            let (status, start, len) = match request.byte_range(upload.size, &etag) {
+                ByteRange::Full => (200, 0, upload.size),
+                ByteRange::Part { start, len } => (206, start, len),
+                ByteRange::Unsatisfiable => {
+                    return cors(Response::text(416, "no such range"))
+                        .with("Content-Range", &format!("bytes */{}", upload.size));
+                }
+            };
+            let Some(source) = host.read(&upload, start, len).await else {
+                return cors(Response::text(404, "not found"));
+            };
+            let content_type = if upload.mime.starts_with("text/") {
+                format!("{}; charset=utf-8", upload.mime)
+            } else {
+                upload.mime.clone()
+            };
+            let response = Response::streamed(status, &content_type, len, source);
+            if status == 206 {
+                let (last, size) = (start + len - 1, upload.size);
+                response.with("Content-Range", &format!("bytes {start}-{last}/{size}"))
+            } else {
+                response
+            }
+        }
+        .with("ETag", &etag)
+        .with("Accept-Ranges", "bytes");
+        if encrypted {
+            return encrypted_download(response);
         }
         let inline = inline_type(&upload.mime);
-        let content_type = if upload.mime.starts_with("text/") {
-            format!("{}; charset=utf-8", upload.mime)
-        } else {
-            upload.mime.clone()
-        };
         let disposition = format!(
             "{}; filename*=UTF-8''{}",
             if inline { "inline" } else { "attachment" },
             crate::httpd::percent_encode(&upload.name)
         );
-        cors(Response::new(200, &content_type, body))
+        cors(response)
             .with("Content-Disposition", &disposition)
             .with("X-Content-Type-Options", "nosniff")
             .with(
@@ -382,11 +416,11 @@ impl WebService {
         if !navigation || !self.config.client {
             return None;
         }
-        let viewer = self.client_file_or("/view.html", None).await;
-        (viewer.status == 200).then(|| {
+        let viewer = self.client_file_or(request, "/view.html", None).await;
+        matches!(viewer.status, 200 | 304).then(|| {
             viewer
                 .with("Cache-Control", "no-cache")
-                .with("Vary", "Sec-Fetch-Dest")
+                .and("Vary", "Sec-Fetch-Dest")
         })
     }
 
@@ -453,6 +487,14 @@ impl Service for WebService {
         }
     }
 
+    fn proxies(&self) -> crate::proxy::Proxies {
+        self.server.proxies.clone()
+    }
+
+    fn hsts_max_age(&self) -> Option<u64> {
+        self.server.tls_config().and_then(|t| t.hsts_max_age_secs)
+    }
+
     fn wants_upgrade(&self, request: &Request) -> bool {
         self.config.irc
             && request.method == "GET"
@@ -516,9 +558,10 @@ fn challenge(response: Response) -> Response {
 }
 
 fn cors(response: Response) -> Response {
-    response
-        .with("Access-Control-Allow-Origin", "*")
-        .with("Access-Control-Expose-Headers", "Location")
+    response.with("Access-Control-Allow-Origin", "*").with(
+        "Access-Control-Expose-Headers",
+        "Location, Accept-Ranges, Content-Range, ETag",
+    )
 }
 
 fn preflight(methods: &str) -> Response {
@@ -527,14 +570,14 @@ fn preflight(methods: &str) -> Response {
         .with("Access-Control-Allow-Methods", methods)
         .with(
             "Access-Control-Allow-Headers",
-            "Authorization, Content-Type, Content-Disposition",
+            "Authorization, Content-Type, Content-Disposition, Range, If-Range, If-None-Match",
         )
         .with("Access-Control-Max-Age", "86400")
 }
 
 /// An encrypted upload as opaque ciphertext.
-fn encrypted_download(body: Vec<u8>) -> Response {
-    cors(Response::new(200, crate::filehost::ENCRYPTED_MIME, body))
+fn encrypted_download(response: Response) -> Response {
+    cors(response)
         .with(
             "Content-Disposition",
             "attachment; filename=\"encrypted.fxe\"",

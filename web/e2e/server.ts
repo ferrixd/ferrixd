@@ -42,6 +42,7 @@ self_signed_dev = true
 max_clients_per_ip = 1000
 recv_burst = 5000
 recv_rate = 5000
+history_len = 4000
 
 [persistence]
 path = "${dir}/ferrixd.db"

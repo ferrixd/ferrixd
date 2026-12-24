@@ -1,5 +1,5 @@
 ---
-keywords: [certificate, ACME, Let’s Encrypt]
+keywords: [certificate, ACME, Let’s Encrypt, ZeroSSL, wildcard, dns-01, HSTS]
 ---
 
 # TLS Certificates
@@ -93,7 +93,7 @@ accept_terms = true                  # you agree to the CA's terms of service
 
 `[tls.acme]` replaces `cert`/`key`. How it works:
 
-- Proof of control uses **HTTP-01**: ferrixd answers
+- Proof of control uses **HTTP-01** by default: ferrixd answers
   `http://<domain>/.well-known/acme-challenge/…` on `http_bind`. The CA
   connects to port 80 of every listed domain, so that address must be
   reachable as port 80 (bind it directly — which needs the
@@ -102,15 +102,84 @@ accept_terms = true                  # you agree to the CA's terms of service
 - On first start, before the CA has issued anything, the server runs on a
   temporary self-signed certificate (logged as `tls.acme_placeholder`) and
   switches to the real one the moment it arrives — no restart.
-- The certificate is renewed when it expires within `renew_before_days`
-  (checked every 12 hours); a failed attempt is retried with backoff (5
+- The certificate is renewed when it expires within `renew_before_days`, or
+  when `domains` names others than it covers (checked every 12 hours, at the
+  start and after a `REHASH`); a failed attempt is retried with backoff (5
   minutes, doubling, capped at 6 hours) while the current certificate keeps
   serving.
 - Files are written atomically (key first, then certificate). Use the
   staging `directory` while testing to stay clear of production rate limits.
-- Wildcard names are not supported (they need DNS-01). TLS-ALPN-01 is not
-  offered either: it would require the `acme-tls/1` ALPN protocol on the TLS
+- `REHASH` applies changes to this section; no restart is needed.
+- TLS-ALPN-01 is not offered: it would require the `acme-tls/1` ALPN protocol on the TLS
   listeners, which would break browser `wss://` clients.
+
+| Question | `http-01` | `dns-01` |
+| --- | --- | --- |
+| The CA checks | a request to port 80 | a DNS record |
+| You need | port 80 reachable from the internet | a program that can change your DNS |
+| Wildcards (`*.example.org`) | no | yes |
+| Several servers behind one name | only if the request reaches the right one | yes |
+
+### Without port 80: `dns-01` {#dns-01}
+
+<Maturity since="1.16" />
+
+ferrixd calls a program of yours to publish the record and to remove it
+afterwards:
+
+```toml
+[tls.acme]
+domains = ["example.org", "*.example.org"]
+dir = "/var/lib/ferrixd/acme"
+accept_terms = true
+challenge = "dns-01"
+dns_command = ["/etc/ferrixd/acme-dns.sh"]
+dns_wait_secs = 30        # until all your name servers have the record
+```
+
+The program gets these environment variables and has 5 minutes to exit with
+`0`:
+
+| Variable | Content |
+| --- | --- |
+| `FERRIXD_ACME_ACTION` | `present` or `cleanup` |
+| `FERRIXD_ACME_DOMAIN` | `example.org` |
+| `FERRIXD_ACME_RECORD` | `_acme-challenge.example.org` |
+| `FERRIXD_ACME_VALUE` | the text of the `TXT` record |
+
+With a name server that takes dynamic updates, that is:
+
+```sh [/etc/ferrixd/acme-dns.sh]
+#!/bin/sh
+set -eu
+case "$FERRIXD_ACME_ACTION" in
+  present) change="update add $FERRIXD_ACME_RECORD. 60 TXT \"$FERRIXD_ACME_VALUE\"" ;;
+  cleanup) change="update delete $FERRIXD_ACME_RECORD. TXT \"$FERRIXD_ACME_VALUE\"" ;;
+esac
+printf 'server ns1.example.org\n%s\nsend\n' "$change" | nsupdate -k /etc/ferrixd/acme.key
+```
+
+Delete only the value you were given: a name and its wildcard have a record
+each, under the same name, at the same time. The program runs as the user of
+the server, so give its key no more rights than these records.
+
+### Other certificate authorities
+
+`directory` names any CA that speaks ACME. Some want your account with them
+to be linked (*external account binding*); they show you a key id and an HMAC
+key:
+
+```toml
+[tls.acme]
+directory = "https://acme.zerossl.com/v2/DV90"
+eab_key_id = "…"
+eab_hmac_key_env = "FERRIXD_EAB_HMAC_KEY"   # the key stays out of the file
+```
+
+ferrixd's tests use a simulated CA for this and for `dns-01`; it has not been
+tried with these CAs themselves.
+
+### Watch the expiry
 
 Watch the expiry in Prometheus: `ferrixd_tls_cert_not_after_seconds`
 ([metrics](/reference/metrics)).
@@ -200,6 +269,28 @@ openssl s_client -connect irc.example.org:6697 -groups X25519MLKEM768 </dev/null
 The certificate signature itself is still classical (ECDSA/RSA): it only
 has to hold at handshake time, so it does not need protection against a
 future quantum computer today.
+
+## HTTPS only: HSTS {#hsts}
+
+<Maturity since="1.16" />
+
+```toml
+[tls]
+hsts_max_age_secs = 31536000   # one year
+```
+
+`[web]` and `[admin]` then send `Strict-Transport-Security` over HTTPS, and
+browsers refuse to open the server's name without TLS for that long. Before
+you set it, know that
+
+- it covers the **host name with all its ports**, so also another web server
+  on the same name;
+- browsers no longer let anybody click past a certificate error;
+- there is no quick way back: `0` makes a browser forget it, but only after
+  the browser has come back over valid HTTPS.
+
+Start with a day (`86400`). It is off by default. Behind a proxy that
+terminates TLS, set the header there.
 
 ## Client certificates (SASL EXTERNAL)
 

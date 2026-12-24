@@ -91,16 +91,20 @@ non-negotiable:
 - **Spec drift**: `ci/ircv3-drafts.toml` pins every implemented draft spec;
   the weekly `spec-watch` workflow reports upstream changes and likely
   ratifications ([policy](/reference/capabilities#draft-specifications-and-ratification)).
-- **Fuzzing** the protocol parser (nightly toolchain):
+- **Fuzzing** the parsers (nightly toolchain):
 
   ```sh
   cargo install cargo-fuzz
-  cargo +nightly fuzz run parse_message
+  cargo +nightly fuzz list                    # one target per parser
+  mkdir -p fuzz/corpus/parse_message          # what a run found, git ignores it
+  cargo +nightly fuzz run parse_message fuzz/corpus/parse_message fuzz/seeds/parse_message
   ```
 
-  The harness asserts the parser never panics and respects its length
-  budgets on arbitrary input. If you touch `ferrix-protocol`, run the
-  fuzzer for a while before opening a PR.
+  The targets assert that nothing panics and that length budgets hold on
+  arbitrary input. If you touch a parser, run its target for a while before
+  opening a PR. `ci/fuzz/run.sh 40` runs all of them for 40 seconds each, as CI
+  does. A new parser for input from the network needs a target, with seeds of
+  real traffic in `fuzz/seeds/`.
 
 ## Load testing
 
@@ -126,12 +130,13 @@ connection), scaling linearly with connection count.
 | `crates/ferrixd/src/`     | the daemon (module map in [Architecture](/internals/architecture))                       |
 | `web/`                    | web client + admin dashboard (TypeScript, bQuery, Vite); `npm run dev` proxies to a local ferrixd |
 | `examples/plugins/`       | example plugins and the template for new ones                                            |
-| `ci/`                     | irctest controller + baseline, `ircv3-drafts.toml` draft-spec pins                       |
+| `ci/`                     | what CI runs besides unit tests: irctest, linked servers, upgrades, restore, plugins, fuzzing, performance; `ircv3-drafts.toml` pins the draft specs |
 | `fuzz/`                   | cargo-fuzz targets                                                                       |
-| `loadtest/`               | density load generator (own crate, excluded)                                             |
+| `loadtest/`               | density and traffic load generator (own crate, excluded)                                 |
+| `monitoring/`             | Grafana dashboard and Prometheus alert rules                                             |
 | `scripts/`                | installer scripts (POSIX sh — must stay dash/BusyBox/Termux-compatible — and PowerShell) |
 | `docs/`                   | this documentation (VitePress)                                                           |
-| `.github/workflows/`      | `ci.yml` (gates above), `docs.yml` (this site), `spec-watch.yml` (weekly draft check) and `release.yml` (13-target build matrix, web bundle, container image) |
+| `.github/workflows/`      | `ci.yml` (gates above), `docs.yml` (this site), `spec-watch.yml` (weekly draft check), `reliability.yml` (weekly soak, upgrade and federation runs) and `release.yml` (13-target build matrix, web bundle, container image) |
 
 ## Working on the docs
 
@@ -150,8 +155,9 @@ The rules for writing are in [Writing Documentation](/internals/docs-style).
 
 1. Bump `version` in the workspace `Cargo.toml`
    (`[workspace.package]`).
-2. Commit and push, then publish a GitHub Release tagged `vX.Y.Z`
-   (`gh release create vX.Y.Z --generate-notes`, or the GitHub UI). The tag
+2. Merge the release pull request from `dev` into `main`, then publish a
+   GitHub Release tagged `vX.Y.Z` (`gh release create vX.Y.Z --target main`,
+   or the GitHub UI). The tag
    must equal the crate version — the workflow refuses mismatches. Publishing
    the Release is what triggers the build; a bare tag push does not.
 3. `release.yml` builds all 13 targets (musl statics + BSD/Android via `cross`,

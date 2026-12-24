@@ -167,7 +167,9 @@ max_clients_per_ip = 10         # per-IP connection throttle
 max_channels = 50               # per-client channel cap (opers exempt)
 sendq_lines = 2048              # outbound queue depth; overflow = disconnect
 recv_burst = 20                 # inbound token bucket: burst…
-recv_rate = 10                  # …and sustained commands/sec
+recv_rate = 10                  # …and sustained commands/sec; more has to wait
+recv_queue = 256                # lines that may wait; more = disconnect
+nick_changes = 5                # nick changes per nick_change_window_secs (20)
 
 history_len = 500               # retained messages per chathistory target
 history_max_targets = 50000     # bound on distinct in-memory history targets
@@ -440,13 +442,12 @@ service passwords and `cloak_key` still live in the file — keep it
 ## Reloading without restarting
 
 `REHASH` (oper-only, or `ferrixd ctl rehash`) re-reads the config file and
-applies the reloadable subset — accounts, operators, bans, the MOTD, WEBIRC
-gateways, services, the connection password, registration, nick, DNSBL,
-multiclient, call, E2EE and upload settings (limits and encryption), plugin grants, link
-definitions and the TLS certificate/key — without dropping a single
-connection. Listener bind addresses, `[limits]`, `[persistence]`, `[web]`,
-`[admin]`, `[control]` and the plugins themselves still require a restart.
-See [what `REHASH` reloads](/reference/config#what-rehash-reloads) and
+applies the reloadable subset, without dropping a single connection:
+accounts, operators, bans, the MOTD, the TLS certificate/key, link
+definitions, plugin grants and the settings of most features. Listener bind
+addresses, `[limits]` (except the nick changes), `[persistence]`,
+`[metrics]`, `[web]`, `[admin]`, `[control]` and the plugins themselves still
+require a restart. The complete list: [what `REHASH` reloads](/reference/config#what-rehash-reloads) and
 [Operators & Moderation](/guide/operators#rehash).
 
 ## Validating in CI

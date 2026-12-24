@@ -17,7 +17,9 @@ passwordless login with passkeys, account-bound profiles, and voice
 messages and screen-share audio in a redesigned web client. **1.7.0**
 makes file uploads zero-knowledge: attachments, voice messages and
 avatars are end-to-end encrypted in the browser, and the server stores
-only ciphertext (see
+only ciphertext. **1.8** to **1.10** hardened all of this and wrote down what
+it guarantees; **1.11** to **1.16** made it faster, easier to operate and
+safer to run in public (see
 [below](#since-1-0) and the
 [changelog](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md)).
 This page records what the current release contains, what the stability promise
@@ -48,9 +50,8 @@ Three deliberate exceptions:
 
 ## What ferrixd contains
 
-- **Protocol surface**: the RFC core plus 30 IRCv3 capabilities (34 with
-  search, calls, E2EE and Web Push enabled)
-  ([list](/reference/capabilities)) — what the server advertises, it enforces —
+- **Protocol surface**: the RFC core plus IRCv3
+  ([list of capabilities](/reference/capabilities)) — what the server advertises, it enforces —
   plus non-capability features (bot-mode, WEBIRC, UTF8ONLY, network-icon) and
   IRC over WebSockets (`ws://`/`wss://`).
 - **Federation**: complete state synchronization across multi-hop link trees
@@ -61,10 +62,10 @@ Three deliberate exceptions:
 - **Persistence**: message history (with `msgid` continuity), channel
   registrations, and self-registered accounts survive restarts; the write-behind
   queue is drained on graceful shutdown.
-- **Security**: zero `unsafe`, a fuzzed parser, TLS-first transport, Argon2id
+- **Security**: zero `unsafe`, fuzzed parsers, TLS-first transport, Argon2id
   credentials, and the DoS controls in [Limits](/reference/limits).
 - **Density**: ~100k concurrent connections per node demonstrated.
-- **Releases**: prebuilt binaries for 7 targets with a checksum-verifying
+- **Releases**: prebuilt binaries for many platforms with a checksum-verifying
   installer ([installation](/guide/installation)).
 
 ## Since 1.0
@@ -176,6 +177,19 @@ holding the 1.x stability promise:
   - **Web Push** (`draft/webpush`, alias `soju.im/webpush`): mentions and
     direct messages reach a closed tab, encrypted for the browser
     (RFC 8291, VAPID per RFC 8292); opt-in in the web client.
+- **1.8 — security.** The fixes from a five-round
+  [audit](/internals/security-reviews#review-log), login tokens instead of a
+  stored password, a rebuilt admin dashboard, Markdown in the web client, and
+  IRCv3 support brought up to the current specifications.
+- **1.9 — long messages.** Registration from within the web client, and
+  multi-line messages that stay whole in the history, across linked servers
+  and under the flood limit.
+- **1.10 — stabilisation and transparency.** A binding
+  [release and support policy](/internals/release-policy),
+  [feature maturity](/reference/maturity),
+  [known limitations](/guide/known-limitations), what
+  [durability](/guide/persistence) and [encryption](/guide/encryption) mean
+  here, and [decision records](/adr/).
 - **1.11 — performance and reliability.** [Benchmarks](/internals/benchmarks)
   with raw reports, history retention while the server runs, and upgrade and
   restore tests on every build.
@@ -202,6 +216,11 @@ holding the 1.x stability promise:
   that is tested with plugins compiled for every earlier level, and a
   [catalog](/reference/plugin-catalog). Mutes, `+C` and `draft/metadata-3` for
   clients, and a [reviewed](/internals/docs-audit) documentation website.
+- **1.16 — security and reliability.** The results of a
+  [review of the whole project](/internals/security-reviews#review-log): six security fixes,
+  bans that end and survive a restart, [operator classes](/guide/operators#operator-classes),
+  [proxies](/guide/deployment#behind-a-proxy), password resets, `dns-01`, plugin ABI 5, and
+  moderation and account settings in the web client.
 
 ## Horizon
 
@@ -213,9 +232,9 @@ Direction, not commitment:
   stabilises, including group sessions for channels. That would also keep
   the keys of [encrypted uploads](/guide/uploads#end-to-end-encryption),
   which travel inside messages, away from the server.
-- **Latency thresholds in CI**: `loadtest traffic` gates only on lost
-  deliveries until repeated measurements on a comparable runner allow
-  stable latency budgets.
+- **Tighter latency limits in CI**: a pull request is
+  [compared with its base](/internals/benchmarks#regression-checks-in-ci), with
+  wide tolerances until enough measurements allow narrower ones.
 - **Ratified IRCv3 names** as drafts graduate, through the alias window
   described in the [capabilities reference](/reference/capabilities#draft-specifications-and-ratification).
 

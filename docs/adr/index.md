@@ -35,7 +35,7 @@ implemented today.
 - **How.** Copy the [template](/adr/template) to
   `docs/adr/NNNN-short-title.md` with the next free number, fill it in,
   add it to the table above and to the sidebar in
-  `docs/.vitepress/config.mts`, and open a pull request. The ADR is
+  `docs/.vitepress/navigation.mts`, and open a pull request. The ADR is
   reviewed like code; it is *Accepted* when the pull request is merged.
 - **Changing a decision.** ADRs are not edited to reverse them. Write a
   new ADR that supersedes the old one, and set the old one's status to

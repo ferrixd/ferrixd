@@ -32,7 +32,7 @@ Keep a PR to one topic — a refactor and a fix in one branch is two reviews fig
 - [ ] `cargo fmt --all --check`
 - [ ] Added or updated an integration test in `crates/ferrixd/tests/`
 - [ ] Ran it for real against `cargo run -p ferrixd -- run --dev`
-- [ ] Parser change: survives `cargo +nightly fuzz run parse_message`
+- [ ] Parser change: survives its fuzz target (`cargo +nightly fuzz list`)
 
 ## Protocol & compatibility
 

@@ -18,7 +18,7 @@ function audit(el: HTMLElement) {
 describe('accessibility', () => {
   it('the login screen has no audit errors', () => {
     const scope = new Scope();
-    const el = loginView(scope, { registration: true, calls: false, e2ee: false }, {}, () => null, () => undefined);
+    const el = loginView(scope, { registration: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false }, {}, () => null, () => undefined);
     expect(audit(el)).toEqual([]);
     scope.dispose();
   });

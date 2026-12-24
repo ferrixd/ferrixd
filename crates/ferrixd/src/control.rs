@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::{info, warn};
 
+use crate::bans::BanKind;
 use crate::config::ControlConfig;
+use crate::oper::Watch;
 use crate::state::{NoticeOutcome, Server, now_unix};
 
 /// Largest accepted request line.
@@ -103,7 +105,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "bans purge <set-by>",
         "remove every ban set by e.g. plugin:<name>",
     ),
-    ("bans add kline|gline|dline <mask> [reason]", "add a ban"),
+    (
+        "bans add kline|gline|dline [-force] [duration] <mask> [reason]",
+        "add a ban, for minutes or e.g. 1d12h; -force if it hits most users",
+    ),
     ("bans del kline|gline|dline <mask>", "remove a ban"),
     (
         "backup <file>",
@@ -360,7 +365,7 @@ pub async fn execute(
                 _ => Err(format!("usage: {usage}")),
             }
         }
-        "account" => account(server, args),
+        "account" => user_command(server, args),
         "channel" => channel(server, args),
         "bans" => bans(server, args),
         "backup" => crate::backup::take(server, arg(args, 0, "backup <file>")?).await,
@@ -557,7 +562,7 @@ fn accounts(server: &Server) -> Value {
     )
 }
 
-fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
+fn user_command(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
     match arg(args, 0, "account create|delete|set-password …")? {
         "create" => {
             let name = arg(args, 1, "account create <name> <password> [email]")?;
@@ -679,85 +684,75 @@ fn channel(server: &Server, args: &[String]) -> Result<Value, String> {
 }
 
 fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
-    let list = |bans: Vec<crate::state::ServerBan>| -> Vec<Value> {
-        bans.iter()
-            .map(|b| json!({"mask": b.mask, "reason": b.reason, "set_by": b.set_by, "set_at": b.set_at}))
+    let list = |kind| -> Vec<Value> {
+        server
+            .bans_snapshot(Some(kind))
+            .iter()
+            .map(|b| {
+                json!({
+                    "mask": b.mask,
+                    "reason": b.reason,
+                    "set_by": b.set_by,
+                    "set_at": b.set_at,
+                    "expires_at": b.expires_at,
+                })
+            })
             .collect()
     };
-    let usage = "bans list | bans add|del kline|gline|dline <mask> [reason]";
+    let usage = "bans list | bans add kline|gline|dline [-force] [duration] <mask> [reason] | bans del kline|gline|dline <mask>";
     match arg(args, 0, usage)? {
         "list" => Ok(json!({
-            "klines": list(server.klines_snapshot()),
-            "dlines": list(server.dlines_snapshot()),
+            "klines": list(BanKind::Kline),
+            "glines": list(BanKind::Gline),
+            "dlines": list(BanKind::Dline),
         })),
         action @ ("add" | "del") => {
-            let kind = arg(args, 1, usage)?;
-            let raw = arg(args, 2, usage)?;
-            let adding = action == "add";
-            let reason = rest(args, 3, "Banned");
-            let by = "server administrator".to_owned();
-            match (kind, adding) {
-                ("kline" | "gline", true) => {
-                    let mask = crate::command::normalize_ban_mask(raw);
-                    if kind == "gline" {
-                        server.add_gline(mask.clone(), reason.clone(), by.clone());
-                    } else {
-                        server.add_kline(mask.clone(), reason.clone(), by.clone());
-                    }
-                    let affected = server.kill_matching(&mask, &format!("Banned: {reason}"));
-                    if kind == "gline" {
-                        server.propagate_gline(true, &mask, &by, &reason);
-                    }
-                    Ok(json!({"added": kind, "mask": mask, "affected": affected}))
-                }
-                ("kline" | "gline", false) => {
-                    let mask = crate::command::normalize_ban_mask(raw);
-                    let removed = server.remove_kline(&mask);
-                    if kind == "gline" {
-                        server.propagate_gline(false, &mask, &by, "");
-                    }
-                    Ok(json!({"removed": removed, "mask": mask}))
-                }
-                // The server matches D-lines as wildcards; a CIDR range
-                // would be stored and never match.
-                ("dline", true) if raw.contains('/') => Err(
-                    "CIDR ranges are not supported in D-lines; use wildcards (203.0.113.*)"
-                        .to_owned(),
-                ),
-                ("dline", true) => {
-                    server.add_dline(raw.to_owned(), reason.clone(), by);
-                    let affected = server.kill_matching_ip(raw, &format!("Banned: {reason}"));
-                    Ok(json!({"added": "dline", "mask": raw, "affected": affected}))
-                }
-                ("dline", false) => Ok(json!({"removed": server.remove_dline(raw), "mask": raw})),
-                _ => Err(format!("usage: {usage}")),
+            let kind =
+                BanKind::parse(arg(args, 1, usage)?).ok_or_else(|| format!("usage: {usage}"))?;
+            let rest: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+            let by = "server administrator";
+            if action == "del" {
+                let raw = *rest.first().ok_or_else(|| format!("usage: {usage}"))?;
+                // Also what `add` would refuse: it may be there from before.
+                let mask = match kind {
+                    BanKind::Dline => raw.to_owned(),
+                    _ => crate::command::normalize_ban_mask(raw),
+                };
+                let removed = server.lift_ban(kind, &mask, by);
+                return Ok(json!({"removed": removed, "mask": mask}));
             }
+            let request =
+                crate::bans::parse_request(&rest).ok_or_else(|| format!("usage: {usage}"))?;
+            let mask = server.check_ban(kind, &request, None)?;
+            let reason = match request.rest.join(" ") {
+                text if text.is_empty() => "Banned".to_owned(),
+                text => text,
+            };
+            let placed = server.place_ban(kind, &mask, &reason, by, request.duration);
+            server.snotice(
+                Watch::Ban,
+                &format!(
+                    "{by} set a {} on {mask}{}: {reason}",
+                    kind.label(),
+                    crate::bans::for_text(request.duration)
+                ),
+            );
+            Ok(json!({
+                "added": kind.as_str(),
+                "mask": mask,
+                "affected": placed.affected,
+                "replaced": placed.replaced,
+            }))
         }
         "purge" => {
             let setter = arg(args, 1, "bans purge <set-by>")?;
-            let mut masks: Vec<String> = server
-                .klines_snapshot()
-                .into_iter()
-                .filter(|b| b.set_by == setter)
-                .map(|b| b.mask)
-                .collect();
-            masks.sort();
-            masks.dedup();
-            let mut removed = 0;
-            for mask in &masks {
-                // Only this setter's entries: another setter's ban on the
-                // same mask stays, and so does its effect on the network.
-                let (gone, gline) = server.remove_kline_by(mask, setter);
-                if gone {
-                    removed += 1;
-                }
-                if gline {
-                    // Bulk removal of plugin G-Lines must reach the network
-                    // too, for this setter's entry only.
-                    server.propagate_gline_by(mask, setter);
-                }
+            // Only this setter's entries: another setter's ban on the same
+            // mask stays, and so does its effect on the network.
+            let removed = server.remove_bans(|b| b.kind != BanKind::Dline && b.set_by == setter);
+            for ban in removed.iter().filter(|b| b.kind == BanKind::Gline) {
+                server.propagate_gline_by(&ban.mask, setter);
             }
-            Ok(json!({"removed": removed, "set_by": setter}))
+            Ok(json!({"removed": removed.len(), "set_by": setter}))
         }
         _ => Err(format!("usage: {usage}")),
     }
@@ -1126,6 +1121,7 @@ fn indent(text: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     fn server() -> Arc<Server> {
         Server::new(crate::state::ServerInfo {
@@ -1159,24 +1155,34 @@ mod tests {
         assert_eq!(status["name"], "ctl.test");
         assert_eq!(status["draining"], false);
 
-        execute(&server, "account", &args(&["create", "bob", "pw"]), opts)
-            .await
-            .unwrap();
-        assert!(server.accounts.verify_password("bob", "pw").is_ok());
-        let err = execute(&server, "account", &args(&["create", "bob", "pw"]), opts)
-            .await
-            .unwrap_err();
-        assert!(err.contains("exists"), "{err}");
         execute(
             &server,
             "account",
-            &args(&["set-password", "bob", "pw2"]),
+            &args(&["create", "bob", pw("pw")]),
             opts,
         )
         .await
         .unwrap();
-        assert!(server.accounts.verify_password("bob", "pw2").is_ok());
-        server.accounts.set_password("cfg", "seed").unwrap();
+        assert!(server.accounts.verify_password("bob", pw("pw")).is_ok());
+        let err = execute(
+            &server,
+            "account",
+            &args(&["create", "bob", pw("pw")]),
+            opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("exists"), "{err}");
+        execute(
+            &server,
+            "account",
+            &args(&["set-password", "bob", pw("pw2")]),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert!(server.accounts.verify_password("bob", pw("pw2")).is_ok());
+        server.accounts.set_password("cfg", pw("seed")).unwrap();
         let err = execute(&server, "account", &args(&["delete", "cfg"]), opts)
             .await
             .unwrap_err();

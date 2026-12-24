@@ -11,14 +11,16 @@ import { saveDraft, savedDraft } from '../drafts';
 import { t } from '../i18n';
 import type { Buffer, Chat, Line, Outgoing } from '../state';
 import { isMessage } from '../state';
+import { ban, kick, setStatus, unban } from '../moderation';
 import { externalMedia } from '../trust';
-import { UploadError, upload, type UploadTarget } from '../upload';
+import type { UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { COMMANDS, attachCompletion } from './complete';
 import { Scope, h, icon } from './dom';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
 import { previewText, previews, previewsOf, renderText } from './format';
 import { avatar, openProfileCard } from './profile';
+import { startUpload, uploadList, uploading } from './uploads';
 import { startRecording } from './voice';
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🎉'];
@@ -28,12 +30,10 @@ const GROUP_MS = 5 * 60 * 1000;
 /** Unsent text per buffer: a composer rebuilt (another buffer shown and
  * back, or the whole view after a language change) starts from it. */
 const drafts = new WeakMap<Buffer, string>();
-/** Uploads under way (a file or voice message that is not sent yet). */
-let uploads = 0;
 /** Whether leaving the page now would lose something the user has not sent
  * from one of `buffers`: a text in a composer that is not open, an upload. */
 export function hasUnsent(buffers: readonly Buffer[]): boolean {
-  return uploads > 0 || buffers.some((buffer) => Boolean(drafts.get(buffer)));
+  return uploading() || buffers.some((buffer) => Boolean(drafts.get(buffer)));
 }
 /** The open composer of each buffer, to give it a message back that did
  * not go out (the one it was typed in may have closed since). */
@@ -58,7 +58,7 @@ const positions = new WeakMap<Buffer, { key: string; offset: number }>();
 
 /** Make `parent`'s children `wanted`, moving and inserting only what
  * differs: rows that stay keep their focus, players and layout. */
-function reconcile(parent: HTMLElement, wanted: readonly HTMLElement[]): void {
+export function place(parent: HTMLElement, wanted: readonly HTMLElement[]): void {
   const keep = new Set<Node>(wanted);
   // (A copy: `childNodes` changes as children go.)
   for (const child of Array.from(parent.childNodes)) if (!keep.has(child)) child.remove();
@@ -80,11 +80,21 @@ function startsUnread(prev: Line, line: Line, marker: number): boolean {
   return marker > 0 && prev.time <= marker && line.time > marker && !line.self && isMessage(line.kind);
 }
 
+/** What besides its line decides how a row looks. */
+interface Look {
+  markdown: boolean;
+  external: unknown;
+  /** The user is an operator here. */
+  moderating: boolean;
+}
+
 export interface ComposerState {
   replyTo: ReturnType<typeof signal<Line | null>>;
 }
 
 export interface MessageContext {
+  /** Open the list of channels (`/list`). */
+  channels?: (text: string) => void;
   chat: Chat;
   showEvents: () => boolean;
   /** Whether message text is formatted as Markdown. */
@@ -129,17 +139,34 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   const scroller = h('div', { class: 'scroller', id: 'messages', tabindex: '0' });
   const older = h('button', { class: 'link', type: 'button', onclick: () => chat.loadOlder(buffer) }, t('chat.loadOlder'));
   const top = h('div', { class: 'history-top' });
-  scroller.append(top, list);
+  // Below the last line while newer ones are not loaded.
+  const bottom = h('div', { class: 'history-bottom' });
+  scroller.append(top, list, bottom);
+  const loadingNote = () => h('p', { class: 'muted loading-note', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), t('chat.loadingHistory'));
+  scope.effect(() => {
+    bottom.hidden = buffer.newer.value === null;
+    const busy = buffer.loadingHistory.value;
+    const failed = buffer.historyFailed.value;
+    if (bottom.hidden) bottom.replaceChildren();
+    else if (busy) bottom.replaceChildren(loadingNote());
+    else {
+      const load = h('button', { class: 'link', type: 'button', onclick: () => chat.loadNewer(buffer) }, t(failed ? 'chat.tryAgain' : 'chat.loadNewer'));
+      bottom.replaceChildren(failed ? h('p', { class: 'loading-note', role: 'status' }, icon('alert'), t('chat.newerFailed'), load) : load);
+    }
+  });
 
   /** The conversation was seen without any message: its first one is new. */
   let seenEmpty = false;
   // One place for what the history is up to: loading, failed, more, none.
   scope.effect(() => {
     const empty = !buffer.lines.value.some((l) => isMessage(l.kind));
+    // (What happens to the page at the other end is said there.)
+    const loading = buffer.loadingHistory.value && buffer.request?.kind !== 'after';
+    const failed = buffer.historyFailed.value && buffer.request?.kind !== 'after';
     if (empty && !buffer.loadingHistory.value && (buffer.historyDone.value || !chat.client.has('draft/chathistory'))) seenEmpty = true;
-    if (buffer.loadingHistory.value) {
-      top.replaceChildren(h('p', { class: 'muted loading-note', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), t('chat.loadingHistory')));
-    } else if (buffer.historyFailed.value) {
+    if (loading) {
+      top.replaceChildren(loadingNote());
+    } else if (failed) {
       top.replaceChildren(h('p', { class: 'loading-note', role: 'status' }, icon('alert'), t('chat.historyFailed'), h('button', { class: 'link', type: 'button', onclick: () => chat.loadOlder(buffer) }, t('chat.tryAgain'))));
     } else if (buffer.historyDone.value || buffer.kind === 'server' || !chat.client.has('draft/chathistory')) {
       top.replaceChildren(empty && buffer.kind !== 'server' ? emptyState(buffer) : h('p', { class: 'muted' }, t('chat.noMore')));
@@ -151,15 +178,24 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   // Infinite scroll: load older history when the top comes into view.
   if (typeof IntersectionObserver !== 'undefined') {
     const io = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting) && list.childElementCount > 0 && !buffer.historyFailed.peek()) chat.loadOlder(buffer);
-    }, { root: scroller, rootMargin: '200px 0px 0px 0px' });
+      if (list.childElementCount === 0 || buffer.historyFailed.peek()) return;
+      // With both ends in view, loading one page after the other would go
+      // on for ever: each drops what the other brought.
+      if (buffer.newer.peek() && scroller.scrollHeight < 2 * scroller.clientHeight) return;
+      const seen = (el: HTMLElement) => entries.some((e) => e.target === el && e.isIntersecting);
+      if (seen(top)) chat.loadOlder(buffer);
+      else if (seen(bottom)) chat.loadNewer(buffer);
+    }, { root: scroller, rootMargin: '200px 0px 200px 0px' });
     io.observe(top);
+    io.observe(bottom);
     // An observer only reports changes: look again after each page, in case
     // the top is still in view (a page of a few short messages).
     scope.effect(() => {
       if (buffer.loadingHistory.value) return;
-      io.unobserve(top);
-      io.observe(top);
+      for (const el of [top, bottom]) {
+        io.unobserve(el);
+        io.observe(el);
+      }
     });
     scope.onCleanup(() => io.disconnect());
   }
@@ -271,7 +307,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         type: 'button',
         class: `reaction${mine ? ' mine' : ''}`,
         title: who.join(', '),
-        'aria-label': t('chat.reactedBy', { emoji, names: who.join(', ') }),
+        'aria-label': t('chat.reactedBy', { emoji, count: who.length, names: who.join(', ') }),
         'aria-pressed': String(mine),
         'data-rove': true,
         tabindex: '-1',
@@ -319,19 +355,20 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   };
 
   /** What can be done with `line`. */
-  const actionsOf = (line: Line, msgid: string): HTMLElement => {
+  const actionsOf = (line: Line, msgid: string, moderating: boolean): HTMLElement => {
     const actions = h('div', { class: 'actions', role: 'toolbar', 'aria-label': t('chat.actions') });
     actions.append(
       h('button', { type: 'button', title: t('chat.reply'), 'aria-label': t('chat.reply'), onclick: () => (replyTo.value = line) }, icon('reply')),
     );
     if (chat.client.has('message-tags')) actions.append(...reactTools(line, msgid));
-    if (line.self && chat.client.has('draft/message-redaction')) {
-      actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => { if (confirm(t('chat.deleteConfirm'))) chat.redact(buffer, msgid); } }, icon('trash')));
+    if ((line.self || moderating) && chat.client.has('draft/message-redaction')) {
+      const question = line.self ? t('chat.deleteConfirm') : t('chat.deleteOther', { nick: chat.profiles.displayName(line.nick) });
+      actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => { if (confirm(question)) chat.redact(buffer, msgid); } }, icon('trash')));
     }
     return actions;
   };
 
-  const renderLine = (line: Line, continuation: boolean, markdown: boolean, rowScope: Scope): HTMLElement => {
+  const renderLine = (line: Line, continuation: boolean, { markdown, moderating }: Look, rowScope: Scope): HTMLElement => {
     if (!isMessage(line.kind)) {
       return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, formatTime(line.time)), h('span', { class: 'text' }, eventText(line)));
     }
@@ -343,7 +380,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     li.append(gutter, content);
     if (line.replyTo) content.append(quoteOf(line.replyTo, markdown, rowScope));
     if (!continuation || line.replyTo) {
-      const showProfile = () => openProfileCard(chat, line.nick, { message: () => chat.openQuery(line.nick), ...(line.account ? { account: line.account } : {}) });
+      const showProfile = () => openProfileCard(chat, line.nick, { message: () => chat.openQuery(line.nick), channel: buffer, ...(line.account ? { account: line.account } : {}) });
       gutter.append(h('button', { type: 'button', class: 'avatar-button', tabindex: '-1', 'aria-hidden': 'true', onclick: showProfile }, avatar(rowScope, chat, line.nick, 'md')));
       content.append(headOf(line, showProfile, rowScope));
     } else {
@@ -352,7 +389,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     content.append(...bodyOf(line, markdown, rowScope));
     const reactions = Object.entries(line.reactions);
     if (reactions.length) content.append(h('div', { class: 'reactions' }, ...reactions.map(([emoji, who]) => reactionButton(line, emoji, who))));
-    if (line.msgid && !line.redacted && buffer.kind !== 'server') li.append(actionsOf(line, line.msgid));
+    if (line.msgid && !line.redacted && buffer.kind !== 'server') li.append(actionsOf(line, line.msgid, moderating));
     return li;
   };
 
@@ -381,6 +418,8 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   // counts from there, so many small steps (a slow drag) add up.
   let anchorTop = 0;
   let lastKey: string | undefined;
+  /** Newer lines were not loaded when the list was last drawn. */
+  let wasDetached = false;
   // Instant: a smooth scroll would pass through positions that read as
   // the user scrolling up.
   const setTop = (top: number) => {
@@ -438,8 +477,10 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   // way there; the first unread message, and the way back to it.
   const below = signal(0);
   const latest = h('button', { type: 'button', class: 'jump jump-latest', onclick: () => {
-    toBottom();
     pinned = true;
+    // (When that is not loaded, the view follows once it is.)
+    if (buffer.newer.peek()) chat.toLatest(buffer);
+    else toBottom();
     away.value = false;
     below.value = 0;
     chat.markRead(buffer);
@@ -448,8 +489,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   } });
   const away = signal(false);
   scope.effect(() => {
-    const count = below.value;
-    latest.hidden = !away.value;
+    const waiting = buffer.newer.value;
+    const count = below.value + (waiting?.filter((l) => isMessage(l.kind)).length ?? 0);
+    latest.hidden = !away.value && !waiting;
     latest.replaceChildren(icon('arrowDown'), count ? t(count === 1 ? 'chat.oneBelow' : 'chat.newBelow', { count }) : t('chat.toLatest'));
   });
   const firstUnread = h('button', { type: 'button', class: 'jump jump-unread', hidden: true, onclick: () => {
@@ -480,6 +522,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   let restored = positions.get(buffer);
   positions.delete(buffer);
   scope.onCleanup(() => {
+    buffer.reading = false;
     if (pinned || scroller.clientHeight === 0) return;
     const top = scroller.getBoundingClientRect().top;
     const row = [...list.querySelectorAll<HTMLElement>('li[data-key]')].find((el) => el.getBoundingClientRect().bottom > top);
@@ -488,11 +531,11 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
 
   let newest: Line | undefined;
   /** Read new messages out: who said what, or only how many. */
-  const announce = (lines: readonly Line[]) => {
+  const announce = (lines: readonly Line[], moved: boolean) => {
     const last = lines.at(-1);
     const before = newest;
     newest = last;
-    if (!last || last.key === before?.key || buffer.loadingHistory.peek() || (!before && !seenEmpty)) return;
+    if (moved || !last || last.key === before?.key || buffer.loadingHistory.peek() || (!before && !seenEmpty)) return;
     const from = lines.findLastIndex((l) => l.key === before?.key);
     const fresh = lines.slice(from + 1).filter((l) => isMessage(l.kind) && !l.self && l.time >= (before?.time ?? 0));
     if (!fresh.length) return;
@@ -527,19 +570,19 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   };
 
   /** The row of `line`: the one there is, unless it would look different. */
-  const rowFor = (line: Line, continuation: boolean, markdown: boolean, external: unknown): HTMLElement => {
-    const sig = `${continuation}|${markdown}|${external}`;
+  const rowFor = (line: Line, continuation: boolean, look: Look): HTMLElement => {
+    const sig = `${continuation}|${look.markdown}|${look.external}|${look.moderating}`;
     const cached = cache.get(line);
     if (cached?.sig === sig) return cached.el;
     cached?.scope.dispose();
     const rowScope = new Scope();
-    const el = renderLine(line, continuation, markdown, rowScope);
+    const el = renderLine(line, continuation, look, rowScope);
     cache.set(line, { el, sig, scope: rowScope });
     return el;
   };
 
   /** The rows of `lines`, with the separators between them. */
-  const rowsFor = (lines: readonly Line[], showEvents: boolean, markdown: boolean, external: unknown): HTMLElement[] => {
+  const rowsFor = (lines: readonly Line[], showEvents: boolean, look: Look): HTMLElement[] => {
     const nodes: HTMLElement[] = [];
     let prev: Line | undefined;
     let markerShown = false;
@@ -551,7 +594,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         nodes.push(separator('unread', 'unread-marker', t('chat.newMessages')));
         markerShown = true;
       }
-      nodes.push(rowFor(line, continues(prev, line), markdown, external));
+      nodes.push(rowFor(line, continues(prev, line), look));
       prev = line;
     }
     return nodes;
@@ -568,6 +611,18 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     }
   };
 
+  /** The first message in view that `lines` still contains, and where it is. */
+  const anchorRow = (lines: readonly Line[]): { key: string; top: number } | null => {
+    const from = scroller.getBoundingClientRect().top;
+    const keys = new Set(lines.map((l) => l.key));
+    for (const el of list.children) {
+      if (!(el instanceof HTMLElement) || !el.dataset.key || !keys.has(el.dataset.key)) continue;
+      const at = el.getBoundingClientRect();
+      if (at.height > 0 && at.bottom > from) return { key: el.dataset.key, top: at.top };
+    }
+    return null;
+  };
+
   const newestRow = (): HTMLElement | null =>
     list.querySelector<HTMLElement>('li[data-key]:last-of-type') ?? [...list.querySelectorAll<HTMLElement>('li[data-key]')].at(-1) ?? null;
 
@@ -576,13 +631,13 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     el.classList.contains('react-toggle') && list.contains(el) ? el.closest<HTMLElement>('li[data-key]')?.dataset.key : undefined;
 
   /** Show `nodes`, keeping the current row and the focus where they are. */
-  const place = (nodes: readonly HTMLElement[]) => {
+  const placeRows = (nodes: readonly HTMLElement[]) => {
     // A focused react button whose row is replaced (its reaction's echo
     // arrives) keeps the focus on the new row, unless the user moved on.
     const focused = document.activeElement;
     const focusedKey = focused && reactToggleKey(focused);
     const rowFocused = focused !== null && focused === current;
-    reconcile(list, nodes);
+    place(list, nodes);
     // A rebuilt row stays the current one; without one it is the newest.
     const key = current?.dataset.key;
     if (!current?.isConnected || !key) {
@@ -617,31 +672,44 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const markdown = ctx.markdown();
     // Rows are rebuilt when the external-media setting changes, so a switch
     // turned off stops previews that have not been fetched yet.
-    const external = externalMedia.value;
+    const look: Look = { markdown, external: externalMedia.value, moderating: chat.operates(buffer) };
     moveMarker();
     const last = lines.at(-1);
     // Sending a message brings the view back to the newest one. Compared by
     // key: a reaction or edit replaces the line object, not the message.
-    const ownNew = !!last?.self && last.key !== lastKey;
-    const arrived = arrivedIn(lines);
+    // (While the window moves through the history, its last line is not
+    // something new.)
+    const detached = buffer.newer.peek() !== null;
+    const moved = detached || wasDetached;
+    wasDetached = detached;
+    const ownNew = !moved && !!last?.self && last.key !== lastKey;
+    const arrived = moved ? 0 : arrivedIn(lines);
     lastKey = last?.key;
-    const stick = pinned || ownNew || list.childElementCount === 0;
+    if (detached) pinned = false;
+    const jumped = buffer.toEnd && !detached;
+    if (jumped) buffer.toEnd = false;
+    const stick = pinned || ownNew || jumped || list.childElementCount === 0;
     const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
     const firstBefore = firstKey();
     const prevHeight = scroller.scrollHeight;
     const prevTop = scroller.scrollTop;
+    const anchor = stick ? null : anchorRow(lines);
 
-    const nodes = rowsFor(lines, showEvents, markdown, external);
+    const nodes = rowsFor(lines, showEvents, look);
     dropRows(lines);
-    place(nodes);
-    announce(lines);
+    placeRows(nodes);
+    announce(lines, moved);
+    const kept = anchor && rowOf(anchor.key);
     if (restore()) {
       // Where it was left, not at the newest message.
     } else if (stick) {
-      pinned = true;
+      pinned = !detached;
       toBottom();
+    } else if (kept) {
+      // Lines came or went above: keep what is being read in place.
+      const by = kept.getBoundingClientRect().top - anchor.top;
+      if (by) setTop(scroller.scrollTop + by);
     } else if (firstBefore && firstKey() !== firstBefore) {
-      // History was prepended: keep the visible messages in place.
       setTop(prevTop + (scroller.scrollHeight - prevHeight));
     }
     if (!pinned && arrived && !ownNew) below.value += arrived;
@@ -713,7 +781,8 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     // history) moves the position down and keeps the choice.
     const top = scroller.scrollTop;
     if (atBottom()) {
-      pinned = true;
+      // (The end of what is loaded need not be the newest message.)
+      pinned = !buffer.newer.peek();
       anchorTop = top;
     } else if (top >= lastTop) {
       anchorTop = top;
@@ -722,6 +791,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     }
     lastTop = top;
     away.value = !pinned && !atBottom();
+    buffer.reading = !pinned && chat.client.has('draft/chathistory');
     if (atBottom()) below.value = 0;
     checkUnread();
     if (atBottom() && buffer.unread.peek() > 0) chat.markRead(buffer);
@@ -791,7 +861,6 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     if (input.value) drafts.set(buffer, input.value);
     else drafts.delete(buffer);
   });
-  const busy = signal('');
   // Kept across a reload, too; written once the typing pauses.
   let saving: ReturnType<typeof setTimeout> | undefined;
 
@@ -852,41 +921,33 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   input.addEventListener('input', () => {
     form.classList.toggle('has-text', input.value.trim().length > 0);
     resize();
-    if (input.value) chat.typing(buffer);
+    chat.typing(buffer, input.value);
     clearTimeout(saving);
     saving = setTimeout(() => saveDraft(draftKey(), input.value), 400);
   });
 
-  const doUpload = async (file: Blob, name: string, tags: Record<string, string> = {}) => {
-    const target = ctx.uploadTarget();
-    if (!target) return;
-    busy.value = t('chat.uploading');
-    uploads += 1;
-    try {
-      const url = await upload(target.endpoint, target.auth, file, name);
-      chat.say(buffer, url, replyTo.peek()?.msgid, tags, () => {
+  const doUpload = (file: Blob, name: string, tags: Record<string, string> = {}) => {
+    if (!ctx.uploadTarget()) return;
+    const parent = replyTo.peek()?.msgid;
+    replyTo.value = null;
+    startUpload(buffer, ctx.uploadTarget, file, name, (url) => {
+      chat.say(buffer, url, parent, tags, () => {
         chat.toast(t('chat.notSent'), 'error');
         return false;
       });
-      replyTo.value = null;
-    } catch (err) {
-      chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
-    } finally {
-      uploads -= 1;
-      busy.value = '';
-    }
+    });
   };
 
   const fileInput = h('input', { type: 'file', hidden: true, multiple: true, 'aria-label': t('chat.upload'), tabindex: '-1' });
   fileInput.addEventListener('change', () => {
-    for (const file of fileInput.files ?? []) void doUpload(file, file.name);
+    for (const file of fileInput.files ?? []) doUpload(file, file.name);
     fileInput.value = '';
   });
   input.addEventListener('paste', (e) => {
     const files = [...(e.clipboardData?.files ?? [])];
     if (files.length && ctx.canUpload()) {
       e.preventDefault();
-      for (const file of files) void doUpload(file, file.name || 'pasted.png');
+      for (const file of files) doUpload(file, file.name || 'pasted.png');
     }
   });
 
@@ -904,7 +965,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     starting = true;
     try {
       const started = await startRecording({
-        send: (recording) => void doUpload(recording.blob, recording.name, { [VOICE_TAG]: encodeVoice(recording.meta) }),
+        send: (recording) => doUpload(recording.blob, recording.name, { [VOICE_TAG]: encodeVoice(recording.meta) }),
         done: () => {
           activeRecording = null;
           bar?.remove();
@@ -989,11 +1050,9 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
       input.focus();
     }
   });
-  const status = h('div', { class: 'upload-status', 'aria-live': 'polite' });
-  scope.text(status, () => busy.value);
 
   const row = h('div', { class: 'composer-row' }, attach, input, emojiButton, mic, sendButton);
-  const form = h('div', { class: 'composer' }, completion.popup, completion.status, replyBanner, status, row, fileInput);
+  const form = h('div', { class: 'composer' }, completion.popup, completion.status, replyBanner, uploadList(scope, buffer, ctx.uploadTarget), row, fileInput);
   form.classList.toggle('has-text', input.value.trim().length > 0);
   // A restored draft of several lines: sized once the composer is laid out.
   if (input.value) requestAnimationFrame(resize);
@@ -1016,13 +1075,58 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     dropHint.hidden = true;
     if (!hasFiles(e)) return;
     e.preventDefault();
-    for (const file of e.dataTransfer?.files ?? []) void doUpload(file, file.name);
+    for (const file of e.dataTransfer?.files ?? []) doUpload(file, file.name);
   });
   return form;
 }
 
 /** Slash commands typed into the composer. */
-export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help'> = {}): void {
+/** A command without what it needs. */
+const needs = (verb: string): Error => new Error(t('chat.commandNeeds', { command: verb, args: COMMANDS.find((c) => c.name === verb)?.args ?? '' }));
+
+/** Hide or show again what `nick` writes, and say so. */
+export function ignorePerson(chat: Chat, nick: string, known: string | undefined, hide: boolean): void {
+  const account = known ?? chat.accountOf(nick);
+  chat.ignore(nick, account, hide);
+  chat.toast(t(hide ? 'ignore.done' : 'ignore.undone', { nick }), 'info', hide ? { label: t('ignore.undo'), run: () => ignorePerson(chat, nick, account, false) } : undefined);
+}
+
+/** What an operator does to people: each command takes at least a nick. */
+const MODERATION: Record<string, (chat: Chat, channel: Buffer, who: string[]) => void> = {
+  kick: (chat, channel, [nick = '', ...reason]) => kick(chat, channel, nick, reason.join(' ')),
+  ban: (chat, channel, [who = '']) => void ban(chat, channel, who),
+  unban: (chat, channel, [who = '']) => void unban(chat, channel, who),
+  mute: (chat, channel, [who = '']) => void ban(chat, channel, who, true),
+  unmute: (chat, channel, [who = '']) => void unban(chat, channel, who, true),
+  op: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'o', true),
+  deop: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'o', false),
+  voice: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'v', true),
+  devoice: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'v', false),
+};
+
+/** The commands about a channel: false when `verb` is none of them. */
+function channelCommand(chat: Chat, buffer: Buffer, verb: string, rest: string[]): boolean {
+  const args = rest.filter(Boolean);
+  // `/mode` and `/invite` may name another channel, `/mode` also oneself.
+  const at = verb === 'mode' ? 0 : verb === 'invite' ? 1 : -1;
+  const { client } = chat;
+  const other = (name: string) => client.isChannel(name) || (verb === 'mode' && client.fold(name) === client.fold(client.nick.peek()));
+  const named = args[at] && other(args[at]) ? args.splice(at, 1)[0] : undefined;
+  const act = Object.hasOwn(MODERATION, verb) ? MODERATION[verb] : undefined;
+  if (!act && at === -1) return false;
+  if (!named && buffer.kind !== 'channel') throw new Error(t('chat.channelOnly', { command: verb }));
+  if (!args.length && verb !== 'mode') throw needs(verb);
+  const channel = named ?? buffer.name.peek();
+  if (act) act(chat, buffer, args);
+  else if (verb === 'mode') chat.client.send('MODE', [channel, ...args]);
+  else {
+    const [nick = ''] = args;
+    chat.client.send('INVITE', [nick, channel]);
+  }
+  return true;
+}
+
+export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help' | 'channels'> = {}): void {
   const [verb = '', ...rest] = line.split(' ');
   const arg = rest.join(' ');
   const keepUnsent = () => {
@@ -1074,6 +1178,16 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
         }
       }
       break;
+    case 'list':
+      ctx.channels?.(arg);
+      break;
+    case 'ignore':
+    case 'unignore':
+      if (!rest[0]) throw needs(verb);
+      // (The server is told `nick!*@*`: with `*` it would drop everybody's.)
+      if (verb.toLowerCase() === 'ignore' && /[!@*?,]/.test(rest[0])) throw new Error(t('login.badNick', { nick: rest[0] }));
+      ignorePerson(chat, rest[0], undefined, verb.toLowerCase() === 'ignore');
+      break;
     case 'search':
       ctx.search?.(arg);
       break;
@@ -1081,6 +1195,7 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
       ctx.help?.();
       break;
     default:
+      if (channelCommand(chat, buffer, verb.toLowerCase(), rest)) break;
       // The text is given back (see the composer).
       throw new Error(t('chat.unknownCommand', { command: `/${verb}`, known: COMMANDS.map((c) => `/${c.name}`).join(' ') }));
   }

@@ -33,6 +33,9 @@ rcgen.workspace = true
 webpki-roots.workspace = true
 ring.workspace = true
 ml-kem.workspace = true
+dns-lookup.workspace = true
+flate2.workspace = true
+socket2.workspace = true
 
 memchr.workspace = true
 smallvec.workspace = true

@@ -5,11 +5,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../src/test_secret.rs"]
+mod test_secret;
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use test_secret::pw;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -61,6 +65,7 @@ fn context(server: &Arc<Server>) -> ConnContext {
         sendq_lines: 1024,
         recv_burst: 100,
         recv_rate: 100,
+        recv_queue: 256,
         ping_interval: Duration::from_secs(60),
     }
 }
@@ -323,7 +328,7 @@ async fn an_update_check_sends_nothing_about_the_server() {
 async fn a_newer_release_shows_in_status_metrics_and_to_operators() {
     let (base, _rx) = http("200 OK", manifest("99.0.0")).await;
     let server = server();
-    let hash = AccountStore::hash_password("pw", "admin").unwrap();
+    let hash = AccountStore::hash_password(pw("pw"), "admin").unwrap();
     server.opers.upsert_password("admin", hash);
     assert!(!ferrixd::metrics::render(&server).contains("update_available"));
     server.updates.set_config(updates(&base));
@@ -344,8 +349,11 @@ async fn a_newer_release_shows_in_status_metrics_and_to_operators() {
         metrics.contains("ferrixd_update_available{latest=\"99.0.0\",security=\"true\"} 1"),
         "{metrics}"
     );
-    let login = "NICK root\r\nUSER root 0 * :r\r\nOPER admin pw\r\n";
-    let notice = irc(&server, login, "99.0.0 is available").await;
+    let login = format!(
+        "NICK root\r\nUSER root 0 * :r\r\nOPER admin {}\r\n",
+        pw("pw")
+    );
+    let notice = irc(&server, &login, "99.0.0 is available").await;
     assert!(notice.contains(" NOTICE root :"), "{notice}");
 }
 
@@ -448,7 +456,7 @@ async fn notices_turned_off_during_a_check_are_not_sent() {
     for notify in [true, false] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = server();
-        let hash = AccountStore::hash_password("pw", "admin").unwrap();
+        let hash = AccountStore::hash_password(pw("pw"), "admin").unwrap();
         server.opers.upsert_password("admin", hash);
         let (client, end) = tokio::io::duplex(64 * 1024);
         let peer = "127.0.0.1:4242".parse().unwrap();
@@ -463,7 +471,13 @@ async fn notices_turned_off_during_a_check_are_not_sent() {
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
         write
-            .write_all(b"NICK root\r\nUSER root 0 * :r\r\nOPER admin pw\r\n")
+            .write_all(
+                format!(
+                    "NICK root\r\nUSER root 0 * :r\r\nOPER admin {}\r\n",
+                    pw("pw")
+                )
+                .as_bytes(),
+            )
             .await
             .unwrap();
         while !lines.next_line().await.unwrap().unwrap().contains(" 381 ") {}

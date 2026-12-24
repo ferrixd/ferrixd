@@ -7,9 +7,11 @@
 //!
 //! [`run`] is an ACME client for `[tls.acme]`: it keeps an account key in
 //! `acme.dir`, orders a certificate for the configured domains, proves control
-//! with the **HTTP-01** challenge on a small built-in HTTP listener, and
-//! renews `renew_before_days` before expiry. The new pair is written
-//! atomically to `acme.dir/{cert,key}.pem` and installed immediately.
+//! with the **HTTP-01** challenge on a small built-in HTTP listener or with
+//! **DNS-01** through a command that publishes the record, and renews
+//! `renew_before_days` before expiry or when the domains changed. The new
+//! pair is written atomically to `acme.dir/{cert,key}.pem` and installed
+//! immediately.
 //!
 //! TLS-ALPN-01 is deliberately not offered: it would need the `acme-tls/1`
 //! ALPN protocol on the TLS listeners, and rustls refuses handshakes whose
@@ -33,7 +35,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
-use crate::config::AcmeConfig;
+use crate::config::{AcmeChallenge, AcmeConfig};
 use crate::netclient::{self, Limits, Response};
 use crate::state::Server;
 
@@ -187,60 +189,107 @@ const MAX_HTTP01_CONNECTIONS: usize = 64;
 // ACME client
 // ---------------------------------------------------------------------------
 
-/// Run the certificate manager for `[tls.acme]` forever: bind the HTTP-01
-/// responder, then issue/renew whenever the served certificate is missing or
-/// close to expiry.
-///
-/// # Errors
-///
-/// Returns an error only for unrecoverable setup failures (the data
-/// directory, the HTTP listener); issuance failures are retried with backoff.
-pub async fn run(config: AcmeConfig, server: Arc<Server>) -> Result<()> {
-    create_private_dir(&config.dir)?;
-    let responder = Arc::new(Http01::default());
-    let listener = TcpListener::bind(config.http_bind)
-        .await
-        .with_context(|| format!("binding the ACME HTTP-01 listener on {}", config.http_bind))?;
-    info!(addr = %config.http_bind, "ACME HTTP-01 responder listening");
-    tokio::spawn(serve_http01(listener, responder.clone()));
+/// Time a `dns_command` may take.
+const DNS_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+/// Pause after a failed attempt, doubled each time up to six hours.
+const FIRST_BACKOFF: Duration = Duration::from_secs(300);
 
-    let mut backoff = Duration::from_secs(300);
+/// Run the certificate manager for `[tls.acme]` forever: issue or renew
+/// whenever the served certificate is missing, close to its expiry or for
+/// other domains than configured. A `REHASH` is looked at once.
+pub async fn run(server: Arc<Server>) {
+    let responder = Arc::new(Http01::default());
+    let mut listening: Option<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> = None;
+    let mut backoff = FIRST_BACKOFF;
     loop {
-        if renewal_due(&config) {
-            match issue(&config, &responder).await {
+        // What changed until now is in the configuration read next (at the
+        // start, too): it does not end the wait after a failure.
+        tokio::select! {
+            biased;
+            () = server.tls_changed.notified() => {}
+            () = std::future::ready(()) => {}
+        }
+        let config = server.tls_config().and_then(|tls| tls.acme);
+        let http_bind = config.as_ref().and_then(|c| c.http_bind);
+        if listening.as_ref().map(|(addr, _)| *addr) != http_bind
+            && let Some((_, task)) = listening.take()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        let wait = match &config {
+            None => None,
+            Some(config) => match keep(config, &responder, &mut listening, &server).await {
                 Ok(()) => {
-                    info!(event = "tls.acme_issued", domains = ?config.domains, "certificate issued");
-                    if let Err(err) = server.reload_tls_material() {
-                        warn!(event = "tls.reload_failed", %err, "the issued certificate does not load");
-                    }
-                    backoff = Duration::from_secs(300);
+                    backoff = FIRST_BACKOFF;
+                    Some(Duration::from_secs(12 * 3600))
                 }
                 Err(err) => {
-                    warn!(event = "tls.acme_failed", err = %format!("{err:#}"), retry_secs = backoff.as_secs(), "certificate issuance failed");
-                    tokio::time::sleep(backoff).await;
+                    warn!(event = "tls.acme_failed", err = %format!("{err:#}"), retry_secs = backoff.as_secs(), "certificate issuance failed; the current certificate stays");
+                    let wait = backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(6 * 3600));
-                    continue;
+                    Some(wait)
                 }
-            }
+            },
+        };
+        tokio::select! {
+            () = server.tls_changed.notified() => backoff = FIRST_BACKOFF,
+            () = async {
+                match wait {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
-        tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
     }
 }
 
-/// Whether the certificate in `acme.dir` is missing, unreadable, or expires
-/// within `renew_before_days`.
+/// Answer challenges and have a certificate as `config` wants it.
+async fn keep(
+    config: &AcmeConfig,
+    responder: &Arc<Http01>,
+    listening: &mut Option<(std::net::SocketAddr, tokio::task::JoinHandle<()>)>,
+    server: &Server,
+) -> Result<()> {
+    create_private_dir(&config.dir)?;
+    if let (None, Some(addr)) = (&listening, config.http_bind) {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding the ACME HTTP-01 listener on {addr}"))?;
+        info!(%addr, "ACME HTTP-01 responder listening");
+        let task = tokio::spawn(serve_http01(listener, responder.clone()));
+        *listening = Some((addr, task));
+    }
+    if !renewal_due(config) {
+        return Ok(());
+    }
+    issue(config, responder).await?;
+    info!(event = "tls.acme_issued", domains = ?config.domains, "certificate issued");
+    if let Err(err) = server.reload_tls_material() {
+        warn!(event = "tls.reload_failed", %err, "the issued certificate does not load");
+    }
+    Ok(())
+}
+
+/// Whether the certificate in `acme.dir` is missing, unreadable, for other
+/// domains than configured, or expires within `renew_before_days`.
 #[must_use]
 pub fn renewal_due(config: &AcmeConfig) -> bool {
     let Ok(pem) = std::fs::read(config.dir.join("cert.pem")) else {
         return true;
     };
-    let Some(der) = rustls::pki_types::CertificateDer::pem_slice_iter(&pem).next() else {
+    let Some(Ok(der)) = rustls::pki_types::CertificateDer::pem_slice_iter(&pem).next() else {
         return true;
     };
-    let Some(not_after) = der
-        .ok()
-        .and_then(|d| crate::tls::cert_not_after(d.as_ref()))
-    else {
+    let names = |list: Vec<String>| {
+        list.into_iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if crate::tls::cert_dns_names(&der).map(names) != Some(names(config.domains.clone())) {
+        return true;
+    }
+    let Some(not_after) = crate::tls::cert_not_after(&der) else {
         return true;
     };
     let margin = config.renew_before_days.saturating_mul(86_400);
@@ -277,7 +326,7 @@ fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
 /// One certificate order, start to finish.
 async fn issue(config: &AcmeConfig, responder: &Http01) -> Result<()> {
     let mut client = Client::connect(config).await?;
-    client.ensure_account(&config.contact).await?;
+    client.ensure_account(config).await?;
 
     let identifiers: Vec<Value> = config
         .domains
@@ -299,7 +348,7 @@ async fn issue(config: &AcmeConfig, responder: &Http01) -> Result<()> {
         .context("order without authorizations")?
     {
         let authz_url = authz_url.as_str().context("bad authorization URL")?;
-        client.authorize(authz_url, responder).await?;
+        client.authorize(authz_url, config, responder).await?;
     }
 
     // Finalize with a fresh key and CSR.
@@ -491,14 +540,43 @@ impl Client {
         }))?)
     }
 
-    async fn ensure_account(&mut self, contact: &[String]) -> Result<()> {
+    async fn ensure_account(&mut self, config: &AcmeConfig) -> Result<()> {
         let url = self.directory.new_account.clone();
+        // An external account's key may be good for one registration only:
+        // ask for the account it made before first.
+        if let Some(key_id) = &config.eab_key_id {
+            let existing = self
+                .post(&url, Some(&json!({ "onlyReturnExisting": true })))
+                .await;
+            if let Ok(resp) = existing {
+                return self.set_account(&resp);
+            }
+            let env = config.eab_hmac_key_env.as_deref().unwrap_or_default();
+            let key = std::env::var(env)
+                .with_context(|| format!("reading the external account key from ${env}"))?;
+            let binding = external_binding(key_id, &key, &url, &self.jwk)?;
+            let resp = self
+                .post(
+                    &url,
+                    Some(&json!({
+                        "termsOfServiceAgreed": true,
+                        "contact": config.contact,
+                        "externalAccountBinding": binding,
+                    })),
+                )
+                .await?;
+            return self.set_account(&resp);
+        }
         let resp = self
             .post(
                 &url,
-                Some(&json!({ "termsOfServiceAgreed": true, "contact": contact })),
+                Some(&json!({ "termsOfServiceAgreed": true, "contact": config.contact })),
             )
             .await?;
+        self.set_account(&resp)
+    }
+
+    fn set_account(&mut self, resp: &Response) -> Result<()> {
         self.kid = Some(
             resp.header("location")
                 .context("newAccount response without Location")?
@@ -507,16 +585,25 @@ impl Client {
         Ok(())
     }
 
-    /// Complete one authorization with HTTP-01.
-    async fn authorize(&mut self, authz_url: &str, responder: &Http01) -> Result<()> {
+    /// Complete one authorization with the configured challenge.
+    async fn authorize(
+        &mut self,
+        authz_url: &str,
+        config: &AcmeConfig,
+        responder: &Http01,
+    ) -> Result<()> {
         let authz: Value = serde_json::from_slice(&self.post(authz_url, None).await?.body)?;
         if authz["status"] == "valid" {
             return Ok(());
         }
+        let kind = match config.challenge {
+            AcmeChallenge::Http01 => "http-01",
+            AcmeChallenge::Dns01 => "dns-01",
+        };
         let challenge = authz["challenges"]
             .as_array()
-            .and_then(|cs| cs.iter().find(|c| c["type"] == "http-01"))
-            .context("the CA offers no http-01 challenge")?;
+            .and_then(|cs| cs.iter().find(|c| c["type"] == kind))
+            .with_context(|| format!("the CA offers no {kind} challenge"))?;
         let token = challenge["token"]
             .as_str()
             .context("challenge without token")?
@@ -532,27 +619,55 @@ impl Client {
         {
             bail!("malformed challenge token");
         }
-        responder.insert(&token, &format!("{token}.{}", self.thumbprint));
-        let outcome = async {
-            self.post(&challenge_url, Some(&json!({}))).await?;
-            for _ in 0..60 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let authz: Value = serde_json::from_slice(&self.post(authz_url, None).await?.body)?;
-                match authz["status"].as_str() {
-                    Some("valid") => return Ok(()),
-                    Some("pending" | "processing") => {}
-                    _ => bail!(
-                        "authorization for {} failed: {}",
-                        authz["identifier"]["value"],
-                        authz["challenges"]
-                    ),
-                }
+        let key_authorization = format!("{token}.{}", self.thumbprint);
+        match config.challenge {
+            AcmeChallenge::Http01 => {
+                responder.insert(&token, &key_authorization);
+                let outcome = self.validate(authz_url, &challenge_url).await;
+                responder.remove(&token);
+                outcome
             }
-            bail!("authorization did not complete in time")
+            AcmeChallenge::Dns01 => {
+                let domain = authz["identifier"]["value"]
+                    .as_str()
+                    .context("authorization without identifier")?;
+                // One of ours: it names the record a program is to write.
+                if !config.domains.iter().any(|d| {
+                    d.strip_prefix("*.")
+                        .unwrap_or(d)
+                        .eq_ignore_ascii_case(domain)
+                }) {
+                    bail!("the CA asks about {domain:?}, which was not ordered");
+                }
+                let value = B64.encode(Sha256::digest(key_authorization.as_bytes()));
+                dns_record(config, "present", domain, &value).await?;
+                tokio::time::sleep(Duration::from_secs(config.dns_wait_secs)).await;
+                let outcome = self.validate(authz_url, &challenge_url).await;
+                if let Err(err) = dns_record(config, "cleanup", domain, &value).await {
+                    warn!(event = "tls.acme_cleanup_failed", %domain, err = %format!("{err:#}"), "the challenge record was not removed");
+                }
+                outcome
+            }
         }
-        .await;
-        responder.remove(&token);
-        outcome
+    }
+
+    /// Tell the CA that the challenge is in place, and wait for its verdict.
+    async fn validate(&mut self, authz_url: &str, challenge_url: &str) -> Result<()> {
+        self.post(challenge_url, Some(&json!({}))).await?;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let authz: Value = serde_json::from_slice(&self.post(authz_url, None).await?.body)?;
+            match authz["status"].as_str() {
+                Some("valid") => return Ok(()),
+                Some("pending" | "processing") => {}
+                _ => bail!(
+                    "authorization for {} failed: {}",
+                    authz["identifier"]["value"],
+                    authz["challenges"]
+                ),
+            }
+        }
+        bail!("authorization did not complete in time")
     }
 
     /// Poll the order until it is valid; returns the certificate URL.
@@ -574,6 +689,56 @@ impl Client {
         }
         bail!("order did not complete in time")
     }
+}
+
+/// The proof that the holder of the external account `key_id` wants the
+/// ACME key `jwk` registered (RFC 8555 §7.3.4).
+fn external_binding(key_id: &str, key: &str, url: &str, jwk: &Value) -> Result<Value> {
+    // CAs show the key as base64url, some with padding.
+    let key = B64
+        .decode(key.trim().trim_end_matches('='))
+        .context("the external account key is not base64url")?;
+    let protected = B64.encode(serde_json::to_vec(
+        &json!({ "alg": "HS256", "kid": key_id, "url": url }),
+    )?);
+    let payload = B64.encode(serde_json::to_vec(jwk)?);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+    let signature = ring::hmac::sign(&key, format!("{protected}.{payload}").as_bytes());
+    Ok(json!({
+        "protected": protected,
+        "payload": payload,
+        "signature": B64.encode(signature.as_ref()),
+    }))
+}
+
+/// Have `dns_command` publish (`present`) or remove (`cleanup`) the TXT
+/// record of a DNS-01 challenge.
+async fn dns_record(config: &AcmeConfig, action: &str, domain: &str, value: &str) -> Result<()> {
+    let (program, args) = config.dns_command.split_first().context("no dns_command")?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .env("FERRIXD_ACME_ACTION", action)
+        .env("FERRIXD_ACME_DOMAIN", domain)
+        .env("FERRIXD_ACME_RECORD", format!("_acme-challenge.{domain}"))
+        .env("FERRIXD_ACME_VALUE", value)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(DNS_COMMAND_TIMEOUT, command.output())
+        .await
+        .context("the dns_command timed out")?
+        .with_context(|| format!("running {program}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        let said: String = said.trim().chars().take(300).collect();
+        bail!(
+            "dns_command {action} for {domain}: {} {said}",
+            output.status
+        );
+    }
+    Ok(())
 }
 
 /// The account key's JWK and its RFC 7638 thumbprint.
@@ -662,21 +827,30 @@ mod tests {
         assert_eq!(r.answer("/.well-known/acme-challenge/tok"), None);
     }
 
+    /// How the CA checks a domain.
+    #[derive(Clone)]
+    enum Validate {
+        /// Against our responder.
+        Http(std::net::SocketAddr),
+        /// Against the record in this file, as `<name> <value>`.
+        Dns(PathBuf),
+        /// It refuses.
+        Never,
+    }
+
+    /// The external account the CA demands of a new account.
+    const EAB: (&str, &[u8]) = ("kid-1", b"external account key");
+
     /// A miniature ACME CA over plain HTTP: enough of RFC 8555 to drive the
-    /// whole client (account, order, HTTP-01 validation against our
-    /// responder, finalize, download). It checks the JWS envelope shape and
-    /// the key authorization, but not signatures.
-    async fn fake_ca(
-        validate_against: std::net::SocketAddr,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    /// whole client (account, order, validation, finalize, download). It
+    /// checks the JWS envelope shape, the key authorization and the external
+    /// account, but not signatures. The certificate is for the names ordered.
+    async fn fake_ca(validate: Validate, external: bool) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
-        let state = Arc::new(parking_lot::Mutex::new((
-            String::new(),
-            String::new(),
-            false,
-        )));
+        // The names ordered, and whether they are validated.
+        let state = Arc::new(parking_lot::Mutex::new((Vec::<String>::new(), false)));
         let task = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -721,47 +895,92 @@ mod tests {
                         json!({"newNonce": format!("{base}/nonce"), "newAccount": format!("{base}/acct"), "newOrder": format!("{base}/order")}).to_string(),
                     ),
                     ("HEAD", "/nonce") => (200, vec![], String::new()),
+                    ("POST", "/acct") if payload.contains("onlyReturnExisting") => (
+                        400,
+                        vec![],
+                        json!({"type": "urn:ietf:params:acme:error:accountDoesNotExist"}).to_string(),
+                    ),
                     ("POST", "/acct") => {
                         assert!(payload.contains("termsOfServiceAgreed"));
+                        if external {
+                            let account: Value = serde_json::from_str(&payload).unwrap();
+                            let part = |name: &str| {
+                                account["externalAccountBinding"][name].as_str().unwrap().to_owned()
+                            };
+                            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, EAB.1);
+                            let signed = format!("{}.{}", part("protected"), part("payload"));
+                            let signature = B64.decode(part("signature")).unwrap();
+                            ring::hmac::verify(&key, signed.as_bytes(), &signature)
+                                .expect("external account signature");
+                            let head: Value =
+                                serde_json::from_slice(&B64.decode(part("protected")).unwrap()).unwrap();
+                            assert_eq!(head["kid"], EAB.0);
+                            assert_eq!(head["alg"], "HS256");
+                            assert_eq!(head["url"], format!("{base}/acct"));
+                        }
                         (201, vec![("Location".into(), format!("{base}/acct/1"))], "{}".into())
                     }
-                    ("POST", "/order") => (
-                        201,
-                        vec![("Location".into(), format!("{base}/order/1"))],
-                        json!({"status": "pending", "authorizations": [format!("{base}/authz/1")], "finalize": format!("{base}/finalize")}).to_string(),
-                    ),
+                    ("POST", "/order") => {
+                        let order: Value = serde_json::from_str(&payload).unwrap();
+                        let names = order["identifiers"].as_array().unwrap().iter();
+                        let names = names.map(|i| i["value"].as_str().unwrap().to_owned()).collect();
+                        *state.lock() = (names, false);
+                        (
+                            201,
+                            vec![("Location".into(), format!("{base}/order/1"))],
+                            json!({"status": "pending", "authorizations": [format!("{base}/authz/1")], "finalize": format!("{base}/finalize")}).to_string(),
+                        )
+                    }
                     ("POST", "/authz/1") => {
-                        let valid = state.lock().2;
+                        let status = match (&validate, state.lock().1) {
+                            (_, true) => "valid",
+                            (Validate::Never, _) => "invalid",
+                            _ => "pending",
+                        };
                         (200, vec![], json!({
-                            "status": if valid { "valid" } else { "pending" },
+                            "status": status,
                             "identifier": {"type": "dns", "value": "irc.test"},
-                            "challenges": [{"type": "http-01", "url": format!("{base}/chall/1"), "token": "tok_123"}]
+                            "challenges": [
+                                {"type": "http-01", "url": format!("{base}/chall/1"), "token": "tok_123"},
+                                {"type": "dns-01", "url": format!("{base}/chall/1"), "token": "tok_123"},
+                            ]
                         }).to_string())
                     }
                     ("POST", "/chall/1") => {
-                        // Validate: fetch the key authorization from the client's responder.
-                        let resp = netclient::request(
-                            "GET",
-                            &format!("http://{validate_against}/.well-known/acme-challenge/tok_123"),
-                            &[],
-                            None,
-                            limits(),
-                        )
-                        .await
-                        .unwrap();
-                        let key_auth = String::from_utf8(resp.body).unwrap();
-                        assert!(key_auth.starts_with("tok_123."), "{key_auth}");
-                        state.lock().2 = true;
+                        match &validate {
+                            Validate::Http(responder) => {
+                                let resp = netclient::request(
+                                    "GET",
+                                    &format!("http://{responder}/.well-known/acme-challenge/tok_123"),
+                                    &[],
+                                    None,
+                                    limits(),
+                                )
+                                .await
+                                .unwrap();
+                                let key_auth = String::from_utf8(resp.body).unwrap();
+                                assert!(key_auth.starts_with("tok_123."), "{key_auth}");
+                                state.lock().1 = true;
+                            }
+                            Validate::Dns(record) => {
+                                let record = std::fs::read_to_string(record).unwrap();
+                                let (name, value) = record.trim().split_once(' ').unwrap();
+                                assert_eq!(name, "_acme-challenge.irc.test");
+                                assert_eq!(B64.decode(value).unwrap().len(), 32, "{value}");
+                                state.lock().1 = true;
+                            }
+                            Validate::Never => {}
+                        }
                         (200, vec![], json!({"status": "valid"}).to_string())
                     }
                     ("POST", "/finalize") => {
                         assert!(payload.contains("\"csr\""));
-                        state.lock().0 = "finalized".into();
                         (200, vec![], json!({"status": "processing"}).to_string())
                     }
                     ("POST", "/order/1") => (200, vec![], json!({"status": "valid", "certificate": format!("{base}/cert")}).to_string()),
                     ("POST", "/cert") => {
-                        let cert = rcgen::generate_simple_self_signed(vec!["irc.test".to_owned()]).unwrap();
+                        let names = state.lock().0.clone();
+                        let cert = rcgen::generate_simple_self_signed(names).unwrap();
                         (200, vec![], cert.cert.pem())
                     }
                     other => panic!("unexpected request {other:?}"),
@@ -782,6 +1001,26 @@ mod tests {
         (format!("{base}/dir"), task)
     }
 
+    fn test_server() -> Arc<Server> {
+        crate::state::Server::new(crate::state::ServerInfo {
+            name: "t".into(),
+            sid: "1AA".into(),
+            network: "n".into(),
+            description: "test server".into(),
+            icon: None,
+            version: "v".into(),
+            created: "c".into(),
+            casemapping: crate::casemap::CaseMapping::Ascii,
+            chantypes: "#".into(),
+            motd: vec![],
+            history_len: 10,
+            history_max_targets: 10,
+            max_channels: 10,
+            cloak_key: None,
+            sts: None,
+        })
+    }
+
     #[tokio::test]
     async fn changed_files_are_reloaded_and_broken_ones_ignored() {
         let dir = tempfile::tempdir().unwrap();
@@ -798,23 +1037,7 @@ mod tests {
             key.display().to_string()
         ))
         .unwrap();
-        let server = crate::state::Server::new(crate::state::ServerInfo {
-            name: "t".into(),
-            sid: "1AA".into(),
-            network: "n".into(),
-            description: "test server".into(),
-            icon: None,
-            version: "v".into(),
-            created: "c".into(),
-            casemapping: crate::casemap::CaseMapping::Ascii,
-            chantypes: "#".into(),
-            motd: vec![],
-            history_len: 10,
-            history_max_targets: 10,
-            max_channels: 10,
-            cloak_key: None,
-            sts: None,
-        });
+        let server = test_server();
         server.apply_config(&config).unwrap();
         server.attach_tls(crate::tls::SharedServerTls::new(
             crate::tls::build_server_config(&config.tls).unwrap(),
@@ -852,36 +1075,196 @@ mod tests {
         watcher.abort();
     }
 
+    fn acme_config(directory: String, dir: &Path, more: &str) -> AcmeConfig {
+        create_private_dir(dir).unwrap();
+        toml::from_str(&format!(
+            "directory = {directory:?}\ndomains = [\"irc.test\"]\n\
+             contact = [\"mailto:ops@irc.test\"]\ndir = {:?}\naccept_terms = true\n{more}",
+            dir.display().to_string()
+        ))
+        .unwrap()
+    }
+
+    /// Issue with a limit. The client polls every 2 s; allow a few rounds.
+    async fn issue_within(config: &AcmeConfig, responder: &Http01) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(30), issue(config, responder))
+            .await
+            .expect("issuance finished")
+    }
+
     #[tokio::test]
     async fn issues_a_certificate_end_to_end_against_a_fake_ca() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("acme");
-        create_private_dir(&dir).unwrap();
-
         let responder = Arc::new(Http01::default());
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http.local_addr().unwrap();
         tokio::spawn(serve_http01(http, responder.clone()));
-        let (directory, ca) = fake_ca(http_addr).await;
+        let (directory, ca) = fake_ca(Validate::Http(http_addr), false).await;
 
-        let config = AcmeConfig {
-            directory,
-            domains: vec!["irc.test".to_owned()],
-            contact: vec!["mailto:ops@irc.test".to_owned()],
-            dir: dir.clone(),
-            http_bind: http_addr,
-            accept_terms: true,
-            renew_before_days: 30,
-        };
+        let mut config = acme_config(directory, &dir, &format!("http_bind = \"{http_addr}\""));
         assert!(renewal_due(&config));
-        // The fake CA's validation polls every 2 s; allow a few rounds.
-        tokio::time::timeout(Duration::from_secs(30), issue(&config, &responder))
-            .await
-            .expect("issuance finished")
-            .expect("issuance succeeded");
+        issue_within(&config, &responder).await.unwrap();
         assert!(dir.join("cert.pem").exists() && dir.join("key.pem").exists());
         assert!(dir.join("account.key").exists());
         assert!(!renewal_due(&config), "a fresh certificate is not due");
+        config.renew_before_days = 1_000_000;
+        assert!(renewal_due(&config), "close to its expiry");
         ca.abort();
+    }
+
+    #[tokio::test]
+    async fn changed_domains_need_a_new_certificate_and_a_refusal_keeps_the_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme");
+        let responder = Arc::new(Http01::default());
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http.local_addr().unwrap();
+        tokio::spawn(serve_http01(http, responder.clone()));
+        let (directory, _ca) = fake_ca(Validate::Http(http_addr), false).await;
+        let (refusing, _other) = fake_ca(Validate::Never, false).await;
+
+        let mut config = acme_config(directory, &dir, &format!("http_bind = \"{http_addr}\""));
+        issue_within(&config, &responder).await.unwrap();
+        config.domains = vec!["IRC.test".to_owned()];
+        assert!(!renewal_due(&config), "names have no case");
+        config.domains = vec!["chat.irc.test".to_owned(), "irc.test".to_owned()];
+        assert!(renewal_due(&config), "a name was added");
+
+        let first = std::fs::read(dir.join("cert.pem")).unwrap();
+        let refused = AcmeConfig {
+            directory: refusing,
+            ..config.clone()
+        };
+        issue_within(&refused, &responder).await.unwrap_err();
+        assert_eq!(std::fs::read(dir.join("cert.pem")).unwrap(), first);
+
+        issue_within(&config, &responder).await.unwrap();
+        assert!(!renewal_due(&config), "both names are in it");
+        config.domains.truncate(1);
+        assert!(renewal_due(&config), "a name was removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dns_01_publishes_a_record_and_removes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme");
+        let record = tmp.path().join("record");
+        let (directory, _ca) = fake_ca(Validate::Dns(record.clone()), false).await;
+        let script = "case $FERRIXD_ACME_ACTION in \
+             present) echo $FERRIXD_ACME_RECORD $FERRIXD_ACME_VALUE > $0 ;; \
+             cleanup) echo removed > $0 ;; esac";
+        let mut config = acme_config(directory, &dir, "challenge = \"dns-01\"\ndns_wait_secs = 0");
+        config.domains = vec!["*.irc.test".to_owned()];
+        config.dns_command = ["/bin/sh", "-c", script, &record.display().to_string()]
+            .map(str::to_owned)
+            .to_vec();
+        issue_within(&config, &Http01::default()).await.unwrap();
+        assert!(!renewal_due(&config));
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "removed\n");
+
+        // What the program says is in the error.
+        config.dns_command[2] = "echo no such zone >&2; exit 3".to_owned();
+        let err = issue_within(&config, &Http01::default()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no such zone"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn an_external_account_is_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme");
+        let (directory, _ca) = fake_ca(Validate::Never, true).await;
+        let mut config = acme_config(directory, &dir, "http_bind = \"127.0.0.1:0\"");
+        config.eab_key_id = Some(EAB.0.to_owned());
+        config.eab_hmac_key_env = Some("FERRIXD_TEST_NO_SUCH_KEY".to_owned());
+        let mut client = Client::connect(&config).await.unwrap();
+        let err = client.ensure_account(&config).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("$FERRIXD_TEST_NO_SUCH_KEY"),
+            "{err:#}"
+        );
+        // The CA checks the signature. The key as shown, with padding.
+        let url = client.directory.new_account.clone();
+        let key = base64::engine::general_purpose::URL_SAFE.encode(EAB.1);
+        let binding = external_binding(EAB.0, &key, &url, &client.jwk).unwrap();
+        client
+            .post(
+                &url,
+                Some(&json!({ "termsOfServiceAgreed": true, "externalAccountBinding": binding })),
+            )
+            .await
+            .unwrap();
+        assert!(external_binding(EAB.0, "not base64!", &url, &client.jwk).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_order_waits_also_at_the_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme");
+        create_private_dir(&dir).unwrap();
+        // An authority that hangs up on everybody.
+        let ca = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::Config::from_toml(&format!(
+            "[server]\nname = \"t\"\ntls_bind = \"127.0.0.1:0\"\n[tls.acme]\n\
+             domains = [\"irc.test\"]\ndirectory = \"http://{}\"\ndir = {:?}\n\
+             http_bind = \"127.0.0.1:0\"\naccept_terms = true\n",
+            ca.local_addr().unwrap(),
+            dir.display().to_string()
+        ))
+        .unwrap();
+        let server = test_server();
+        server.apply_config(&config).unwrap();
+        tokio::spawn(run(server.clone()));
+        let asked = async || {
+            tokio::time::timeout(Duration::from_secs(1), ca.accept())
+                .await
+                .is_ok()
+        };
+        assert!(asked().await);
+        assert!(!asked().await, "asked again at once");
+        // An operator who repaired something does not have to wait.
+        server.apply_config(&config).unwrap();
+        assert!(asked().await);
+    }
+
+    #[tokio::test]
+    async fn a_rehash_starts_the_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme");
+        create_private_dir(&dir).unwrap();
+        // A free port, for the responder to take.
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = free.local_addr().unwrap();
+        drop(free);
+        let (directory, _ca) = fake_ca(Validate::Http(http_addr), false).await;
+        let config = |domains: &str| {
+            crate::config::Config::from_toml(&format!(
+                "[server]\nname = \"t\"\ntls_bind = \"127.0.0.1:0\"\n[tls.acme]\n\
+                 domains = [{domains}]\ndirectory = {directory:?}\ndir = {:?}\n\
+                 http_bind = \"{http_addr}\"\naccept_terms = true\n",
+                dir.display().to_string()
+            ))
+            .unwrap()
+        };
+        let server = test_server();
+        tokio::spawn(run(server.clone()));
+        let issued = async |domains: &str| {
+            let config = config(domains);
+            server.apply_config(&config).unwrap();
+            let acme = config.tls.acme.unwrap();
+            for _ in 0..200 {
+                if !renewal_due(&acme) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        assert!(issued("\"irc.test\"").await, "no certificate");
+        assert!(
+            issued("\"irc.test\", \"new.irc.test\"").await,
+            "not renewed"
+        );
     }
 }

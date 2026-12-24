@@ -13,7 +13,7 @@ Valid before any subcommand:
 | `-c, --config <PATH>` | `ferrixd.toml` | config file path |
 | `--log <FILTER>` | — | log filter, overrides `RUST_LOG` (e.g. `debug`, `info,ferrixd::link=debug`) |
 | `--log-format <FMT>` | `full` | `full` \| `compact` \| `pretty` \| `json`; overrides `[logging] format` |
-| `--color <WHEN>` | `auto` | `auto` \| `always` \| `never` |
+| `--color <WHEN>` | `auto` | `auto` \| `always` \| `never`; `auto` means on a terminal, unless `NO_COLOR` is set |
 
 Exit status: `0` on success; any error prints `error: …` to stderr and
 exits `1`.
@@ -47,7 +47,11 @@ ferrixd -c /etc/ferrixd/ferrixd.toml check
 ```
 
 Loads and validates the configuration **and builds the TLS material** —
-certificate/key errors surface here rather than at startup. Prints a
+certificate/key errors surface here rather than at startup. It also refuses
+what could not work: rates or timeouts of `0`, two listeners on one address,
+names that occur twice, malformed password hashes, unknown privileges. What
+works but is probably not meant is a warning, for example a ban that matches
+everybody. A start and `REHASH` apply the same rules. Prints a
 colorized summary of what a `run` would start (listeners, limits, counts of
 accounts/operators/bans, persistence, metrics, links, plugins). Exits
 non-zero on any problem; designed as a CI/deploy gate.
@@ -163,7 +167,7 @@ ferrixd ctl drain --wait --timeout 120
 | `account set-password <name> <password>` | set its password |
 | `channel register <#chan> <founder>` / `channel drop <#chan>` / `channel list` | channel registrations |
 | `channel set-modes <#chan> <modes> [args…]` | change modes as the server (propagated) |
-| `bans list` / `bans add\|del kline\|gline\|dline <mask> [reason]` | server bans |
+| `bans list` / `bans add kline\|gline\|dline [-force] [<duration>] <mask> [reason]` / `bans del …` | server bans, [with an end](/guide/operators#how-long-and-how-wide) such as `1d12h` if you like |
 | `bans purge <set-by>` | remove every K/G-Line set by one source, e.g. `plugin:netguard` (G-Line removals propagate) |
 | `plugins` | loaded plugins with their live grants and call/block/trap counters |
 | `plugin revoke <plugin> <capability>` | revoke a grant from a running plugin until the next `REHASH` |
@@ -232,6 +236,9 @@ Emits a shell-completion script to stdout. See
 | --- | --- |
 | `SIGINT` (Ctrl-C) | graceful shutdown |
 | `SIGTERM` | graceful shutdown (what `systemctl stop` / `docker stop` send) |
+| `SIGHUP` | reload the configuration, like `REHASH`; with an error in the file, the running configuration stays |
 
-Graceful shutdown drains the persistence write queue (2-second grace) and
-closes connections cleanly.
+A graceful shutdown tells clients and linked servers that the server stops
+(or restarts) and closes their connections, for at most 3 seconds. Then it
+writes the queued history (2-second grace) and the stores of the plugins.
+`SIGHUP` does not exist on Windows: use `REHASH` or `ferrixd ctl rehash`.

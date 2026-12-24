@@ -31,6 +31,7 @@ Each layer knows only the ones below it.
 | `src/main.ts` | entry point: reads `/config.json`, logs in, builds `IrcClient`, `Chat` and `CallManager`, shows the login screen or the chat |
 | `src/irc/` | `message.ts` parses and serializes lines, `client.ts` is the connection, `sasl.ts` the logins, `split.ts` cuts long texts |
 | `src/state.ts` | `Chat` with its `Buffer`s: the conversations |
+| `src/history.ts`, `src/moderation.ts`, `src/ignore.ts`, `src/account.ts` | parts of the model: what older lines and playback change, modes and bans, the ignore list, the `ACCOUNT` commands |
 | `src/calls/` | `manager.ts` runs calls; `peer.ts` one WebRTC connection, `sfu.ts` the LiveKit session, `media.ts` devices, `platform.ts` wake lock and media keys, `e2ee.ts` keys and frame encryption |
 | `src/ui/` | the views; `dom.ts` has the building blocks |
 | `src/i18n.ts` | every text, in English and German |
@@ -73,6 +74,10 @@ signal: `chat.buffers`, `chat.active`, `buffer.lines`, `buffer.members`,
 
 - **Values in signals are replaced, not changed.** `buffer.lines.value =
   [...]` updates the views; pushing to the old array does not.
+- **`buffer.lines` is a window** of at most 1,000 lines on the conversation. It
+  moves through the history in both directions; `buffer.newer` holds
+  what arrived while it does not reach the newest message, and is `null`
+  otherwise.
 - **Messages have a stable `key`** (the server's message ID, or a local one),
   which the message list uses to keep its rows.
 - **Only the model changes the model.** Views call methods (`chat.say`,

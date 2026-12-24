@@ -66,7 +66,7 @@ Connected clients see the upload endpoint in `ISUPPORT`:
 | --- | --- |
 | `POST /upload` with `Authorization: Basic <account:password>` (or `Bearer <token>`, see below), `Content-Type` (`application/vnd.ferrix.encrypted` unless `encryption = "optional"`, see [below](#end-to-end-encryption)) and optionally `Content-Disposition: attachment; filename="…"` | `201 Created`, `Location: <file URL>` (also the body) |
 | `HEAD` / `OPTIONS /upload` | `Accept-Post` lists the accepted types; CORS preflight for browser clients |
-| `GET /files/<id>/<name>` | the file — no authentication, the random id is the capability |
+| `GET /files/<id>/<name>` | the file — no authentication, the random id is the capability. With `Range`, a part of it (`206`), so players can seek; with `If-None-Match`, `304` if nothing changed |
 | `DELETE /files/<id>` (Basic or Bearer auth) | `204` — owners can delete their uploads |
 
 With `encryption = "optional"`, a plain upload:
@@ -220,6 +220,8 @@ else.
 - File names are sanitised (no paths, quotes or control characters).
 - Voice messages (`audio/ogg`, `audio/opus`) are checked against
   `voice_max_secs` by reading the Ogg stream's final granule position.
+- A download is passed on as it is read from the disk or the bucket, so many
+  large ones at once do not fill the memory.
 - Expired files are purged hourly; dropping an account deletes its uploads.
 
 ## S3-compatible storage

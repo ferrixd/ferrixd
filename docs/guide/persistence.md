@@ -39,12 +39,12 @@ written through two different paths:
 | Path | What uses it | When it is durable |
 | --- | --- | --- |
 | **Write-behind queue** (`persist.rs`) | message history: `PRIVMSG`/`NOTICE`, kept `TAGMSG`s, channel events, redactions, channel renames, DM-history erasures | when the writer thread's transaction containing the operation commits — independent of delivery, which never waits for it |
-| **Synchronous store** (`chanreg.rs`) | registered channels, accounts (credentials, e-mail, certificate fingerprints, passkeys, profiles, login tokens), the E2EE key directory, Web Push keys and subscriptions, server secrets | before the command that changed it gets its reply: the write happens inside the command. Exceptions: a failed write for a **channel registration**, an **account registration** or a **published E2EE device key** is only logged and the command still succeeds (see [Shutdown and crash behaviour](#shutdown-and-crash-behaviour)) |
+| **Synchronous store** (`chanreg.rs`) | registered channels (with topic, modes, access list, bans and exceptions), bans of the network (K-, D- and G-Lines set at runtime), accounts (credentials, e-mail, certificate fingerprints, passkeys, profiles, login tokens), the E2EE key directory, Web Push keys and subscriptions, server secrets | before the command that changed it gets its reply: the write happens inside the command. Exceptions: a failed write for a **channel registration**, an **account registration** or a **published E2EE device key** is only logged and the command still succeeds (see [Shutdown and crash behaviour](#shutdown-and-crash-behaviour)) |
 
 Some state is **not** persisted at all and starts over after a restart:
-read markers (`MARKREAD`), upload tokens (`ACCOUNT TOKEN`), live
-sessions, channel membership and the modes of unregistered channels,
-`MONITOR` lists, active calls, and plugin key-value state unless
+read markers (`MARKREAD`), upload tokens (`ACCOUNT TOKEN`), codes for
+forgotten passwords, live sessions, channel membership and the modes of unregistered channels,
+`MONITOR` and `SILENCE` lists, active calls, and plugin key-value state unless
 `[plugins] state_dir` is set. Settings changed at runtime (`ferrixd ctl
 set`, the admin dashboard) are kept in the JSON file named by
 `[admin] overrides`, not in SQLite — without it they last until the next
@@ -125,7 +125,7 @@ two servers is persisted (or lost) independently on each.
 | How the process ends | What happens to the queue | Possible loss |
 | --- | --- | --- |
 | `ferrixd ctl drain --wait` | refuses new connections, disconnects clients, queues one flush barrier, waits until everything accepted **before the barrier** is committed or failed, then shuts down; `--wait` returns only when that is done (exit code 0, or 3/4 on timeout or failed writes). Bare `ctl drain` only *starts* the drain and returns at once | operations that *failed* (counted); traffic from linked servers that arrived after the barrier is covered only by the final 2 s shutdown wait |
-| `SIGTERM`, `SIGINT` (Ctrl-C), `docker stop`, `systemctl stop`, `RESTART` | a flush barrier is queued and the server waits **up to 2 s** for it; a warning is logged if the queue does not drain in time | what was still uncommitted after 2 s |
+| `SIGTERM`, `SIGINT` (Ctrl-C), `docker stop`, `systemctl stop`, `RESTART` | clients and links are told and closed, plugin stores are written, a flush barrier is queued and the server waits **up to 2 s** for it; a warning is logged if the queue does not drain in time | what was still uncommitted after 2 s |
 | crash, `kill -9`, OOM kill | nothing — the writer thread dies with the process | everything accepted but not committed |
 | power loss, kernel panic | as a crash; committed transactions survive because the WAL was synced | everything accepted but not committed |
 | disk full / database locked for a long time | operations wait in memory while the writer retries; a batch is given up after about a minute while the database is locked, after about 16 s for an immediate error such as a full disk | the failed batches (counted), and memory grows meanwhile |
@@ -169,7 +169,7 @@ know your own window, alert on `ferrixd_persist_pending` and
 
 | Setting | Default | Effect on persistence |
 | --- | --- | --- |
-| `[persistence] path` | unset | no `[persistence]` block: nothing is written, history lives only in memory, registrations and self-registered accounts are not available |
+| `[persistence] path` | unset | no `[persistence]` block: nothing is written, history, channel registrations and self-registered accounts live only in memory, until the process ends; `SEARCH` is not offered |
 | `[persistence] load_limit` | `5000` | how many of the most recent rows are loaded back into the in-memory rings at startup — older rows stay on disk but are not served by `CHATHISTORY` |
 | `[persistence] search` | `true` | offers `SEARCH` to clients. The FTS5 index and its triggers are created and maintained either way, so `false` does not remove the write cost |
 | `[limits] history_len` / `history_max_targets` | `500` / `50000` | the in-memory rings that serve requests; independent of what is on disk |

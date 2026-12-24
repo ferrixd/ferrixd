@@ -15,7 +15,12 @@ this protocol and TS6 at the edge of the network.) Operational guide:
   escaping), with a dedicated frame budget of **16,384 bytes** per line.
 - **Bounded mailbox** — each link's outbound queue holds 4096 frames; a
   peer that stops reading is disconnected rather than ballooning memory.
-- **Reconnect** — the dialing side retries every 30 seconds, forever.
+- **Keepalive** — since 1.16, a server that hears nothing from a peer for 60
+  seconds sends `PING`, and closes the link if nothing comes for another 60.
+  Any line counts as a sign of life, and every version answers `PING`.
+- **Reconnect** — the dialing side retries every 30 seconds, forever. A host
+  name is resolved for each attempt; resolving and connecting may take 10
+  seconds together, then the TLS and the link handshake 10 seconds each.
 
 ## Handshake
 
@@ -118,7 +123,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 
 | Frame | Meaning |
 | --- | --- |
-| `SACCT <account> <updated_ms> :<fields>` | a self-registered account was created or changed; `fields` is a `key=value;…` list (IRCv3 tag escaping) carrying the Argon2id hash, SCRAM credential, certificate fingerprints, e-mail, verification state and pending code *hash* — and, since 1.6, the account's passkeys (`pk`: public keys, sign counters and names, never a private key), its WebAuthn user handle (`uh`) and its profile (`pf`: the `draft/metadata-2` profile keys as JSON). Unknown fields are ignored, so a 1.5 peer keeps the rest of the record and simply does not learn passkeys or profiles. A 1.6 sender adds the marker `x=1`; a record without it comes from an older peer, and the receiver keeps its own passkeys, user handle and profile for that account instead of clearing them. A record is never stored over a newer one, also in the database. Last writer wins by `updated_ms`; config-seeded accounts are never overwritten. Burst to every new peer. Added in 1.4 |
+| `SACCT <account> <updated_ms> :<fields>` | a self-registered account was created or changed; `fields` is a `key=value;…` list (IRCv3 tag escaping) carrying the Argon2id hash, SCRAM credential, certificate fingerprints, e-mail, verification state and pending code *hash* — and, since 1.6, the account's passkeys (`pk`: public keys, sign counters and names, never a private key), its WebAuthn user handle (`uh`) and its profile (`pf`: the `draft/metadata-2` profile keys as JSON). Unknown fields are ignored, so a 1.5 peer keeps the rest of the record and simply does not learn passkeys or profiles. Since 1.16, `rs` is the time (epoch ms) of the last password reset, merged as the later of both sides: a receiver that did not know of it logs out the account's sessions, also after a split. A 1.6 sender adds the marker `x=1`; a record without it comes from an older peer, and the receiver keeps its own passkeys, user handle and profile for that account instead of clearing them. A record is never stored over a newer one, also in the database. Last writer wins by `updated_ms`; config-seeded accounts are never overwritten. Burst to every new peer. Added in 1.4 |
 | `SACCTDEL <account> <updated_ms>` | the account was dropped; ignored if the receiver holds a newer copy. Every server deletes its own channel registrations, read markers and DM history for it and logs out its local sessions |
 | `SKEY <account> <device> <updated_ms> :<record\|*>` | an E2EE key-directory device was published, had a prekey consumed, or (`*`) was removed; `record` is the device's JSON bundle. Last writer wins by `updated_ms`; removals are kept as tombstones so an older record cannot revive a device. Devices and tombstones are burst to every new peer. Added in 1.4 |
 
@@ -157,6 +162,7 @@ and the TS6 bridge does not carry channel-call frames. On a netsplit each server
 | --- | --- |
 | `SWALLOPS <source> :<text>` | operator broadcast, fanned out to `+w` users on every server |
 | `SBAN <+\|-> <mask> <setby> :<reason>` | network ban (G-Line) add/remove, applied as a local K-Line everywhere. On a 1.8+ server, a removal with the reason `by-setter` ends only the G-Line `<setby>` set on the mask, and any other removal ends every G-Line on it (local K-Lines stay). A server before 1.8 removes every ban on the mask for any `SBAN -`, its local K-Lines included |
+| `SBANEND <mask> <setby> <unix-seconds>` | when the G-Line that `<setby>` has just set on `<mask>` ends; follows its `SBAN +`. Every server ends it then by itself, and the server it was set on also sends `SBAN -` with the reason `by-setter`, for peers that ignore this frame. Added in 1.16 |
 
 Like `KILL`, these are trusted network-wide (every link is mutually
 authenticated); they are flooded to all links rather than routed.
@@ -223,7 +229,10 @@ ends up with it too.
 
 A server that recreates a channel from a registration it holds (registered
 channels are kept per server) restates the saved topic and modes the same
-way right after the first `SJOIN`.
+way right after the first `SJOIN`. If that `SJOIN` gives operator status to an
+account that is neither the founder nor on the access list with `OP`, the
+server takes it back with an `SMODE` in its own name (since 1.16). A burst is
+taken as it is.
 
 ## Routing & security invariants
 

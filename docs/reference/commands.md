@@ -12,11 +12,11 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 | Command | Who | Description |
 | --- | --- | --- |
 | `CAP LS 302` / `REQ` / `END` / `LIST` | ○ | capability negotiation; `REQ` is all-or-nothing — one unknown token NAKs the whole request |
-| `AUTHENTICATE <mech\|payload\|*>` | ○ | SASL (`PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`); 400-byte chunking; `*` aborts. A registered `sasl` client may re-run it to switch/add an account (SASL 3.2 reauth); a failed attempt keeps the current login |
+| `AUTHENTICATE <mech\|payload\|*>` | ○ | SASL (`PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, and `WEBAUTHN` with [passkeys](/guide/accounts#passkeys-webauthn)); 400-byte chunking; `*` aborts. A registered `sasl` client may re-run it to switch/add an account (SASL 3.2 reauth); a failed attempt keeps the current login |
 | `PASS <password>` | ○ | connection password; required before registration completes when `[server].password` is configured (464 otherwise) |
 | `WEBIRC <password> <gateway> <host> <ip> [opts]` | ○ | trusted gateway spoofs a client's host/IP; must be the connection's first command, from an allow-listed source, with a matching secret ([`[[webirc]]`](/reference/config#webirc-optional-repeatable)) |
-| `NICK <nick>` | ○ | set/change nick (≤ 30 chars; refused if held anywhere on the network) |
-| `USER <user> 0 * :<realname>` | ○ | complete registration |
+| `NICK <nick>` | ○ | set/change nick (≤ 30 chars; refused if held anywhere on the network); 5 changes in 20 seconds, then `438` ([`nick_changes`](/reference/config#limits-optional)) |
+| `USER <user> 0 * :<realname>` | ○ | complete registration; `<user>` is cut to 10 characters, spaces, `@`, `!`, `*` and other special characters are dropped |
 | `PING <token>` / `PONG` | ○ | keepalive (client `PONG` answers the server's idle ping) |
 | `QUIT [:<reason>]` | ○ | disconnect gracefully |
 | `SERVICE <name> * <distribution> <type> * :<info>` | ○ | register as an RFC 2812 **service** instead of `NICK`/`USER`; needs a matching [`[[services]]`](/reference/config#services-optional-repeatable) entry and its password sent with `PASS` first (464 + disconnect otherwise). Replies 383/002/004. See [Services](#services) |
@@ -28,12 +28,12 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 | --- | --- | --- |
 | `PRIVMSG <target> :<text>` | | message a channel or user; single target per command (`TARGMAX=PRIVMSG:1`); recorded in history; may be vetoed by a [plugin](/guide/plugins) (`FAIL PRIVMSG MSG_BLOCKED`) |
 | `NOTICE <target> :<text>` | | as PRIVMSG, but never generates automatic replies |
-| `TAGMSG <target>` | | client-tags-only message (reactions, typing indicators) — requires `message-tags` |
+| `TAGMSG <target>` | | client-tags-only message (reactions, typing indicators) — requires `message-tags`; whoever may not speak in a channel (`+m`, `+n`, bans, mutes) may not send these either (404); may be vetoed by a [plugin](/guide/plugins) (`FAIL TAGMSG MSG_BLOCKED`) |
 | `BATCH +<ref> <type>` … `BATCH -<ref>` | | client-initiated batches; `draft/multiline` batches are accepted (≤ 100 lines) |
 | `AWAY [:<reason>]` | ○ | set/clear away state (`away-notify` broadcasts to common channels; propagated over S2S); with `draft/pre-away`, accepted before registration completes |
 | `SETNAME :<realname>` | | change realname live (`setname` cap; propagated over S2S); at most `NAMELEN` (150) characters, else `FAIL SETNAME INVALID_REALNAME`; 5 changes per minute, then `FAIL SETNAME CANNOT_CHANGE_REALNAME`. `USER` cuts a longer realname to `NAMELEN` |
 
-STATUSMSG: `PRIVMSG`/`NOTICE` to `@#chan` or `+#chan` deliver only to
+STATUSMSG: `PRIVMSG`/`NOTICE`/`TAGMSG` to `@#chan` or `+#chan` deliver only to
 members holding at least that prefix (advertised as `STATUSMSG=@+`).
 Status-targeted messages are not recorded in the shared channel history.
 
@@ -49,8 +49,11 @@ Status-targeted messages are not recorded in the shared channel history.
 | `INVITE [<nick> <#chan>]` | @ | invite (op-only when `+i`); lifts `+i` for the next join, and the member limit `+l` if an op invites; `invite-notify` informs other ops; works cross-server; with no arguments lists your pending invitations (336/337) |
 | `KNOCK <#chan>` | | ask the ops of an invite-only channel for an invitation (710 to ops, 711 to you) |
 | `NAMES <#chan>[,<#chan>…]` | | member list of up to 10 channels, ended by one `366` that repeats the list, with prefixes (`multi-prefix`, `userhost-in-names` honored); `@` symbol marks a secret channel |
-| `LIST [filters]` | | channel directory; `+s` channels hidden from non-members; `SAFELIST`; ELIST filters: `>n`/`<n` member counts, `C<n`/`C>n` creation age, `T<n`/`T>n` topic age (minutes), name masks and `!mask` |
+| `LIST [filters]` | | channel directory; `+s` channels hidden from non-members; `SAFELIST`; ELIST filters: `>n`/`<n` member counts, `C<n`/`C>n` creation age, `T<n`/`T>n` topic age (minutes), name masks and `!mask`; several names or filters are separated by commas. A long list is sent as fast as you read it |
 | `REGISTER <#chan>` | @ | register the channel to your account (founder, persisted topic/modes, auto-op) — [details](/guide/channels#channel-registration) |
+| `CHANNEL <#chan> ACCESS [LIST]` / `ACCESS ADD <account> <OP\|VOICE>` / `ACCESS DEL <account>` | | who gets `+o` or `+v` when joining your registered channel (founder; operators with `accounts`) — [details](/guide/channels#sharing-and-handing-over) |
+| `CHANNEL <#chan> TRANSFER <account>` | | make another account the founder |
+| `CHANNEL <#chan> DROP`, `UNREGISTER <#chan>` | | end the registration |
 
 ## Queries
 
@@ -63,14 +66,14 @@ Status-targeted messages are not recorded in the shared channel history.
 | `ISON <nick>…` | | presence poll |
 | `MONITOR +/-/C/L/S <nicks>` | | server-side presence notifications (730/731); ≤ 100 entries; presence is **network-wide** (a nick on a linked server counts as online); with `extended-monitor`, watchers also receive AWAY/ACCOUNT/SETNAME/CHGHOST for monitored nicks |
 | `WATCH [+nick\|-nick\|C\|L\|S]…` | | the legacy spelling of MONITOR (600–607); shares the same watch list and its limit of 100 entries (`512` when full) |
-| `SILENCE [+mask\|-mask]` | | personal server-side ignore list (≤ 32 masks, `SILENCE=32`): private messages from a matching mask are dropped, local or remote |
+| `SILENCE [+mask\|-mask]` | | personal server-side ignore list (≤ 32 masks, `SILENCE=32`): private messages, tag messages and invitations from a matching mask are dropped, local or remote, and stay out of your history and search |
 | `MAP` | | the network as a tree of servers (015/017) |
 | `LUSERS` | | population statistics incl. operators (252) and unknown connections (253) |
 | `MOTD` | | message of the day |
-| `VERSION` / `TIME` / `ADMIN` / `INFO` | | server metadata |
+| `VERSION` / `TIME` / `ADMIN` / `INFO` | | server metadata; `ADMIN` answers what `[server] admin_*` says |
 | `ISUPPORT` | | the `RPL_ISUPPORT` (005) list again; with `draft/extended-isupport` also before registration, and in a `draft/isupport` batch when `batch` is negotiated too |
 | `LINKS` | | the servers of the network with uplinks and hop counts (364/365) |
-| `STATS u\|o\|k\|d` | | uptime is public; operator/ban reports require the oper flag |
+| `STATS u\|o\|k\|g\|d` | | uptime is public; operators (`o`), K-, G- and D-lines need the `inspect` privilege |
 | `HELP [topic]`, `HELPOP [topic]` | | command index, or usage for one command (704/705/706) |
 | `TRACE [<server\|nick>]` | | this server's connections and links (200–209, 262). IRC operators see every connection (205 users, 203 unregistered); others see only operators (204), services (207) and links (206). A remote target answers with the next hop (200 `RPL_TRACELINK`); unknown → 402 |
 | `SERVLIST [<mask> [<type>]]` | | the services visible from here (234/235) |
@@ -153,27 +156,34 @@ differs with the old one:
 | `ACCOUNT INFO\|PASSWORD\|CERT\|EMAIL\|DROP …` | | manage your self-registered account; `ACCOUNT SET <account> …` for operators — [details](/guide/accounts#managing-your-account-account) |
 | `ACCOUNT PASSKEY CHALLENGE\|DATA\|ADD\|LIST\|DEL\|RENAME …` | | enrol and manage passkeys (WebAuthn) — [details](/guide/accounts#passkeys-webauthn) |
 | `ACCOUNT LOGINTOKEN [REVOKE <token\|*>]` | | a 30-day "stay logged in" token, used as the SASL `PLAIN` password — [details](/guide/accounts#staying-logged-in-account-logintoken) |
+| `ACCOUNT RESET <account> [<code> <new password>]` | ○ | forgotten password: have a code sent to the account's address, then set a new password with it — [details](/guide/accounts#forgotten-password) |
 | `ACCOUNT TOKEN` | | a 12-hour bearer token for the HTTP endpoints (uploads) for sessions logged in without a password — [details](/guide/accounts#upload-tokens-account-token) |
-| `OPER <name> <password>` | | authenticate as an IRC operator; the block's optional `hosts` list gates by hostmask/IP (491), then the password is checked (464/381) |
+| `OPER <name> <password>` | | authenticate as an IRC operator; the block's optional `hosts` list gates by hostmask/IP (491), then the password is checked (464/381). An unknown name answers 464, too |
 
 *(Both spellings of `REGISTER` — channel and account — are distinguished by
 the first parameter: `#`-prefixed = channel registration.)*
 
 ## Operator commands
 
-All require the oper flag; without it: `481 ERR_NOPRIVILEGES`. Guide:
-[Operators & Moderation](/guide/operators).
+All require the oper flag; without it: `481 ERR_NOPRIVILEGES`. With an
+[operator class](/guide/operators#operator-classes) that does not allow the
+command: `723 ERR_NOPRIVS`. Guide: [Operators & Moderation](/guide/operators).
+
+`<duration>` is a number of minutes or such as `1d12h`
+([details](/guide/operators#how-long-and-how-wide)).
 
 | Command | Description |
 | --- | --- |
 | `KILL <nick>[,<nick>] :<reason>` | forcibly disconnect users — local or on any linked server; server names are refused (483) |
-| `KLINE <mask> :<reason>` / `UNKLINE <mask>` | host-mask ban at registration (+ kills current matches), this server only |
-| `GLINE <mask> :<reason>` / `UNGLINE <mask>` | network-wide ban: applied like a K-Line on every linked server |
-| `DLINE <ip-mask> :<reason>` / `UNDLINE <ip-mask>` | IP ban at TCP accept — cheapest rejection, pre-TLS |
-| `CHGHOST <nick> <user> <host>` | change a user's displayed user@host (`chghost` cap broadcast; propagated over S2S) |
+| `KLINE [-force] [<duration>] <mask> :<reason>` / `UNKLINE <mask>` | host-mask ban at registration (+ kills current matches), this server only |
+| `GLINE [-force] [<duration>] <mask> :<reason>` / `UNGLINE <mask>` | network-wide ban: applied like a K-Line on every linked server |
+| `DLINE [-force] [<duration>] <address, range or glob> :<reason>` / `UNDLINE <ip-mask>` | IP ban at TCP accept — cheapest rejection, pre-TLS |
+| `CHGHOST <nick> [<user>] <host>` | change a user's displayed user@host (`chghost` cap broadcast; propagated over S2S). The host takes letters, digits and `.-_:/`, at most 63 characters |
+| `SAMODE <channel> <modes> [<args>]` | change a channel's modes without being its operator; the channel is told |
+| `SAJOIN <channel>` | join an existing channel past bans, `+i`, `+k` and `+l`; the channel is told |
 | `WALLOPS :<text>` | broadcast to all `+w` users, network-wide |
 | `GLOBOPS :<text>` (`OPERWALL`) | the same broadcast, marked `[GLOBOPS]` |
-| `REHASH` | hot-reload the reloadable configuration (accounts, operators, bans, MOTD, connection password, WEBIRC, services, link definitions, registration, nicks, DNSBL, multiclient, calls, E2EE, upload limits, plugin grants) and the TLS certificate/key — no restart, no dropped connections (382). Full list: [What `REHASH` reloads](/reference/config#what-rehash-reloads) |
+| `REHASH` | hot-reload the reloadable configuration (accounts, operators and their classes, bans, MOTD, link definitions, most feature sections, plugin grants) and the TLS certificate/key — no restart, no dropped connections (382). Full list: [What `REHASH` reloads](/reference/config#what-rehash-reloads) |
 | `CONNECT <name>` | bring up a configured S2S link at runtime (one attempt); `402 ERR_NOSUCHSERVER` if the name is not a configured `[[links]]` peer |
 | `SQUIT <server> [:reason]` | disconnect a directly-linked peer (by name or SID); the peer and the subtree behind it split off; `402` if not directly linked |
 | `DIE` | graceful shutdown of this server (announced via WALLOPS) |
@@ -186,29 +196,32 @@ arrive as `FAIL <command> <code> [context] :<description>`; without the
 cap, the same content falls back to a server `NOTICE`. Commands whose
 specification requires standard replies (`BATCH`, `CHATHISTORY`,
 `MARKREAD`, `METADATA`, `REDACT`, `REGISTER`, `RENAME`, `SEARCH`,
-`VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. Codes ferrixd emits:
+`VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. So does any
+command that is not valid UTF-8 (`INVALID_UTF8`). The other codes ferrixd emits:
 
 | Command | Codes |
 | --- | --- |
+| `CHANNEL` | `NEED_MORE_PARAMS`, `NOT_REGISTERED`, `FOUNDER_REQUIRED`, `NO_SUCH_ACCOUNT`, `INVALID_LEVEL`, `ACCESS_FULL`, `NOT_LISTED`, `UNKNOWN_SUBCOMMAND` |
 | `BATCH` | `INVALID_REFTAG`, `UNKNOWN_TYPE`, `TIMEOUT` (client-batch: the batch's lines are dropped); `MULTILINE_INVALID_TARGET`, `MULTILINE_INVALID`, `MULTILINE_MAX_LINES`, `MULTILINE_MAX_BYTES` |
 | `CHATHISTORY` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `INVALID_PARAMS` |
 | `SETNAME` | `INVALID_REALNAME`, `CANNOT_CHANGE_REALNAME` |
 | `LISTING` | `INVALID_CHALLENGE` |
-| `JOIN` | `JOIN_BLOCKED` (plugin veto) |
+| `JOIN`, `PART`, `KICK`, `INVITE`, `MODE` | `JOIN_BLOCKED`, `PART_BLOCKED`, `KICK_BLOCKED`, `INVITE_BLOCKED`, `MODE_BLOCKED` (plugin veto) |
+| `KNOCK` | `CANNOT_KNOCK` (no channel operator can be reached) |
 | `PRIVMSG`/`NOTICE` | `MSG_BLOCKED` (plugin veto) |
 | `TOPIC` | `TOPIC_BLOCKED` (plugin veto) |
 | `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `INVALID_KEY`, `INVALID_VALUE`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `TEMPORARILY_UNAVAILABLE`; [other names](#metadata) for `draft/metadata-2` |
 | `MARKREAD` | `NEED_MORE_PARAMS`, `INVALID_PARAMS` |
 | `REDACT` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `UNKNOWN_MSGID`, `REDACT_FORBIDDEN` |
 | `RENAME` | `NEED_MORE_PARAMS`, `CANNOT_RENAME`, `CHANNEL_NAME_IN_USE` |
-| `REGISTER` | `NEED_MORE_PARAMS`, `BAD_ACCOUNT_NAME`, `ACCOUNT_EXISTS`, `ALREADY_AUTHENTICATED`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
+| `REGISTER` | `NEED_MORE_PARAMS`, `COMPLETE_CONNECTION_REQUIRED`, `BAD_ACCOUNT_NAME`, `WEAK_PASSWORD`, `ACCOUNT_EXISTS`, `ALREADY_AUTHENTICATED`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
 | `VERIFY` | `NEED_MORE_PARAMS`, `INVALID_CODE`, `TEMPORARILY_UNAVAILABLE` |
 | `SEARCH` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `INTERNAL_ERROR` |
-| `TAGMSG` | `INVALID_CALL`, `CALL_NOT_ALLOWED`, `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`, `ACCOUNT_REQUIRED`, `RATE_LIMITED` (call signalling) |
+| `TAGMSG` | `MSG_BLOCKED` (plugin veto); `INVALID_CALL`, `CALL_NOT_ALLOWED`, `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`, `ACCOUNT_REQUIRED`, `RATE_LIMITED` (call signalling) |
 | `CALL` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `NOT_ON_CHANNEL`, `NO_SUCH_CALL`, `CALL_NOT_ALLOWED`, `NOT_PERMITTED`, `ALREADY_ACTIVE`, `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`, `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`, `CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED`, `RELAY_UNAVAILABLE` (`ICE`, or a mesh `START`/`JOIN`, under `relay_only` without TURN) |
 | `WEBPUSH` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `MAX_REGISTRATIONS`, `INTERNAL_ERROR` |
 | `KEYS` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `INVALID_BUNDLE`, `TOO_MANY_DEVICES`, `TOO_MANY_PREKEYS`, `NO_SUCH_DEVICE`, `RATE_LIMITED` |
-| `ACCOUNT` | `NEED_MORE_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`; passkeys: `PASSKEYS_DISABLED`, `PASSKEY_NO_CHALLENGE`, `PASSKEY_INVALID`, `PASSKEY_IN_USE`, `PASSKEY_TOO_LONG`, `TOO_MANY_PASSKEYS`, `NO_SUCH_PASSKEY` |
+| `ACCOUNT` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `RESET_UNAVAILABLE`, `INVALID_CODE`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`; passkeys: `PASSKEYS_DISABLED`, `PASSKEY_NO_CHALLENGE`, `PASSKEY_INVALID`, `PASSKEY_IN_USE`, `PASSKEY_TOO_LONG`, `TOO_MANY_PASSKEYS`, `NO_SUCH_PASSKEY` |
 
 ## Services
 

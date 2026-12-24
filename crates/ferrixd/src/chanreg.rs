@@ -11,6 +11,7 @@
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::scram::ScramCreds;
@@ -34,6 +35,17 @@ pub const MODE_ANONYMOUS: u32 = 128;
 /// `+C` (no CTCP).
 pub const MODE_NO_CTCP: u32 = 256;
 
+/// A stored JSON value; the default for a row from before the column, or
+/// one that cannot be read.
+fn from_json<T: Default + serde::de::DeserializeOwned>(text: Option<String>) -> T {
+    text.and_then(|t| {
+        serde_json::from_str(&t)
+            .inspect_err(|err| warn!(%err, "unreadable value in the channels table"))
+            .ok()
+    })
+    .unwrap_or_default()
+}
+
 /// A persisted channel registration.
 #[derive(Debug, Clone)]
 pub struct RegisteredChannel {
@@ -55,6 +67,63 @@ pub struct RegisteredChannel {
     pub key: Option<String>,
     /// `+l` member limit.
     pub limit: Option<u64>,
+    /// When the channel was created (Unix seconds); 0 in a record from
+    /// before 1.16.
+    pub created_at: u64,
+    /// The `+b`, `+e` and `+I` lists.
+    pub lists: ChannelLists,
+    /// Accounts that get a status when they join.
+    pub access: Vec<Access>,
+}
+
+/// The mask lists of a registered channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelLists {
+    /// `+b`.
+    pub bans: Vec<crate::state::Ban>,
+    /// `+e`.
+    pub exceptions: Vec<crate::state::Ban>,
+    /// `+I`.
+    pub invex: Vec<crate::state::Ban>,
+}
+
+/// An entry of a channel's access list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Access {
+    /// The account, as it was spelled when it was added.
+    pub account: String,
+    /// What it gets.
+    pub level: AccessLevel,
+}
+
+/// The status an [`Access`] entry gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessLevel {
+    /// Channel operator, `+o`.
+    Op,
+    /// Voice, `+v`.
+    Voice,
+}
+
+impl AccessLevel {
+    /// The word in `CHANNEL … ACCESS`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Op => "OP",
+            Self::Voice => "VOICE",
+        }
+    }
+
+    /// The level called `name`, in any case.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Op, Self::Voice]
+            .into_iter()
+            .find(|l| l.as_str().eq_ignore_ascii_case(name))
+    }
 }
 
 pub use crate::account::AccountRecord;
@@ -101,6 +170,14 @@ impl ChanRegStore {
             )
             .context("initialising channel schema")?;
         Self::migrate_accounts(&connection).context("migrating the accounts table")?;
+        for (column, kind) in [
+            ("created_at", "INTEGER"),
+            ("lists", "TEXT"),
+            ("access", "TEXT"),
+        ] {
+            Self::add_column(&connection, "channels", column, kind)
+                .context("migrating the channels table")?;
+        }
         connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS account_channels (
@@ -145,6 +222,22 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising the server secrets table")?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS server_bans (
+                    kind       TEXT NOT NULL,
+                    folded     TEXT NOT NULL,
+                    owner      TEXT NOT NULL,
+                    mask       TEXT NOT NULL,
+                    reason     TEXT NOT NULL,
+                    set_by     TEXT NOT NULL,
+                    set_at     INTEGER NOT NULL,
+                    expires_at INTEGER,
+                    local      INTEGER NOT NULL,
+                    PRIMARY KEY (kind, folded, owner)
+                 );",
+            )
+            .context("initialising the server bans table")?;
         // Tables made by a pre-release build lack the account incarnation;
         // their rows read as 0 and no longer match a managed account.
         Self::migrate_pushes(&connection).context("migrating the Web Push table")?;
@@ -157,10 +250,28 @@ impl ChanRegStore {
         ))
     }
 
+    /// Add a nullable column that older databases do not have.
+    fn add_column(
+        connection: &Connection,
+        table: &str,
+        column: &str,
+        kind: &str,
+    ) -> rusqlite::Result<()> {
+        let present: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, column],
+            |row| row.get(0),
+        )?;
+        if !present {
+            connection.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
+        Ok(())
+    }
+
     fn load(connection: &Connection) -> Result<Vec<RegisteredChannel>> {
         let mut stmt = connection.prepare(
             "SELECT folded, name, founder, topic_text, topic_setby, topic_setat,
-                    mode_flags, key, lim FROM channels",
+                    mode_flags, key, lim, created_at, lists, access FROM channels",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(RegisteredChannel {
@@ -173,6 +284,9 @@ impl ChanRegStore {
                 mode_flags: row.get::<_, i64>(6)? as u32,
                 key: row.get(7)?,
                 limit: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+                created_at: row.get::<_, Option<i64>>(9)?.unwrap_or(0) as u64,
+                lists: from_json(row.get(10)?),
+                access: from_json(row.get(11)?),
             })
         })?;
         let mut out = Vec::new();
@@ -186,8 +300,9 @@ impl ChanRegStore {
     pub fn upsert(&self, record: &RegisteredChannel) {
         let result = self.connection.lock().execute(
             "INSERT OR REPLACE INTO channels
-                (folded, name, founder, topic_text, topic_setby, topic_setat, mode_flags, key, lim)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (folded, name, founder, topic_text, topic_setby, topic_setat, mode_flags, key, lim,
+                 created_at, lists, access)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 record.folded,
                 record.name,
@@ -198,11 +313,85 @@ impl ChanRegStore {
                 i64::from(record.mode_flags),
                 record.key,
                 record.limit.map(|v| v as i64),
+                record.created_at as i64,
+                serde_json::to_string(&record.lists).ok(),
+                serde_json::to_string(&record.access).ok(),
             ],
         );
         if let Err(err) = result {
             warn!(%err, channel = %record.name, "channel registration write failed");
         }
+    }
+
+    /// Insert or replace a server ban (best-effort; logs on failure).
+    pub fn save_ban(&self, ban: &crate::bans::ServerBan) {
+        let (kind, folded, owner) = ban.key();
+        let result = self.connection.lock().execute(
+            "INSERT OR REPLACE INTO server_bans
+                (kind, folded, owner, mask, reason, set_by, set_at, expires_at, local)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                kind.as_str(),
+                folded,
+                owner,
+                ban.mask,
+                ban.reason,
+                ban.set_by,
+                ban.set_at as i64,
+                ban.expires_at.map(|v| v as i64),
+                ban.local,
+            ],
+        );
+        if let Err(err) = result {
+            warn!(%err, mask = %ban.mask, "server ban write failed");
+        }
+    }
+
+    /// Delete a server ban (best-effort; logs on failure).
+    pub fn delete_ban(&self, ban: &crate::bans::ServerBan) {
+        let (kind, folded, owner) = ban.key();
+        if let Err(err) = self.connection.lock().execute(
+            "DELETE FROM server_bans WHERE kind = ?1 AND folded = ?2 AND owner = ?3",
+            params![kind.as_str(), folded, owner],
+        ) {
+            warn!(%err, mask = %ban.mask, "server ban delete failed");
+        }
+    }
+
+    /// Every stored server ban, oldest first. A failure is logged: the
+    /// server starts without them rather than not at all.
+    pub fn load_bans(&self) -> Vec<crate::bans::ServerBan> {
+        let load = || -> rusqlite::Result<Vec<crate::bans::ServerBan>> {
+            let connection = self.connection.lock();
+            let mut stmt = connection.prepare(
+                "SELECT kind, mask, reason, set_by, set_at, expires_at, local
+                 FROM server_bans ORDER BY set_at, rowid",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let kind: String = row.get(0)?;
+                let Some(kind) = crate::bans::BanKind::parse(&kind) else {
+                    return Ok(None);
+                };
+                Ok(Some(crate::bans::ServerBan {
+                    kind,
+                    mask: row.get(1)?,
+                    reason: row.get(2)?,
+                    set_by: row.get(3)?,
+                    set_at: row.get::<_, i64>(4)? as u64,
+                    expires_at: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                    local: row.get(6)?,
+                }))
+            })?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect())
+        };
+        load().unwrap_or_else(|err| {
+            tracing::error!(%err, "loading the server bans failed");
+            Vec::new()
+        })
     }
 
     /// Delete a registration (best-effort; logs on failure).
@@ -424,6 +613,17 @@ impl ChanRegStore {
         );
         if let Err(err) = result {
             warn!(%err, %account, %device, "saving an E2EE device failed");
+        }
+    }
+
+    /// Delete a device's row: a removal that need not be remembered any more.
+    pub fn delete_device(&self, account: &str, device: &str) {
+        let result = self.connection.lock().execute(
+            "DELETE FROM e2ee_devices WHERE account = ?1 AND device = ?2 AND record = '*'",
+            params![account, device],
+        );
+        if let Err(err) = result {
+            warn!(%err, %account, %device, "deleting an E2EE removal record failed");
         }
     }
 
@@ -742,6 +942,7 @@ impl ChanRegStore {
                 tokens_floor_ms: 0,
                 tokens_gen: 0,
                 tokens_gen_seen: Vec::new(),
+                reset_ms: 0,
             };
             record.apply_extra(&extra);
             Ok(record)
@@ -757,6 +958,7 @@ impl ChanRegStore {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     #[test]
     fn upsert_survives_reopen() {
@@ -773,6 +975,9 @@ mod tests {
             mode_flags: MODE_NO_EXTERNAL | MODE_NO_CTCP,
             key: Some("sekret".to_owned()),
             limit: Some(42),
+            created_at: 7,
+            lists: ChannelLists::default(),
+            access: Vec::new(),
         };
 
         {
@@ -821,7 +1026,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("accreg.db").display().to_string();
 
-        let creds = crate::scram::derive("hunter2", b"0123456789abcdef", 4096);
+        let creds = crate::scram::derive(pw("hunter2"), pw("0123456789abcdef").as_bytes(), 4096);
         let record = AccountRecord {
             display: "Alice".to_owned(),
             password_hash: Some("$argon2id$fake".to_owned()),
@@ -862,6 +1067,7 @@ mod tests {
             tokens_floor_ms: 5,
             tokens_gen: 2,
             tokens_gen_seen: vec![1],
+            reset_ms: 3,
         };
 
         {
@@ -882,6 +1088,7 @@ mod tests {
         assert_eq!(got.revoked_tokens, record.revoked_tokens);
         assert_eq!(got.tokens_floor_ms, 5);
         assert_eq!(got.tokens_gen, 2);
+        assert_eq!(got.reset_ms, 3);
         assert_eq!(got.login_tokens[0].generation, 2);
         assert_eq!(got.password_hash.as_deref(), Some("$argon2id$fake"));
         let got_scram = got.scram.as_ref().unwrap();

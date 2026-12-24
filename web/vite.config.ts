@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import type { Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 import { buildId } from './build-id';
+import { compressBuild } from './compress';
 
 /**
  * Give the build an ID: a hash of everything in it. It goes into `index.html`, where an open
@@ -25,6 +26,7 @@ function stampBuild(): Plugin {
         if (!text.includes('__FERRIX_BUILD__')) throw new Error(`${name} has no build placeholder`);
         writeFileSync(resolve(out, name), text.replace('__FERRIX_BUILD__', id));
       }
+      compressBuild(out);
     },
   };
 }

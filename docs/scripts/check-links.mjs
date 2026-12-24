@@ -15,7 +15,8 @@ const repo = resolve(docs, '..');
 const dist = resolve(process.argv[2] ?? join(docs, '.vitepress/dist'));
 const SITE = 'https://ferrixd.github.io';
 const BASE = '/ferrixd/';
-const unescape = (text) => text.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+const ENTITIES = { amp: '&', quot: '"', '#39': "'", lt: '<', gt: '>' };
+const unescape = (text) => text.replace(/&(amp|quot|#39|lt|gt);/g, (_, name) => ENTITIES[name]);
 
 const pages = new Map(
   readdirSync(dist, { recursive: true })

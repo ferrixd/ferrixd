@@ -1,0 +1,111 @@
+/**
+ * What a channel operator does to people and to the channel: kick, ban,
+ * mute, operator and voice status, and the lists behind them.
+ */
+
+import { t } from './i18n';
+import type { Buffer, Chat } from './state';
+
+/** Prefix of a mute (`EXTBAN`): who matches may join, but not speak. */
+const MUTE = '~m:';
+
+/** An entry of the ban list. */
+export interface Ban {
+  /** The mask as the server lists it. */
+  mask: string;
+  /** Whom it is about, without the prefix of a mute. */
+  who: string;
+  mute: boolean;
+  by: string;
+  /** When it was set (ms), 0 if unknown. */
+  at: number;
+}
+
+const isMask = (text: string): boolean => /[!@*?~]/.test(text);
+/** A host, an address or a range: no nick has these characters. */
+const isHost = (text: string): boolean => /[.:/]/.test(text);
+
+/** A mask as the server lists it (`normalize_ban_mask`). */
+function fullMask(mask: string): string {
+  if (mask.startsWith('~')) return mask;
+  if (mask.includes('!')) return mask.includes('@') ? mask : `${mask}@*`;
+  if (mask.includes('@')) return `*!${mask}`;
+  return isHost(mask) ? `*!*@${mask}` : `${mask}!*@*`;
+}
+
+/** The masks that stand for `nick`, the most reliable first: the account
+ * (it stays theirs with another nick and address), the host, the nick. */
+async function masksOf(chat: Chat, nick: string): Promise<string[]> {
+  if (isMask(nick) || isHost(nick)) return [fullMask(nick)];
+  const { client } = chat;
+  const account = chat.accountOf(nick);
+  const masks = account && client.isupport.get('EXTBAN')?.includes('a') ? [`~a:${account}`] : [];
+  const answer = client.has('labeled-response') ? await client.request('USERHOST', [nick], {}, { quiet: true }) : [];
+  const host = /=[-+][^@\s]+@(\S+)/.exec(answer.find((m) => m.command === '302')?.params.at(-1) ?? '')?.[1];
+  if (host) masks.push(`*!*@${host}`);
+  return [...masks, `${nick}!*@*`];
+}
+
+export function kick(chat: Chat, buffer: Buffer, nick: string, reason = ''): void {
+  chat.client.send('KICK', [buffer.name.peek(), nick, ...(reason ? [reason] : [])]);
+}
+
+/** Ban (or only `mute`) somebody, by nick or by mask. */
+export async function ban(chat: Chat, buffer: Buffer, who: string, mute = false): Promise<void> {
+  const [mask] = await masksOf(chat, who);
+  chat.client.send('MODE', [buffer.name.peek(), '+b', `${mute ? MUTE : ''}${mask}`]);
+}
+
+/** Take back what keeps `who` out (or, with `mute`, silent). */
+export async function unban(chat: Chat, buffer: Buffer, who: string, mute = false): Promise<void> {
+  const [masks, list] = await Promise.all([masksOf(chat, who), bans(chat, buffer)]);
+  const wanted = new Set(masks.map((m) => m.toLowerCase()));
+  const found = list.filter((b) => b.mute === mute && wanted.has(b.who.toLowerCase()));
+  if (!found.length) {
+    chat.toast(t(mute ? 'moderation.notMuted' : 'moderation.notBanned', { who, channel: buffer.name.peek() }), 'error');
+    return;
+  }
+  lift(chat, buffer, found);
+}
+
+/** Remove entries of the ban list. */
+export function lift(chat: Chat, buffer: Buffer, entries: readonly Ban[]): void {
+  change(chat, buffer, '-', 'b', entries.map((b) => b.mask));
+}
+
+/** Give (or take) operator (`o`) or voice (`v`) status. */
+export function setStatus(chat: Chat, buffer: Buffer, nicks: readonly string[], mode: 'o' | 'v', on: boolean): void {
+  change(chat, buffer, on ? '+' : '-', mode, nicks);
+}
+
+/** One mode with many parameters, as few at a time as the server takes. */
+function change(chat: Chat, buffer: Buffer, sign: '+' | '-', mode: string, values: readonly string[]): void {
+  const most = Number(chat.client.isupport.get('MODES')) || 3;
+  for (let i = 0; i < values.length; i += most) {
+    const some = values.slice(i, i + most);
+    chat.client.send('MODE', [buffer.name.peek(), sign + mode.repeat(some.length), ...some]);
+  }
+}
+
+/** Ask for the modes of a channel, so `buffer.modes` holds them. */
+export async function loadModes(chat: Chat, buffer: Buffer): Promise<void> {
+  if (!chat.client.has('labeled-response')) return;
+  const answer = await chat.client.request('MODE', [buffer.name.peek()], {}, { quiet: true });
+  const [, , letters = '', ...args] = answer.find((m) => m.command === '324')?.params ?? [];
+  if (!letters) return;
+  const valued = (chat.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',').slice(1, 3).join('');
+  buffer.modes.value = new Map([...letters.replace('+', '')].map((c) => [c, valued.includes(c) ? (args.shift() ?? '') : ''] as const));
+}
+
+/** The bans and mutes of a channel, newest first. */
+export async function bans(chat: Chat, buffer: Buffer): Promise<Ban[]> {
+  if (!chat.client.has('labeled-response')) return [];
+  const answer = await chat.client.request('MODE', [buffer.name.peek(), 'b'], {}, { quiet: true });
+  const list = answer
+    .filter((m) => m.command === '367')
+    .map(({ params: [, , mask = '', by = '', at = ''] }) => {
+      const mute = mask.startsWith(MUTE);
+      return { mask, mute, who: mute ? mask.slice(MUTE.length) : mask, by: by.split('!')[0] ?? '', at: Number(at) * 1000 || 0 };
+    });
+  return list.sort((a, b) => b.at - a.at);
+}

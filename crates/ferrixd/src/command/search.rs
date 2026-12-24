@@ -105,6 +105,8 @@ impl Session {
         query
             .targets
             .retain(|folded| !self.server.history.erase_pending(folded));
+        let me = self.server.dm_identity(&self.entry.nick());
+        query.reader = me;
         let results = match index.search(&query) {
             Ok(results) => results,
             Err(err) => {

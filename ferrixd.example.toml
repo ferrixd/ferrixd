@@ -41,7 +41,8 @@ motd = [
     "Be excellent to each other.",
 ]
 
-# TLS is the primary, mandatory transport.
+# TLS is the primary, mandatory transport. Every *_bind here also takes a list:
+# tls_bind = ["203.0.113.5:6697", "[2001:db8::5]:6697"]
 tls_bind = "0.0.0.0:6697"
 
 # Plaintext is disabled by default. Uncomment ONLY for local testing;
@@ -69,6 +70,11 @@ tls_bind = "0.0.0.0:6697"
 # policy for `duration` seconds (0 clears it).
 # sts = { port = 6697, duration = 2592000, preload = false }
 
+# What the ADMIN command answers.
+# admin_location = "Example City"
+# admin_organization = "Example Association"
+# admin_contact = "admin@example.org"
+
 [tls]
 # Option A — provide a real certificate chain and private key (PEM):
 # cert = "/etc/ferrixd/fullchain.pem"
@@ -91,14 +97,26 @@ dev_hostnames = ["localhost", "irc.example.test"]
 #   "off"     classical ECDHE only
 # post_quantum = "prefer"
 
+# Browsers open the web client and the dashboard over HTTPS only, for this long
+# (Strict-Transport-Security). It covers every port of the host name.
+# hsts_max_age_secs = 31536000
+
 # Option C — let ferrixd obtain and renew its certificate itself (ACME,
-# HTTP-01). Replaces cert/key; http_bind must be reachable as port 80.
+# Let's Encrypt). Replaces cert/key; http_bind must be reachable as port 80.
 # [tls.acme]
 # domains = ["irc.example.org"]
 # contact = ["mailto:admin@example.org"]
 # dir = "/var/lib/ferrixd/acme"
 # http_bind = "0.0.0.0:80"
 # accept_terms = true
+# # Without port 80, or for "*.example.org": a program publishes a TXT record.
+# # challenge = "dns-01"
+# # dns_command = ["/etc/ferrixd/acme-dns.sh"]
+# # dns_wait_secs = 30
+# # For a CA with external account binding (ZeroSSL, Google Trust Services):
+# # directory = "https://acme.zerossl.com/v2/DV90"
+# # eab_key_id = "…"
+# # eab_hmac_key_env = "FERRIXD_EAB_HMAC_KEY"
 
 [limits]
 # Wire-length budgets. Kept separate for tags and body per IRCv3.
@@ -134,9 +152,14 @@ max_channels = 50
 # Outbound SendQ depth in lines; a client whose queue overflows is dropped.
 sendq_lines = 2048
 # Inbound command burst allowance, then sustained rate/sec (token bucket).
-# Exceeding this disconnects the client with "Excess Flood".
+# Faster input waits; more than recv_queue waiting lines disconnect the client
+# with "Excess Flood".
 recv_burst = 20
 recv_rate = 10
+recv_queue = 256
+# Nick changes a client may make within the window (0 = no limit).
+nick_changes = 5
+nick_change_window_secs = 20
 
 # --- SASL seed accounts ---
 # Each account may authenticate via SASL PLAIN (password) and/or EXTERNAL
@@ -162,11 +185,20 @@ recv_rate = 10
 # password = "change-me"          # or password_hash = "$argon2id$..."
 # # Optional hostmask allowlist for this block: `nick!user@host` globs or bare
 # # IPs. OPER from anywhere else is refused with 491. Empty/omitted = any host.
-# # hosts = ["*!*@203.0.113.7", "*!*@*.trusted.example"]
+# # Address ranges work too.
+# # hosts = ["*!*@203.0.113.0/24", "*!*@*.trusted.example"]
+# # Privileges from a class below; without a class: all of them.
+# # class = "helper"
+#
+# Known privileges: kill, kline, gline, dline, chghost, wallops, rehash, die,
+# link, accounts, override, inspect, dashboard.
+# [[operator_classes]]
+# name = "helper"
+# privileges = ["kill", "kline", "inspect"]
 
 # --- Startup server bans (K-Lines), matched at registration ---
 # [[bans]]
-# mask = "*!*@203.0.113.0/24"     # nick!user@host glob (* and ?)
+# mask = "*!*@203.0.113.0/24"     # nick!user@host glob (* and ?) or a range
 # reason = "Banned network"
 
 # --- Trusted WEBIRC gateways (IRCv3 WEBIRC) ---
@@ -192,6 +224,8 @@ recv_rate = 10
 # [account_registration]
 # verification = "none"           # none | smtp | command
 # code_ttl_secs = 86400           # unverified accounts are deleted after this
+# min_password_length = 8         # for new passwords
+# password_reset = true           # ACCOUNT RESET sends a code by e-mail
 # max_per_ip_per_hour = 5
 # REGISTER allowed before connection registration completes:
 # before_connect = true
@@ -203,6 +237,22 @@ recv_rate = 10
 # username = "irc@example.org"
 # password_env = "FERRIXD_SMTP_PASSWORD"
 # from = "irc@example.org"
+# helo_name = "irc.example.org"   # default: [server] name
+
+# --- Host names of clients (optional) ---
+# Shown instead of the address (unless cloaked), and bans can name them.
+# [dns]
+# resolve_clients = true
+# timeout_ms = 2000
+# cache_secs = 3600
+
+# --- Load balancers and reverse proxies in front of the server (optional) ---
+# Without this, everybody behind a proxy has the proxy's address, for limits
+# and for bans. List only proxies you run: they can claim any address.
+# [proxy]
+# protocol_from = ["10.0.0.5"]    # each connection starts with a PROXY header
+# headers_from = ["127.0.0.1"]    # web client, WebSocket, uploads, dashboard
+# header = "x-forwarded-for"      # or "forwarded" (RFC 7239)
 
 # --- DNS blocklists (optional) ---
 # Listed addresses are refused (or marked for opers) at connect time.
@@ -243,7 +293,7 @@ recv_rate = 10
 # enabled = true
 # max_bytes = 26214400            # 25 MiB
 # quota_bytes = 524288000         # per account; 0 = unlimited
-# uploads_per_hour = 60
+# uploads_per_hour = 60            # 0 = unlimited
 # retention_days = 30             # 0 = keep forever
 # voice_max_secs = 300            # Ogg/Opus voice messages (plain uploads only)
 # encryption = "required"         # zero knowledge: only client-side encrypted
@@ -376,17 +426,20 @@ enabled = true
 # --- WASM plugin host (optional) ---
 # Loads every *.wasm file in `dir` at startup. Plugins are sandboxed and run
 # under a per-call fuel (instruction) budget; a plugin's on_message hook may
-# block channel messages. See crates/ferrixd/src/plugin.rs for the ABI.
+# block channel messages. The ABI:
+# https://ferrixd.github.io/ferrixd/reference/plugin-abi
 # [plugins]
 # dir = "/etc/ferrixd/plugins"
 # fuel = 5000000                  # per-hook-call instruction budget
 # max_memory = 16777216           # per-instance linear-memory cap (bytes)
 # expose_private_messages = false # feed DMs to plugins (privacy: your call)
+# expose_typing = false           # feed typing notices to ferrix_on_tagmsg
 # state_dir = "/var/lib/ferrixd/plugin-state"  # persist plugin KV stores
 # tick_secs = 0                   # >0 calls ferrix_on_timer that often
 #
 # Capability grants (deny-by-default): plugin file stem -> capabilities.
-# Available: send_notice, send_message, kick, mode, topic, kline.
+# Available: send_notice, send_message, kick, mode, topic, kline, gline,
+# connect, squit, http, bot.
 # Grant the narrowest set that does the job — `kline` disconnects users.
 # [plugins.grants]
 # "20-modbot" = ["send_notice", "kick", "mode"]
@@ -406,6 +459,7 @@ enabled = true
 # [plugins.bots.llm-assistant]
 # nick = "helper"
 # channels = ["#help"]
+# reconnect = true                # come back after a KILL
 
 # --- S2S peer links ---
 # Trust is the pinned TLS certificate fingerprint plus the shared password.
