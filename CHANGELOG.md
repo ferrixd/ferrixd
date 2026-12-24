@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.1] — 2026-12-24
+
+Patch release for clients that ask for every version of a capability, such as
+ObsidianIRC. No configuration, database, S2S or plugin ABI changes; a drop-in
+upgrade from 1.16.0. The web client is the same.
+
+### Fixed
+
+- **ObsidianIRC can connect again** (#256). It requests `draft/metadata-3` and
+  `draft/metadata-2` together. Since 1.15 that refused its whole request, and the
+  connection ended with `Registration timeout`. Now both are accepted, in one
+  request or in several, and version 3 applies. Without version 3
+  (`CAP REQ :-draft/metadata-3`), version 2 does.
+
 ## [1.16.0] — 2026-12-24
 
 The security and reliability release: the results of a review of the whole
@@ -2335,7 +2349,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.16.1...HEAD
+[1.16.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.1
 [1.16.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.0
 [1.15.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.15.0
 [1.14.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.14.0

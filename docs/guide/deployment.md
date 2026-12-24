@@ -217,11 +217,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.16.0, :1.16, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.16.1, :1.16, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/ferrixd/ferrixd:1.16.0`. To build locally instead, the
+`image: ghcr.io/ferrixd/ferrixd:1.16.1`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh

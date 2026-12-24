@@ -35,7 +35,7 @@ IRCv3 specifications, and documentation that says what is and is not
 guaranteed — for example
 [when a message is durable](https://ferrixd.github.io/ferrixd/guide/persistence).
 
-**Version 1.16.0** is the current release of the 1.x line, which has been
+**Version 1.16.1** is the current release of the 1.x line, which has been
 stable since 1.0 (July 2026). 1.16 is the security and reliability release:
 six [security fixes](CHANGELOG.md), bans that end and survive a restart,
 [operator classes](https://ferrixd.github.io/ferrixd/guide/operators#operator-classes),
@@ -398,7 +398,7 @@ irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.16.0` (PowerShell: `... install v1.16.0`);
+`sh -s -- install --version v1.16.1` (PowerShell: `... install v1.16.1`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -462,7 +462,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/ferrixd/ferrixd:latest` (or a version tag such as
-`1.16.0`). Map `8443` as well when you enable the `[web]` listener.
+`1.16.1`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and
