@@ -67,7 +67,7 @@ fn notify(
     origin: Option<u64>,
 ) {
     notify_if(server, entry, target, key, value, |id, caps| {
-        caps.has(Cap::Metadata2) || caps.has(Cap::Metadata3) && Some(id) != origin
+        !caps.has(Cap::Metadata3) || Some(id) != origin
     });
 }
 

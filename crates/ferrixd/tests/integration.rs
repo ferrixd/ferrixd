@@ -10244,13 +10244,8 @@ async fn metadata_3_can_be_set_before_registration() {
         ls.contains("draft/metadata-3=before-connect,max-subs=20 "),
         "{ls}"
     );
-    // One version at a time.
-    a.send("CAP REQ :draft/metadata-2 draft/metadata-3").await;
-    a.expect(" NAK ").await;
     a.send("CAP REQ :batch draft/metadata-3").await;
     a.expect(" ACK ").await;
-    a.send("CAP REQ :draft/metadata-2").await;
-    a.expect(" NAK ").await;
 
     a.send("METADATA * SET display-name :a b c").await;
     a.expect(" 761 * * display-name * :a b c").await;
@@ -10283,6 +10278,61 @@ async fn metadata_3_can_be_set_before_registration() {
     b.send("CAP REQ :draft/metadata-2").await;
     b.send("METADATA * SET display-name :B").await;
     b.expect(" 451 ").await;
+}
+
+/// #256: some clients request every version they are offered.
+#[tokio::test]
+async fn both_metadata_versions_at_once_mean_version_3() {
+    let ctx = test_context();
+    let requests: [&[&str]; 4] = [
+        &["batch draft/metadata-3 draft/metadata-2"],
+        &["batch draft/metadata-2 draft/metadata-3"],
+        &["batch draft/metadata-2", "draft/metadata-3"],
+        &["batch draft/metadata-3", "draft/metadata-2"],
+    ];
+    for (port, lines) in (12420..).zip(requests) {
+        let nick = format!("u{port}");
+        let mut a = Conn::spawn(ctx.clone(), port);
+        for line in lines {
+            a.send(&format!("CAP REQ :{line}")).await;
+            a.expect(&format!("CAP * ACK :{line}")).await;
+        }
+        a.send("CAP REQ :draft/metadata-2 draft/metadata-3 draft/nonsense")
+            .await;
+        a.expect(" NAK ").await;
+        a.send("CAP LIST").await;
+        let list = a.expect(" LIST :").await;
+        assert!(
+            list.contains("draft/metadata-2") && list.contains("draft/metadata-3"),
+            "{list}"
+        );
+        a.send("METADATA * SUB status").await;
+        a.expect(" 770 * status").await;
+        a.send(&format!("NICK {nick}")).await;
+        a.send("USER a 0 * :A").await;
+        a.send("CAP END").await;
+        a.expect(" 422 ").await;
+
+        // The own change comes once, in the format of version 3.
+        a.send("METADATA * SET status :one").await;
+        let set = a.sync().await;
+        assert!(!set.contains(" METADATA "), "{set}");
+        assert_eq!(set.matches(" status * :one").count(), 1, "{set}");
+
+        // Without version 3, version 2 is left, with the subscriptions.
+        a.send("CAP REQ :-draft/metadata-3").await;
+        a.expect(" ACK ").await;
+        a.send("METADATA * SET status :two").await;
+        let set = a.sync().await;
+        assert!(set.contains(" METADATA "), "{set}");
+        assert!(set.contains(" status * :two"), "{set}");
+
+        a.send("CAP REQ :draft/metadata-3 -draft/metadata-2").await;
+        a.expect(" ACK ").await;
+        a.send("METADATA * SET status :three").await;
+        let set = a.sync().await;
+        assert!(!set.contains(" METADATA "), "{set}");
+    }
 }
 
 /// A nick alone gives no voice: password and K-Lines are checked later.

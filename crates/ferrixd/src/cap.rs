@@ -45,7 +45,7 @@ pub enum Cap {
     ChatHistory,
     StandardReplies,
     /// `draft/metadata-2`, the predecessor of [`Cap::Metadata3`], kept for a
-    /// transition. A client negotiates one of the two.
+    /// transition. A client that negotiated both gets the new one.
     Metadata2,
     LabeledResponse,
     Multiline,
