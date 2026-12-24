@@ -30,7 +30,7 @@ What you get (full catalogue with types: [Metrics reference](/reference/metrics)
 
 | Metric | Watch it for |
 | --- | --- |
-| `ferrixd_clients` | current population; drops = netsplit or mass disconnect |
+| `ferrixd_clients` | people connected to this server; a drop is a mass disconnect. After a netsplit `ferrixd_remote_users` drops instead |
 | `ferrixd_channels` | channel count |
 | `ferrixd_connections_total` | accept rate; spikes = connect flood |
 | `ferrixd_commands_total` / `ferrixd_messages_total` | traffic shape |
@@ -38,7 +38,7 @@ What you get (full catalogue with types: [Metrics reference](/reference/metrics)
 | `ferrixd_link_up` | a configured link that is down reads 0 |
 | `ferrixd_persist_pending` / `ferrixd_persist_failed_total` | a disk that cannot keep up / messages lost to the archive |
 | `ferrixd_sendq_drops_total` | clients too slow to drain their queue |
-| `ferrixd_flood_disconnects_total` | rate-limit kills — abuse or a broken bot |
+| `ferrixd_flood_disconnects_total` | clients that kept sending faster than allowed — abuse or a broken bot |
 | `ferrixd_registration_timeouts_total` | connect-and-stall behavior, port scans |
 | `ferrixd_command_duration_seconds` | per-command handler latency (histogram, `command` label) |
 | `ferrixd_tls_cert_not_after_seconds` | certificate expiry — alert well before it (renewal broken?) |
@@ -46,8 +46,8 @@ What you get (full catalogue with types: [Metrics reference](/reference/metrics)
 | `ferrixd_dnsbl_*_total` | blocklist lookups, hits, timeouts and skips per zone |
 
 The three `…_total` disconnect counters map one-to-one to the
-[DoS controls](/internals/security#dos-controls): SendQ overflow, token
-bucket exhaustion ("Excess Flood"), and registration timeout. A healthy
+[DoS controls](/internals/security#dos-controls): SendQ overflow, too
+much waiting input ("Excess Flood"), and registration timeout. A healthy
 server shows them near zero; a server under attack shows you which control
 is absorbing it.
 
@@ -115,10 +115,16 @@ instead of on the human-readable `message` (which may be reworded):
 | `nick.forced` | info | `peer`, `old`, `new`, `reason` |
 | `control.command` / `control.denied` | info / warn | `cmd`, `args` (passwords redacted) |
 | `server.drain` | warn | `grace_secs` |
+| `settings.changed` | info | `key`, `value` — a runtime switch was set |
+| `backup.taken` | info | `file`, `guaranteed_row` |
+| `admin.login` / `admin.login_failed` | info / warn | `peer`, `name` |
+| `admin.command` | info | `admin`, `cmd` |
+| `web.auth_failed` | warn | `peer` — a wrong password for an upload |
 | `multiclient.attach` / `multiclient.detached` / `multiclient.expired` | info | `peer`, `nick`, `connections` / `nick` / `count` |
 | `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
 | `account.verification_failed` | warn | `account`, `err` |
 | `account.expired` | info | `count` |
+| `account.drop_pending` | warn | `count` — dropped accounts whose rows could not be deleted from the database yet; it is retried |
 | `account.reset_requested` / `account.password_reset` / `account.reset_failed` | info / info / warn | `account`, `peer` / `account` / `account`, `err` (the mail was not sent) |
 | `account.oper_change` | info | `oper`, `account`, `change` |
 | `service.up` / `service.rejected` | info / warn | `peer`, `service`, `distribution` |
@@ -142,9 +148,25 @@ instead of on the human-readable `message` (which may be reworded):
 | `reporting.identity` | info | `kind` — a random instance ID was made |
 | `reporting.sent` / `reporting.failed` | debug / warn | `kind`, `err` (`failed` is `warn` once per outage, then `debug`) |
 | `link.up` / `link.down` | info | `peer`, `sid`, `protocol` |
+| `link.tls` | info | `peer`, `kx` (the key exchange group) |
+| `link.pin_rotation` | info | `peer` — it presented the certificate of `next_fingerprint` |
+| `link.sendq_exceeded` / `link.backpressure_timeout` | warn | `peer` — it reads too slowly; the first one closes the link |
+| `link.line_too_long` | warn | `peer`, `bytes` — the line was dropped |
+| `link.writer_stalled` | warn | — a closed link did not finish writing within 5 s |
+| `calls.group_started` / `calls.group_ended` | info | `call`, `mode` / `call`, `reason` |
+| `calls.moderated` | info | `call`, `action` |
+| `calls.offered` / `calls.answered` / `calls.ended` | debug | `call` (`reason` when it ended) — 1:1 calls |
+| `calls.ban_limit` | warn | `evicted` — a call's ban list is full, its oldest entries dropped out |
+| `calls.relay_unavailable` | error | — `relay_only` is on, but there is no TURN server to offer |
+| `calls.sfu_error` | warn | `method`, `attempt`, `status` or `error` |
+| `calls.sfu_retry_dropped` | debug | `method` — a newer decision replaced the failed request |
+| `filehost.upload` / `filehost.purge` | info | `id`, `account`, `mime`, `size` / `purged` (expired files) |
+| `filehost.discard_failed` / `filehost.discard_unrecorded` | warn | `id`, `error` — a refused upload is still in the store; after the first it is deleted later |
+| `webpush.register` / `webpush.gone` | info | `account` — a subscription was added / has ended at the push service |
 | `plugin.trap` | warn | `plugin`, `err` |
 | `plugin.action` | warn | `plugin`, `action` (`gline`/`connect`/`squit`), `detail`, `outcome` |
 | `plugin.revoked` / `plugin.refused` | warn / error | `plugin`, `capability` / `err` |
+| `plugin.hook_ignored` | warn | `plugin` — an export with a hook's name that is not one, or has the wrong signature |
 | `plugin.bot_up` / `plugin.bot_down` | info | `plugin`, `nick` / `reason` |
 
 These names are part of the 1.x stability promise; new events and fields

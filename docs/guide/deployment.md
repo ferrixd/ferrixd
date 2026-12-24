@@ -577,7 +577,7 @@ installer can fetch it: `install --version v1.15.0`; in a container, set the
 image tag back). Put the web client of the same version back too. Two
 routes work:
 
-- **Back to the previous minor release on the same database.** This is
+- **Back to a release since 1.9.1 on the same database.** This is
   tested for 1.16 → 1.15.0, 1.14.0, 1.13.0, 1.12.0, 1.11.0, 1.10.0 and 1.9.1: a database
   1.16 wrote opens in those versions with accounts, channels, history and search intact.
   They ignore what 1.16 added: stored bans, and the ban and access lists of registered
@@ -594,8 +594,8 @@ routes work:
   and registrations made since the backup are lost. That is the price of
   the guarantee.
 
-Releases older than the previous minor are not tested against newer
-databases. Restore the backup instead of trying.
+Releases before 1.9.1 are not tested against newer databases. Restore the
+backup instead of trying.
 
 ### Graceful drain
 

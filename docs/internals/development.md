@@ -130,12 +130,13 @@ connection), scaling linearly with connection count.
 | `crates/ferrixd/src/`     | the daemon (module map in [Architecture](/internals/architecture))                       |
 | `web/`                    | web client + admin dashboard (TypeScript, bQuery, Vite); `npm run dev` proxies to a local ferrixd |
 | `examples/plugins/`       | example plugins and the template for new ones                                            |
-| `ci/`                     | irctest controller + baseline, `ircv3-drafts.toml` draft-spec pins                       |
+| `ci/`                     | what CI runs besides unit tests: irctest, linked servers, upgrades, restore, plugins, fuzzing, performance; `ircv3-drafts.toml` pins the draft specs |
 | `fuzz/`                   | cargo-fuzz targets                                                                       |
-| `loadtest/`               | density load generator (own crate, excluded)                                             |
+| `loadtest/`               | density and traffic load generator (own crate, excluded)                                 |
+| `monitoring/`             | Grafana dashboard and Prometheus alert rules                                             |
 | `scripts/`                | installer scripts (POSIX sh — must stay dash/BusyBox/Termux-compatible — and PowerShell) |
 | `docs/`                   | this documentation (VitePress)                                                           |
-| `.github/workflows/`      | `ci.yml` (gates above), `docs.yml` (this site), `spec-watch.yml` (weekly draft check) and `release.yml` (13-target build matrix, web bundle, container image) |
+| `.github/workflows/`      | `ci.yml` (gates above), `docs.yml` (this site), `spec-watch.yml` (weekly draft check), `reliability.yml` (weekly soak, upgrade and federation runs) and `release.yml` (13-target build matrix, web bundle, container image) |
 
 ## Working on the docs
 
@@ -154,8 +155,9 @@ The rules for writing are in [Writing Documentation](/internals/docs-style).
 
 1. Bump `version` in the workspace `Cargo.toml`
    (`[workspace.package]`).
-2. Commit and push, then publish a GitHub Release tagged `vX.Y.Z`
-   (`gh release create vX.Y.Z --generate-notes`, or the GitHub UI). The tag
+2. Merge the release pull request from `dev` into `main`, then publish a
+   GitHub Release tagged `vX.Y.Z` (`gh release create vX.Y.Z --target main`,
+   or the GitHub UI). The tag
    must equal the crate version — the workflow refuses mismatches. Publishing
    the Release is what triggers the build; a bare tag push does not.
 3. `release.yml` builds all 13 targets (musl statics + BSD/Android via `cross`,

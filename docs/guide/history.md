@@ -17,10 +17,8 @@ Every `PRIVMSG`/`NOTICE` to a channel or user is recorded in an in-memory
 ring buffer per *target* (a channel, or a normalized DM pair). Channel
 events (joins, parts, quits, nick and topic changes, kicks, mode changes)
 and lasting `TAGMSG`s (reactions, `+draft/persist`) are recorded too, and
-replayed to clients that negotiate `draft/event-playback`. Kept `TAGMSG`s
-are recorded only on the server where they were sent: a reaction from a
-user on another linked server is delivered live but is missing from this
-server's playback. Each message gets:
+replayed to clients that negotiate `draft/event-playback`. Those
+from users on linked servers are recorded like local ones. Each message gets:
 
 - a **`msgid`** — a monotonically increasing, server-assigned ID, attached
   as a message tag to clients with `message-tags`, identical live and in
@@ -67,8 +65,8 @@ history_len = 500           # messages kept per target (ring buffer)
 history_max_targets = 50000 # distinct targets kept in memory
 ```
 
-- `history_len` — per-channel/per-DM-pair retention. `0` disables replay
-  usefully (only the current run's messages).
+- `history_len` — per-channel/per-DM-pair retention. `0` counts as
+  1: the last message is always kept.
 - `history_max_targets` — a global cap on distinct targets. Past it, the
   least-recently-active targets are evicted in batches. This means an
   attacker opening DMs to thousands of nicks cannot grow memory unboundedly.
@@ -182,9 +180,8 @@ moments of being sent rather than instantly. Disable search with
   (`/var/lib/ferrixd`) — see [Installation](/guide/installation#docker).
 - The write queue is unbounded by design (history must not drop under
   burst); if the disk is dramatically slower than traffic, memory holds the
-  difference. ferrixd exports no memory metric itself: watch the
-  process's RSS with your usual host monitoring (node_exporter, cAdvisor,
-  `systemctl status`).
+  difference. Watch `ferrixd_persist_pending` and
+  `process_resident_memory_bytes` ([metrics](/reference/metrics#process)).
 - Back the database up online with `ferrixd ctl backup <file>` — see
   [Deployment → Backup](/guide/deployment#backup).
 - Deleting the file while stopped resets history and registrations;

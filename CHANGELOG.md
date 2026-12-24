@@ -118,6 +118,8 @@ client for moderators and long histories.
 - **`INFO` and `--help`** say what the server is instead of praising it (#212).
 - **The documentation** describes `OPER` as it answers (#202), and counts of
   capabilities and platforms no longer contradict each other (#249).
+- **Documentation**: every page compared with the code before this release. All
+  events of the log and all `FAIL` codes are listed now.
 
 ### Fixed
 

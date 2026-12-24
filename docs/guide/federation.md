@@ -498,5 +498,5 @@ These are enforced per-frame, not assumed:
 - [ ] `link_bind` firewalled to peer addresses — it speaks only the link
       protocol, but there's no reason to expose it.
 - [ ] Distinct `password` per link pair.
-- [ ] Watch `ferrixd_clients` on both sides after linking — a successful
+- [ ] Watch `ferrixd_remote_users` on both sides after linking — a successful
       burst shows the remote population immediately.

@@ -183,7 +183,7 @@ command: `723 ERR_NOPRIVS`. Guide: [Operators & Moderation](/guide/operators).
 | `SAJOIN <channel>` | join an existing channel past bans, `+i`, `+k` and `+l`; the channel is told |
 | `WALLOPS :<text>` | broadcast to all `+w` users, network-wide |
 | `GLOBOPS :<text>` (`OPERWALL`) | the same broadcast, marked `[GLOBOPS]` |
-| `REHASH` | hot-reload the reloadable configuration (accounts, operators, bans, MOTD, connection password, WEBIRC, services, link definitions, registration, nicks, DNSBL, multiclient, calls, E2EE, upload limits, plugin grants) and the TLS certificate/key — no restart, no dropped connections (382). Full list: [What `REHASH` reloads](/reference/config#what-rehash-reloads) |
+| `REHASH` | hot-reload the reloadable configuration (accounts, operators and their classes, bans, MOTD, link definitions, most feature sections, plugin grants) and the TLS certificate/key — no restart, no dropped connections (382). Full list: [What `REHASH` reloads](/reference/config#what-rehash-reloads) |
 | `CONNECT <name>` | bring up a configured S2S link at runtime (one attempt); `402 ERR_NOSUCHSERVER` if the name is not a configured `[[links]]` peer |
 | `SQUIT <server> [:reason]` | disconnect a directly-linked peer (by name or SID); the peer and the subtree behind it split off; `402` if not directly linked |
 | `DIE` | graceful shutdown of this server (announced via WALLOPS) |
@@ -196,7 +196,8 @@ arrive as `FAIL <command> <code> [context] :<description>`; without the
 cap, the same content falls back to a server `NOTICE`. Commands whose
 specification requires standard replies (`BATCH`, `CHATHISTORY`,
 `MARKREAD`, `METADATA`, `REDACT`, `REGISTER`, `RENAME`, `SEARCH`,
-`VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. Codes ferrixd emits:
+`VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. So does any
+command that is not valid UTF-8 (`INVALID_UTF8`). The other codes ferrixd emits:
 
 | Command | Codes |
 | --- | --- |
@@ -205,21 +206,22 @@ specification requires standard replies (`BATCH`, `CHATHISTORY`,
 | `CHATHISTORY` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `INVALID_PARAMS` |
 | `SETNAME` | `INVALID_REALNAME`, `CANNOT_CHANGE_REALNAME` |
 | `LISTING` | `INVALID_CHALLENGE` |
-| `JOIN` | `JOIN_BLOCKED` (plugin veto) |
+| `JOIN`, `PART`, `KICK`, `INVITE`, `MODE` | `JOIN_BLOCKED`, `PART_BLOCKED`, `KICK_BLOCKED`, `INVITE_BLOCKED`, `MODE_BLOCKED` (plugin veto) |
+| `KNOCK` | `CANNOT_KNOCK` (no channel operator can be reached) |
 | `PRIVMSG`/`NOTICE` | `MSG_BLOCKED` (plugin veto) |
 | `TOPIC` | `TOPIC_BLOCKED` (plugin veto) |
 | `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `INVALID_KEY`, `INVALID_VALUE`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `TEMPORARILY_UNAVAILABLE`; [other names](#metadata) for `draft/metadata-2` |
 | `MARKREAD` | `NEED_MORE_PARAMS`, `INVALID_PARAMS` |
 | `REDACT` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `UNKNOWN_MSGID`, `REDACT_FORBIDDEN` |
 | `RENAME` | `NEED_MORE_PARAMS`, `CANNOT_RENAME`, `CHANNEL_NAME_IN_USE` |
-| `REGISTER` | `NEED_MORE_PARAMS`, `BAD_ACCOUNT_NAME`, `ACCOUNT_EXISTS`, `ALREADY_AUTHENTICATED`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
+| `REGISTER` | `NEED_MORE_PARAMS`, `COMPLETE_CONNECTION_REQUIRED`, `BAD_ACCOUNT_NAME`, `WEAK_PASSWORD`, `ACCOUNT_EXISTS`, `ALREADY_AUTHENTICATED`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
 | `VERIFY` | `NEED_MORE_PARAMS`, `INVALID_CODE`, `TEMPORARILY_UNAVAILABLE` |
 | `SEARCH` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `INTERNAL_ERROR` |
 | `TAGMSG` | `MSG_BLOCKED` (plugin veto); `INVALID_CALL`, `CALL_NOT_ALLOWED`, `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`, `ACCOUNT_REQUIRED`, `RATE_LIMITED` (call signalling) |
 | `CALL` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `NOT_ON_CHANNEL`, `NO_SUCH_CALL`, `CALL_NOT_ALLOWED`, `NOT_PERMITTED`, `ALREADY_ACTIVE`, `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`, `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`, `CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED`, `RELAY_UNAVAILABLE` (`ICE`, or a mesh `START`/`JOIN`, under `relay_only` without TURN) |
 | `WEBPUSH` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `MAX_REGISTRATIONS`, `INTERNAL_ERROR` |
 | `KEYS` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `INVALID_BUNDLE`, `TOO_MANY_DEVICES`, `TOO_MANY_PREKEYS`, `NO_SUCH_DEVICE`, `RATE_LIMITED` |
-| `ACCOUNT` | `NEED_MORE_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `RESET_UNAVAILABLE`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`; passkeys: `PASSKEYS_DISABLED`, `PASSKEY_NO_CHALLENGE`, `PASSKEY_INVALID`, `PASSKEY_IN_USE`, `PASSKEY_TOO_LONG`, `TOO_MANY_PASSKEYS`, `NO_SUCH_PASSKEY` |
+| `ACCOUNT` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `RESET_UNAVAILABLE`, `INVALID_CODE`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`; passkeys: `PASSKEYS_DISABLED`, `PASSKEY_NO_CHALLENGE`, `PASSKEY_INVALID`, `PASSKEY_IN_USE`, `PASSKEY_TOO_LONG`, `TOO_MANY_PASSKEYS`, `NO_SUCH_PASSKEY` |
 
 ## Services
 

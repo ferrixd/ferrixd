@@ -69,10 +69,11 @@ ferrixd/
 │   └── ferrixd/           # the daemon
 ├── web/                   # web client + admin dashboard (TypeScript, bQuery, Vite)
 ├── examples/plugins/      # example plugins and the template for new ones
-├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
+├── ci/                    # what CI runs besides unit tests, IRCv3 draft-spec pins
 ├── docs/                  # this documentation (VitePress)
 ├── fuzz/                  # cargo-fuzz targets, one per parser (nightly)
 ├── loadtest/              # density + message-latency load generator (excluded crate)
+├── monitoring/            # Grafana dashboard, Prometheus alert rules
 ├── scripts/               # install/update/uninstall (sh + PowerShell)
 └── .github/workflows/     # CI, docs, spec-watch + release build matrix
 ```
@@ -113,16 +114,17 @@ Module map (all under `crates/ferrixd/src/`):
 
 | Area          | Modules                                                                                                         |
 | ------------- | --------------------------------------------------------------------------------------------------------------- |
-| Boot & I/O    | `cli`, `config`, `tls` (+ `acme`, `pqtls`: hybrid post-quantum key exchange), `codec`, `listener`, `connection`, `websocket` |
+| Boot & I/O    | `cli`, `config`, `tls` (+ `acme`, `pqtls`: hybrid post-quantum key exchange), `codec`, `listener`, `proxy` (client addresses behind a proxy), `rdns` (host names), `connection`, `websocket` |
 | Core model    | `state` (registries), `session` (per-connection), `command` (dispatch + handlers, with `command/` submodules for accounts, calls, RFC 2812 and search), `casemap`, `wire`, `numeric` |
-| IRCv3         | `cap`, `deliver` (per-recipient tagging), `batch`/multiline handling                                            |
-| Identity      | `account` (Argon2), `sasl`, `scram`, `passkey` (WebAuthn, `ACCOUNT TOKEN`), `verify` + `mail` (e-mail verification, SMTP), `nickhold`, `cloak`, `mask` (glob matching) |
+| IRCv3         | `cap`, `deliver` (per-recipient tagging), `metadata`; batches and multiline messages are in `command` and `state` |
+| Identity      | `account` (Argon2), `sasl`, `scram`, `passkey` (WebAuthn, `ACCOUNT TOKEN`), `verify` + `mail` (e-mail verification, SMTP), `authlimit` (login throttling), `nickhold`, `cloak`, `mask` (glob matching) |
+| Moderation    | `bans` (K-, G- and D-lines), `oper` (operator classes, server notices), `dnsbl`                                  |
 | Durability    | `history`, `persist` (SQLite write-behind), `search` (FTS5), `chanreg`                                          |
 | Web           | `httpd` (the HTTP(S) server), `web` (client, `/irc`, `/config.json`), `filehost` (uploads, local/S3; end-to-end encrypted container by default), `admin` (dashboard API) |
 | Real-time     | `calls` (1:1 and channel calls, SFU tokens, TURN credentials), `e2ee` (key directory)                            |
 | Federation    | `s2s` (protocol), `link` (transport), `ts6` (TS6 bridge), `service` (RFC 2812 services)                          |
 | Extensibility | `plugin` (WASM host), `pluginpkg` (manifests), `bot` (bot pseudo-clients), `netclient` (shared outbound TLS for SMTP, ACME, S3 and plugin HTTP) |
-| Ops           | `metrics`, `control` (`ferrixd ctl` socket), `backup` (online backup, `verify-backup`), `overrides` (runtime switches), `logctl`, `dnsbl` |
+| Ops           | `metrics`, `control` (`ferrixd ctl` socket), `backup` (online backup, `verify-backup`), `overrides` (runtime switches), `logctl`, `update` (update check), `reporting`, `background` (their timing) |
 
 ### Component dependencies
 
@@ -177,8 +179,8 @@ count), **sharded shared state**, and **message-passing for output**.
    └────────────────────────────┘          └────────────────────────────┘
 ```
 
-- **Reader task**: decodes lines, rate-limits (token bucket), dispatches
-  commands. It also `select!`s on a kill signal so `KILL`/K-lines can
+- **Reader task**: decodes lines, holds back those above the rate limit
+  (token bucket), dispatches commands. It also `select!`s on a kill signal so `KILL`/K-lines can
   terminate a connection from outside.
 - **Writer task**: drains the connection's **bounded** mailbox (the SendQ,
   `sendq_lines` deep) to the socket. A client that won't read gets
@@ -280,8 +282,9 @@ failed E2EE device-key write, is only logged; see
 - **Configuration** is an immutable snapshot replaced on `REHASH`; runtime
   switches (`overrides`) are layered on top and can be persisted to a JSON
   file.
-- **Remote state** (users and channel members on other servers) lives in the
-  same registries as local state, keyed by network UID, and is rebuilt from
+- **Remote state** (users and channel members on other servers) is keyed
+  by network UID: remote members are part of the channels, remote users have a
+  registry of their own next to the local clients. It is rebuilt from
   bursts after every link-up.
 
 ## Interfaces
@@ -333,7 +336,7 @@ Plugins share no memory with the server.
 ## Where federation slots in
 
 S2S (`s2s` + `link`) is a peer of the client layer, not its foundation:
-remote users appear in the same registries (keyed by network UID), channel
+remote users have their own registry (keyed by network UID), channel
 membership spans servers transparently, and the delivery path treats "a
 link that routes members" as one more recipient with deduplication. The
 [S2S protocol](/reference/s2s-protocol) page covers the wire side;

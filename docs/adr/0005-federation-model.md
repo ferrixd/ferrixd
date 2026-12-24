@@ -35,7 +35,7 @@ channel or nick wins. Both rely on rough clock agreement between servers.
   against the link that routes that SID — except that `STOPIC` and
   `SMODE` with the server-less source `*` are accepted from any
   authenticated link without a route check; network-wide frames such as
-  `SBAN`, `SWALLOPS`, `ACCOUNTSYNC` and `KEYSYNC` are trusted from any
+  `SBAN`, `SWALLOPS`, `SACCT` and `SKEY` are trusted from any
   authenticated link.
 - **Topology: a tree, enforced.** Each server introduction carries its
   uplink, so every server knows the whole tree. A handshake or

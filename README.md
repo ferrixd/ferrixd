@@ -160,7 +160,9 @@ with a checksum-verifying one-line installer.
 case mapping. `WHO` supports mask queries (globs against nick, user, host,
 and realname) and **WHOX** field selectors; `WHO`/`WHOIS` resolve users
 anywhere on the network. **`MONITOR`** provides presence notifications for up
-to 100 targets. Channel modes `+o/+v/+i/+m/+n/+s/+t/+k/+l` plus `+b/+e/+I` lists.
+to 100 targets. Channel modes `+i/+k/+l/+m/+n/+s/+p/+t`, `+C` (no CTCP),
+`+q` (quiet) and `+a` (anonymous), member status `+o/+v`, and the lists
+`+b/+e/+I`.
 
 *Docs: [Channels](https://ferrixd.github.io/ferrixd/guide/channels)*
 
@@ -173,7 +175,7 @@ Argon2id-hashed and verified in constant time. Account-bound **profiles**
 to every device and linked server. Users can
 self-register with `REGISTER` (`draft/account-registration`), optionally
 confirmed by an e-mail code (`VERIFY`), and manage their account themselves
-(`ACCOUNT PASSWORD|CERT|EMAIL|DROP`); accounts are persisted in SQLite,
+(`ACCOUNT PASSWORD|CERT|EMAIL|DROP`, `ACCOUNT RESET` for a forgotten password); accounts are persisted in SQLite,
 synced across the network, and survive restarts and `REHASH`. With
 **multiclient**, several devices share one user — optionally always-on, like
 a bouncer — and account names can be reserved as nicks.
@@ -183,12 +185,13 @@ a bouncer — and account names can be reserved as nicks.
 ### Moderation & operators
 
 `KICK`, `INVITE` (with `invite-notify` and `+i` bypass), channel ban,
-exception, and invite-exemption lists (`+b/+e/+I`, glob masks + `~a:` account
-extbans),
-IRC operators (`OPER`), `KILL`, `CHGHOST`, **HMAC host cloaking**, and server
-bans (`KLINE`/`GLINE` at registration, `DLINE` by IP at connect). `REHASH`
-reloads accounts, operators, bans, and the MOTD from disk without dropping
-connections.
+exception, and invite-exemption lists (`+b/+e/+I`: glob masks, accounts with
+`~a:`, mutes with `~m:`), IRC operators (`OPER`) with **operator classes** that
+limit what each may do, `KILL`, `SAMODE`/`SAJOIN`, `CHGHOST`, **HMAC host
+cloaking**, and server bans (`KLINE`/`GLINE` at registration, `DLINE` by IP at
+connect) that can end by themselves and survive a restart. `REHASH` reloads
+accounts, operators, bans, the TLS certificate and most settings from disk
+without dropping connections.
 
 *Docs: [Operators & Moderation](https://ferrixd.github.io/ferrixd/guide/operators)*
 
@@ -200,12 +203,12 @@ connections.
   **SQLite write-behind persistence** keeps history (and its msgids) across
   restarts.
 - `draft/multiline` batches, `draft/metadata-3`
-  (`METADATA GET/SET/LIST/CLEAR` on users and channels), and
+  (`METADATA` on users and channels, with subscriptions), and
   `standard-replies` (`FAIL`/`NOTE`).
 - **Channel registration** — `REGISTER #channel` records a founder account;
   topic and modes are persisted and restored on restart, and the founder is
-  auto-opped on join.
-
+  auto-opped on join. The founder can give others access and hand the channel
+  over (`CHANNEL`).
 - **Message search** (`soju.im/search`) over an SQLite full-text index.
 
 *Docs: [Message History](https://ferrixd.github.io/ferrixd/guide/history)*
@@ -308,7 +311,7 @@ Start from the [template](examples/plugins/template/), or pick one from the
   on malformed input (checked by a fuzz run in CI), and client message
   tags (4094 B, the IRCv3 client limit) and body (512 B) have separate length
   budgets.
-- DoS controls: bounded SendQ, per-connection token-bucket rate limiting,
+- DoS controls: bounded SendQ and input queue, per-connection rate limiting,
   per-IP connection throttling, and server-initiated ping timeout.
 
 ### Performance & observability
@@ -484,6 +487,7 @@ Run `ferrixd --help` (or `ferrixd <cmd> --help`) for full details.
 | `ferrixd hash-password [--toml]`       | Read a password (no echo) → Argon2id hash; `--toml` adds the `scram` line. |
 | `ferrixd fingerprint cert.pem`         | SHA-256 fingerprint for `[[links]]` / SASL EXTERNAL.                       |
 | `ferrixd ctl <command>`                | Administer a running server (status, backup, drain, …) via `[control]`.    |
+| `ferrixd verify-backup <file>`         | Restore a backup in isolation and check it.                                |
 | `ferrixd plugin inspect x.wasm`        | Show a plugin's manifest, hooks, imports and required grants.              |
 | `ferrixd completions <shell>`          | Emit a completion script (bash/zsh/fish/…).                                |
 
@@ -499,17 +503,14 @@ Global flags (valid before any subcommand): `-c/--config <PATH>`,
 ferrixd/
 ├── crates/
 │   ├── ferrix-protocol/   # zero-copy IRC/IRCv3 message model, parser, encoder
-│   └── ferrixd/           # the daemon: config, TLS, codec, listener, connection,
-│                          #   state, session, command; cap, deliver (tagging),
-│                          #   account (Argon2), sasl, scram, cloak, mask, history,
-│                          #   persist + chanreg (SQLite), metrics, s2s + link
-│                          #   (federation), plugin (WASM/wasmi), casemap, wire, numeric
+│   └── ferrixd/           # the daemon (modules: docs/internals/architecture.md)
 ├── web/                   # web client + admin dashboard (TypeScript, bQuery, Vite)
 ├── examples/plugins/      # example plugins and the template for new ones
-├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
+├── ci/                    # what CI runs besides unit tests, IRCv3 draft-spec pins
 ├── docs/                  # documentation site (VitePress → GitHub Pages)
 ├── fuzz/                  # cargo-fuzz targets for everything that parses input (nightly)
 ├── loadtest/              # density + message-latency load generator (excluded crate)
+├── monitoring/            # Grafana dashboard, Prometheus alert rules
 ├── scripts/               # one-line install/update/uninstall (sh + PowerShell)
 └── .github/workflows/     # CI (fmt, clippy, test, cargo-deny) + release builds
 ```
@@ -535,8 +536,8 @@ cargo +nightly fuzz run parse_message
 configuration schema, the client-facing protocol (commands, numerics, the
 advertised capability set), the CLI, the plugin ABI, and the S2S wire protocol
 are covered by semantic versioning — servers of different 1.x versions are
-designed to interoperate on a link (not yet covered by automated
-cross-version tests). Draft IRCv3 capabilities track their upstream
+designed to interoperate on a link, and CI links every build with earlier
+releases ([results](https://ferrixd.github.io/ferrixd/reference/server-compatibility)). Draft IRCv3 capabilities track their upstream
 specifications and may change with them, and **experimental** features may
 change in a minor release. The Rust library APIs are *not* covered: the
 daemon is the product.

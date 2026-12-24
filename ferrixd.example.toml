@@ -426,7 +426,8 @@ enabled = true
 # --- WASM plugin host (optional) ---
 # Loads every *.wasm file in `dir` at startup. Plugins are sandboxed and run
 # under a per-call fuel (instruction) budget; a plugin's on_message hook may
-# block channel messages. See crates/ferrixd/src/plugin.rs for the ABI.
+# block channel messages. The ABI:
+# https://ferrixd.github.io/ferrixd/reference/plugin-abi
 # [plugins]
 # dir = "/etc/ferrixd/plugins"
 # fuel = 5000000                  # per-hook-call instruction budget
@@ -437,7 +438,8 @@ enabled = true
 # tick_secs = 0                   # >0 calls ferrix_on_timer that often
 #
 # Capability grants (deny-by-default): plugin file stem -> capabilities.
-# Available: send_notice, send_message, kick, mode, topic, kline.
+# Available: send_notice, send_message, kick, mode, topic, kline, gline,
+# connect, squit, http, bot.
 # Grant the narrowest set that does the job — `kline` disconnects users.
 # [plugins.grants]
 # "20-modbot" = ["send_notice", "kick", "mode"]

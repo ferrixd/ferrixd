@@ -13,7 +13,7 @@ Valid before any subcommand:
 | `-c, --config <PATH>` | `ferrixd.toml` | config file path |
 | `--log <FILTER>` | — | log filter, overrides `RUST_LOG` (e.g. `debug`, `info,ferrixd::link=debug`) |
 | `--log-format <FMT>` | `full` | `full` \| `compact` \| `pretty` \| `json`; overrides `[logging] format` |
-| `--color <WHEN>` | `auto` | `auto` \| `always` \| `never` |
+| `--color <WHEN>` | `auto` | `auto` \| `always` \| `never`; `auto` means on a terminal, unless `NO_COLOR` is set |
 
 Exit status: `0` on success; any error prints `error: …` to stderr and
 exits `1`.

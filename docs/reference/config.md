@@ -128,7 +128,7 @@ All fields optional; defaults shown. See also
 | `recv_queue` | int | `256` | inbound lines that may wait (256 KiB at most); a client that sends more is disconnected (`Excess Flood`) |
 | `nick_changes` | int | `5` | nick changes a client may make in `nick_change_window_secs`; then `438` until the window has passed. `0` = no limit; `REHASH`-reloadable |
 | `nick_change_window_secs` | int | `20` | see `nick_changes` |
-| `history_len` | int | `500` | retained messages per chathistory target; `0` = current-run only |
+| `history_len` | int | `500` | retained messages per chathistory target; at least 1 (`0` counts as 1) |
 | `history_max_targets` | int | `50000` | cap on distinct in-memory history targets; LRU-evicted beyond |
 
 **Validation:** the rates, timeouts and `sendq_lines` must not be `0`.

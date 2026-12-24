@@ -17,7 +17,9 @@ passwordless login with passkeys, account-bound profiles, and voice
 messages and screen-share audio in a redesigned web client. **1.7.0**
 makes file uploads zero-knowledge: attachments, voice messages and
 avatars are end-to-end encrypted in the browser, and the server stores
-only ciphertext (see
+only ciphertext. **1.8** to **1.10** hardened all of this and wrote down what
+it guarantees; **1.11** to **1.16** made it faster, easier to operate and
+safer to run in public (see
 [below](#since-1-0) and the
 [changelog](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md)).
 This page records what the current release contains, what the stability promise
@@ -175,6 +177,19 @@ holding the 1.x stability promise:
   - **Web Push** (`draft/webpush`, alias `soju.im/webpush`): mentions and
     direct messages reach a closed tab, encrypted for the browser
     (RFC 8291, VAPID per RFC 8292); opt-in in the web client.
+- **1.8 — security.** The fixes from a five-round
+  [audit](/internals/security-reviews#review-log), login tokens instead of a
+  stored password, a rebuilt admin dashboard, Markdown in the web client, and
+  IRCv3 support brought up to the current specifications.
+- **1.9 — long messages.** Registration from within the web client, and
+  multi-line messages that stay whole in the history, across linked servers
+  and under the flood limit.
+- **1.10 — stabilisation and transparency.** A binding
+  [release and support policy](/internals/release-policy),
+  [feature maturity](/reference/maturity),
+  [known limitations](/guide/known-limitations), what
+  [durability](/guide/persistence) and [encryption](/guide/encryption) mean
+  here, and [decision records](/adr/).
 - **1.11 — performance and reliability.** [Benchmarks](/internals/benchmarks)
   with raw reports, history retention while the server runs, and upgrade and
   restore tests on every build.
@@ -217,9 +232,9 @@ Direction, not commitment:
   stabilises, including group sessions for channels. That would also keep
   the keys of [encrypted uploads](/guide/uploads#end-to-end-encryption),
   which travel inside messages, away from the server.
-- **Latency thresholds in CI**: `loadtest traffic` gates only on lost
-  deliveries until repeated measurements on a comparable runner allow
-  stable latency budgets.
+- **Tighter latency limits in CI**: a pull request is
+  [compared with its base](/internals/benchmarks#regression-checks-in-ci), with
+  wide tolerances until enough measurements allow narrower ones.
 - **Ratified IRCv3 names** as drafts graduate, through the alias window
   described in the [capabilities reference](/reference/capabilities#draft-specifications-and-ratification).
 
