@@ -43,7 +43,8 @@ const fail = (where, what) => {
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.woff2': 'font/woff2', '.xml': 'application/xml' };
 // Fonts, then styles, then scripts, whatever the machine is busy with: what
 // moves once the scripts run does so in every run. (A font that comes after
-// the text can still change where a line breaks; that is not measured.)
+// the text can still change where a line breaks; that is not measured, see
+// `fontsFirst`.)
 const LATE = { '.css': 100, '.js': 300 };
 const isFile = (path) => existsSync(path) && statSync(path).isFile();
 const server = createServer((request, response) => {
@@ -75,6 +76,23 @@ const pages = readdirSync(dist, { recursive: true })
 const browser = await playwright[args.browser].launch();
 const measured = {};
 
+/** Hold the styles, and with them the first paint, until the fonts the page
+ * preloads are there. A delay alone does not keep that order on a busy machine. */
+async function fontsFirst(tab, page) {
+  const preloaded = readFileSync(join(dist, `${page}.html`), 'utf8').match(/<link[^>]*rel="preload"[^>]*as="font"/g)?.length ?? 0;
+  if (!preloaded) return;
+  let missing = preloaded;
+  const loaded = new Promise((done) => {
+    tab.on('requestfinished', (r) => {
+      if (r.url().endsWith('.woff2') && (missing -= 1) === 0) done();
+    });
+  });
+  await tab.route('**/*.css', async (route) => {
+    await loaded;
+    await route.continue();
+  });
+}
+
 async function checkPage(page) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'light', reducedMotion: 'reduce', serviceWorkers: 'block' });
   const tab = await context.newPage();
@@ -96,6 +114,8 @@ async function checkPage(page) {
       /* Chromium only */
     }
   });
+  // (Only Chromium measures shifts.)
+  if (args.browser === 'chromium') await fontsFirst(tab, page);
   await tab.goto(url(page), { waitUntil: 'networkidle' });
   await tab.evaluate(() => document.fonts.ready);
   const size = await tab.evaluate(() => {

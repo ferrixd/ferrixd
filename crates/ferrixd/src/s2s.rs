@@ -284,6 +284,15 @@ pub enum LinkMessage {
         set_by: String,
         reason: String,
     },
+    /// `SBANEND <mask> <set-by> <unix-seconds>` — when the G-Line `set_by`
+    /// just set on `mask` ends. Follows its `SBAN`. Added in 1.16; older
+    /// peers ignore the unknown verb and keep the ban until the server it
+    /// was set on announces its end.
+    SbanEnd {
+        mask: String,
+        set_by: String,
+        expires_at: u64,
+    },
     /// `KILL <uid> :<reason>` — forcibly remove a user (e.g. nick collision).
     Kill { uid: String, reason: String },
     /// `SVC <sid> <name> <type> :<info>` — an RFC 2812 service registered on
@@ -822,6 +831,16 @@ impl LinkMessage {
                 .param(set_by)
                 .trailing(reason)
                 .build(),
+            LinkMessage::SbanEnd {
+                mask,
+                set_by,
+                expires_at,
+            } => Line::bare()
+                .command("SBANEND")
+                .param(mask)
+                .param(set_by)
+                .param(&expires_at.to_string())
+                .build(),
             LinkMessage::Kill { uid, reason } => Line::bare()
                 .command("KILL")
                 .param(uid)
@@ -1049,6 +1068,11 @@ impl LinkMessage {
                 mask: s(1)?,
                 set_by: s(2)?,
                 reason: s(3)?,
+            }),
+            "SBANEND" => Some(LinkMessage::SbanEnd {
+                mask: s(0)?,
+                set_by: s(1)?,
+                expires_at: p.get(2)?.parse().ok()?,
             }),
             "SACCOUNT" => Some(LinkMessage::Saccount {
                 uid: s(0)?,
@@ -1621,6 +1645,11 @@ mod tests {
             mask: "*!*@bad.example".into(),
             set_by: "alice".into(),
             reason: "".into(),
+        });
+        roundtrip(LinkMessage::SbanEnd {
+            mask: "*!*@bad.example".into(),
+            set_by: "alice".into(),
+            expires_at: 1_900_000_000,
         });
     }
 

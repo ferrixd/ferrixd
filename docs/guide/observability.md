@@ -119,16 +119,23 @@ instead of on the human-readable `message` (which may be reworded):
 | `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
 | `account.verification_failed` | warn | `account`, `err` |
 | `account.expired` | info | `count` |
+| `account.reset_requested` / `account.password_reset` / `account.reset_failed` | info / info / warn | `account`, `peer` / `account` / `account`, `err` (the mail was not sent) |
 | `account.oper_change` | info | `oper`, `account`, `change` |
 | `service.up` / `service.rejected` | info / warn | `peer`, `service`, `distribution` |
 | `connection.accepted` | debug | `peer` |
 | `connection.rejected` | info/debug | `peer`, `cause` (`dline`, `kline`, `per_ip_limit`, `dnsbl`), `reason` |
 | `connection.closed` | info | `peer`, `elapsed`, `reason` |
 | `oper.up` / `oper.failed` | info / warn | `oper`, `mask` |
+| `oper.kill` / `oper.override` | info / warn | `oper`, `target`, `reason` / `oper`, `channel`, `change` (`SAMODE`, `SAJOIN`) |
+| `ban.added` / `ban.removed` / `ban.expired` | info | `kind` (`kline`, `gline`, `dline`), `mask`; `oper` unless it expired; `reason`, `affected` when added |
+| `channel.oper_change` | info | `oper`, `channel`, `change` — an operator changed a registration |
 | `rehash` | info / warn | `oper`, `ok`, `err` |
+| `server.rehash` / `server.rehash_failed` | info / error | `cause` (`sighup`), `err` |
+| `config.warning` | warn | the message says which setting works but is probably not meant |
 | `tls.reload` | info | `cause` (`file_change` when the watcher installed it), `cert` |
 | `tls.reload_failed` | warn | `cert`, `err` |
 | `tls.acme_issued` / `tls.acme_failed` / `tls.acme_placeholder` | info / warn / warn | `domains` / `err`, `retry_secs` |
+| `tls.acme_cleanup_failed` | warn | `domain`, `err` — the DNS record is still there |
 | `update.available` | info / warn | `latest`, `security` (warn when a newer release fixes a security problem) |
 | `update.check_failed` | debug | `err` |
 | `reporting.on` / `reporting.off` | info | `kind` (`heartbeat`, `listing`), `url` |
@@ -148,6 +155,9 @@ Under systemd, plain stdout logging lands in the journal:
 ```sh
 journalctl -u ferrixd -f
 ```
+
+The log is for the operator of the machine. IRC operators can have
+[server notices](/guide/operators#server-notices) instead.
 
 Notable events at `info` and above include listener startup, S2S link
 establishment/loss (with peer names), plugin loads and traps, `OPER`

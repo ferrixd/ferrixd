@@ -66,11 +66,38 @@ impl Line {
         self
     }
 
-    /// Append a middle parameter (prefixed with a space).
+    /// Append a middle parameter (prefixed with a space). One that cannot be
+    /// a middle parameter would shift everything after it, so it is cut at
+    /// the first space, loses a leading colon, and is `*` if nothing is left.
     #[must_use]
     pub fn param(mut self, param: &str) -> Self {
         self.buf.push(' ');
-        self.buf.push_str(param);
+        let word = param.split([' ', '\r', '\n', '\0']).next().unwrap_or("");
+        match word.strip_prefix(':') {
+            // An IPv6 address: `::1` is `0::1`.
+            Some(rest) if rest.starts_with(':') && rest.len() > 1 => {
+                self.buf.push('0');
+                self.buf.push_str(word);
+            }
+            Some(_) => self.push_or_star(word.trim_start_matches(':')),
+            None => self.push_or_star(word),
+        }
+        self
+    }
+
+    fn push_or_star(&mut self, word: &str) {
+        self.buf.push_str(if word.is_empty() { "*" } else { word });
+    }
+
+    /// Cut the line, at a character boundary, so that it takes at most 512
+    /// bytes with its CRLF: what a client has to read. Only for a line that
+    /// ends in free text, before any tags are added.
+    #[must_use]
+    pub fn fit(mut self) -> Self {
+        let max = crate::cap::MAX_LINE - 2;
+        if self.buf.len() > max {
+            self.buf.truncate(self.buf.floor_char_boundary(max));
+        }
         self
     }
 
@@ -120,6 +147,34 @@ mod tests {
             .trailing("hello world")
             .build();
         assert_eq!(&b[..], b":alice!~a@host PRIVMSG #chan :hello world\r\n");
+    }
+
+    #[test]
+    fn a_middle_parameter_stays_one() {
+        for (param, sent) in [
+            ("a b", "a"),
+            ("", "*"),
+            (" x", "*"),
+            (":x", "x"),
+            (":", "*"),
+            ("::", "*"),
+            ("::1", "0::1"),
+            ("a:b", "a:b"),
+        ] {
+            let line = Line::bare().command("X").param(param).param("end").body();
+            assert_eq!(line, format!("X {sent} end"), "{param:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_cut_between_characters() {
+        let line = Line::bare()
+            .command("TOPIC")
+            .trailing(&"ä".repeat(400))
+            .fit();
+        let bytes = line.build();
+        assert!((510..=512).contains(&bytes.len()), "{}", bytes.len());
+        assert!(std::str::from_utf8(&bytes).unwrap().ends_with("ä\r\n"));
     }
 
     #[test]

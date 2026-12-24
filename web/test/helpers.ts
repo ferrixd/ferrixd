@@ -2,7 +2,7 @@ import { type CallDeps, CallManager } from '../src/calls/manager';
 import type { PeerLink } from '../src/calls/peer';
 import type { SfuSession } from '../src/calls/sfu';
 import { IrcClient } from '../src/irc/client';
-import { parse } from '../src/irc/message';
+import { type Message, parse } from '../src/irc/message';
 import { Chat } from '../src/state';
 
 /** A chat whose client is fed lines directly (no socket). */
@@ -135,3 +135,29 @@ export function fakeCalls(nick = 'me', overrides: Partial<CallDeps> = {}) {
   const calls = new CallManager(base.chat.client, deps);
   return { ...base, calls, peers };
 }
+
+/** Give a fake chat a server: `answer` gets each line sent and returns the
+ * lines it is answered with (labelled as the server would). */
+export function serve({ chat, feed, sent }: ReturnType<typeof fakeChat>, answer: (msg: Message) => string[] | undefined): void {
+  const raw = chat.client as unknown as { caps: Set<string>; outTokens: number; ws: { send(s: string): void } };
+  raw.caps.add('labeled-response');
+  let batches = 0;
+  raw.ws.send = (line: string) => {
+    sent.push(line);
+    // (No waiting for the send bucket.)
+    raw.outTokens = 10;
+    const msg = parse(line);
+    const lines = msg && answer(msg);
+    if (!lines) return;
+    const { label } = msg.tags;
+    queueMicrotask(() => {
+      if (!label) return feed(...lines);
+      const id = `s${++batches}`;
+      const tagged = (l: string) => (l.startsWith('@') ? `@batch=${id};${l.slice(1)}` : `@batch=${id} ${l}`);
+      feed(`@label=${label} :srv BATCH +${id} labeled-response`, ...lines.map(tagged), `:srv BATCH -${id}`);
+    });
+  };
+}
+
+/** Until everything answered at once has been handled. */
+export const settled = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));

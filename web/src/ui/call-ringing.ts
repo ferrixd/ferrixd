@@ -3,12 +3,13 @@
 
 import type { CallManager } from '../calls/manager';
 import { t } from '../i18n';
+import { notify } from '../notify';
 import { type Scope, h, icon } from './dom';
 import { nickColour } from './messages';
 
 /** Ringing calls and invitations, with an accessible accept/decline card
  * and a soft ring tone. */
-export function ringingView(scope: Scope, calls: CallManager): HTMLElement {
+export function ringingView(scope: Scope, calls: CallManager, open: (target: string) => void = () => undefined): HTMLElement {
   const host = h('div', { class: 'ringing-host' });
   let tone: { stop(): void } | null = null;
   const notified = new Set<string>();
@@ -38,7 +39,7 @@ export function ringingView(scope: Scope, calls: CallManager): HTMLElement {
     if (!notified.has(ring.id)) {
       notified.add(ring.id);
       queueMicrotask(() => accept.focus());
-      notify(text, ring.id);
+      void notify({ title: text, tag: ring.id, target: ring.channel ?? ring.from, sticky: true }, open);
     }
     return card;
   };
@@ -84,15 +85,6 @@ function buzz(on: boolean): void {
   } catch {
     // Not allowed before the first touch.
   }
-}
-
-function notify(text: string, tag: string): void {
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
-  const n = new Notification(text, { tag, icon: '/icon.svg', requireInteraction: true });
-  n.onclick = () => {
-    window.focus();
-    n.close();
-  };
 }
 
 /** Frequency, start and length of the notes: someone calls us, and the

@@ -2,7 +2,7 @@
 
 The technical limits and known gaps of ferrixd, collected in one place.
 Each entry links to the page with the details and, where work is planned,
-to the GitHub issue that tracks it. This page describes **1.15.0**; it is
+to the GitHub issue that tracks it. This page describes **1.16.0**; it is
 reviewed with every minor release.
 
 For the maturity of each feature see [Feature Maturity](/reference/maturity);
@@ -43,19 +43,19 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   million messages are measured in
   [Benchmarks](/internals/benchmarks#sqlite-archive); nothing larger has
   been tried.
-- **Not everything is persisted.** Read markers, upload tokens, `MONITOR`
-  lists, live sessions and calls, and the modes of unregistered channels
-  start over after a restart.
-- **Some history is per server.** Reactions and other kept `TAGMSG`s from
-  users on other servers are delivered live but are not in this server's
-  playback; `CHATHISTORY` can only backfill what this server recorded.
+- **Not everything is persisted.** Read markers, upload tokens, password reset
+  codes, `MONITOR` and `SILENCE` lists, live sessions and calls, and the modes
+  of unregistered channels start over after a restart.
+- **Some history is per server.** `CHATHISTORY` can only backfill what this
+  server recorded, so messages and reactions sent during a split are missing on
+  the other side.
 
 ## Federation and TS6
 
 - **Tree topology only.** Active links never form a cycle, so every hub is a
   single point of failure for the servers behind it. Standby links take over
   only after a split, on their next attempt (about 30 s after the previous
-  one ended; longer if an attempt hangs).
+  one ended).
   [Federation → Redundancy and availability limits](/guide/federation#redundancy-and-availability-limits)
 - **Wall clocks matter for channels.** Channel conflicts after a split are
   resolved by creation timestamps from each server's clock; run NTP. The
@@ -96,6 +96,8 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   the viewer page only while the web client is served). The key directory
   (`ferrix.chat/e2ee`) needs a client implementation — the first-party web
   client does not use it.
+- **Some lengths are not advertised.** User names are cut to 10 characters, and
+  no ISUPPORT token says so.
 - **Third-party upload clients** cannot upload while
   `[filehost] encryption = "required"` (the default) unless they implement
   the encrypted container; they get `415`.
@@ -130,6 +132,10 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **Web Push** needs the browser's push service (it is not available in
   every browser or private mode) and the opt-in in each browser. On the iPhone
   and iPad it works only in the installed app.
+- **The ignore list** of the web client is kept in each browser and does not
+  follow the account.
+- **Notifications on Android** go through the service worker, as Chrome there
+  requires; this is tested in a desktop browser, not on a phone.
 - **Accessibility.** Calls have no captions, images no descriptions, and no
   screen reader has been used to test the client yet.
   [Accessibility](/guide/accessibility#known-limitations)
@@ -201,6 +207,9 @@ The published numbers are narrow measurements, not capacity guarantees:
   [Installation](/guide/installation).
 - **Reporting** has a protocol and a client, but there is no public
   directory service yet. [Server Listing & Reporting](/guide/reporting)
+- **The PROXY protocol** is not accepted on the listener for server links.
+- **External ACME accounts and `dns-01`** are tested with a simulated CA only.
+  [TLS](/guide/tls#dns-01)
 - **The open-file limit** is not raised by the server; set it in the service
   definition. [Production Deployment](/guide/deployment#system-requirements)
 - **Support window.** Only the latest minor release receives general bug

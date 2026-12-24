@@ -75,7 +75,7 @@ Set RUST_LOG (or --log) to tune logging, e.g. RUST_LOG=ferrixd=debug.";
 #[command(
     name = "ferrixd",
     version,
-    about = "Ferrous IRC Daemon — a memory-safe, IRCv3-complete IRC server",
+    about = "Ferrous IRC Daemon — an IRC server in Rust with IRCv3 support",
     after_help = EXAMPLES,
     styles = help_styles(),
 )]
@@ -445,14 +445,8 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     }
 
     // Built-in ACME certificate management.
-    if let Some(acme) = config.tls.acme.clone() {
-        let acme_server = server.clone();
-        tokio::spawn(async move {
-            if let Err(err) = crate::acme::run(acme, acme_server).await {
-                error!(event = "tls.acme_failed", err = %format!("{err:#}"), "ACME manager stopped");
-            }
-        });
-    }
+    // Idle without `[tls.acme]`, which a REHASH may add.
+    tokio::spawn(crate::acme::run(server.clone()));
     info!(
         accounts = server.accounts.len(),
         operators = server.opers.len(),
@@ -497,6 +491,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         let mut host = crate::plugin::PluginHost::new(plugins_cfg.fuel);
         host.set_max_memory(plugins_cfg.max_memory);
         host.set_expose_private_messages(plugins_cfg.expose_private_messages);
+        host.set_expose_typing(plugins_cfg.expose_typing);
         host.set_grants(&plugins_cfg.grants);
         host.set_plugin_config(&resolve_plugin_secrets(&plugins_cfg.config));
         host.set_http_allow(&plugins_cfg.http);
@@ -520,6 +515,17 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         host.set_world(Arc::downgrade(&server) as std::sync::Weak<dyn crate::plugin::WorldView>);
         let ticking = plugins_cfg.tick_secs > 0 && host.wants_timer();
         server.attach_plugins(host);
+        // A store changed by a plugin that is not called again soon is
+        // written all the same.
+        if plugins_cfg.state_dir.is_some() {
+            let writer = server.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    flush_plugin_stores(&writer, false).await;
+                }
+            });
+        }
         // Bot pseudo-clients for plugins that are loaded and hold `bot`.
         for (plugin, bot) in &plugins_cfg.bots {
             let granted = server
@@ -581,6 +587,14 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                         "always-on sessions expired"
                     );
                 }
+                housekeeping.expire_device_tombstones();
+                for ban in housekeeping.expire_bans() {
+                    info!(event = "ban.expired", kind = ban.kind.as_str(), mask = %ban.mask, "server ban ended");
+                    housekeeping.snotice(
+                        crate::oper::Watch::Ban,
+                        &format!("the {} on {} ended", ban.kind.label(), ban.mask),
+                    );
+                }
                 housekeeping.nicks.purge_expired();
                 housekeeping.registration.purge();
                 housekeeping.auth_throttle.purge();
@@ -613,6 +627,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         sendq_lines: config.limits.sendq_lines,
         recv_burst: config.limits.recv_burst,
         recv_rate: config.limits.recv_rate,
+        recv_queue: config.limits.recv_queue,
         ping_interval: Duration::from_secs(config.limits.ping_interval_secs),
     };
     let handshake_timeout = Duration::from_secs(config.limits.handshake_timeout_secs);
@@ -712,10 +727,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
             params.server.clone(),
         ));
     }
-    if let Some(link_addr) = config.server.link_bind {
-        let link_listener = TcpListener::bind(link_addr)
-            .await
-            .with_context(|| format!("binding link listener on {link_addr}"))?;
+    for link_listener in listener::bind_all("server.link_bind", &config.server.link_bind)? {
         let link_server = params.server.clone();
         let link_tls = shared_tls.clone();
         tokio::spawn(async move {
@@ -727,11 +739,8 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         });
     }
 
-    // Optional secure WebSocket (`wss://`) listener — shares the TLS acceptor.
-    if let Some(addr) = config.server.wss_bind {
-        let wss_listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("binding secure WebSocket listener on {addr}"))?;
+    // Optional secure WebSocket (`wss://`) listeners — share the TLS acceptor.
+    for wss_listener in listener::bind_all("server.wss_bind", &config.server.wss_bind)? {
         let wss_params = params.clone();
         let wss_tls = shared_tls.clone();
         tokio::spawn(async move {
@@ -743,11 +752,9 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         });
     }
 
-    // Optional plaintext WebSocket (`ws://`) listener (loopback-only by default).
-    if let Some(addr) = config.server.ws_bind {
-        let ws_listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("binding WebSocket listener on {addr}"))?;
+    // Optional plaintext WebSocket (`ws://`) listeners (loopback-only by
+    // default).
+    for ws_listener in listener::bind_all("server.ws_bind", &config.server.ws_bind)? {
         let ws_params = params.clone();
         tokio::spawn(async move {
             if let Err(err) = listener::run_ws(ws_listener, ws_params, handshake_timeout).await {
@@ -756,46 +763,33 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         });
     }
 
-    // Bind the TLS listener up front so a bind failure is fatal at startup.
-    let tls_addr = config.server.tls_bind;
-    let tls_listener = TcpListener::bind(tls_addr)
-        .await
-        .with_context(|| format!("binding TLS listener on {tls_addr}"))?;
-    let tls_task = tokio::spawn(listener::run_tls(
-        tls_listener,
-        shared_tls.clone(),
-        params.clone(),
-        handshake_timeout,
-    ));
-
-    // Optionally bind and spawn the plaintext listener.
-    let plain_task = match config.server.plain_bind {
-        Some(addr) => {
-            let plain_listener = TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding plaintext listener on {addr}"))?;
-            Some(tokio::spawn(listener::run_plain(
-                plain_listener,
-                params.clone(),
-            )))
-        }
-        None => None,
-    };
+    // The IRC listeners. One that ends (which none does by itself) stops
+    // the server.
+    let mut irc_tasks = tokio::task::JoinSet::new();
+    for tls_listener in listener::bind_all("server.tls_bind", &config.server.tls_bind)? {
+        irc_tasks.spawn(listener::run_tls(
+            tls_listener,
+            shared_tls.clone(),
+            params.clone(),
+            handshake_timeout,
+        ));
+    }
+    for plain_listener in listener::bind_all("server.plain_bind", &config.server.plain_bind)? {
+        irc_tasks.spawn(listener::run_plain(plain_listener, params.clone()));
+    }
 
     info!("ferrixd is running; press Ctrl-C to stop");
 
+    #[cfg(unix)]
+    reload_on_sighup(params.server.clone())?;
+
     // Run until a listener fails fatally or the operator interrupts.
     tokio::select! {
-        result = tls_task => {
+        Some(result) = irc_tasks.join_next() => {
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => error!(%err, "TLS listener exited with error"),
-                Err(err) => error!(%err, "TLS listener task panicked"),
-            }
-        }
-        result = flatten_optional(plain_task) => {
-            if let Err(err) = result {
-                error!(%err, "plaintext listener exited with error");
+                Ok(Err(err)) => error!(%err, "IRC listener exited with error"),
+                Err(err) => error!(%err, "IRC listener task panicked"),
             }
         }
         signal = tokio::signal::ctrl_c() => {
@@ -819,6 +813,18 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         }
     }
 
+    let reason = if params.server.restart_requested() || params.server.is_draining() {
+        "Server restarting"
+    } else {
+        "Server shutting down"
+    };
+    params
+        .server
+        .close_connections(reason, SHUTDOWN_CLOSE_GRACE)
+        .await;
+
+    // After the last quit hooks.
+    flush_plugin_stores(&params.server, true).await;
     // The history writer runs write-behind on its own thread; give whatever it
     // has already accepted a bounded window to reach disk before the process
     // (and with it that thread) goes away.
@@ -826,8 +832,46 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     Ok(params.server.restart_requested())
 }
 
+/// Reload the configuration on SIGHUP, as `REHASH` does.
+#[cfg(unix)]
+fn reload_on_sighup(server: Arc<Server>) -> Result<()> {
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("listening for SIGHUP")?;
+    tokio::spawn(async move {
+        while sighup.recv().await.is_some() {
+            match server.rehash() {
+                Ok(()) => info!(
+                    event = "server.rehash",
+                    cause = "sighup",
+                    "configuration reloaded"
+                ),
+                Err(err) => {
+                    error!(event = "server.rehash_failed", cause = "sighup", %err, "configuration not reloaded; the running one stays");
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// How long a shutdown waits for clients and peers to take their last line.
+const SHUTDOWN_CLOSE_GRACE: Duration = Duration::from_secs(3);
+
 /// How long a graceful shutdown waits for the persistence queue to commit.
 const SHUTDOWN_FLUSH_GRACE: Duration = Duration::from_secs(2);
+
+/// Write the plugins' changed stores, `all` of them or those that are due.
+async fn flush_plugin_stores(server: &Arc<state::Server>, all: bool) {
+    let server = server.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        if let Some(plugins) = server.plugins() {
+            plugins.flush_stores(all);
+        }
+    });
+    if let Err(err) = written.await {
+        error!(%err, "writing the plugin stores failed");
+    }
+}
 
 /// Wait (up to [`SHUTDOWN_FLUSH_GRACE`]) for the write-behind persistence queue
 /// to commit everything it has accepted. A no-op when persistence is disabled.
@@ -886,18 +930,6 @@ async fn terminate_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         std::future::pending().await
-    }
-}
-
-/// Await an optional listener task, or pend forever if there is none — so the
-/// `select!` arm is inert when no plaintext listener is configured.
-async fn flatten_optional(task: Option<tokio::task::JoinHandle<Result<()>>>) -> Result<()> {
-    match task {
-        Some(handle) => match handle.await {
-            Ok(inner) => inner,
-            Err(join_err) => Err(anyhow::anyhow!("listener task panicked: {join_err}")),
-        },
-        None => std::future::pending().await,
     }
 }
 
@@ -1186,7 +1218,7 @@ fn cmd_check(global: &GlobalOpts, color: bool) -> Result<ExitCode> {
         style.green("✓"),
         style.bold(&format!("{} is valid", global.config.display()))
     );
-    if let Some(note) = socket_note {
+    for note in socket_note.into_iter().chain(config.warnings()) {
         println!("  {} {note}", style.yellow("!"));
     }
     println!();
@@ -1525,16 +1557,26 @@ fn print_summary(config: &Config, style: &Style) {
         &format!("{}  {}", server.tls_bind, style.dim(&tls_source)),
     );
 
-    match server.plain_bind {
-        Some(addr) => banner_row(style, "plain", &addr.to_string()),
-        None => banner_row(style, "plain", &style.dim("disabled")),
+    let plain = if server.plain_bind.is_empty() {
+        style.dim("disabled")
+    } else {
+        server.plain_bind.to_string()
+    };
+    banner_row(style, "plain", &plain);
+    let websocket: Vec<String> = [("wss", &server.wss_bind), ("ws", &server.ws_bind)]
+        .into_iter()
+        .flat_map(|(scheme, binds)| binds.iter().map(move |a| format!("{scheme}://{a}")))
+        .collect();
+    if !websocket.is_empty() {
+        banner_row(style, "websocket", &websocket.join(", "));
     }
 
-    if server.link_bind.is_some() || !config.links.is_empty() {
-        let listen = server
-            .link_bind
-            .map(|a| format!("listen {a}"))
-            .unwrap_or_else(|| "no listener".to_owned());
+    if !server.link_bind.is_empty() || !config.links.is_empty() {
+        let listen = if server.link_bind.is_empty() {
+            "no listener".to_owned()
+        } else {
+            format!("listen {}", server.link_bind)
+        };
         banner_row(
             style,
             "links",
@@ -1686,7 +1728,7 @@ mod tests {
     #[test]
     fn dev_config_parses_and_validates() {
         let config = Config::from_toml(DEV_CONFIG).expect("built-in dev config must be valid");
-        assert!(config.server.plain_bind.is_some());
+        assert!(!config.server.plain_bind.is_empty());
         assert!(config.tls.self_signed_dev);
     }
 

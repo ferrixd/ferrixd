@@ -148,8 +148,8 @@ such as a misspelled hook:
 
 ```text
   hooks      ferrix_on_mesage
-  uses       plugin ABI 3 (server provides 4)
-  note       ferrix_on_mesage is not a hook of plugin ABI 4 and is never called
+  uses       plugin ABI 3 (server provides 5)
+  note       ferrix_on_mesage is not a hook of plugin ABI 5 and is never called
 ```
 
 ## Testing
@@ -243,7 +243,7 @@ So:
 `0` debug, `1` info, `2` warn, `3` error. The lines carry the plugin's name:
 
 ```text
-INFO plugin log: my-plugin loaded, server ABI 4 plugin=my-plugin
+INFO plugin log: my-plugin loaded, server ABI 5 plugin=my-plugin
 ```
 
 Debug lines appear with `ferrixd --log debug`. Log what an operator needs to

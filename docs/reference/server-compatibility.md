@@ -31,10 +31,11 @@ and frames a server does not know are ignored. Supported combinations are
 those of two [supported releases](/internals/release-policy#supported-versions);
 older ones work but get no fixes.
 
-Result for 1.15 linked with the last release of each earlier line:
+Result for 1.16 linked with the last release of each earlier line:
 
 | Linked with | link | burst | live | messages | partition | features |
 | --- | --- | --- | --- | --- | --- | --- |
+| 1.15.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.14.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.13.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.12.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -51,8 +52,8 @@ Result for 1.15 linked with the last release of each earlier line:
 | 1.1.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.0.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-CI repeats this on every push with 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0 and
-1.14.0, and
+CI repeats this on every push with 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0,
+1.14.0 and 1.15.0, and
 weekly with all of them. Only pairs that include the current build are
 tested, not two older releases with each other.
 
@@ -70,6 +71,8 @@ them** knows it. A server in between that does not know a frame drops it.
 | Agreement after a netsplit in all cases | 1.12 | see below |
 | Mutes (`+b ~m:`) and no CTCP (`+C`) | 1.15 | users of an older server are not held to them. It passes both on, but does not remember `+C`: a server that links to it later is not told |
 | Member limit over the whole network, invitations that lift it | 1.15 | an older server counts its own users only, and an invitation does not lift the limit for its users |
+| The end of a G-Line | 1.16 | the ban stays until the server it was set on lifts it over the link |
+| A password reset ends all sessions | 1.16 | the new password arrives; sessions there stay logged in |
 
 ### Rolling updates
 

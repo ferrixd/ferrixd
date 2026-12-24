@@ -33,6 +33,8 @@ import {
   type Rate,
   type Tab,
   banHits,
+  isBanDuration,
+  isCidr,
   certStatus,
   fmtAgo,
   fmtDate,
@@ -122,7 +124,7 @@ type BanKind = 'kline' | 'gline' | 'dline';
 const BAN_KINDS: [string, string][] = [
   ['kline', 'K-line: this server, user@host'],
   ['gline', 'G-line: network-wide, user@host'],
-  ['dline', 'D-line: IP address (wildcards allowed)'],
+  ['dline', 'D-line: IP address or range'],
 ];
 
 /** Ask for a ban (optionally aimed at one user) and add it. */
@@ -133,8 +135,10 @@ export async function banDialog(clients: BanTarget[] | null, preset: BanTarget |
     description: 'Matching local users are disconnected at once.',
     fields: [
       { name: 'kind', label: 'Type', type: 'select', options: BAN_KINDS, value: initialKind },
-      { name: 'mask', label: 'Mask', required: true, value: preset ? suggestBanMask(initialKind, preset) : '', placeholder: '*@203.0.113.* or 203.0.113.*', hint: 'Wildcards * and ? work. D-lines match the IP address as text; CIDR ranges are not supported, use 203.0.113.* instead.' },
+      { name: 'mask', label: 'Mask', required: true, value: preset ? suggestBanMask(initialKind, preset) : '', placeholder: '*@203.0.113.* or 203.0.113.*', hint: 'Wildcards * and ? work, and so do ranges such as 203.0.113.0/24 and 2001:db8::/32.' },
+      { name: 'duration', label: 'Lasts', placeholder: 'until removed', maxlength: 20, hint: 'Minutes, or for example 12h, 7d, 1d12h. Empty: until it is removed.' },
       { name: 'reason', label: 'Reason', placeholder: 'Banned', maxlength: 300 },
+      { name: 'force', label: 'Also if it hits most users', type: 'checkbox', hint: 'The server refuses such a mask otherwise.' },
     ],
     confirmLabel: 'Add ban',
     danger: true,
@@ -154,15 +158,19 @@ export async function banDialog(clients: BanTarget[] | null, preset: BanTarget |
     validate: (v) => {
       const mask = (v.mask ?? '').trim();
       if (/^[*?!@.]*$/.test(mask)) return 'That mask would ban everyone; be more specific.';
-      if (v.kind === 'dline' && mask.includes('/')) return 'CIDR ranges are not supported; use wildcards such as 203.0.113.* instead.';
+      if (/\s/.test(mask)) return 'A mask has no spaces.';
+      if (v.kind === 'dline' && mask.includes('/') && !isCidr(mask)) return 'That is no valid address range.';
+      if (!isBanDuration((v.duration ?? '').trim())) return 'Give the length as minutes, or like 12h, 7d or 1d12h.';
       return null;
     },
   });
   if (!values) return;
   const reason = values.reason?.trim() ?? '';
+  const duration = values.duration?.trim() ?? '';
+  const options = [...(values.force === 'on' ? ['-force'] : []), ...(duration ? [duration] : [])];
   await act(
     `${values.kind} ${values.mask}`,
-    () => control<Json>('bans', 'add', values.kind ?? 'kline', (values.mask ?? '').trim(), ...(reason ? [reason] : [])),
+    () => control<Json>('bans', 'add', values.kind ?? 'kline', ...options, (values.mask ?? '').trim(), ...(reason ? [reason] : [])),
     after,
     (r) => `added, ${num(r.affected)} user(s) disconnected`,
   );
@@ -829,12 +837,16 @@ export async function accountsSection(ctx: SectionContext): Promise<HTMLElement>
 
 // ----- bans ---------------------------------------------------------------------------
 
+const BAN_LABEL: Record<BanKind, string> = { kline: 'K-line', gline: 'G-line', dline: 'D-line' };
+
 interface Ban {
-  kind: 'kline' | 'dline';
+  kind: BanKind;
   mask: string;
   reason: string;
   setBy: string;
   setAt: number;
+  /** Unix seconds; 0 for a ban without an end. */
+  expiresAt: number;
   /** Every setter of a ban on this mask (the server removes them together). */
   setters: string[];
 }
@@ -843,8 +855,8 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
   // Without the user list the bans still show, but who they hit is unknown.
   const [data, clientRows] = await Promise.all([control<Record<string, Json[]>>('bans', 'list'), control<Json[]>('clients').catch(() => null)]);
   const clients = clientRows ? clientRows.map(toClient) : null;
-  const toBan = (kind: Ban['kind']) => (b: Json): Ban => ({ kind, mask: str(b.mask), reason: str(b.reason), setBy: str(b.set_by), setAt: num(b.set_at), setters: [str(b.set_by)] });
-  const entries = [...(data.klines ?? []).map(toBan('kline')), ...(data.dlines ?? []).map(toBan('dline'))];
+  const toBan = (kind: Ban['kind']) => (b: Json): Ban => ({ kind, mask: str(b.mask), reason: str(b.reason), setBy: str(b.set_by), setAt: num(b.set_at), expiresAt: num(b.expires_at), setters: [str(b.set_by)] });
+  const entries = [...(data.klines ?? []).map(toBan('kline')), ...(data.glines ?? []).map(toBan('gline')), ...(data.dlines ?? []).map(toBan('dline'))];
   // One row per mask: removing a ban removes every entry on its mask (that
   // is what the server does), so the row shows them all, newest first.
   const byMask = new Map<string, Ban>();
@@ -857,7 +869,7 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
   const rows = [...byMask.values()];
   // Purging covers K-/G-lines only (as the server does): D-lines neither
   // offer a setter nor count.
-  const purgeable = entries.filter((b) => b.kind === 'kline');
+  const purgeable = entries.filter((b) => b.kind !== 'dline');
   const setters = [...new Set(purgeable.map((b) => b.setBy).filter((s) => s && s !== 'config'))].sort();
 
   const remove = async (bans: Ban[]) => {
@@ -866,30 +878,30 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
     // Several setters on one mask: all their entries go, and the dialog says so.
     const shared = removable.filter((b) => b.setters.length > 1);
     const sharedNote = shared.length ? ` Every entry on ${shared.length === 1 ? 'this mask' : 'these masks'} is removed, also those set by ${[...new Set(shared.flatMap((b) => b.setters))].join(', ')}.` : '';
-    const values = await formDialog({
+    const networkNote = removable.some((b) => b.kind === 'gline') ? ' A G-line is lifted on every linked server.' : '';
+    const confirmed = await formDialog({
       title: removable.length === 1 ? `Remove ban on ${removable[0]?.mask}` : `Remove ${removable.length} bans`,
-      description: ((removable.length > 1 ? removable.map((b) => b.mask).join(', ') + '.' : '') + sharedNote).trim() || undefined,
-      fields: removable.some((b) => b.kind === 'kline') ? [{ name: 'network', label: 'Also lift it network-wide (G-line)', type: 'checkbox', hint: 'Use this for G-lines.' }] : [],
+      description: ((removable.length > 1 ? removable.map((b) => b.mask).join(', ') + '.' : '') + sharedNote + networkNote).trim() || undefined,
+      fields: [],
       confirmLabel: 'Remove',
       danger: true,
     });
-    if (!values) return;
-    const kindOf = (b: Ban) => (b.kind === 'dline' ? 'dline' : values.network === 'on' ? 'gline' : 'kline');
+    if (!confirmed) return;
     // A G-line lift is sent to the network; what the reply tells is only
     // this server's removal, never whether the peers applied it.
     const local = (r: Json) => (r.removed === false ? 'was not set here' : 'removed here');
     if (removable.length === 1 && removable[0]) {
       const b = removable[0];
-      const gline = kindOf(b) === 'gline';
-      await act(`unban ${b.mask}`, () => control<Json>('bans', 'del', kindOf(b), b.mask), ctx.refresh, (r) => (gline ? `network lift requested; ${local(r)}` : local(r).replace(' here', '')));
+      const gline = b.kind === 'gline';
+      await act(`unban ${b.mask}`, () => control<Json>('bans', 'del', b.kind, b.mask), ctx.refresh, (r) => (gline ? `network lift requested; ${local(r)}` : local(r).replace(' here', '')));
     } else {
       // `removed: false`: another operator lifted it first; reported apart.
-      const glines = removable.some((b) => kindOf(b) === 'gline');
+      const glines = removable.some((b) => b.kind === 'gline');
       await bulk(
         glines ? 'unban (network lift requested for G-lines; counts are this server\'s)' : 'unban',
         removable,
         (b) => b.mask,
-        async (b) => (await control<Json>('bans', 'del', kindOf(b), b.mask)).removed !== false,
+        async (b) => (await control<Json>('bans', 'del', b.kind, b.mask)).removed !== false,
         ctx.refresh,
       );
     }
@@ -925,7 +937,8 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
       label: 'Show',
       options: [
         ['all', 'All bans', () => true],
-        ['kline', 'K-/G-lines', (b) => b.kind === 'kline'],
+        ['kline', 'K-lines', (b) => b.kind === 'kline'],
+        ['gline', 'G-lines', (b) => b.kind === 'gline'],
         ['dline', 'D-lines', (b) => b.kind === 'dline'],
         ['config', 'From config', (b) => b.setters.includes('config')],
         ['runtime', 'Set at runtime', (b) => b.setters.some((by) => by !== 'config')],
@@ -933,7 +946,7 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
       ],
     },
     columns: [
-      { key: 'kind', label: 'Type', value: (b) => (b.kind === 'dline' ? 'D-line' : 'K/G-line'), cell: (b) => badge(b.kind === 'dline' ? 'D-line' : 'K/G-line', b.kind === 'dline' ? 'danger' : 'warn') },
+      { key: 'kind', label: 'Type', value: (b) => BAN_LABEL[b.kind], cell: (b) => badge(BAN_LABEL[b.kind], b.kind === 'dline' ? 'danger' : 'warn') },
       { key: 'mask', label: 'Mask', value: (b) => b.mask, cell: (b) => h('code', { class: 'wrap' }, b.mask) },
       { key: 'reason', label: 'Reason', value: (b) => b.reason },
       {
@@ -944,6 +957,7 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
           h('span', {}, ...b.setters.flatMap((by, i) => [i ? ', ' : '', by.startsWith('plugin:') ? linkButton(by, () => ctx.go('plugins', by.slice(7))) : by || '—'])),
       },
       { key: 'setAt', label: 'Set', numeric: true, value: (b) => b.setAt || null, cell: (b) => h('span', { title: fmtDate(b.setAt) }, fmtAgo(b.setAt)) },
+      { key: 'expiresAt', label: 'Ends', numeric: true, value: (b) => b.expiresAt || null, cell: (b) => (b.expiresAt ? fmtDate(b.expiresAt) : '—') },
       {
         key: 'hits',
         label: 'Matches now',

@@ -22,12 +22,15 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use ferrix_protocol::{Command, Message};
 
+use crate::bans::BanKind;
 use crate::cap::{self, Cap, CapSet, ReqParse};
 use crate::casemap;
+use crate::chanreg::{Access, AccessLevel};
 use crate::deliver::{self, Event};
 use crate::history::{History, MessageKind, Selector, StoredMessage};
 use crate::metadata;
 use crate::numeric::*;
+use crate::oper::{Privilege, Watch};
 use crate::sasl::{self, ChunkResult, Mechanism, ScramPhase};
 use crate::scram;
 use crate::session::{HistoryDestination, MultilineBatch, PendingHistory, Session};
@@ -125,6 +128,10 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "UNGLINE" => "UNGLINE",
         "DLINE" => "DLINE",
         "UNDLINE" => "UNDLINE",
+        "CHANNEL" => "CHANNEL",
+        "UNREGISTER" => "UNREGISTER",
+        "SAMODE" => "SAMODE",
+        "SAJOIN" => "SAJOIN",
         "CHGHOST" => "CHGHOST",
         "REHASH" => "REHASH",
         "CONNECT" => "CONNECT",
@@ -220,6 +227,14 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         // registration and verification work during the handshake.
         Some("REGISTER") => return session.cmd_register(params),
         Some("VERIFY") => return session.cmd_verify(params),
+        // Whoever forgot the password cannot log in first.
+        Some("ACCOUNT")
+            if params
+                .first()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("RESET")) =>
+        {
+            return session.account_reset(&params[1..]);
+        }
         // A directory service verifying that this server answers at the
         // address it is listed under. Unknown unless listing is enabled.
         Some("LISTING") if session.server.reporting.config().listing.enabled => {
@@ -287,9 +302,9 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("PRIVMSG") => session.cmd_message(params, false, client_tag_string(msg)),
         Some("NOTICE") => session.cmd_message(params, true, client_tag_string(msg)),
         Some("TAGMSG") => session.cmd_tagmsg(msg),
-        Some("NAMES") => session.cmd_names(params),
-        Some("WHO") => session.cmd_who(params),
-        Some("WHOIS") => session.cmd_whois(params),
+        Some("NAMES") => session.paced(|s| s.cmd_names(params)),
+        Some("WHO") => session.paced(|s| s.cmd_who(params)),
+        Some("WHOIS") => session.paced(|s| s.cmd_whois(params)),
         Some("USERHOST") => session.cmd_userhost(params),
         Some("ISON") => session.cmd_ison(params),
         Some("TOPIC") => session.cmd_topic(params),
@@ -304,44 +319,51 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("WATCH") => session.cmd_watch(params),
         Some("SILENCE") => session.cmd_silence(params),
         Some("GLOBOPS") | Some("OPERWALL") => session.cmd_globops(params),
-        Some("MAP") => session.cmd_map(),
+        Some("MAP") => session.paced(|s| s.cmd_map()),
         Some("MARKREAD") => session.cmd_markread(params),
         Some("REDACT") => session.cmd_redact(params),
         Some("RENAME") => session.cmd_rename(params),
         Some("OPER") => session.cmd_oper(params),
         Some("WALLOPS") => session.cmd_wallops(params),
         Some("KILL") => session.cmd_kill(params),
-        Some("KLINE") => session.cmd_kline(params),
-        Some("UNKLINE") => session.cmd_unkline(params),
+        Some("KLINE") => session.cmd_ban(BanKind::Kline, params),
+        Some("UNKLINE") => session.cmd_unban(BanKind::Kline, params),
         // G-Lines are network-wide: applied locally like a K-Line, then
         // propagated to every linked server.
-        Some("GLINE") => session.cmd_gline(params),
-        Some("UNGLINE") => session.cmd_ungline(params),
-        Some("DLINE") => session.cmd_dline(params),
-        Some("UNDLINE") => session.cmd_undline(params),
+        Some("GLINE") => session.cmd_ban(BanKind::Gline, params),
+        Some("UNGLINE") => session.cmd_unban(BanKind::Gline, params),
+        Some("DLINE") => session.cmd_ban(BanKind::Dline, params),
+        Some("CHANNEL") => session.cmd_channel(params),
+        Some("UNREGISTER") => match params.first() {
+            Some(&name) => session.cmd_channel(&[name, "DROP"]),
+            None => session.need_more_params("UNREGISTER"),
+        },
+        Some("SAMODE") => session.cmd_samode(params),
+        Some("SAJOIN") => session.cmd_sajoin(params),
+        Some("UNDLINE") => session.cmd_unban(BanKind::Dline, params),
         Some("CHGHOST") => session.cmd_chghost(params),
         Some("REHASH") => session.cmd_rehash(),
         Some("CONNECT") => session.cmd_connect(params),
         Some("SQUIT") => session.cmd_squit(params),
         Some("CHATHISTORY") => session.cmd_chathistory(params),
         Some("METADATA") => session.cmd_metadata(params),
-        Some("LIST") => session.cmd_list(params),
+        Some("LIST") => session.paced(|s| s.cmd_list(params)),
         Some("LUSERS") => session.send_lusers(),
         Some("MOTD") => session.send_motd(),
         Some("VERSION") => session.cmd_version(),
         Some("TIME") => session.cmd_time(),
         Some("ADMIN") => session.cmd_admin(),
         Some("INFO") => session.cmd_info(),
-        Some("LINKS") => session.cmd_links(),
+        Some("LINKS") => session.paced(|s| s.cmd_links()),
         // HELPOP is what several IRC servers and clients call it.
         Some("HELP" | "HELPOP") => session.cmd_help(params),
-        Some("WHOWAS") => session.cmd_whowas(params),
-        Some("STATS") => session.cmd_stats(params),
+        Some("WHOWAS") => session.paced(|s| s.cmd_whowas(params)),
+        Some("STATS") => session.paced(|s| s.cmd_stats(params)),
         Some("KNOCK") => session.cmd_knock(params),
         Some("DIE") => session.cmd_die(),
         Some("RESTART") => session.cmd_restart(),
-        Some("TRACE") => session.cmd_trace(params),
-        Some("SERVLIST") => session.cmd_servlist(params),
+        Some("TRACE") => session.paced(|s| s.cmd_trace(params)),
+        Some("SERVLIST") => session.paced(|s| s.cmd_servlist(params)),
         Some("SQUERY") => session.cmd_squery(params),
         Some("SUMMON") => session.cmd_summon(),
         Some("USERS") => session.cmd_users(),
@@ -558,7 +580,7 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "STATS",
         &[
-            "STATS u|o|k|d",
+            "STATS u|o|k|g|d",
             "Server statistics (most letters are operator-only).",
         ],
     ),
@@ -616,8 +638,8 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "ACCOUNT",
         &[
-            "ACCOUNT INFO|PASSWORD|CERT|EMAIL|DROP …",
-            "Manage your account: PASSWORD <old> <new>, CERT ADD [fp]|DEL <fp>|LIST, EMAIL <addr|*>, DROP <password>. Operators: ACCOUNT SET <account> …",
+            "ACCOUNT INFO|PASSWORD|RESET|CERT|EMAIL|DROP …",
+            "Manage your account: PASSWORD <old> <new>, RESET <account> [<code> <new>], CERT ADD [fp]|DEL <fp>|LIST, EMAIL <addr|*>, DROP <password>. Operators: ACCOUNT SET <account> …",
         ],
     ),
     (
@@ -659,20 +681,23 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "KLINE",
         &[
-            "KLINE <mask> [:<reason>]",
-            "Operator: ban a nick!user@host mask.",
+            "KLINE [-force] [<duration>] <mask> [:<reason>]",
+            "Operator: ban a nick!user@host mask, for minutes or e.g. 1d12h.",
         ],
     ),
     ("UNKLINE", &["UNKLINE <mask>", "Operator: remove a K-Line."]),
     (
         "GLINE",
-        &["GLINE <mask> [:<reason>]", "Operator: network-wide ban."],
+        &[
+            "GLINE [-force] [<duration>] <mask> [:<reason>]",
+            "Operator: network-wide ban.",
+        ],
     ),
     ("UNGLINE", &["UNGLINE <mask>", "Operator: remove a G-Line."]),
     (
         "DLINE",
         &[
-            "DLINE <ip-mask> [:<reason>]",
+            "DLINE [-force] [<duration>] <address|range|glob> [:<reason>]",
             "Operator: ban connections by IP.",
         ],
     ),
@@ -681,9 +706,38 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         &["UNDLINE <ip-mask>", "Operator: remove a D-Line."],
     ),
     (
+        "CHANNEL",
+        &[
+            "CHANNEL <#channel> DROP | TRANSFER <account>",
+            "CHANNEL <#channel> ACCESS [LIST | ADD <account> <OP|VOICE> | DEL <account>]",
+            "Manage a channel registration (its founder).",
+        ],
+    ),
+    (
+        "UNREGISTER",
+        &[
+            "UNREGISTER <#channel>",
+            "End a channel registration (its founder).",
+        ],
+    ),
+    (
+        "SAMODE",
+        &[
+            "SAMODE <channel> <modes> [<args>]",
+            "Operator: change a channel's modes without being its operator.",
+        ],
+    ),
+    (
+        "SAJOIN",
+        &[
+            "SAJOIN <channel>",
+            "Operator: join a channel past bans, +i, +k and +l.",
+        ],
+    ),
+    (
         "CHGHOST",
         &[
-            "CHGHOST <nick> <newhost>",
+            "CHGHOST <nick> [<user>] <host>",
             "Operator: change a user's displayed host.",
         ],
     ),
@@ -842,6 +896,9 @@ fn render_user_modes(d: &state::ClientData) -> String {
     if d.oper {
         s.push('o');
     }
+    if !d.topics.is_empty() {
+        s.push('s');
+    }
     if d.wallops {
         s.push('w');
     }
@@ -980,11 +1037,21 @@ fn render_stored_line(
 
 /// A STATUSMSG target (`@#chan`, `+#chan`) split into whether only ops
 /// (`Some(true)`) or ops and voiced (`Some(false)`) get it, and the channel.
-fn split_status<'a>(server: &state::Server, target: &'a str) -> (Option<bool>, &'a str) {
+pub(crate) fn split_status<'a>(server: &state::Server, target: &'a str) -> (Option<bool>, &'a str) {
     match target.split_at_checked(1) {
         Some(("@", rest)) if server.is_channel(rest) => (Some(true), rest),
         Some(("+", rest)) if server.is_channel(rest) => (Some(false), rest),
         _ => (None, target),
+    }
+}
+
+/// The target of a message to `channel`, limited to its operators
+/// (`Some(true)`) or its operators and voiced members (`Some(false)`).
+pub(crate) fn status_target(status: Option<bool>, channel: &str) -> String {
+    match status {
+        Some(true) => format!("@{channel}"),
+        Some(false) => format!("+{channel}"),
+        None => channel.to_owned(),
     }
 }
 
@@ -1061,6 +1128,36 @@ fn sanitize_username(raw: &str) -> String {
     }
 }
 
+/// How many parameters the channel modes in `modes` need, read from a `+` or
+/// a `-`.
+fn mode_params_needed(modes: &str, mut adding: bool) -> usize {
+    let mut needed = 0;
+    for c in modes.chars() {
+        match c {
+            '+' => adding = true,
+            '-' => adding = false,
+            'o' | 'v' | 'b' | 'e' | 'I' => needed += 1,
+            'k' | 'l' if adding => needed += 1,
+            _ => {}
+        }
+    }
+    needed
+}
+
+/// Longest host shown for a user.
+const MAX_HOST_LEN: usize = 63;
+
+/// Whether `host` can stand in a `nick!user@host` prefix: nothing in it ends
+/// a parameter or the prefix, or starts a trailing one.
+pub(crate) fn is_valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_HOST_LEN
+        && !host.starts_with(':')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/'))
+}
+
 /// Minimum time between two delivered `KNOCK`s on one channel.
 pub(crate) const KNOCK_DELAY_MS: u64 = 30_000;
 
@@ -1113,13 +1210,11 @@ pub(crate) const SETNAME_WINDOW: std::time::Duration = std::time::Duration::from
 /// here (`MODE <nick> +B`), so the advertisement cannot drift from behaviour.
 pub(crate) const BOT_UMODE: char = 'B';
 
-/// Truncate `text` to at most `max` characters (never splitting a UTF-8
-/// codepoint), as the advertised `*LEN` tokens promise.
-pub(crate) fn truncate_chars(text: &str, max: usize) -> &str {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => &text[..end],
-        None => text,
-    }
+/// Shorten `text` to `max` bytes, between two characters. The `*LEN` limits
+/// count bytes, because that is what a line holds.
+#[must_use]
+pub(crate) fn truncate_text(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
 }
 
 /// A connection became another one of `user` (multiclient): what it set and
@@ -1352,8 +1447,10 @@ pub(crate) fn channel_hides_members(channel: &ChannelEntry) -> bool {
     d.modes.quiet || d.modes.anonymous
 }
 
-/// Normalise a ban/K-Line mask to full `nick!user@host` glob form. Extended
-/// bans (`~a:…`) and IP masks are left untouched.
+/// Normalise a ban/K-Line mask to full `nick!user@host` glob form. A bare
+/// word is a nick, unless it has a character no nick has (`evil.example`,
+/// `192.0.2.0/24`, `2001:db8::1`): then it is a host or an address. Extended
+/// bans (`~a:…`) are left untouched.
 pub fn normalize_ban_mask(mask: &str) -> String {
     // A mute (`~m:…`) wraps any of the other forms.
     if let Some(inner) = mask.strip_prefix(state::MUTE_PREFIX)
@@ -1372,10 +1469,28 @@ pub fn normalize_ban_mask(mask: &str) -> String {
         }
     } else if mask.contains('@') {
         format!("*!{mask}")
+    } else if mask.contains(['.', ':', '/']) {
+        format!("*!*@{mask}")
     } else {
         format!("{mask}!*@*")
     }
 }
+
+/// Entries of a channel's access list.
+const MAX_CHANNEL_ACCESS: usize = 100;
+
+/// The privilege for bans of `kind`.
+fn ban_privilege(kind: BanKind) -> Privilege {
+    match kind {
+        BanKind::Kline => Privilege::Kline,
+        BanKind::Gline => Privilege::Gline,
+        BanKind::Dline => Privilege::Dline,
+    }
+}
+
+/// The longest target `MARKREAD` takes, in bytes: longer than any channel,
+/// nick or account name.
+const MAX_MARKER_TARGET_LEN: usize = 256;
 
 impl Session {
     // ----------------------------------------------------------------- CAP ---
@@ -1405,13 +1520,16 @@ impl Session {
 
     fn cmd_cap(&mut self, params: &[&str]) {
         let Some(&sub) = params.first() else {
+            self.need_more_params("CAP");
             return;
         };
         let target = self.nick_or_star();
         match sub.to_ascii_uppercase().as_str() {
             "LS" => {
                 self.cap_negotiating = true;
-                if params.get(1) == Some(&"302") {
+                // A later version includes everything of this one.
+                let version = params.get(1).and_then(|v| v.parse::<u32>().ok());
+                if version.is_some_and(|v| v >= 302) {
                     self.cap_version = 302;
                     // CAP 302 implies cap-notify.
                     self.conn
@@ -1419,11 +1537,10 @@ impl Session {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let sts = self.sts_token();
-                let mut line = cap::ls_line(
-                    sts.as_deref(),
-                    self.server.registration.email_required(),
-                    |c| self.server.cap_available(c),
-                );
+                let mut line =
+                    cap::ls_line(sts.as_deref(), self.server.registration.cap_policy(), |c| {
+                        self.server.cap_available(c)
+                    });
                 if self.server.passkeys.rp().is_some() {
                     let mechs = cap::SASL_MECHANISMS.join(",");
                     line = line.replace(
@@ -2769,6 +2886,13 @@ impl Session {
         Some((data.name.clone(), reason))
     }
 
+    /// The identity a message of ours to `dest` is withheld from: the
+    /// recipient's, if it silenced us (`SILENCE`).
+    fn withheld_from(&self, dest: &ClientEntry, source_mask: &str) -> Option<String> {
+        dest.silences(source_mask, self.server.info.casemapping)
+            .then(|| self.server.client_dm_identity(dest))
+    }
+
     fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
         // A STATUSMSG batch (`@#chan`) goes to the members its lines reach.
         let (status, channel_name) = split_status(&self.server, target);
@@ -2839,12 +2963,17 @@ impl Session {
                 // its own replies (a labeled batch keeps its label): as the
                 // lines do.
                 let mask = format!("{nick}!{user}@{host}");
-                let echo = self.caps().has(Cap::EchoMessage) || !dest.silences(&mask);
+                let echo = self.caps().has(Cap::EchoMessage)
+                    || !dest.silences(&mask, self.server.info.casemapping);
                 self.deliver_own_capped(&event, echo, Cap::Multiline);
                 return;
             }
-            // Of a multiclient recipient, only the devices with the cap.
-            deliver::to_client_capped(&dest, &event, Cap::Multiline);
+            // Of a multiclient recipient, only the devices with the cap; to
+            // someone who silenced us as little as the lines.
+            let mask = format!("{nick}!{user}@{host}");
+            if !dest.silences(&mask, self.server.info.casemapping) {
+                deliver::to_client_capped(&dest, &event, Cap::Multiline);
+            }
         }
         // The sender sees its own batch frames only with echo-message; its
         // other devices see them as they see its lines, each if it reads
@@ -2945,6 +3074,193 @@ impl Session {
         );
     }
 
+    /// `UNREGISTER <#channel>` and `CHANNEL <#channel> <subcommand> …`: what
+    /// the founder does with a registration. Operators with the `accounts`
+    /// privilege may, too.
+    ///
+    /// - `CHANNEL <#channel> DROP`: end it (as `UNREGISTER`)
+    /// - `CHANNEL <#channel> TRANSFER <account>`: a new founder
+    /// - `CHANNEL <#channel> ACCESS [LIST]`: who gets `+o` or `+v` on joining
+    /// - `CHANNEL <#channel> ACCESS ADD <account> <OP|VOICE>`, `… DEL <account>`
+    fn cmd_channel(&mut self, params: &[&str]) {
+        const COMMAND: &str = "CHANNEL";
+        let (Some(&name), sub) = (params.first(), params.get(1)) else {
+            self.need_more_params(COMMAND);
+            return;
+        };
+        let folded = self.server.fold(name);
+        let Some(record) = self.server.channel_registration(&folded) else {
+            self.fail(
+                COMMAND,
+                "NOT_REGISTERED",
+                &[name],
+                "Channel is not registered",
+            );
+            return;
+        };
+        let display = record.name;
+        let founder = self
+            .account()
+            .is_some_and(|a| self.server.fold(&a) == self.server.fold(&record.founder));
+        if !founder && !self.may(Privilege::Accounts) {
+            self.fail(
+                COMMAND,
+                "FOUNDER_REQUIRED",
+                &[&display],
+                "Only the founder of the channel can do this",
+            );
+            return;
+        }
+        let sub = sub.map_or_else(|| "ACCESS".to_owned(), |s| s.to_ascii_uppercase());
+        let rest = params.get(2..).unwrap_or_default();
+        if !founder && !(sub == "ACCESS" && rest.is_empty()) {
+            let oper = self.entry.nick();
+            tracing::info!(event = "channel.oper_change", %oper, channel = %name, change = %sub, "operator channel registration change");
+            self.server.snotice(
+                Watch::Account,
+                &format!("{oper} used CHANNEL {display} {sub}"),
+            );
+        }
+        match sub.as_str() {
+            "DROP" => {
+                self.server.drop_channel_registration(&folded);
+                self.note(COMMAND, "DROPPED", &[&display], "Registration ended");
+            }
+            "TRANSFER" => {
+                let Some(&account) = rest.first() else {
+                    self.need_more_params(COMMAND);
+                    return;
+                };
+                let Some(account) = self.known_account(COMMAND, account) else {
+                    return;
+                };
+                self.server.update_registration(&folded, |r| {
+                    r.founder = account.clone();
+                    r.access
+                        .retain(|a| self.server.fold(&a.account) != self.server.fold(&account));
+                });
+                self.note(
+                    COMMAND,
+                    "TRANSFERRED",
+                    &[&display, &account],
+                    "The channel has a new founder",
+                );
+            }
+            "ACCESS" => self.channel_access_list(&folded, &display, rest),
+            other => self.fail(
+                COMMAND,
+                "UNKNOWN_SUBCOMMAND",
+                &[other],
+                "Unknown subcommand (DROP, TRANSFER, ACCESS)",
+            ),
+        }
+    }
+
+    /// The name of an existing account, as it is spelled; else a `FAIL`.
+    fn known_account(&self, command: &str, name: &str) -> Option<String> {
+        let info = self.server.accounts.info(name);
+        if info.is_none() {
+            self.fail(command, "NO_SUCH_ACCOUNT", &[name], "No such account");
+        }
+        info.map(|i| i.display)
+    }
+
+    fn channel_access_list(&mut self, folded: &str, display: &str, args: &[&str]) {
+        const COMMAND: &str = "CHANNEL";
+        let action = args
+            .first()
+            .map_or_else(|| "LIST".to_owned(), |a| a.to_ascii_uppercase());
+        match (action.as_str(), args.get(1)) {
+            ("LIST", _) => {
+                let entries = self
+                    .server
+                    .channel_registration(folded)
+                    .map(|r| r.access)
+                    .unwrap_or_default();
+                for entry in entries {
+                    self.note(
+                        COMMAND,
+                        "ACCESS",
+                        &[display, &entry.account, entry.level.as_str()],
+                        "Gets this status on joining",
+                    );
+                }
+                self.note(COMMAND, "ACCESS_END", &[display], "End of the access list");
+            }
+            ("ADD", Some(&account)) => {
+                let Some(level) = args.get(2).and_then(|l| AccessLevel::parse(l)) else {
+                    self.fail(
+                        COMMAND,
+                        "INVALID_LEVEL",
+                        &[display],
+                        "Usage: CHANNEL <#channel> ACCESS ADD <account> <OP|VOICE>",
+                    );
+                    return;
+                };
+                let Some(account) = self.known_account(COMMAND, account) else {
+                    return;
+                };
+                let added = self.server.update_registration(folded, |r| {
+                    r.access
+                        .retain(|a| self.server.fold(&a.account) != self.server.fold(&account));
+                    let room = r.access.len() < MAX_CHANNEL_ACCESS;
+                    if room {
+                        r.access.push(Access {
+                            account: account.clone(),
+                            level,
+                        });
+                    }
+                    room
+                });
+                if added == Some(true) {
+                    self.note(
+                        COMMAND,
+                        "ACCESS_ADDED",
+                        &[display, &account, level.as_str()],
+                        "Gets this status on joining",
+                    );
+                } else {
+                    self.fail(
+                        COMMAND,
+                        "ACCESS_FULL",
+                        &[display],
+                        "The access list is full",
+                    );
+                }
+            }
+            ("DEL", Some(&account)) => {
+                let removed = self.server.update_registration(folded, |r| {
+                    let before = r.access.len();
+                    r.access
+                        .retain(|a| self.server.fold(&a.account) != self.server.fold(account));
+                    r.access.len() != before
+                });
+                if removed == Some(true) {
+                    self.note(
+                        COMMAND,
+                        "ACCESS_REMOVED",
+                        &[display, account],
+                        "Removed from the access list",
+                    );
+                } else {
+                    self.fail(
+                        COMMAND,
+                        "NOT_LISTED",
+                        &[display, account],
+                        "Not on the access list",
+                    );
+                }
+            }
+            ("ADD" | "DEL", None) => self.need_more_params(COMMAND),
+            (other, _) => self.fail(
+                COMMAND,
+                "UNKNOWN_SUBCOMMAND",
+                &["ACCESS", other],
+                "Unknown subcommand (LIST, ADD, DEL)",
+            ),
+        }
+    }
+
     // -------------------------------------------------------- registration ---
 
     fn cmd_nick(&mut self, params: &[&str]) {
@@ -2956,7 +3272,37 @@ impl Session {
             self.numeric(ERR_ERRONEUSNICKNAME, &[nick], Some("Erroneous nickname"));
             return;
         }
+        if self.registered && nick != self.entry.nick() && !self.nick_change_allowed(nick) {
+            return;
+        }
         self.change_nick(nick, true);
+    }
+
+    /// Whether the client may change its nick once more now; else a `438`.
+    fn nick_change_allowed(&mut self, nick: &str) -> bool {
+        let (limit, window) = self.server.nick_change_limit();
+        if limit == 0 {
+            return true;
+        }
+        let window = std::time::Duration::from_secs(window);
+        self.nick_changes.retain(|at| at.elapsed() < window);
+        if self.nick_changes.len() < limit {
+            self.nick_changes.push_back(tokio::time::Instant::now());
+            return true;
+        }
+        let wait = self
+            .nick_changes
+            .front()
+            .map_or(window, |at| window.saturating_sub(at.elapsed()));
+        let wait = wait.as_secs() + 1;
+        self.numeric(
+            ERR_NICKTOOFAST,
+            &[nick],
+            Some(&format!(
+                "Nick change too fast. Please wait {wait} second(s)"
+            )),
+        );
+        false
     }
 
     /// RFC 2811 §4.2.1: `anonymous` is the identity every member of an
@@ -3121,6 +3467,7 @@ impl Session {
             return false;
         }
         if !current_folded.is_empty() {
+            self.server.read_marker_rename(&current_folded, &folded);
             self.server.release_nick(&current_folded);
         }
         // The owner is back: its hold has done its job.
@@ -3258,7 +3605,7 @@ impl Session {
         }
         let username = sanitize_username(params[0]);
         // Held to the advertised `NAMELEN`, like every other `*LEN`.
-        let realname = truncate_chars(params[3], MAX_REALNAME_LEN);
+        let realname = truncate_text(params[3], MAX_REALNAME_LEN);
         {
             let mut d = self.entry.data.lock();
             // No ident (RFC 1413) lookup is performed, so the username is
@@ -3357,6 +3704,90 @@ impl Session {
     }
 
     pub(crate) fn join_one(&mut self, name: &str, key: Option<&str>) {
+        self.join_channel(name, key, false);
+    }
+
+    /// `SAJOIN <channel>` — an operator joins an existing channel past
+    /// bans, `+i`, `+k` and `+l`. The channel is told.
+    fn cmd_sajoin(&mut self, params: &[&str]) {
+        if !self.require_priv(Privilege::Override) {
+            return;
+        }
+        let Some(&name) = params.first() else {
+            self.need_more_params("SAJOIN");
+            return;
+        };
+        let folded = self.server.fold(name);
+        let Some(channel) = self.server.find_channel(&folded) else {
+            self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
+            return;
+        };
+        if channel.data.lock().has_member(self.entry.id) {
+            return;
+        }
+        self.join_channel(name, None, true);
+        if channel.data.lock().has_member(self.entry.id) {
+            self.announce_override(&channel, "SAJOIN");
+        }
+    }
+
+    /// `SAMODE <channel> <modes> [<args>…]` — an operator changes modes of a
+    /// channel without being its operator, or on it. The channel is told.
+    fn cmd_samode(&mut self, params: &[&str]) {
+        if !self.require_priv(Privilege::Override) {
+            return;
+        }
+        let (Some(&name), Some(_)) = (params.first(), params.get(1)) else {
+            self.need_more_params("SAMODE");
+            return;
+        };
+        let Some(channel) = self.server.find_channel(&self.server.fold(name)) else {
+            self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
+            return;
+        };
+        let display = channel.data.lock().name.clone();
+        if casemap::is_modeless_channel(&display) {
+            self.numeric(
+                ERR_NOCHANMODES,
+                &[&display],
+                Some("Channel doesn't support modes"),
+            );
+            return;
+        }
+        if self.apply_channel_modes(&channel, &display, &params[1..]) {
+            self.announce_override(&channel, &format!("SAMODE {}", params[1..].join(" ")));
+        }
+    }
+
+    /// Log the use of an override and tell the channel, on every server.
+    fn announce_override(&self, channel: &Arc<ChannelEntry>, what: &str) {
+        let shown = channel.data.lock().name.clone();
+        let (nick, user, host) = self.identity();
+        tracing::warn!(event = "oper.override", oper = %nick, channel = %shown, change = %what, "operator override");
+        self.server
+            .snotice(Watch::Override, &format!("{nick} used {what} on {shown}"));
+        let text = format!("IRC operator {nick} used {what}");
+        let event = self.event(
+            Line::user(&nick, &user, &host)
+                .command("NOTICE")
+                .param(&shown)
+                .trailing(&text)
+                .body(),
+        );
+        deliver::to_channel(channel, &event, None);
+        self.server.relay_channel_message(
+            &format!("{nick}!{user}@{host}"),
+            &shown,
+            true,
+            None,
+            None,
+            None,
+            &text,
+            None,
+        );
+    }
+
+    fn join_channel(&mut self, name: &str, key: Option<&str>, force: bool) {
         if !self.server.is_channel(name) {
             self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
             return;
@@ -3383,19 +3814,26 @@ impl Session {
         // inserting its member, closing the create/reap race (see `begin_join`).
         let (channel, created, _join_guard) = self.server.begin_join(&folded, name);
 
-        // Enforce join restrictions (never for the creator of a fresh channel).
-        // IRC operators bypass bans and `+i`; an invite bypasses `+i`, and one
-        // from a channel operator `+l` as well.
+        // Enforce join restrictions (never for the creator of a fresh channel;
+        // one that comes back from its registration has those saved with it,
+        // which hold for all but its operators: nobody is there to let them
+        // in). IRC operators bypass bans and `+i`; an invite bypasses `+i`,
+        // and one from a channel operator `+l` as well.
         let hostmask = self.entry.hostmask();
         let folded_nick = self.server.fold(&self.entry.nick());
-        let (is_oper, account) = {
-            let d = self.entry.data.lock();
-            (d.oper, d.account.clone())
-        };
-        if !created {
-            let mut data = channel.data.lock();
+        let is_oper = self.may(Privilege::Override);
+        let account = self.account();
+        let unrestricted = created
+            && (!self.server.is_channel_registered(&folded)
+                || account
+                    .as_deref()
+                    .is_some_and(|a| self.server.channel_access(&folded, a).op));
+        if !unrestricted {
+            let data = channel.data.lock();
             let invite = data.invited.get(&folded_nick).copied();
-            let rejection: Option<(u16, &str)> = if !is_oper
+            let rejection: Option<(u16, &str)> = if force {
+                None
+            } else if !is_oper
                 && data.is_banned(&hostmask, account.as_deref())
                 && !data.is_excepted(&hostmask, account.as_deref())
             {
@@ -3419,7 +3857,6 @@ impl Session {
                 self.numeric(code, &[&display], Some(text));
                 return;
             }
-            data.invited.remove(&folded_nick); // consume the invite
         }
 
         // Let WASM plugins veto the join (fail-open; the guard reaps a channel
@@ -3441,24 +3878,23 @@ impl Session {
         // except on a modeless (`+`) channel, which has no operators at all.
         let modeless = casemap::is_modeless_channel(name);
         let created = created && !modeless;
-        let is_founder = !modeless
-            && match self.account() {
-                Some(account) => self
-                    .server
-                    .channel_founder(&folded)
-                    .is_some_and(|f| self.server.fold(&f) == self.server.fold(&account)),
-                None => false,
-            };
+        let prefix = match self.account() {
+            Some(account) if !modeless => self.server.channel_access(&folded, &account),
+            _ => MemberPrefix::default(),
+        };
+        let prefix = MemberPrefix {
+            op: prefix.op || created,
+            voice: prefix.voice && !created,
+        };
         let display = {
             let mut data = channel.data.lock();
+            // Used up by this join, not by one a plugin refused.
+            data.invited.remove(&folded_nick);
             data.members.insert(
                 self.entry.id,
                 Member {
                     entry: self.entry.clone(),
-                    prefix: MemberPrefix {
-                        op: created || is_founder,
-                        voice: false,
-                    },
+                    prefix,
                 },
             );
             data.name.clone()
@@ -3532,14 +3968,7 @@ impl Session {
 
         // Tell linked peers a local user joined this channel (with its prefix,
         // so a creator/founder's op status is visible network-wide).
-        self.server.propagate_sjoin(
-            self.entry.id,
-            &display,
-            MemberPrefix {
-                op: created || is_founder,
-                voice: false,
-            },
-        );
+        self.server.propagate_sjoin(self.entry.id, &display, prefix);
         if created {
             self.server.propagate_created_channel(&channel, None);
         }
@@ -3600,7 +4029,8 @@ impl Session {
             line = line.trailing(reason);
         }
         let event = self.event(line.body());
-        // Broadcast to everyone (including the parting client) before removal.
+        // The others are told before the removal, the user after it: another
+        // of its devices may join again as soon as it hears of this.
         self.deliver_membership(&channel, &event, || {
             let (n, u, h) = state::ANONYMOUS;
             let mut anon = Line::user(n, u, h).command("PART").param(&display);
@@ -3609,7 +4039,6 @@ impl Session {
             }
             Event::new(anon.body()).with_time(self.now_time())
         });
-        self.deliver_self(&event);
         self.server.record_channel_event(
             &folded,
             &display,
@@ -3623,6 +4052,7 @@ impl Session {
         self.server
             .propagate_spart(self.entry.id, &display, reason.unwrap_or("Leaving"));
         self.server.reap_channel(&folded);
+        self.deliver_self(&event);
     }
 
     fn cmd_topic(&mut self, params: &[&str]) {
@@ -3661,7 +4091,7 @@ impl Session {
             }
             Some(&new_topic) => {
                 // TOPICLEN is advertised, so it is enforced.
-                let new_topic = truncate_chars(new_topic, MAX_TOPIC_LEN);
+                let new_topic = truncate_text(new_topic, MAX_TOPIC_LEN);
                 let (display, is_member, is_op, topic_lock) = {
                     let d = channel.data.lock();
                     let m = d.member(self.entry.id);
@@ -3921,6 +4351,7 @@ impl Session {
                     &folded,
                     HistoryDestination::Channel(channel.clone()),
                     StoredMessage {
+                        withheld_from: None,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source_mask.clone(),
@@ -3933,11 +4364,7 @@ impl Session {
                 );
             }
 
-            let wire_target = match status {
-                Some(true) => format!("@{display}"),
-                Some(false) => format!("+{display}"),
-                None => display.clone(),
-            };
+            let wire_target = status_target(status, &display);
             let body = Line::user(&nick, &user, &host)
                 .command(command)
                 .param(&wire_target)
@@ -4081,6 +4508,7 @@ impl Session {
                         &key,
                         HistoryDestination::Private,
                         StoredMessage {
+                            withheld_from: None,
                             msgid: msgid.clone(),
                             time_ms: now_ms,
                             source: source_mask.clone(),
@@ -4159,10 +4587,15 @@ impl Session {
                 &self.server.dm_identity(&nick),
                 &self.server.client_dm_identity(&dest),
             );
+            // A SILENCE'd sender is dropped without telling either side (the
+            // point of a server-side ignore).
+            let withheld_from = self.withheld_from(&dest, &source_mask);
+            let silenced = withheld_from.is_some();
             self.record_message(
                 &key,
                 HistoryDestination::Private,
                 StoredMessage {
+                    withheld_from,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: source_mask.clone(),
@@ -4193,9 +4626,6 @@ impl Session {
             if let Some(reference) = batch_ref {
                 event = event.with_batch(Cap::Multiline, reference.to_owned());
             }
-            // A SILENCE'd sender is dropped without telling either side (the
-            // point of a server-side ignore).
-            let silenced = dest.silences(&source_mask);
             // A line of a batch to oneself goes to every device once, as its
             // recipient, by the sender's own path below (this connection's
             // copy keeps the batch's label).
@@ -4246,7 +4676,7 @@ impl Session {
         let (away_msg, ack) = match params.first() {
             Some(&msg) if !msg.is_empty() => (
                 // AWAYLEN is advertised, so it is enforced.
-                Some(truncate_chars(msg, MAX_AWAY_LEN).to_owned()),
+                Some(truncate_text(msg, MAX_AWAY_LEN).to_owned()),
                 "You have been marked as being away",
             ),
             _ => (None, "You are no longer marked as being away"),
@@ -4286,6 +4716,32 @@ impl Session {
 
     // -------------------------------------------------------------- queries ---
 
+    /// Whether the plugins let a `TAGMSG` to `shown` pass. If not, the client
+    /// is told, naming the `target` it gave.
+    fn plugins_pass_tags(
+        &mut self,
+        nick: &str,
+        shown: &str,
+        target: &str,
+        tags: &str,
+        private: bool,
+    ) -> bool {
+        let Some(host) = self.server.plugins() else {
+            return true;
+        };
+        let outcome = host.on_tagmsg(nick, shown, tags, private);
+        self.server.apply_plugin_actions(outcome.actions);
+        if outcome.verdict != crate::plugin::Verdict::Block {
+            return true;
+        }
+        let reason = outcome
+            .reason
+            .as_deref()
+            .unwrap_or("Message blocked by server policy");
+        self.fail("TAGMSG", "MSG_BLOCKED", &[target], reason);
+        false
+    }
+
     /// `TAGMSG <target>` — relay a client's message tags (e.g. `+typing`,
     /// `+reply`, `+draft/react`) to a channel or user with no message body.
     /// Only recipients with `message-tags` receive it.
@@ -4320,30 +4776,25 @@ impl Session {
             )
         });
 
-        if self.server.is_channel(target) {
-            let folded = self.server.fold(target);
+        let (status, channel_name) = split_status(&self.server, target);
+        if self.server.is_channel(channel_name) {
+            let folded = self.server.fold(channel_name);
             let Some(channel) = self.server.find_channel(&folded) else {
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
                 return;
             };
-            let hostmask = self.entry.hostmask();
-            let account = self.account();
-            let (display, blocked, anonymous) = {
+            // The same rules as for PRIVMSG: tags are shown to the channel
+            // and hold text, so whoever may not speak may not send them.
+            if let Some((display, reason)) = self.channel_send_refusal(&channel, false) {
+                self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
+                return;
+            }
+            let (display, anonymous) = {
                 let d = channel.data.lock();
-                let member = d.member(self.entry.id);
-                (
-                    d.name.clone(),
-                    (d.modes.no_external && member.is_none())
-                        || banned_from_speaking(&d, member, &hostmask, account.as_deref()),
-                    d.modes.anonymous,
-                )
+                (d.name.clone(), d.modes.anonymous)
             };
-            if blocked {
-                self.numeric(
-                    ERR_CANNOTSENDTOCHAN,
-                    &[&display],
-                    Some("Cannot send to channel"),
-                );
+            let wire_target = status_target(status, &display);
+            if !self.plugins_pass_tags(&nick, &display, target, &tagstr, false) {
                 return;
             }
             // RFC 2811 `+a`: typing notices and reactions must not unmask the
@@ -4354,22 +4805,30 @@ impl Session {
             } else {
                 (source_mask.clone(), self.account(), is_bot, is_oper)
             };
-            let event = Event::new(format!(":{shown} TAGMSG {display}"))
+            let event = Event::new(format!(":{shown} TAGMSG {wire_target}"))
                 .with_client_tags(tagstr.clone())
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account)
                 .with_bot(is_bot)
                 .with_oper(is_oper);
-            deliver::to_channel_capped(&channel, &event, Cap::MessageTags, Some(self.entry.id));
+            deliver::to_channel_capped_status(
+                &channel,
+                &event,
+                Cap::MessageTags,
+                status,
+                Some(self.entry.id),
+            );
             if echo && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
             }
-            if persist && !channel_hides_members(&channel) {
+            // Not for STATUSMSG: the whole channel reads the history.
+            if persist && status.is_none() && !channel_hides_members(&channel) {
                 self.server.record_channel_history(
                     &folded,
                     Some(&channel),
                     Arc::new(StoredMessage {
+                        withheld_from: None,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: shown.clone(),
@@ -4384,12 +4843,15 @@ impl Session {
             // useless if they stop at the server boundary).
             self.server.relay_tagmsg(
                 &source_mask,
-                &display,
+                &wire_target,
                 &tagstr,
                 None,
                 Some((msgid.as_str(), now_ms)),
             );
         } else {
+            if !self.plugins_pass_tags(&nick, target, target, &tagstr, true) {
+                return;
+            }
             let folded = self.server.fold(target);
             let Some(dest) = self.server.find_client(&folded) else {
                 // Not local: route it to the user's server over S2S.
@@ -4400,6 +4862,7 @@ impl Session {
                         self.server.history.record(
                             &self.server.dm_key(&nick, &folded),
                             Arc::new(StoredMessage {
+                                withheld_from: None,
                                 msgid: msgid.clone(),
                                 time_ms: now_ms,
                                 source: source_mask.clone(),
@@ -4439,10 +4902,13 @@ impl Session {
                 .with_account(self.account())
                 .with_bot(is_bot)
                 .with_oper(is_oper);
+            let withheld_from = self.withheld_from(&dest, &source_mask);
+            let silenced = withheld_from.is_some();
             if persist {
                 self.server.history.record(
                     &self.server.dm_key(&nick, &dest.nick()),
                     Arc::new(StoredMessage {
+                        withheld_from,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source_mask.clone(),
@@ -4455,7 +4921,7 @@ impl Session {
             }
             // To oneself as to anyone: the delivered copy, plus the (labeled)
             // echo with echo-message — like PRIVMSG to oneself.
-            if dest.caps().has(Cap::MessageTags) {
+            if !silenced && dest.caps().has(Cap::MessageTags) {
                 deliver::to_client(&dest, &event);
             }
             if echo && self.caps().has(Cap::MessageTags) {
@@ -4475,7 +4941,7 @@ impl Session {
                 d.members.contains_key(&self.entry.id),
             )
         };
-        !hidden || is_member || self.entry.data.lock().oper
+        !hidden || is_member || self.may(Privilege::Inspect)
     }
 
     fn cmd_names(&mut self, params: &[&str]) {
@@ -4549,9 +5015,14 @@ impl Session {
             (symbol, d.modes.quiet || d.modes.anonymous)
         };
 
+        let inspect = self.may(Privilege::Inspect);
+        let mine = self.entry.data.lock().channels.clone();
         let mut names: Vec<String> = Vec::new();
         for (entry, prefix) in channel.member_snapshot() {
             if hide_others && entry.id != self.entry.id {
+                continue;
+            }
+            if !self.sees_local(&entry, inspect, &mine) {
                 continue;
             }
             let d = entry.data.lock();
@@ -4565,6 +5036,13 @@ impl Session {
             if hide_others {
                 break;
             }
+            let hidden = self
+                .server
+                .find_remote_user(&self.server.fold(&member.nick))
+                .is_some_and(|u| !self.sees_remote(&u.uid, u.invisible, inspect));
+            if hidden {
+                continue;
+            }
             names.push(if userhost {
                 format!("{}{}", member.prefix.render(multi), member.hostmask())
             } else {
@@ -4572,20 +5050,7 @@ impl Session {
             });
         }
 
-        let mut chunk = String::new();
-        for name in &names {
-            if !chunk.is_empty() && chunk.len() + 1 + name.len() > 400 {
-                self.numeric(RPL_NAMREPLY, &[symbol, display], Some(&chunk));
-                chunk.clear();
-            }
-            if !chunk.is_empty() {
-                chunk.push(' ');
-            }
-            chunk.push_str(name);
-        }
-        if !chunk.is_empty() {
-            self.numeric(RPL_NAMREPLY, &[symbol, display], Some(&chunk));
-        }
+        self.numeric_list(RPL_NAMREPLY, &[symbol, display], &names, ' ');
     }
 
     fn cmd_who(&mut self, params: &[&str]) {
@@ -4617,9 +5082,14 @@ impl Session {
                     let d = channel.data.lock();
                     (d.name.clone(), d.modes.quiet || d.modes.anonymous)
                 };
+                let inspect = self.may(Privilege::Inspect);
+                let mine = self.entry.data.lock().channels.clone();
                 for (entry, prefix) in channel.member_snapshot() {
                     // Quiet/anonymous channels disclose only the requester.
                     if hide_others && entry.id != self.entry.id {
+                        continue;
+                    }
+                    if !self.sees_local(&entry, inspect, &mine) {
                         continue;
                     }
                     reply(self, &display, &self.who_row_local(&entry, prefix));
@@ -4633,6 +5103,7 @@ impl Session {
                     if let Some(user) = self
                         .server
                         .find_remote_user(&self.server.fold(&member.nick))
+                        && self.sees_remote(&user.uid, user.invisible, inspect)
                     {
                         reply(self, &display, &self.who_row_remote(&user, member.prefix));
                     }
@@ -4659,12 +5130,10 @@ impl Session {
             // realname. Invisible (+i) users are hidden from non-operators who
             // do not share a channel with them.
             let mask = if target == "0" { "*" } else { target };
-            let (requester_oper, requester_channels) = {
-                let d = self.entry.data.lock();
-                (d.oper, d.channels.clone())
-            };
+            let inspect = self.may(Privilege::Inspect);
+            let mine = self.entry.data.lock().channels.clone();
             for entry in self.server.clients_snapshot() {
-                let visible = {
+                {
                     let d = entry.data.lock();
                     // Services are not users: SERVLIST lists them, WHO doesn't.
                     if !d.registered || d.service {
@@ -4677,12 +5146,8 @@ impl Session {
                     {
                         continue;
                     }
-                    !d.invisible
-                        || requester_oper
-                        || entry.id == self.entry.id
-                        || d.channels.iter().any(|c| requester_channels.contains(c))
-                };
-                if visible {
+                }
+                if self.sees_local(&entry, inspect, &mine) {
                     reply(
                         self,
                         "*",
@@ -4691,10 +5156,11 @@ impl Session {
                 }
             }
             for user in self.server.remote_users_snapshot() {
-                if crate::mask::matches(mask, &user.nick)
+                if (crate::mask::matches(mask, &user.nick)
                     || crate::mask::matches(mask, &user.user)
                     || crate::mask::matches(mask, &user.host)
-                    || crate::mask::matches(mask, &user.realname)
+                    || crate::mask::matches(mask, &user.realname))
+                    && self.sees_remote(&user.uid, user.invisible, inspect)
                 {
                     reply(
                         self,
@@ -4709,7 +5175,7 @@ impl Session {
 
     /// Build a WHO result row for a local client.
     fn who_row_local(&self, entry: &Arc<ClientEntry>, prefix: MemberPrefix) -> WhoRow {
-        let can_see_ip = self.entry.data.lock().oper || entry.id == self.entry.id;
+        let can_see_ip = self.may(Privilege::Inspect) || entry.id == self.entry.id;
         let d = entry.data.lock();
         WhoRow {
             nick: d.nick.clone(),
@@ -4742,7 +5208,7 @@ impl Session {
             bot: user.bot,
             account: user.account.clone(),
             idle: 0,
-            hops: 1,
+            hops: u32::try_from(self.server.hops_to(&user.server_sid)).unwrap_or(u32::MAX),
             prefix,
         }
     }
@@ -4850,6 +5316,52 @@ impl Session {
         }
     }
 
+    /// The channels of a user on another server that this client may see.
+    fn remote_whois_channels(&self, uid: &str) -> Vec<String> {
+        let inspect = self.may(Privilege::Inspect);
+        let mut channels: Vec<String> = self
+            .server
+            .channels_snapshot()
+            .into_iter()
+            .filter_map(|channel| {
+                let d = channel.data.lock();
+                let member = d.remote_members.get(uid)?;
+                let hidden = d.modes.quiet
+                    || d.modes.anonymous
+                    || ((d.modes.secret || d.modes.private) && !d.has_member(self.entry.id));
+                (inspect || !hidden).then(|| format!("{}{}", member.prefix.symbol(), d.name))
+            })
+            .collect();
+        channels.sort();
+        channels
+    }
+
+    /// Whether an invisible (`+i`) user on another server shares a channel
+    /// with this client.
+    fn shares_channel_with_remote(&self, uid: &str) -> bool {
+        let mine = self.entry.data.lock().channels.clone();
+        mine.iter().any(|folded| {
+            self.server
+                .find_channel(folded)
+                .is_some_and(|c| c.data.lock().remote_members.contains_key(uid))
+        })
+    }
+
+    /// Whether this client sees `entry` in a list it did not have to know
+    /// the nick for (`WHO`, `NAMES`): not a `+i` user without a common
+    /// channel, unless it may inspect.
+    fn sees_local(&self, entry: &ClientEntry, inspect: bool, mine: &HashSet<String>) -> bool {
+        if inspect || entry.id == self.entry.id {
+            return true;
+        }
+        let d = entry.data.lock();
+        !d.invisible || d.channels.iter().any(|c| mine.contains(c))
+    }
+
+    fn sees_remote(&self, uid: &str, invisible: bool, inspect: bool) -> bool {
+        inspect || !invisible || self.shares_channel_with_remote(uid)
+    }
+
     fn whois_one(&mut self, target: &str) {
         let folded = self.server.fold(target);
         let Some(entry) = self.server.find_client(&folded) else {
@@ -4862,6 +5374,10 @@ impl Session {
                 );
                 if remote.bot {
                     self.numeric(RPL_WHOISBOT, &[&remote.nick], Some("is a bot"));
+                }
+                let channels = self.remote_whois_channels(&remote.uid);
+                if !channels.is_empty() {
+                    self.numeric_list(RPL_WHOISCHANNELS, &[&remote.nick], &channels, ' ');
                 }
                 // A linked user's profile travels with its account record
                 // (`SACCT`), so it answers for the remote connection.
@@ -4930,7 +5446,7 @@ impl Session {
                 d.secure,
             )
         };
-        let requester_oper = self.entry.data.lock().oper;
+        let requester_oper = self.may(Privilege::Inspect);
         let is_self = entry.id == self.entry.id;
         let (target_bot, target_kx, target_meta) = {
             let d = entry.data.lock();
@@ -4947,7 +5463,8 @@ impl Session {
 
         // Operators (and the user themselves) see the real IP behind any cloak.
         if requester_oper || is_self {
-            let actual = format!("{user}@{real_ip}");
+            let real_host = entry.data.lock().real_host.clone();
+            let actual = format!("{user}@{}", real_host.as_ref().unwrap_or(&real_ip));
             self.numeric(
                 RPL_WHOISACTUALLY,
                 &[&nick, &actual, &real_ip],
@@ -4987,7 +5504,7 @@ impl Session {
             }
         }
         if !chanlist.is_empty() {
-            self.numeric(RPL_WHOISCHANNELS, &[&nick], Some(&chanlist.join(" ")));
+            self.numeric_list(RPL_WHOISCHANNELS, &[&nick], &chanlist, ' ');
         }
 
         self.numeric(
@@ -5041,6 +5558,16 @@ impl Session {
         }
     }
 
+    /// `RPL_SNOMASK`: the server notices this operator gets.
+    fn send_topics(&self) {
+        let topics = self.entry.data.lock().topics.text();
+        self.numeric(
+            RPL_SNOMASK,
+            &[&format!("+{topics}")],
+            Some("Server notice mask"),
+        );
+    }
+
     fn user_mode(&mut self, target: &str, args: &[&str]) {
         if self.server.fold(target) != self.server.fold(&self.entry.nick()) {
             // A nick nobody holds is "no such nick", not "not your modes".
@@ -5060,11 +5587,15 @@ impl Session {
         let Some(&flags) = args.first() else {
             let modes = render_user_modes(&self.entry.data.lock());
             self.numeric(RPL_UMODEIS, &[&modes], None);
+            if !self.entry.data.lock().topics.is_empty() {
+                self.send_topics();
+            }
             return;
         };
 
         let mut changed = state::ModeAccum::default();
         let mut unknown: Option<char> = None;
+        let (mut topics_changed, mut bad_topic) = (false, None);
         {
             let mut d = self.entry.data.lock();
             let mut adding = true;
@@ -5091,9 +5622,34 @@ impl Session {
                     // Users may de-op themselves but can only gain `+o` via OPER.
                     'o' if !adding && d.oper => {
                         d.oper = false;
+                        d.oper_name = None;
+                        d.topics = crate::oper::Watches::default();
                         changed.push(false, 'o');
                     }
                     'i' | 'w' | 'o' => {} // no-op change
+                    // Server notices: `+s [<topics>]`, `-s`.
+                    's' if d.oper || !adding => {
+                        let before = d.topics;
+                        let wanted = if adding {
+                            args.get(1)
+                                .map_or(Ok(crate::oper::Watches::all()), |change| {
+                                    before.changed(change)
+                                })
+                        } else {
+                            Ok(crate::oper::Watches::default())
+                        };
+                        match wanted {
+                            Ok(topics) => {
+                                d.topics = topics;
+                                topics_changed = true;
+                                if before.is_empty() != topics.is_empty() {
+                                    changed.push(!topics.is_empty(), 's');
+                                }
+                            }
+                            Err(name) => bad_topic = Some(name.to_owned()),
+                        }
+                    }
+                    's' => {} // for operators only
                     other => unknown = Some(other),
                 }
             }
@@ -5104,6 +5660,12 @@ impl Session {
                 &[&flag.to_string()],
                 Some("Unknown MODE flag"),
             );
+        }
+        if let Some(name) = bad_topic {
+            self.notice(&format!(
+                "MODE +s: unknown topic {name} (known: {}, all)",
+                crate::oper::Watches::all().text()
+            ));
         }
         if !changed.is_empty() {
             let (nick, user, host) = self.identity();
@@ -5116,6 +5678,9 @@ impl Session {
             // Linked servers track oper status and invisibility (remote WHOIS,
             // LUSERS, oper-only visibility).
             self.server.propagate_umodes(self.entry.id, &changed.flags);
+        }
+        if topics_changed {
+            self.send_topics();
         }
     }
 
@@ -5263,7 +5828,21 @@ impl Session {
         self.apply_channel_modes(&channel, &display, args);
     }
 
-    fn apply_channel_modes(&self, channel: &Arc<ChannelEntry>, display: &str, args: &[&str]) {
+    /// `+o`, `+v`, `+k` or `+l` came without its parameter.
+    fn missing_mode_param(&self, display: &str, mode: char) {
+        self.numeric(
+            ERR_INVALIDMODEPARAM,
+            &[display, &mode.to_string(), "*"],
+            Some("This mode needs a parameter"),
+        );
+    }
+
+    fn apply_channel_modes(
+        &self,
+        channel: &Arc<ChannelEntry>,
+        display: &str,
+        args: &[&str],
+    ) -> bool {
         let modestr = args[0];
         let mut rest = args[1..].iter().copied();
         let mut adding = true;
@@ -5278,11 +5857,11 @@ impl Session {
         let mut wire_args: Vec<String> = Vec::new();
         // `+q` is reserved for servers by RFC 2811; IRC operators act for the
         // server here. Read before taking the channel lock.
-        let is_oper = self.entry.data.lock().oper;
+        let is_oper = self.may(Privilege::Override);
 
         {
             let mut data = channel.data.lock();
-            for c in modestr.chars() {
+            for (at, c) in modestr.char_indices() {
                 // MODES=6 is advertised, so it is enforced: everything past the
                 // sixth applied change in one command is ignored.
                 if accum.applied_count() >= MAX_MODE_CHANGES {
@@ -5292,7 +5871,10 @@ impl Session {
                     '+' => adding = true,
                     '-' => adding = false,
                     'o' | 'v' => {
-                        let Some(nick) = rest.next() else { continue };
+                        let Some(nick) = rest.next() else {
+                            self.missing_mode_param(display, c);
+                            continue;
+                        };
                         let folded = self.server.fold(nick);
                         if let Some(target) = self.server.find_client(&folded) {
                             match data.members.get_mut(&target.id) {
@@ -5339,7 +5921,10 @@ impl Session {
                     }
                     'k' => {
                         if adding {
-                            let Some(key) = rest.next() else { continue };
+                            let Some(key) = rest.next() else {
+                                self.missing_mode_param(display, 'k');
+                                continue;
+                            };
                             if !valid_channel_key(key) {
                                 self.numeric(
                                     ERR_INVALIDMODEPARAM,
@@ -5353,6 +5938,11 @@ impl Session {
                             applied_args.push(key.to_owned());
                             wire_args.push(key.to_owned());
                         } else {
+                            // The key is optional here. If one was given, it
+                            // must not end up as the parameter of a later mode.
+                            if rest.len() > mode_params_needed(&modestr[at + 1..], adding) {
+                                rest.next();
+                            }
                             data.modes.key = None;
                             accum.push(false, 'k');
                             applied_args.push("*".to_owned());
@@ -5360,7 +5950,10 @@ impl Session {
                     }
                     'l' => {
                         if adding {
-                            let Some(raw) = rest.next() else { continue };
+                            let Some(raw) = rest.next() else {
+                                self.missing_mode_param(display, 'l');
+                                continue;
+                            };
                             match raw.parse::<usize>() {
                                 Ok(limit) if limit > 0 => {
                                     data.modes.limit = Some(limit);
@@ -5401,15 +5994,22 @@ impl Session {
                             _ => &mut data.invex,
                         };
                         let before = applied_args.len();
-                        state::apply_list_mode(
+                        let change = state::apply_list_mode(
                             list,
                             adding,
-                            mask,
+                            mask.clone(),
                             &by,
                             &mut accum,
                             &mut applied_args,
                             c,
                         );
+                        if change == state::ListChange::Full {
+                            self.numeric(
+                                ERR_BANLISTFULL,
+                                &[display, &mask],
+                                Some(&format!("Channel +{c} list is full")),
+                            );
+                        }
                         if applied_args.len() != before {
                             wire_args.push(applied_args[before].clone());
                         }
@@ -5452,7 +6052,7 @@ impl Session {
         } // release the channel lock before broadcasting
 
         if accum.is_empty() {
-            return;
+            return false;
         }
         let (nick, user, host) = self.identity();
         let mut line = Line::user(&nick, &user, &host)
@@ -5508,6 +6108,7 @@ impl Session {
         self.server.persist_registered(&self.server.fold(display));
         self.server
             .propagate_mode(self.entry.id, display, &accum.flags, wire_args);
+        true
     }
 
     // ------------------------------------------------------------- moderation ---
@@ -5595,9 +6196,16 @@ impl Session {
         }
 
         let kicker = self.entry.nick();
+        // The default reason is the kicker's nick, except where RFC 2811 `+a`
+        // hides who that is.
+        let default_reason = if channel.data.lock().modes.anonymous {
+            state::ANONYMOUS.0
+        } else {
+            kicker.as_str()
+        };
         // KICKLEN is advertised, so it is enforced.
-        let reason = truncate_chars(
-            params.get(2).copied().unwrap_or(kicker.as_str()),
+        let reason = truncate_text(
+            params.get(2).copied().unwrap_or(default_reason),
             MAX_KICK_LEN,
         );
         let (nick, user, host) = self.identity();
@@ -5630,28 +6238,34 @@ impl Session {
         let event = self.event(body);
         // On a quiet (`+q`) channel only the victim is told it was kicked;
         // the rest of the membership learns nothing (RFC 2811).
-        let quiet = channel.data.lock().modes.quiet;
-        if quiet {
-            if let Some(target) = &local_target
-                && target.id != self.entry.id
-            {
-                deliver::to_client(target, &event);
-            }
+        let (quiet, anonymous) = {
+            let d = channel.data.lock();
+            (d.modes.quiet, d.modes.anonymous)
+        };
+        let shown = if anonymous && !quiet {
+            let (n, u, h) = state::ANONYMOUS;
+            Event::new(
+                Line::user(n, u, h)
+                    .command("KICK")
+                    .param(&display)
+                    .param(n)
+                    .trailing(reason)
+                    .body(),
+            )
+            .with_time(self.now_time())
         } else {
-            self.deliver_membership(&channel, &event, || {
-                let (n, u, h) = state::ANONYMOUS;
-                Event::new(
-                    Line::user(n, u, h)
-                        .command("KICK")
-                        .param(&display)
-                        .param(n)
-                        .trailing(reason)
-                        .body(),
-                )
-                .with_time(self.now_time())
-            });
+            event.clone()
+        };
+        // The victim hears of it once it is out: a client that joins again
+        // at once would otherwise still count as a member, and get no answer.
+        let victim = local_target
+            .as_ref()
+            .filter(|target| target.id != self.entry.id);
+        if !quiet {
+            let mut except = vec![self.entry.id];
+            except.extend(victim.map(|target| target.id));
+            deliver::to_channel_except(&channel, &shown, &except);
         }
-        self.deliver_self(&event);
         self.server.record_channel_event(
             &self.server.fold(chan),
             &display,
@@ -5684,6 +6298,10 @@ impl Session {
             self.server
                 .propagate_kick(self.entry.id, &display, &target_uid, reason);
         });
+        self.deliver_self(&event);
+        if let Some(target) = victim {
+            deliver::to_client(target, &shown);
+        }
     }
 
     fn cmd_invite(&mut self, params: &[&str]) {
@@ -5787,7 +6405,11 @@ impl Session {
             .param(&display)
             .body();
         let event = self.event(body);
-        deliver::to_client(&target, &event);
+        // Not to someone who silenced the inviter, who is not told either.
+        let mask = format!("{nick}!{user}@{host}");
+        if !target.silences(&mask, self.server.info.casemapping) {
+            deliver::to_client(&target, &event);
+        }
         // invite-notify: let capable channel members see the invitation —
         // except where RFC 2811 hides members from each other (+q, +a).
         if !channel_hides_members(&channel) {
@@ -5879,20 +6501,19 @@ impl Session {
             return;
         };
         // The operator block may be restricted to certain hosts.
-        let (hostmask, real_ip) = {
-            let d = self.entry.data.lock();
-            (
-                format!("{}!{}@{}", d.nick, d.user, d.host),
-                d.real_ip.clone(),
-            )
-        };
-        if !self.server.oper_host_allowed(name, &hostmask, &real_ip) {
+        // The host shown to others, and the name and address behind it.
+        let hostmask = self.entry.hostmask();
+        let real_ip = self.entry.data.lock().real_ip.clone();
+        let mut hostmasks = self.entry.ban_masks();
+        hostmasks.push(hostmask.clone());
+        if !self.server.oper_host_allowed(name, &hostmasks, &real_ip) {
             tracing::warn!(
                 event = "oper.failed",
                 oper = %name,
                 mask = %hostmask,
                 "OPER attempt from a host outside the block's allowlist"
             );
+            self.oper_failed(name, &hostmask, &real_ip, "wrong host");
             self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
@@ -5906,7 +6527,7 @@ impl Session {
                 Ok(Ok((_, hash))) => {
                     if opers.password_hash(name).as_deref() != Some(hash.as_str()) {
                         this.note_auth_failure();
-                    } else if this.server.oper_host_allowed(name, &hostmask, &real_ip) {
+                    } else if this.server.oper_host_allowed(name, &hostmasks, &real_ip) {
                         verified = true;
                     } else {
                         host_refused = true;
@@ -5942,6 +6563,7 @@ impl Session {
                 mask = %hostmask,
                 "OPER attempt from a host outside the block's allowlist"
             );
+            self.oper_failed(name, &hostmask, &real_ip, "wrong host");
             self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
@@ -5952,11 +6574,20 @@ impl Session {
                 mask = %hostmask,
                 "OPER attempt with a wrong password"
             );
+            self.oper_failed(name, &hostmask, &real_ip, "wrong name or password");
             self.numeric(ERR_PASSWDMISMATCH, &[], Some("Password incorrect"));
             return;
         }
         tracing::info!(event = "oper.up", oper = %name, mask = %hostmask, "operator authenticated");
-        self.entry.data.lock().oper = true;
+        {
+            let mut d = self.entry.data.lock();
+            d.oper = true;
+            d.oper_name = Some(name.to_owned());
+        }
+        self.server.snotice(
+            Watch::Oper,
+            &format!("{hostmask} [{real_ip}] is now operator {name}"),
+        );
         let nick = self.entry.nick();
         self.send(
             Line::server(self.server_name())
@@ -5971,6 +6602,15 @@ impl Session {
         if let Some(text) = self.server.updates.operator_notice() {
             self.notice(&text);
         }
+    }
+
+    /// Tell the operators who watch for it about a failed `OPER`.
+    fn oper_failed(&self, name: &str, hostmask: &str, real_ip: &str, why: &str) {
+        let name: String = name.chars().take(64).collect();
+        self.server.snotice(
+            Watch::Oper,
+            &format!("failed OPER {name} by {hostmask} [{real_ip}]: {why}"),
+        );
     }
 
     /// `LISTING CHALLENGE <nonce>` → `LISTING PROOF <instance> <key>
@@ -5998,7 +6638,7 @@ impl Session {
 
     /// `WALLOPS :message` — operator broadcast to every user with umode `+w`.
     fn cmd_wallops(&mut self, params: &[&str]) {
-        if !self.require_oper() {
+        if !self.require_priv(Privilege::Wallops) {
             return;
         }
         let Some(&text) = params.first() else {
@@ -6017,7 +6657,7 @@ impl Session {
     }
 
     fn cmd_kill(&mut self, params: &[&str]) {
-        if !self.require_oper() {
+        if !self.require_priv(Privilege::Kill) {
             return;
         }
         let Some(&targets) = params.first() else {
@@ -6038,8 +6678,18 @@ impl Session {
             }
             let folded = self.server.fold(target_nick);
             if let Some(target) = self.server.find_client(&folded) {
+                tracing::info!(event = "oper.kill", oper = %killer, target = %target.real_hostmask(), %reason, "KILL");
+                self.server.snotice(
+                    Watch::Kill,
+                    &format!("{killer} killed {}: {reason}", target.real_hostmask()),
+                );
                 target.request_kill(&format!("Killed ({killer}: {reason})"));
             } else if let Some(remote) = self.server.find_remote_user(&folded) {
+                tracing::info!(event = "oper.kill", oper = %killer, target = %remote.hostmask(), %reason, "KILL");
+                self.server.snotice(
+                    Watch::Kill,
+                    &format!("{killer} killed {}: {reason}", remote.hostmask()),
+                );
                 // Route the KILL towards the owning server; it propagates the
                 // resulting QUIT back through the tree.
                 self.server
@@ -6068,128 +6718,98 @@ impl Session {
                 .any(|s| s.name.eq_ignore_ascii_case(name))
     }
 
-    fn cmd_kline(&mut self, params: &[&str]) {
-        if !self.require_oper() {
+    /// `KLINE`, `GLINE` and `DLINE [-force] [<duration>] <mask> [:<reason>]`.
+    /// A G-Line applies here like a K-Line and goes to every linked server.
+    fn cmd_ban(&mut self, kind: BanKind, params: &[&str]) {
+        let command = kind.as_str().to_ascii_uppercase();
+        if !self.require_priv(ban_privilege(kind)) {
             return;
         }
-        let Some(&raw_mask) = params.first() else {
-            self.need_more_params("KLINE");
+        let Some(request) = crate::bans::parse_request(params) else {
+            self.need_more_params(&command);
             return;
         };
-        let mask = normalize_ban_mask(raw_mask);
-        let reason = params.get(1).copied().unwrap_or("K-Lined").to_owned();
-        self.server
-            .add_kline(mask.clone(), reason.clone(), self.entry.nick());
-        let affected = self
+        let mask = match self.server.check_ban(kind, &request, Some(&self.entry)) {
+            Ok(mask) => mask,
+            Err(err) => {
+                self.notice(&format!("{command} refused: {err}"));
+                return;
+            }
+        };
+        let label = kind.label();
+        let default_reason = format!("{label}d");
+        let reason = request.rest.first().copied().unwrap_or(&default_reason);
+        let oper = self.entry.nick();
+        let placed = self
             .server
-            .kill_matching(&mask, &format!("K-Lined: {reason}"));
+            .place_ban(kind, &mask, reason, &oper, request.duration);
+        let (length, affected) = (crate::bans::for_text(request.duration), placed.affected);
+        tracing::info!(event = "ban.added", kind = kind.as_str(), %mask, %oper, %reason, affected, "server ban added");
+        self.server.snotice(
+            Watch::Ban,
+            &format!("{oper} set a {label} on {mask}{length}: {reason}"),
+        );
+        let verb = if placed.replaced { "Replaced" } else { "Added" };
+        let who = if kind == BanKind::Gline {
+            "local user(s)"
+        } else {
+            "user(s)"
+        };
         self.notice(&format!(
-            "Added K-Line for {mask} ({affected} user(s) affected)"
+            "{verb} {label} for {mask}{length} ({affected} {who} affected)"
         ));
     }
 
-    fn cmd_unkline(&mut self, params: &[&str]) {
-        if !self.require_oper() {
+    /// `UNKLINE`, `UNGLINE` and `UNDLINE <mask>`.
+    fn cmd_unban(&mut self, kind: BanKind, params: &[&str]) {
+        if !self.require_priv(ban_privilege(kind)) {
             return;
         }
-        let Some(&raw_mask) = params.first() else {
-            self.need_more_params("UNKLINE");
+        let label = kind.label();
+        let Some(&raw) = params.first() else {
+            self.need_more_params(&format!("UN{}", kind.as_str().to_ascii_uppercase()));
             return;
         };
-        let mask = normalize_ban_mask(raw_mask);
-        if self.server.remove_kline(&mask) {
-            self.notice(&format!("Removed K-Line for {mask}"));
-        } else {
-            self.notice(&format!("No such K-Line: {mask}"));
-        }
-    }
-
-    /// `GLINE <mask> [:<reason>]` — a network-wide ban: applied here like a
-    /// K-Line and propagated to every linked server.
-    fn cmd_gline(&mut self, params: &[&str]) {
-        if !self.require_oper() {
-            return;
-        }
-        let Some(&raw_mask) = params.first() else {
-            self.need_more_params("GLINE");
-            return;
+        let mask = match kind {
+            BanKind::Dline => raw.to_owned(),
+            BanKind::Kline | BanKind::Gline => normalize_ban_mask(raw),
         };
-        let mask = normalize_ban_mask(raw_mask);
-        let reason = params.get(1).copied().unwrap_or("G-Lined").to_owned();
-        let set_by = self.entry.nick();
-        self.server
-            .add_gline(mask.clone(), reason.clone(), set_by.clone());
-        let affected = self
-            .server
-            .kill_matching(&mask, &format!("G-Lined: {reason}"));
-        self.server.propagate_gline(true, &mask, &set_by, &reason);
-        self.notice(&format!(
-            "Added G-Line for {mask} ({affected} local user(s) affected)"
-        ));
-    }
-
-    /// `UNGLINE <mask>` — remove a network-wide ban everywhere.
-    fn cmd_ungline(&mut self, params: &[&str]) {
-        if !self.require_oper() {
-            return;
-        }
-        let Some(&raw_mask) = params.first() else {
-            self.need_more_params("UNGLINE");
-            return;
-        };
-        let mask = normalize_ban_mask(raw_mask);
-        let removed = self.server.remove_gline(&mask, None);
-        self.server
-            .propagate_gline(false, &mask, &self.entry.nick(), "");
-        if removed {
-            self.notice(&format!("Removed G-Line for {mask}"));
-        } else {
+        let oper = self.entry.nick();
+        if self.server.lift_ban(kind, &mask, &oper) {
+            tracing::info!(event = "ban.removed", kind = kind.as_str(), %mask, %oper, "server ban removed");
+            self.server
+                .snotice(Watch::Ban, &format!("{oper} removed the {label} on {mask}"));
+            self.notice(&format!("Removed {label} for {mask}"));
+        } else if kind == BanKind::Gline {
             self.notice(&format!("No such G-Line here: {mask} (removal propagated)"));
-        }
-    }
-
-    fn cmd_dline(&mut self, params: &[&str]) {
-        if !self.require_oper() {
-            return;
-        }
-        let Some(&mask) = params.first() else {
-            self.need_more_params("DLINE");
-            return;
-        };
-        let reason = params.get(1).copied().unwrap_or("D-Lined").to_owned();
-        self.server
-            .add_dline(mask.to_owned(), reason.clone(), self.entry.nick());
-        let affected = self
-            .server
-            .kill_matching_ip(mask, &format!("D-Lined: {reason}"));
-        self.notice(&format!(
-            "Added D-Line for {mask} ({affected} user(s) affected)"
-        ));
-    }
-
-    fn cmd_undline(&mut self, params: &[&str]) {
-        if !self.require_oper() {
-            return;
-        }
-        let Some(&mask) = params.first() else {
-            self.need_more_params("UNDLINE");
-            return;
-        };
-        if self.server.remove_dline(mask) {
-            self.notice(&format!("Removed D-Line for {mask}"));
         } else {
-            self.notice(&format!("No such D-Line: {mask}"));
+            self.notice(&format!("No such {label}: {mask}"));
         }
     }
 
+    /// `CHGHOST <nick> [<user>] <host>` — change what others see of a user.
     fn cmd_chghost(&mut self, params: &[&str]) {
-        if !self.require_oper() {
+        if !self.require_priv(Privilege::Chghost) {
             return;
         }
-        let (Some(&target_nick), Some(&new_host)) = (params.first(), params.get(1)) else {
-            self.need_more_params("CHGHOST");
-            return;
+        let (target_nick, new_user, new_host) = match *params {
+            [nick, host] => (nick, None, host),
+            [nick, user, host, ..] => (nick, Some(user), host),
+            _ => {
+                self.need_more_params("CHGHOST");
+                return;
+            }
         };
+        if !is_valid_host(new_host) {
+            self.notice(&format!(
+                "CHGHOST refused: not a host name (letters, digits and . - _ : /, at most {MAX_HOST_LEN})"
+            ));
+            return;
+        }
+        if new_user.is_some_and(|u| u.is_empty() || sanitize_username(u) != u) {
+            self.notice("CHGHOST refused: not a user name (at most 10 letters and digits)");
+            return;
+        }
         let Some(target) = self.server.find_client(&self.server.fold(target_nick)) else {
             self.numeric(ERR_NOSUCHNICK, &[target_nick], Some("No such nick/channel"));
             return;
@@ -6205,12 +6825,16 @@ impl Session {
             );
             d.remember_mask();
             d.host = new_host.to_owned();
+            if let Some(new_user) = new_user {
+                d.user = new_user.to_owned();
+            }
             old
         };
+        let shown_user = new_user.unwrap_or(&user);
         // CHGHOST is only meaningful to chghost-capable clients.
         let body = Line::user(&nick, &user, &old_host)
             .command("CHGHOST")
-            .param(&user)
+            .param(shown_user)
             .param(new_host)
             .body();
         let event = Event::new(body).with_time(self.now_time());
@@ -6235,7 +6859,7 @@ impl Session {
             .notify_extended_monitors(&self.server.fold(&nick), &event, Cap::ChgHost, &seen);
         self.notice(&format!("Changed host of {nick} to {new_host}"));
         // Linked peers must see the new host too (display + ban matching).
-        self.server.propagate_chghost(target.id, new_host);
+        self.server.propagate_chghost(target.id, new_user, new_host);
     }
 
     // ------------------------------------------------------------ chathistory ---
@@ -6286,8 +6910,7 @@ impl Session {
         let rest = &params[2..];
         let limit_at = |idx: usize| {
             rest.get(idx)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(50)
+                .map_or(50, |s| s.parse::<usize>().unwrap_or(usize::MAX))
                 .clamp(1, 100)
         };
         // Parse and validate first: a malformed request is refused without
@@ -6298,6 +6921,10 @@ impl Session {
             After(Selector),
             Around(Selector),
             Between(Selector, Selector),
+        }
+        let limit_index = if sub == "BETWEEN" { 2 } else { 1 };
+        if !self.history_limit_valid(&sub, rest.get(limit_index).copied()) {
+            return;
         }
         let selector = |idx: usize| rest.get(idx).and_then(|s| parse_selector(s));
         let query = match sub.as_str() {
@@ -6351,7 +6978,9 @@ impl Session {
         let events = self.caps().has(Cap::EventPlayback);
         // One snapshot for resolving the cursor and selecting the page: a
         // message appended between the two must not evict the cursor.
-        let view = self.server.history.view(&folded, events);
+        let mut view = self.server.history.view(&folded, events);
+        let me = self.server.dm_identity(&self.entry.nick());
+        view.retain(|m| m.visible_to(&me));
         // A cursor the history cannot find gives an empty answer, which is
         // not the end of the history.
         let resolves = |sel: &Selector| History::resolves_in(&view, sel);
@@ -6387,6 +7016,24 @@ impl Session {
         // side, so a short answer there says nothing about the ends.
         let end = resolved && sub != "AROUND" && messages.len() < limit;
         self.send_history_batch(target, &messages, end);
+    }
+
+    /// Whether the limit of a `CHATHISTORY` command is a positive number (or
+    /// left out, which older clients do); else a `FAIL`.
+    fn history_limit_valid(&self, sub: &str, limit: Option<&str>) -> bool {
+        // One too large for the type is above the maximum as well.
+        let valid = limit.is_none_or(|l| {
+            !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()) && l.bytes().any(|b| b != b'0')
+        });
+        if !valid {
+            self.fail(
+                "CHATHISTORY",
+                "INVALID_PARAMS",
+                &[sub],
+                "The limit has to be a positive number",
+            );
+        }
+        valid
     }
 
     /// The opening line of a history batch, with `draft/chathistory-end`
@@ -6591,15 +7238,17 @@ impl Session {
             );
             return;
         }
+        if !self.history_limit_valid("TARGETS", args.get(2).copied()) {
+            return;
+        }
         let limit = args
             .get(2)
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(50)
+            .map_or(50, |s| s.parse::<usize>().unwrap_or(usize::MAX))
             .clamp(1, 100);
         let mine = self.entry.data.lock().channels.clone();
         let me = self.server.dm_identity(&self.entry.nick());
         let mut found: Vec<(String, u64)> = Vec::new();
-        for (key, time_ms) in self.server.history.targets(&after, &before) {
+        for (key, time_ms) in self.server.history.targets(&me, &after, &before) {
             if found.len() >= limit {
                 break;
             }
@@ -6686,6 +7335,15 @@ impl Session {
             if secret && !is_member {
                 continue; // hide secret channels from non-members
             }
+            // Names and masks are alternatives; everything else narrows.
+            let named = |f: &&ListFilter| matches!(f, ListFilter::Mask(_));
+            if filters.iter().any(|f| named(&f))
+                && !filters.iter().any(
+                    |f| matches!(f, ListFilter::Mask(mask) if crate::mask::matches(mask, &name)),
+                )
+            {
+                continue;
+            }
             let matches_all = filters.iter().all(|f| match f {
                 ListFilter::MinUsers(n) => count > *n,
                 ListFilter::MaxUsers(n) => count < *n,
@@ -6703,8 +7361,7 @@ impl Session {
                 ListFilter::TopicBefore(mins) => {
                     topic_at.is_some_and(|at| now.saturating_sub(at) > mins.saturating_mul(60))
                 }
-                // mask::matches is already case-insensitive.
-                ListFilter::Mask(mask) => crate::mask::matches(mask, &name),
+                ListFilter::Mask(_) => true,
                 ListFilter::NotMask(mask) => !crate::mask::matches(mask, &name),
             });
             if !matches_all {
@@ -6718,7 +7375,7 @@ impl Session {
     // ------------------------------------------------------ rehash / metadata ---
 
     fn cmd_rehash(&mut self) {
-        if !self.require_oper() {
+        if !self.require_priv(Privilege::Rehash) {
             return;
         }
         self.numeric(RPL_REHASHING, &["config"], Some("Rehashing"));
@@ -6739,7 +7396,7 @@ impl Session {
     /// peer, established at runtime (beyond the config-driven links started at
     /// boot). One attempt is made; its outcome is logged.
     fn cmd_connect(&mut self, params: &[&str]) {
-        if !self.require_oper() {
+        if !self.require_priv(Privilege::Link) {
             return;
         }
         let Some(&name) = params.first() else {
@@ -6763,7 +7420,7 @@ impl Session {
     /// `SQUIT <server> [:reason]`: drop a directly-linked peer (and the
     /// subtree behind it).
     fn cmd_squit(&mut self, params: &[&str]) {
-        if !self.require_oper() {
+        if !self.require_priv(Privilege::Link) {
             return;
         }
         let Some(&target) = params.first() else {
@@ -7389,7 +8046,7 @@ impl Session {
             data.modes.invite_only && data.member(self.entry.id).is_none()
         };
         let visible =
-            self.may_list_channel(&channel) && (!invited_only || self.entry.data.lock().oper);
+            self.may_list_channel(&channel) && (!invited_only || self.may(Privilege::Inspect));
         visible.then_some(channel)
     }
 
@@ -7538,6 +8195,7 @@ impl Session {
 
     fn cmd_admin(&self) {
         let info = &self.server.info;
+        let [location, organization, contact] = self.server.admin_info();
         self.numeric(
             RPL_ADMINME,
             &[&info.name],
@@ -7546,21 +8204,26 @@ impl Session {
         self.numeric(
             RPL_ADMINLOC1,
             &[],
-            Some(&format!("Network: {}", info.network)),
+            Some(&location.unwrap_or_else(|| format!("Network: {}", info.network))),
         );
-        self.numeric(RPL_ADMINLOC2, &[], Some(&format!("Server: {}", info.name)));
+        self.numeric(
+            RPL_ADMINLOC2,
+            &[],
+            Some(&organization.unwrap_or_else(|| format!("Server: {}", info.name))),
+        );
         self.numeric(
             RPL_ADMINEMAIL,
             &[],
-            Some("Contact your network's operators"),
+            Some(&contact.unwrap_or_else(|| "Contact your network's operators".to_owned())),
         );
     }
 
     fn cmd_info(&self) {
         for line in [
             format!("{} — the Ferrous IRC Daemon", self.server.info.version),
-            "A from-scratch, memory-safe, IRCv3-complete IRC server in Rust.".to_owned(),
-            "Zero unsafe code; TLS-first; horizontally shardable.".to_owned(),
+            "An IRC server in Rust with IRCv3 support, federation and WebAssembly plugins."
+                .to_owned(),
+            "https://github.com/ferrixd/ferrixd".to_owned(),
         ] {
             self.numeric(RPL_INFO, &[], Some(&line));
         }
@@ -7609,7 +8272,7 @@ impl Session {
         };
         // The address that must be allow-listed is the genuine peer (the
         // gateway), never a value the gateway supplied.
-        let source_ip = self.peer.ip().to_string();
+        let source_ip = crate::mask::ip_text(self.peer.ip());
         if !self.server.webirc_authorize(&source_ip, gateway, password) {
             self.quit = Some("WEBIRC authentication failed".to_owned());
             return;
@@ -7620,7 +8283,7 @@ impl Session {
             self.quit = Some("WEBIRC: invalid IP address".to_owned());
             return;
         };
-        let real_ip = parsed_ip.to_string();
+        let real_ip = crate::mask::ip_text(parsed_ip);
         // The gateway passed its own D-Line at connect; now enforce the *real*
         // client's IP against the D-Line list too.
         if let Some(reason) = self.server.matches_dline(&real_ip) {
@@ -7628,7 +8291,14 @@ impl Session {
             return;
         }
         // `secure` in the options marks the client↔gateway leg as TLS.
-        let secure = params.get(4..).is_some_and(|opts| opts.contains(&"secure"));
+        let secure = params.get(4..).is_some_and(|opts| {
+            opts.iter()
+                .flat_map(|o| o.split_ascii_whitespace())
+                .any(|o| {
+                    let o = o.trim_start_matches(':');
+                    o == "secure" || o.starts_with("secure=")
+                })
+        });
         // The host name goes into every hostmask and ban match: only a
         // plain DNS name is taken, anything else (`!`, `@`, `*`, a leading
         // `:`) falls back to the address.
@@ -7639,6 +8309,7 @@ impl Session {
         };
         {
             let mut d = self.entry.data.lock();
+            d.real_host = (host != real_ip).then(|| host.clone());
             d.real_ip = real_ip;
             d.host = host;
             if secure {
@@ -7665,26 +8336,7 @@ impl Session {
         for remote in &remotes {
             names.insert(remote.sid.clone(), remote.name.clone());
         }
-        // SID → uplink SID (direct peers hang off us).
-        let mut uplinks: HashMap<String, String> = HashMap::new();
-        for link in &links {
-            uplinks.insert(link.sid.clone(), self.server.info.sid.clone());
-        }
-        for remote in &remotes {
-            uplinks.insert(remote.sid.clone(), remote.uplink.clone());
-        }
-        let hops = |sid: &str| -> usize {
-            let mut count = 0;
-            let mut cursor = sid.to_owned();
-            while let Some(up) = uplinks.get(&cursor) {
-                count += 1;
-                cursor = up.clone();
-                if count > uplinks.len() {
-                    break; // defensive: malformed topology must not spin
-                }
-            }
-            count
-        };
+        let hops = |sid: &str| self.server.hops_to(sid);
 
         self.numeric(
             RPL_LINKS,
@@ -7796,30 +8448,23 @@ impl Session {
                     Some(&format!("Server Up {days} days {h:02}:{m:02}:{s:02}")),
                 );
             }
-            'o' if self.require_oper() => {
+            'o' if self.require_priv(Privilege::Inspect) => {
                 for name in self.server.oper_names() {
                     self.numeric(RPL_STATSOLINE, &["O", "*", "*", &name], None);
                 }
             }
-            'k' if self.require_oper() => {
-                for ban in self.server.klines_snapshot() {
-                    self.numeric(
-                        RPL_STATSKLINE,
-                        &["K", &ban.mask, "*"],
-                        Some(&format!("{} (set by {})", ban.reason, ban.set_by)),
-                    );
+            'k' | 'g' | 'd' if self.require_priv(Privilege::Inspect) => {
+                let (kind, code, tag) = match letter.chars().next() {
+                    Some('g' | 'G') => (BanKind::Gline, RPL_STATSGLINE, "G"),
+                    Some('d' | 'D') => (BanKind::Dline, RPL_STATSDLINE, "D"),
+                    _ => (BanKind::Kline, RPL_STATSKLINE, "K"),
+                };
+                let now = state::now_unix();
+                for ban in self.server.bans_snapshot(Some(kind)) {
+                    self.numeric(code, &[tag, &ban.mask, "*"], Some(&ban.describe(now)));
                 }
             }
-            'd' if self.require_oper() => {
-                for ban in self.server.dlines_snapshot() {
-                    self.numeric(
-                        RPL_STATSDLINE,
-                        &["D", &ban.mask, "*"],
-                        Some(&format!("{} (set by {})", ban.reason, ban.set_by)),
-                    );
-                }
-            }
-            'o' | 'k' | 'd' => return, // require_oper already sent 481
+            'o' | 'k' | 'g' | 'd' => return, // require_priv already answered
             _ => {}
         }
         self.numeric(RPL_ENDOFSTATS, &[letter], Some("End of /STATS report"));
@@ -7957,7 +8602,7 @@ impl Session {
 
     /// `DIE` — operator-initiated graceful shutdown of this server.
     fn cmd_die(&mut self) {
-        if !self.require_oper() {
+        if !self.require_priv(Privilege::Die) {
             return;
         }
         let nick = self.entry.nick();
@@ -7993,9 +8638,19 @@ impl Session {
                 let star = if oper { "*" } else { "" };
                 let flag = if away { "-" } else { "+" };
                 replies.push(format!("{n}{star}={flag}{user}@{host}"));
+            } else if let Some(remote) = self.server.find_remote_user(&self.server.fold(nick)) {
+                let star = if remote.oper { "*" } else { "" };
+                let flag = if remote.away.is_some() { "-" } else { "+" };
+                replies.push(format!(
+                    "{}{star}={flag}{}@{}",
+                    remote.nick, remote.user, remote.host
+                ));
             }
         }
-        self.numeric(RPL_USERHOST, &[], Some(&replies.join(" ")));
+        if replies.is_empty() {
+            self.numeric(RPL_USERHOST, &[], Some(""));
+        }
+        self.numeric_list(RPL_USERHOST, &[], &replies, ' ');
     }
 
     /// `ISON nick [nick ...]` — reply the subset of the given nicks that are
@@ -8015,7 +8670,10 @@ impl Session {
                 online.push(remote.nick);
             }
         }
-        self.numeric(RPL_ISON, &[], Some(&online.join(" ")));
+        if online.is_empty() {
+            self.numeric(RPL_ISON, &[], Some(""));
+        }
+        self.numeric_list(RPL_ISON, &[], &online, ' ');
     }
 
     // ---------------------------------------------------------------- utility ---
@@ -8038,18 +8696,14 @@ impl Session {
                 };
                 let mut online: Vec<String> = Vec::new();
                 let mut offline: Vec<String> = Vec::new();
+                let mut refused: Vec<String> = Vec::new();
                 for target in list.split(',').filter(|s| !s.is_empty()) {
                     let folded = self.server.fold(target);
                     {
                         let mut d = self.entry.data.lock();
                         if !d.monitor.contains(&folded) && d.monitor.len() >= MONITOR_LIMIT {
-                            drop(d);
-                            self.numeric(
-                                ERR_MONLISTFULL,
-                                &[&MONITOR_LIMIT.to_string(), target],
-                                Some("Monitor list is full"),
-                            );
-                            break;
+                            refused.push(target.to_owned());
+                            continue;
                         }
                         d.monitor.insert(folded.clone());
                     }
@@ -8061,11 +8715,15 @@ impl Session {
                         None => offline.push(target.to_owned()),
                     }
                 }
-                if !online.is_empty() {
-                    self.numeric(RPL_MONONLINE, &[], Some(&online.join(",")));
-                }
-                if !offline.is_empty() {
-                    self.numeric(RPL_MONOFFLINE, &[], Some(&offline.join(",")));
+                self.numeric_list(RPL_MONONLINE, &[], &online, ',');
+                self.numeric_list(RPL_MONOFFLINE, &[], &offline, ',');
+                // As many targets as fit in each: they are one parameter.
+                for targets in crate::session::pack(&refused, ',', 350) {
+                    self.numeric(
+                        ERR_MONLISTFULL,
+                        &[&MONITOR_LIMIT.to_string(), &targets],
+                        Some("Monitor list is full"),
+                    );
                 }
                 self.sync_monitored_metadata(&online);
             }
@@ -8087,9 +8745,7 @@ impl Session {
             }
             "L" | "l" => {
                 let watched: Vec<String> = self.entry.data.lock().monitor.iter().cloned().collect();
-                for chunk in watched.chunks(10) {
-                    self.numeric(RPL_MONLIST, &[], Some(&chunk.join(",")));
-                }
+                self.numeric_list(RPL_MONLIST, &[], &watched, ',');
                 self.numeric(RPL_ENDOFMONLIST, &[], Some("End of MONITOR list"));
             }
             "S" | "s" => {
@@ -8102,12 +8758,8 @@ impl Session {
                         None => offline.push(folded),
                     }
                 }
-                if !online.is_empty() {
-                    self.numeric(RPL_MONONLINE, &[], Some(&online.join(",")));
-                }
-                if !offline.is_empty() {
-                    self.numeric(RPL_MONOFFLINE, &[], Some(&offline.join(",")));
-                }
+                self.numeric_list(RPL_MONONLINE, &[], &online, ',');
+                self.numeric_list(RPL_MONOFFLINE, &[], &offline, ',');
                 self.sync_monitored_metadata(&online);
             }
             _ => {}
@@ -8545,7 +9197,7 @@ impl Session {
     /// `GLOBOPS :<message>` — an operator broadcast to `+w` users network-wide,
     /// marked as a globops (WALLOPS carries the plain text).
     fn cmd_globops(&mut self, params: &[&str]) {
-        if !self.require_oper() {
+        if !self.require_priv(Privilege::Wallops) {
             return;
         }
         let Some(&text) = params.first() else {
@@ -8638,6 +9290,11 @@ impl Session {
             self.fail("MARKREAD", "NEED_MORE_PARAMS", &["*"], "Missing parameters");
             return;
         };
+        // Only what can be a conversation: a channel, a nick or an account.
+        if target.len() > MAX_MARKER_TARGET_LEN || target.contains(' ') || target.starts_with(':') {
+            self.fail("MARKREAD", "INVALID_PARAMS", &["*"], "Invalid target");
+            return;
+        }
         let folded = self.server.fold(target);
         let owner = self.server.read_marker_owner(&self.entry);
         let stored = match params.get(1) {
@@ -8826,6 +9483,7 @@ mod stored_lines_tests {
 
     fn stored(text: &str) -> StoredMessage {
         StoredMessage {
+            withheld_from: None,
             msgid: "m1".to_owned(),
             time_ms: 0,
             source: "a!b@c".to_owned(),

@@ -15,6 +15,8 @@ pub const RPL_ISUPPORT: u16 = 5;
 // --- Server info queries (VERSION / TIME / ADMIN / INFO) ---
 pub const RPL_VERSION: u16 = 351;
 pub const RPL_TIME: u16 = 391;
+/// Too many nick changes in a short time.
+pub const ERR_NICKTOOFAST: u16 = 438;
 pub const RPL_ADMINME: u16 = 256;
 pub const RPL_ADMINLOC1: u16 = 257;
 pub const RPL_ADMINLOC2: u16 = 258;
@@ -96,6 +98,7 @@ pub const RPL_ENDOFINVITELIST: u16 = 337;
 pub const RPL_EXCEPTLIST: u16 = 348;
 pub const RPL_ENDOFEXCEPTLIST: u16 = 349;
 pub const ERR_NOPRIVILEGES: u16 = 481;
+pub const ERR_NOPRIVS: u16 = 723;
 pub const ERR_CANTKILLSERVER: u16 = 483;
 pub const ERR_NOOPERHOST: u16 = 491;
 
@@ -103,6 +106,7 @@ pub const ERR_NOOPERHOST: u16 = 491;
 pub const RPL_STATSKLINE: u16 = 216;
 pub const RPL_ENDOFSTATS: u16 = 219;
 pub const RPL_STATSDLINE: u16 = 225;
+pub const RPL_STATSGLINE: u16 = 247;
 pub const RPL_STATSUPTIME: u16 = 242;
 pub const RPL_STATSOLINE: u16 = 243;
 
@@ -130,6 +134,7 @@ pub const ERR_KNOCKONCHAN: u16 = 714;
 
 // --- Modes / WHOIS / WHO / NAMES / TOPIC ---
 pub const RPL_UMODEIS: u16 = 221;
+pub const RPL_SNOMASK: u16 = 8;
 pub const RPL_WHOISUSER: u16 = 311;
 pub const RPL_WHOISSERVER: u16 = 312;
 pub const RPL_WHOISOPERATOR: u16 = 313;
@@ -211,4 +216,5 @@ pub const ERR_UNAVAILRESOURCE: u16 = 437;
 pub const ERR_SUMMONDISABLED: u16 = 445;
 pub const ERR_USERSDISABLED: u16 = 446;
 pub const ERR_NOCHANMODES: u16 = 477;
+pub const ERR_BANLISTFULL: u16 = 478;
 pub const RPL_WHOISSPECIAL: u16 = 320;

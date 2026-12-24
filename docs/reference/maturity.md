@@ -5,7 +5,7 @@ the platform features arrived in December 2026. *Implemented* is not the
 same as *proven in production*. This page gives every major feature a
 maturity status, separately from whether it exists.
 
-**Last reviewed:** 1.15.0 (2026-12-23). The status is reviewed for every
+**Last reviewed:** 1.16.0 (2026-12-23). The status is reviewed for every
 minor release as part of the
 [release checklist](/internals/release-policy#release-checklist).
 
@@ -63,12 +63,17 @@ behaviour is solid, but the name and details follow upstream.
 | SASL `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`; operator accounts | Stable | 1.0 | |
 | Self-registration (`REGISTER`), account self-service | Stable | 1.0 / 1.4 | |
 | E-mail verification (`VERIFY`, SMTP) | Beta | 1.4 | |
+| [Password reset by e-mail](/guide/accounts#forgotten-password) (`ACCOUNT RESET`) | Beta | 1.16 | ends all sessions only on servers from 1.16 on |
 | Passkeys (SASL `WEBAUTHN`) and login tokens | Beta | 1.6 / 1.8 | |
 | Mutes (`+b ~m:`), no CTCP (`+C`) | Beta | 1.15 | needs 1.15 on [every server](/reference/server-compatibility) of a network |
 | Account profiles (`draft/metadata-3` keys) | Beta | 1.6 | |
 | Multiclient / always-on sessions, nick protection | Beta | 1.4 | |
 | Channel registration | Stable | 1.0 | |
+| Access lists, transfer and drop of registered channels (`CHANNEL`) | Beta | 1.16 | |
 | Bans, K/D/G-lines, cloaking, flood and connection limits | Stable | 1.0 | |
+| Bans that end and survive a restart | Beta | 1.16 | an older server does not know [the end of a G-Line](/reference/server-compatibility#features-that-need-a-newer-server) |
+| [Operator classes](/guide/operators#operator-classes), server notices, `SAMODE`, `SAJOIN` | Beta | 1.16 | |
+| [Client addresses from a proxy](/guide/deployment#behind-a-proxy), host names of clients | Beta | 1.16 | |
 | DNSBL checks | Beta | 1.4 | |
 | WEBIRC, bot mode | Stable | 1.1 | |
 
@@ -111,10 +116,11 @@ behaviour is solid, but the name and details follow upstream.
 | --- | --- | --- | --- |
 | WASM plugins: veto hooks, rewriting, key-value state, grants for notices/messages/kick/mode/topic/kline (ABI v1–v3) | Stable | 1.0–1.3 | |
 | Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | [compatibility policy](/reference/plugin-compatibility) since 1.15 |
+| Plugin ABI v5: hooks for tag messages and the state of the bot | Beta | 1.16 | |
 | [Plugin development guide and template](/guide/plugin-development), [catalog](/reference/plugin-catalog) | Beta | 1.15 | the SDK is a separate project with its own releases |
 | Prometheus metrics, tracing, JSON logs | Stable / Beta | 1.0 / 1.4 | JSON logs: Beta |
 | Control socket (`ferrixd ctl`), runtime switches, drain | Beta | 1.4–1.5 | |
-| Built-in ACME client | Beta | 1.4 | |
+| Built-in ACME client | Beta | 1.4 | `dns-01` and accounts linked to a CA since 1.16, tested with a simulated CA only |
 | [Update check](/guide/updates) | Beta | 1.13 | |
 | [Reporting to a directory service](/guide/reporting) | Experimental | 1.13 | off by default; no public service exists yet, and the [protocol](/reference/reporting-protocol) may change with the first one |
 | [Dashboard and alert rules](/guide/monitoring) | Beta | 1.13 | |
@@ -122,7 +128,7 @@ behaviour is solid, but the name and details follow upstream.
 
 ### Deprecated
 
-None at 1.15.0.
+None at 1.16.0.
 
 ### Planned
 

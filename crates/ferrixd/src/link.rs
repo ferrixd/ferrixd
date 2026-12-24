@@ -9,7 +9,6 @@
 //! [`crate::state::Server`].
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +25,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use tracing::{debug, info, warn};
 
 use crate::codec::IrcCodec;
-use crate::config::{LinkConfig, LinkProtocol, PinMatch};
+use crate::config::{HostPort, LinkConfig, LinkProtocol, PinMatch};
 use crate::s2s::LinkMessage;
 use crate::state::{
     BurstOutcome, LINK_ROOM_LINES, LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server,
@@ -55,6 +54,12 @@ const TS6_LIMITS: Limits = Limits {
     max_body_bytes: TS6_MAX_LINE,
 };
 const RECONNECT_DELAY: Duration = Duration::from_secs(30);
+/// How long one address of a peer may take to accept the TCP connection.
+const LINK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A link that was quiet for this long is asked for a sign of life.
+pub const LINK_PING_AFTER: Duration = Duration::from_secs(60);
+/// How long the peer has to answer before the link is given up.
+pub const LINK_PING_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an inbound link connection may take to complete TLS.
 const LINK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Inbound link connections that may be in the TLS handshake at once.
@@ -74,10 +79,10 @@ pub async fn connect_now(
     server: Arc<Server>,
     client_config: Arc<rustls::ClientConfig>,
 ) -> Result<()> {
-    let Some(addr) = peer.connect else {
+    let Some(target) = &peer.connect else {
         bail!("link {} has no connect address (accept-only)", peer.name);
     };
-    connect_once(&peer, addr, &server, &client_config).await
+    connect_once(&peer, target, &server, &client_config).await
 }
 
 /// Keep an outbound link to `peer` up, reconnecting on failure. The loop ends
@@ -86,17 +91,21 @@ pub async fn connect_now(
 /// address, fingerprint, or TLS certificate takes effect on the next attempt.
 pub async fn run_outbound(mut peer: LinkConfig, server: Arc<Server>) {
     loop {
-        let Some(addr) = peer.connect else {
+        let Some(target) = peer.connect.clone() else {
             return; // accept-only link
         };
         // Re-read the live client TLS config each attempt so a `REHASH`
         // certificate swap is presented on the next (re)connect rather than
         // pinning the material captured when this loop was first spawned.
         match server.link_client_config() {
-            Some(client_config) => match connect_once(&peer, addr, &server, &client_config).await {
-                Ok(()) => info!(peer = %peer.name, "S2S link closed"),
-                Err(err) => warn!(peer = %peer.name, %err, "S2S link error"),
-            },
+            Some(client_config) => {
+                match connect_once(&peer, &target, &server, &client_config).await {
+                    Ok(()) => info!(peer = %peer.name, "S2S link closed"),
+                    Err(err) => {
+                        warn!(peer = %peer.name, err = %format!("{err:#}"), "S2S link error")
+                    }
+                }
+            }
             None => warn!(peer = %peer.name, "no link TLS configuration; retrying"),
         }
         tokio::time::sleep(RECONNECT_DELAY).await;
@@ -114,21 +123,37 @@ pub async fn run_outbound(mut peer: LinkConfig, server: Arc<Server>) {
     }
 }
 
+/// A TCP connection to `target`: its addresses are tried in turn, each for a
+/// bounded time.
+async fn dial(target: &HostPort) -> Result<TcpStream> {
+    let addresses = tokio::time::timeout(LINK_CONNECT_TIMEOUT, target.resolve())
+        .await
+        .with_context(|| format!("resolving {target} timed out"))?
+        .with_context(|| format!("resolving {target}"))?;
+    let mut last = anyhow::anyhow!("{target} has no address");
+    for addr in addresses {
+        match tokio::time::timeout(LINK_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => return Ok(tcp),
+            Ok(Err(err)) => last = anyhow::anyhow!("connecting to {addr}: {err}"),
+            Err(_) => last = anyhow::anyhow!("connecting to {addr} timed out"),
+        }
+    }
+    Err(last)
+}
+
 async fn connect_once(
     peer: &LinkConfig,
-    addr: SocketAddr,
+    target: &HostPort,
     server: &Arc<Server>,
     client_config: &Arc<rustls::ClientConfig>,
 ) -> Result<()> {
-    let tcp = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("connecting to peer {addr}"))?;
+    let tcp = dial(target).await?;
     let connector = TlsConnector::from(client_config.clone());
     let domain = rustls::pki_types::ServerName::try_from("ferrixd-link")
         .map_err(|e| anyhow::anyhow!("invalid link server name: {e}"))?;
-    let tls = connector
-        .connect(domain, tcp)
+    let tls = tokio::time::timeout(LINK_HANDSHAKE_TIMEOUT, connector.connect(domain, tcp))
         .await
+        .context("TLS handshake timed out")?
         .context("TLS handshake")?;
 
     let fingerprint = tls
@@ -244,7 +269,7 @@ pub async fn run_link_listener(
                 LinkProtocol::Ts6 => establish_ts6(tls, &link.password, &link.name, &server).await,
             };
             if let Err(err) = result {
-                warn!(peer = %link.name, %err, "inbound S2S link error");
+                warn!(peer = %link.name, err = %format!("{err:#}"), "inbound S2S link error");
             }
         });
     }
@@ -253,20 +278,19 @@ pub async fn run_link_listener(
 /// The longest a peer's burst may keep its `netjoin` batch open.
 const NETJOIN_MAX: Duration = Duration::from_secs(30);
 
-/// Run the handshake, register the link, burst, then drive it until it drops.
-async fn establish<S>(
-    stream: S,
+/// Exchange `PASS` and `SERVER` with the peer. Returns its SID, name and
+/// description.
+async fn handshake<R, W>(
+    reader: &mut FramedRead<R, IrcCodec>,
+    writer: &mut FramedWrite<W, IrcCodec>,
     token: &str,
     expected_peer: &str,
     server: &Arc<Server>,
-) -> Result<()>
+) -> Result<(String, String, String)>
 where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
-    let (rd, wr) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(rd, IrcCodec::new(LINK_MAX_LINE));
-    let mut writer = FramedWrite::new(wr, IrcCodec::new(LINK_MAX_LINE));
-
     writer
         .send(
             LinkMessage::Pass {
@@ -286,7 +310,7 @@ where
         )
         .await?;
 
-    let LinkMessage::Pass { token: peer_token } = next_message(&mut reader).await? else {
+    let LinkMessage::Pass { token: peer_token } = next_message(reader).await? else {
         bail!("expected PASS from peer");
     };
     if !crate::s2s::tokens_match(&peer_token, token) {
@@ -304,13 +328,37 @@ where
         name,
         sid,
         description,
-    } = next_message(&mut reader).await?
+    } = next_message(reader).await?
     else {
         bail!("expected SERVER from peer");
     };
     if name != expected_peer {
         bail!("peer announced unexpected server name {name:?}");
     }
+    Ok((sid, name, description))
+}
+
+/// Run the handshake, register the link, burst, then drive it until it drops.
+async fn establish<S>(
+    stream: S,
+    token: &str,
+    expected_peer: &str,
+    server: &Arc<Server>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (rd, wr) = tokio::io::split(stream);
+    let mut reader = FramedRead::new(rd, IrcCodec::new(LINK_MAX_LINE));
+    let mut writer = FramedWrite::new(wr, IrcCodec::new(LINK_MAX_LINE));
+
+    let _open = server.open_guard();
+    let (sid, name, description) = tokio::time::timeout(
+        LINK_HANDSHAKE_TIMEOUT,
+        handshake(&mut reader, &mut writer, token, expected_peer, server),
+    )
+    .await
+    .context("server handshake timed out")??;
 
     // Loop prevention: refuse the link if this server (or its name) is already
     // in the network via another path — the network must stay a tree.
@@ -328,6 +376,7 @@ where
         bail!("link refused: {reason}");
     }
     info!(event = "link.up", peer = %name, %sid, protocol = "ferrix", "S2S link established");
+    server.snotice(crate::oper::Watch::Link, &format!("{name} ({sid}) linked"));
     // The peer's burst JOINs reach local clients in one `netjoin` batch,
     // closed at its end-of-burst PING (or after NETJOIN_MAX at the latest).
     {
@@ -353,7 +402,73 @@ where
     drop(handle);
     finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ferrix", "S2S link down");
+    server.snotice(crate::oper::Watch::Link, &link_down_text(&name, &result));
     result
+}
+
+/// The server notice for the end of a link.
+fn link_down_text(name: &str, result: &Result<()>) -> String {
+    match result {
+        Ok(()) => format!("link to {name} closed"),
+        Err(err) => format!("link to {name} lost: {err:#}"),
+    }
+}
+
+/// Notices a peer that no longer answers: a dead route closes no connection,
+/// and its users would stay for as long as nothing overflows.
+struct Keepalive {
+    tick: tokio::time::Interval,
+    quiet_since: tokio::time::Instant,
+    asked: Option<tokio::time::Instant>,
+}
+
+impl Keepalive {
+    fn new() -> Self {
+        let mut tick = tokio::time::interval(LINK_PING_AFTER / 6);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            tick,
+            quiet_since: tokio::time::Instant::now(),
+            asked: None,
+        }
+    }
+
+    /// The peer sent something, or could not be read for a while.
+    fn heard(&mut self) {
+        self.quiet_since = tokio::time::Instant::now();
+        self.asked = None;
+    }
+
+    /// Ask the peer if it is time to.
+    ///
+    /// # Errors
+    ///
+    /// If it was asked and has not answered.
+    fn check(&mut self, server: &Server, peer_sid: &str) -> Result<()> {
+        match self.asked {
+            Some(at) if at.elapsed() >= LINK_PING_TIMEOUT => bail!(
+                "ping timeout: no answer for {} seconds",
+                self.quiet_since.elapsed().as_secs()
+            ),
+            None if self.quiet_since.elapsed() >= LINK_PING_AFTER => {
+                self.asked = Some(tokio::time::Instant::now());
+                let token = server.info.name.clone();
+                server.send_to_link(peer_sid, LinkMessage::Ping { token }.to_line());
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Wait until this peer's lines cannot outrun the other links' queues.
+    async fn room(&mut self, server: &Server, peer_sid: &str) {
+        let before = tokio::time::Instant::now();
+        server.room_on_other_links(peer_sid).await;
+        // Nothing was read meanwhile, so nothing was missing either.
+        if before.elapsed() >= Duration::from_secs(1) {
+            self.heard();
+        }
+    }
 }
 
 /// How soon the next expired multiline message of a peer is delivered after
@@ -375,9 +490,10 @@ where
     // with what it has once its time is up (see `RemoteBatch`).
     let mut batch_expiry = tokio::time::interval(std::time::Duration::from_secs(5));
     batch_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut keepalive = Keepalive::new();
     loop {
         // Never let this peer's lines outrun the other links' queues.
-        server.room_on_other_links(peer_sid).await;
+        keepalive.room(server, peer_sid).await;
         let frame = tokio::select! {
             biased;
             () = shutdown.notified() => {
@@ -408,10 +524,16 @@ where
                 continue;
             }
             frame = reader.next() => frame,
+            // Last: only when the peer has sent nothing that waits here.
+            _ = keepalive.tick.tick() => {
+                keepalive.check(server, peer_sid)?;
+                continue;
+            }
         };
         let Some(frame) = frame else {
             return Ok(());
         };
+        keepalive.heard();
         let frame = frame?;
         let Ok(parsed) = Message::parse_with(&frame, &LINK_LIMITS) else {
             continue;
@@ -919,6 +1041,14 @@ where
                 server.remote_gline(add, &mask, &set_by, &reason);
                 server.forward_to_links(peer_sid, &raw);
             }
+            LinkMessage::SbanEnd {
+                mask,
+                set_by,
+                expires_at,
+            } => {
+                server.remote_gline_end(&mask, &set_by, expires_at);
+                server.forward_to_links(peer_sid, &raw);
+            }
             LinkMessage::Sserver {
                 name,
                 sid,
@@ -1082,28 +1212,19 @@ struct Ts6Ctx {
 /// Cap on handshake lines before we give up (a TS6 peer sends 4–5).
 const TS6_HANDSHAKE_MAX_LINES: usize = 32;
 
-/// Run the TS6 handshake, register the link, burst, then drive it until it
-/// drops. The peer is authenticated by TLS certificate pin (checked by the
-/// caller) plus the link password carried in `PASS … TS 6`.
-async fn establish_ts6<S>(
-    stream: S,
+/// Exchange `PASS`, `CAPAB` and `SERVER` with a TS6 peer. Returns its SID,
+/// name, description and capabilities.
+async fn ts6_handshake<R, W>(
+    reader: &mut FramedRead<R, IrcCodec>,
+    writer: &mut FramedWrite<W, IrcCodec>,
     token: &str,
     expected_peer: &str,
     server: &Arc<Server>,
-) -> Result<()>
+) -> Result<(String, String, String, HashSet<String>)>
 where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
-    if !ts6::valid_sid(&server.info.sid) {
-        bail!(
-            "our SID {:?} is not TS6-shaped ([0-9][A-Z0-9][A-Z0-9]); cannot bridge",
-            server.info.sid
-        );
-    }
-    let (rd, wr) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(rd, IrcCodec::new(TS6_MAX_LINE + Limits::IRCV3_TAG_BYTES));
-    let mut writer = FramedWrite::new(wr, IrcCodec::new(LINK_MAX_LINE));
-
     // Both ends send eagerly: PASS, CAPAB, SERVER, then SVINFO after the
     // peer's identity checks out.
     writer
@@ -1191,6 +1312,38 @@ where
     let (Some(sid), Some(name)) = (peer_sid, peer_name) else {
         bail!("TS6 handshake incomplete");
     };
+    Ok((sid, name, peer_desc, peer_caps))
+}
+
+/// Run the TS6 handshake, register the link, burst, then drive it until it
+/// drops. The peer is authenticated by TLS certificate pin (checked by the
+/// caller) plus the link password carried in `PASS … TS 6`.
+async fn establish_ts6<S>(
+    stream: S,
+    token: &str,
+    expected_peer: &str,
+    server: &Arc<Server>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    if !ts6::valid_sid(&server.info.sid) {
+        bail!(
+            "our SID {:?} is not TS6-shaped ([0-9][A-Z0-9][A-Z0-9]); cannot bridge",
+            server.info.sid
+        );
+    }
+    let (rd, wr) = tokio::io::split(stream);
+    let mut reader = FramedRead::new(rd, IrcCodec::new(TS6_MAX_LINE + Limits::IRCV3_TAG_BYTES));
+    let mut writer = FramedWrite::new(wr, IrcCodec::new(LINK_MAX_LINE));
+
+    let _open = server.open_guard();
+    let (sid, name, peer_desc, peer_caps) = tokio::time::timeout(
+        LINK_HANDSHAKE_TIMEOUT,
+        ts6_handshake(&mut reader, &mut writer, token, expected_peer, server),
+    )
+    .await
+    .context("TS6 server handshake timed out")??;
     writer
         .send(
             Line::bare()
@@ -1213,6 +1366,10 @@ where
         bail!("link refused: {reason}");
     }
     info!(event = "link.up", peer = %name, %sid, protocol = "ts6", "TS6 link established");
+    server.snotice(
+        crate::oper::Watch::Link,
+        &format!("{name} ({sid}, TS6) linked"),
+    );
     // The peer's burst JOINs reach local clients in one `netjoin` batch,
     // closed at its end-of-burst PING (or after NETJOIN_MAX at the latest).
     {
@@ -1253,6 +1410,7 @@ where
     drop(handle);
     finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ts6", "TS6 link down");
+    server.snotice(crate::oper::Watch::Link, &link_down_text(&name, &result));
     result
 }
 
@@ -1359,9 +1517,10 @@ async fn ts6_read_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
+    let mut keepalive = Keepalive::new();
     loop {
         // Never let this peer's lines outrun the other links' queues.
-        server.room_on_other_links(peer_sid).await;
+        keepalive.room(server, peer_sid).await;
         let frame = tokio::select! {
             biased;
             () = shutdown.notified() => {
@@ -1369,10 +1528,16 @@ where
                 return Ok(());
             }
             frame = reader.next() => frame,
+            // Last: only when the peer has sent nothing that waits here.
+            _ = keepalive.tick.tick() => {
+                keepalive.check(server, peer_sid)?;
+                continue;
+            }
         };
         let Some(frame) = frame else {
             return Ok(());
         };
+        keepalive.heard();
         let frame = frame?;
         let Ok(parsed) = Message::parse_with(&frame, &TS6_LIMITS) else {
             continue;
@@ -1512,10 +1677,9 @@ where
                     .filter(|(uid, _)| server.remote_uid_authorized(peer_sid, uid))
                     .count()
                     + 1
-                    // A registered channel's saved topic and modes. A new one
-                    // may be registered while this waits.
-                    + if server.is_channel_registered(&server.fold(&channel))
- || server.find_channel(&server.fold(&channel)).is_none() { 2 } else { 0 };
+                    // A registered channel's saved topic, modes and lists. A
+                    // new one may be registered while this waits.
+                    + server.saved_lines(&server.fold(&channel));
                 let mut created = None;
                 let mut settled = None;
                 let mut restored = Vec::new();
@@ -3536,5 +3700,90 @@ mod tests {
             &tokio::sync::Notify::new(),
         )
         .await
+    }
+
+    /// `read_loop` on a registered link whose peer says nothing by itself.
+    /// `answer`: whether it answers a `PING`.
+    async fn quiet_link(answer: bool, wait: Duration) -> Option<Result<()>> {
+        let server = test_server();
+        let (tx, mut rx) = mpsc::channel::<Bytes>(64);
+        let handle = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), "B".to_owned(), tx);
+        server.try_register_link(handle).unwrap();
+        let (mut peer, srv) = tokio::io::duplex(4096);
+        let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+        let peer = async move {
+            while let Some(line) = rx.recv().await {
+                if answer && line.starts_with(b"PING") {
+                    peer.write_all(b"PONG :irc.a\r\n").await.unwrap();
+                }
+            }
+        };
+        let shutdown = tokio::sync::Notify::new();
+        tokio::select! {
+            result = read_loop(&mut reader, "2BB", &server, &shutdown) => Some(result),
+            () = peer => None,
+            () = tokio::time::sleep(wait) => None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_peer_is_given_up() {
+        let limit = LINK_PING_AFTER + LINK_PING_TIMEOUT + LINK_PING_AFTER / 3;
+        let end = quiet_link(false, limit)
+            .await
+            .expect("the link still stands");
+        let err = end.unwrap_err().to_string();
+        assert!(err.contains("ping timeout"), "{err}");
+        assert!(
+            quiet_link(true, limit * 10).await.is_none(),
+            "a quiet peer that answers was given up"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_step_of_dialling_is_bounded() {
+        // Accepts the connection (the kernel does) and stays silent. By name,
+        // which may stand for an address nobody listens on as well.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pem = crate::tls::generate_self_signed_pem(&["localhost".to_owned()]).unwrap();
+        let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        std::fs::write(&cert, &pem.cert_pem).unwrap();
+        std::fs::write(&key, &pem.key_pem).unwrap();
+        let tls = crate::config::TlsConfig {
+            cert: Some(cert),
+            key: Some(key),
+            self_signed_dev: false,
+            dev_hostnames: Vec::new(),
+            reload_interval_secs: 0,
+            acme: None,
+            hsts_max_age_secs: None,
+            post_quantum: Default::default(),
+        };
+        let peer = LinkConfig {
+            name: "irc.b".to_owned(),
+            connect: Some(
+                format!("localhost:{}", silent.local_addr().unwrap().port())
+                    .try_into()
+                    .unwrap(),
+            ),
+            password: "pw".to_owned(),
+            ..Default::default()
+        };
+        let config = crate::tls::build_link_client_config(&tls).unwrap();
+        let err = connect_now(peer, test_server(), config).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("TLS handshake timed out"),
+            "{err:#}"
+        );
+
+        let (_peer, srv) = tokio::io::duplex(4096);
+        let err = establish(srv, "pw", "irc.b", &test_server())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("server handshake timed out"),
+            "{err}"
+        );
     }
 }

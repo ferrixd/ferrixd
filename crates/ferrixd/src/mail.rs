@@ -25,21 +25,23 @@ pub struct Mail {
     pub body: String,
 }
 
-/// Deliver `mail` through the relay in `config`.
+/// Deliver `mail` through the relay in `config`, greeting it as
+/// `server_name` unless the configuration names another host.
 ///
 /// # Errors
 ///
 /// Returns an error on connection, TLS, authentication or protocol failure,
 /// on timeout, or if an address/header contains a line break.
-pub async fn send(config: &SmtpConfig, mail: &Mail) -> Result<()> {
+pub async fn send(config: &SmtpConfig, server_name: &str, mail: &Mail) -> Result<()> {
     let timeout = Duration::from_secs(config.timeout_secs.max(1));
-    tokio::time::timeout(timeout, send_inner(config, mail))
+    let helo = config.helo_name.as_deref().unwrap_or(server_name);
+    tokio::time::timeout(timeout, send_inner(config, helo, mail))
         .await
         .context("SMTP delivery timed out")?
 }
 
-async fn send_inner(config: &SmtpConfig, mail: &Mail) -> Result<()> {
-    for value in [&mail.to, &mail.subject, &config.from] {
+async fn send_inner(config: &SmtpConfig, helo: &str, mail: &Mail) -> Result<()> {
+    for value in [&mail.to, &mail.subject, &config.from, helo] {
         if value.contains(['\r', '\n']) {
             bail!("line break in an SMTP header value");
         }
@@ -58,31 +60,27 @@ async fn send_inner(config: &SmtpConfig, mail: &Mail) -> Result<()> {
             let tls = crate::netclient::connect_tls(&config.host, tcp).await?;
             let mut session = Session::new(tls);
             session.greet().await?;
-            session.ehlo(&helo_name()).await?;
+            session.ehlo(helo).await?;
             session.deliver(config, password.as_deref(), mail).await
         }
         SmtpSecurity::Starttls => {
             let mut session = Session::new(tcp);
             session.greet().await?;
-            session.ehlo(&helo_name()).await?;
+            session.ehlo(helo).await?;
             session.command("STARTTLS", 220).await?;
             let tcp = session.into_inner();
             let tls = crate::netclient::connect_tls(&config.host, tcp).await?;
             let mut session = Session::new(tls);
-            session.ehlo(&helo_name()).await?;
+            session.ehlo(helo).await?;
             session.deliver(config, password.as_deref(), mail).await
         }
         SmtpSecurity::None => {
             let mut session = Session::new(tcp);
             session.greet().await?;
-            session.ehlo(&helo_name()).await?;
+            session.ehlo(helo).await?;
             session.deliver(config, password.as_deref(), mail).await
         }
     }
-}
-
-fn helo_name() -> String {
-    "ferrixd.localdomain".to_owned()
 }
 
 /// Run the SMTP dialogue on an already-connected stream (also the unit-test
@@ -93,6 +91,7 @@ fn helo_name() -> String {
 /// Returns an error on any unexpected reply.
 pub async fn send_over<S>(
     stream: S,
+    helo: &str,
     from: &str,
     credentials: Option<(&str, &str)>,
     mail: &Mail,
@@ -102,7 +101,7 @@ where
 {
     let mut session = Session::new(stream);
     session.greet().await?;
-    session.ehlo(&helo_name()).await?;
+    session.ehlo(helo).await?;
     if let Some((user, pass)) = credentials {
         session.auth_plain(user, pass).await?;
     }
@@ -196,10 +195,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let mut data = format!(
             "From: <{from}>\r\nTo: <{}>\r\nSubject: {}\r\nMIME-Version: 1.0\r\n\
              Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\
-             Date: {}\r\n\r\n",
+             Date: {}\r\nMessage-ID: {}\r\n\r\n",
             mail.to,
             mail.subject,
             rfc2822_date(crate::state::now_unix()),
+            message_id(from)?,
         );
         for line in mail.body.lines() {
             // RFC 5321 §4.5.2 dot-stuffing.
@@ -217,6 +217,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let _ = self.command("QUIT", 221).await;
         Ok(())
     }
+}
+
+/// A fresh RFC 5322 `Message-ID:` value in the domain of the sender `from`.
+fn message_id(from: &str) -> Result<String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("gathering entropy: {e}"))?;
+    let unique: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    Ok(format!("<{unique}@{domain}>"))
 }
 
 /// An RFC 5322 `Date:` value in UTC.
@@ -279,11 +288,26 @@ mod tests {
             subject: "Your code".to_owned(),
             body: "code: 1234\n.leading dot".to_owned(),
         };
-        send_over(client, "irc@example.test", Some(("u", "p")), &mail)
-            .await
-            .unwrap();
+        send_over(
+            client,
+            "irc.example.test",
+            "noreply@mail.example.test",
+            Some(("u", "p")),
+            &mail,
+        )
+        .await
+        .unwrap();
         let transcript = server_task.await.unwrap();
-        assert!(transcript.contains("MAIL FROM:<irc@example.test>"));
+        assert!(transcript.contains("EHLO irc.example.test\r\n"));
+        assert!(transcript.contains("MAIL FROM:<noreply@mail.example.test>"));
+        let id = transcript
+            .lines()
+            .find_map(|l| l.strip_prefix("Message-ID: "))
+            .unwrap();
+        assert!(
+            id.starts_with('<') && id.ends_with("@mail.example.test>") && id.len() > 40,
+            "{id}"
+        );
         assert!(transcript.contains("RCPT TO:<alice@example.test>"));
         assert!(transcript.contains("Subject: Your code\r\n"));
         assert!(transcript.contains("\r\n..leading dot\r\n"), "{transcript}");
@@ -298,6 +322,7 @@ mod tests {
             username: None,
             password_env: None,
             from: "irc@example.test".to_owned(),
+            helo_name: None,
             timeout_secs: 1,
         };
         let mail = Mail {
@@ -305,7 +330,7 @@ mod tests {
             subject: "s".to_owned(),
             body: String::new(),
         };
-        let err = send(&config, &mail).await.unwrap_err();
+        let err = send(&config, "irc.example.test", &mail).await.unwrap_err();
         assert!(err.to_string().contains("line break"), "{err}");
     }
 

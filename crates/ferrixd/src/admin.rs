@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::httpd::{BoxFuture, Request, Response, Service};
+use crate::oper::Privilege;
 use crate::state::Server;
 
 /// Most dashboard sessions open at once.
@@ -93,9 +94,13 @@ impl AdminService {
         session.expires_ms > now
             && self.server.opers.exists(&session.name)
             && self.server.opers.password_hash(&session.name) == session.password_hash
+            && self
+                .server
+                .oper_privileges(&session.name)
+                .has(Privilege::Dashboard)
             && self.server.oper_host_allowed(
                 &session.name,
-                &format!("*!*@{}", session.login_ip),
+                &[format!("*!*@{}", session.login_ip)],
                 &session.login_ip,
             )
     }
@@ -110,7 +115,7 @@ impl AdminService {
         let peer_ip = request.peer.ip().to_string();
         let host_ok =
             self.server
-                .oper_host_allowed(&session.name, &format!("*!*@{peer_ip}"), &peer_ip);
+                .oper_host_allowed(&session.name, &[format!("*!*@{peer_ip}")], &peer_ip);
         if !host_ok {
             return None;
         }
@@ -137,7 +142,7 @@ impl AdminService {
             } else {
                 request.path.as_str()
             };
-            crate::httpd::static_file(&self.root, path, "admin.html", Some("admin.html"))
+            crate::httpd::static_file(&request, &self.root, path, "admin.html", Some("admin.html"))
                 .await
                 .unwrap_or_else(|| Response::text(404, "not found"))
         } else {
@@ -224,7 +229,7 @@ impl AdminService {
         let peer_ip = ip.to_string();
         if !self
             .server
-            .oper_host_allowed(name, &format!("*!*@{peer_ip}"), &peer_ip)
+            .oper_host_allowed(name, &[format!("*!*@{peer_ip}")], &peer_ip)
         {
             drop(attempt);
             warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "admin login from a host outside the operator's allowlist");
@@ -250,7 +255,7 @@ impl AdminService {
         // off the operator's allowlist.
         if !self
             .server
-            .oper_host_allowed(name, &format!("*!*@{peer_ip}"), &peer_ip)
+            .oper_host_allowed(name, &[format!("*!*@{peer_ip}")], &peer_ip)
         {
             warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "admin login from a host outside the operator's allowlist");
             return Response::json(401, &json!({"error": "invalid credentials"}));
@@ -345,6 +350,13 @@ impl AdminService {
                     .collect()
             })
             .unwrap_or_default();
+        let needed = command_privilege(cmd, &args);
+        if !self.server.oper_privileges(&session.name).has(needed) {
+            return Response::json(
+                403,
+                &json!({"error": format!("your operator class lacks the privilege {:?}", needed.as_str())}),
+            );
+        }
         info!(event = "admin.command", admin = %session.name, %cmd, "admin dashboard command");
         match crate::control::execute(&self.server, cmd, &args, crate::control::Options::default())
             .await
@@ -355,7 +367,43 @@ impl AdminService {
     }
 }
 
+/// What a control command needs in the dashboard, where it runs for one
+/// operator. (The control socket belongs to the administrator.)
+fn command_privilege(cmd: &str, args: &[String]) -> Privilege {
+    let arg = |i: usize| args.get(i).map_or("", String::as_str);
+    match cmd {
+        "kill" | "kill-id" => Privilege::Kill,
+        "announce" | "notice" | "notice-id" => Privilege::Wallops,
+        "clients" => Privilege::Inspect,
+        "connect" | "squit" => Privilege::Link,
+        "bans" => match (arg(0), arg(1)) {
+            ("add" | "del", "gline") => Privilege::Gline,
+            ("add" | "del", "dline") => Privilege::Dline,
+            ("add" | "del", _) => Privilege::Kline,
+            // Of a plugin's K- and G-Lines, whichever there are.
+            ("purge", _) => Privilege::Gline,
+            _ => Privilege::Inspect,
+        },
+        "channel" if arg(0) == "set-modes" => Privilege::Override,
+        "accounts" => Privilege::Accounts,
+        "account" | "channel" if arg(0) != "list" => Privilege::Accounts,
+        "status" | "settings" | "channels" | "links" | "channel" | "plugins" | "help"
+        | "update-status" | "drain-status" => Privilege::Dashboard,
+        // Everything that changes how the server runs, and whatever is
+        // added later.
+        _ => Privilege::Rehash,
+    }
+}
+
 impl Service for AdminService {
+    fn proxies(&self) -> crate::proxy::Proxies {
+        self.server.proxies.clone()
+    }
+
+    fn hsts_max_age(&self) -> Option<u64> {
+        self.server.tls_config().and_then(|t| t.hsts_max_age_secs)
+    }
+
     fn body_limit(&self, method: &str, path: &str) -> usize {
         if method == "POST" && path.starts_with("/api/") {
             MAX_BODY

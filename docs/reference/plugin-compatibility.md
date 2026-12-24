@@ -13,7 +13,8 @@ later 1.x release, without being rebuilt.**
 
 | ABI | Since ferrixd | What it added | Status |
 | --- | --- | --- | --- |
-| **4** | 1.4.0 | manifests, G-Lines and links, outbound HTTP, bots | current |
+| **5** | 1.16.0 | hooks for tag messages and for the state of the bot | current |
+| **4** | 1.4.0 | manifests, G-Lines and links, outbound HTTP, bots | supported |
 | **3** | 1.3.0 | messages, kicks, modes, topics, K-Lines, timer, settings, server and channel queries | supported |
 | **2** | 1.2.0 | part, kick, mode, invite, private-message and lifecycle hooks, rewriting, key-value store, notices | supported |
 | **1** | 1.0.0 | message and join hooks, log; nick and topic hooks since 1.1.0 | supported |
@@ -29,7 +30,7 @@ of each ferrixd release is in the
 To see what a module needs and what a server has:
 
 ```sh
-ferrixd plugin inspect my-plugin.wasm    # uses       plugin ABI 3 (server provides 4)
+ferrixd plugin inspect my-plugin.wasm    # uses       plugin ABI 3 (server provides 5)
 ```
 
 ## The version number
@@ -119,6 +120,12 @@ CI checks this for every change to ferrixd:
 
 Nothing in 1.x requires a migration. These are the steps that are worth
 taking, and the form a required one would have.
+
+### To ABI 5 from ABI 4
+
+Nothing has to change. Both additions are hooks, which older servers do not
+call. So a plugin that can do without them exports them and keeps `abi = 4` in
+its manifest: with `abi = 5`, servers before 1.16.0 refuse to load it.
 
 ### To ABI 4 from an earlier level
 

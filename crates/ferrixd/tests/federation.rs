@@ -18,6 +18,7 @@ use std::time::Duration;
 use base64::Engine;
 use ferrix_protocol::Limits;
 use ferrixd::account::AccountStore;
+use ferrixd::bans::BanKind;
 use ferrixd::casemap::CaseMapping;
 use ferrixd::config::{LinkConfig, LinkProtocol, TlsConfig};
 use ferrixd::connection::ConnContext;
@@ -52,6 +53,7 @@ impl Node {
             dev_hostnames: Vec::new(),
             reload_interval_secs: 0,
             acme: None,
+            hsts_max_age_secs: None,
             post_quantum: Default::default(),
         }
     }
@@ -115,6 +117,7 @@ impl Net {
                     sendq_lines: 4096,
                     recv_burst: 1000,
                     recv_rate: 1000,
+                    recv_queue: 256,
                     ping_interval: Duration::from_secs(120),
                 },
                 server,
@@ -182,7 +185,7 @@ impl Net {
         });
         let peer = LinkConfig {
             name: self.nodes[b].server.info.name.clone(),
-            connect: Some(proxy_addr),
+            connect: Some((proxy_addr).into()),
             fingerprint: self.nodes[b].fingerprint.clone(),
             password: "s3cret".to_owned(),
             protocol: LinkProtocol::Ferrix,
@@ -593,6 +596,54 @@ async fn log_in(conn: &mut Conn, account: &str, password: &str) {
     conn.expect(" 903 ").await;
 }
 
+/// A password reset on one server logs the account out on every one.
+#[tokio::test]
+async fn a_password_reset_ends_sessions_on_other_servers() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let accounts = &net.nodes[0].server.accounts;
+    accounts
+        .register(
+            "zoe",
+            "old password",
+            Some("z@example.test".to_owned()),
+            None,
+        )
+        .unwrap();
+    net.nodes[0].server.sync_account("zoe");
+    net.converged().await;
+    let mut there = net.sasl_client(2, "zoe", "old password").await;
+    let config = ferrixd::config::RegistrationConfig {
+        verification: ferrixd::config::VerificationMode::Command,
+        command: vec!["/bin/true".to_owned()],
+        ..Default::default()
+    };
+    net.nodes[0].server.registration.set_config(config);
+    let created = net.nodes[0].server.accounts.info("zoe").unwrap().created_ms;
+    let resets = &net.nodes[0].server.registration.resets;
+    assert!(resets.issue("zoe", created, "THECODE1"));
+
+    let mut here = net.client(0, "somebody").await;
+    here.run("ACCOUNT RESET zoe THECODE1 :new password").await;
+    there.expect(" 901 ").await;
+    there.run("NICK guest").await;
+    net.converged().await;
+    let again = net.sasl_client(1, "zoe", "new password").await;
+    net.converged().await;
+    drop(again);
+    // Only the reset did that: a later change leaves the sessions alone.
+    let gone = net.nodes[2].server.clone();
+    wait_for("the nick to be free", || {
+        gone.find_remote_user("zoe").is_none()
+    })
+    .await;
+    let mut there = net.sasl_client(2, "zoe", "new password").await;
+    net.nodes[0].server.sync_account("zoe");
+    net.converged().await;
+    assert!(there.run("WHOIS zoe").await.contains(" 330 "));
+}
+
 /// A profile comes and goes with its user on another server: at a join, a
 /// login, a logout, and when a link brings many users at once.
 #[tokio::test]
@@ -775,6 +826,8 @@ async fn a_registered_channel_s_saved_state_reaches_the_others() {
     );
     alice.run("TOPIC #reg :kept").await;
     alice.run("MODE #reg +sm-nt").await;
+    alice.run("MODE #reg +b mallory!*@*").await;
+    alice.run("MODE #reg +e ~a:bob").await;
     alice.run("PART #reg").await;
     let mut carol = net.client(2, "carol").await;
     carol.run("JOIN #reg").await;
@@ -782,12 +835,19 @@ async fn a_registered_channel_s_saved_state_reaches_the_others() {
     assert!(state["#reg topic"].contains("kept"), "{state:?}");
     // `-nt` too: the `+nt` carol's server gave the channel was no choice.
     assert_eq!(state["#reg modes"], r#"("+ms", [])"#, "{state:?}");
+    let lists = r#"b=["mallory!*@*"] e=["~a:bob"] I=[]"#;
+    assert_eq!(state["#reg lists"], lists, "{state:?}");
     carol.run("PART #reg").await;
     net.converged().await;
     alice.run("JOIN #reg").await;
     let state = net.converged().await;
     assert!(state["#reg topic"].contains("kept"), "{state:?}");
     assert_eq!(state["#reg modes"], r#"("+ms", [])"#, "{state:?}");
+    assert_eq!(state["#reg lists"], lists, "{state:?}");
+    // The ban holds on every server.
+    let mut mallory = net.client(2, "mallory").await;
+    let reply = mallory.run("JOIN #reg").await;
+    assert!(reply.contains(" 474 "), "{reply}");
 }
 
 /// The same after a split: `+nt` nobody touched on one half, `-nt` set on
@@ -961,4 +1021,91 @@ async fn random_partitions_converge_seed_3() {
 #[tokio::test]
 async fn random_partitions_converge_seed_4() {
     random_partitions(4).await;
+}
+
+#[tokio::test]
+async fn remote_users_are_as_visible_as_local_ones() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut alice = net.client(0, "alice").await;
+    let mut carol = net.client(2, "carol").await;
+    carol.run("JOIN #m").await;
+    carol.run("MODE carol +i").await;
+    net.converged().await;
+    wait_for("carol to be invisible on s0", || {
+        net.nodes[0]
+            .server
+            .find_remote_user("carol")
+            .is_some_and(|u| u.invisible)
+    })
+    .await;
+
+    for query in ["WHO *", "WHO #m", "NAMES #m"] {
+        let seen = alice.run(query).await;
+        assert!(!seen.contains("carol"), "{query}: {seen}");
+    }
+    let whois = alice.run("WHOIS carol").await;
+    assert!(whois.contains(" 319 ") && whois.contains("@#m"), "{whois}");
+    let host = alice.run("USERHOST carol").await;
+    assert!(host.contains("carol=+"), "{host}");
+    alice.run("JOIN #m").await;
+    let who = alice.run("WHO #m").await;
+    let row = who.lines().find(|l| l.contains("carol")).expect("carol");
+    assert!(row.contains(" :2 "), "two links away: {row}");
+}
+
+#[tokio::test]
+async fn a_lifted_gline_ends_on_linked_servers() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let (a, b) = (net.nodes[0].server.clone(), net.nodes[1].server.clone());
+    a.place_ban(BanKind::Gline, "spam!*@*", "no spam", "alice", Some(3600));
+    let listed = |s: &Arc<Server>| {
+        s.bans_snapshot(Some(BanKind::Gline))
+            .iter()
+            .any(|ban| ban.mask == "spam!*@*" && ban.expires_at.is_some())
+    };
+    wait_for("the G-Line on s1, with its end", || listed(&b)).await;
+    a.lift_ban(BanKind::Gline, "spam!*@*", "alice");
+    wait_for("the end of the G-Line on s1", || !listed(&b)).await;
+}
+
+#[tokio::test]
+async fn an_operator_changes_modes_for_a_remote_member() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    let mut bob = net.client(1, "bob").await;
+    alice.run("JOIN #m").await;
+    net.converged().await;
+    bob.run("JOIN #m").await;
+    net.converged().await;
+    let hash = AccountStore::hash_password("pw", "root").unwrap();
+    net.nodes[1].server.opers.upsert_password("root", hash);
+    bob.run("OPER root pw").await;
+    let done = bob.run("SAMODE #m -o+o alice bob").await;
+    assert!(done.contains("-o+o alice bob"), "{done}");
+    alice.expect("-o+o alice bob").await;
+    net.converged().await;
+}
+
+#[tokio::test]
+async fn a_stopping_server_splits_with_its_reason() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    let mut bob = net.client(1, "bob").await;
+    alice.run("JOIN #m").await;
+    net.converged().await;
+    bob.run("JOIN #m").await;
+    net.converged().await;
+    net.nodes[1]
+        .server
+        .close_connections("Server shutting down", Duration::from_secs(5))
+        .await;
+    let quit = alice.expect("QUIT").await;
+    assert!(quit.contains("bob"), "{quit}");
+    let a = net.nodes[0].server.clone();
+    wait_for("the link to end", || a.link_count() == 0).await;
 }

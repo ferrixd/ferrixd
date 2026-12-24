@@ -16,10 +16,14 @@ export interface ServerConfig {
   e2ee: boolean;
   /** Passkey login (SASL `WEBAUTHN`); undefined when unknown. */
   passkeys?: boolean;
+  /** The least length of a new password (1: any). */
+  minPasswordLength: number;
+  /** A forgotten password can be reset by e-mail. */
+  passwordReset: boolean;
 }
 
 export async function loadConfig(): Promise<ServerConfig> {
-  const fallback: ServerConfig = { registration: true, calls: false, e2ee: false };
+  const fallback: ServerConfig = { registration: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false };
   try {
     const response = await fetch('/config.json', { cache: 'no-cache', credentials: 'omit' });
     if (!response.ok) return fallback;
@@ -28,6 +32,8 @@ export async function loadConfig(): Promise<ServerConfig> {
       registration: raw.registration !== false,
       calls: raw.calls === true,
       e2ee: raw.e2ee === true,
+      minPasswordLength: typeof raw.min_password_length === 'number' ? Math.max(1, raw.min_password_length) : 1,
+      passwordReset: raw.password_reset === true,
     };
     if (typeof raw.network === 'string') config.network = raw.network;
     if (typeof raw.server === 'string') config.server = raw.server;

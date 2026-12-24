@@ -621,6 +621,9 @@ pub struct IssuedLoginToken {
 const EXTENSIONS_MARKER: &str = "x";
 /// The `SACCT` field that marks a record carrying login tokens (`lt`).
 const LOGIN_TOKENS_MARKER: &str = "x2";
+/// Added to a record announced because its password was reset: every
+/// server logs the sessions of the account out. Not part of the record.
+pub(crate) const RESET_FIELD: &str = ";rs=1";
 
 impl AccountRecord {
     /// Serialise everything but the name and clock as an IRCv3-tag-style
@@ -858,6 +861,13 @@ pub struct ProfileWrite {
 pub enum AuthError {
     /// No such account, or the credential did not match.
     InvalidCredentials,
+}
+
+/// Whether `text` is a password hash this server can check.
+#[must_use]
+pub fn is_password_hash(text: &str) -> bool {
+    PasswordHash::new(text)
+        .is_ok_and(|h| h.algorithm.as_str().starts_with("argon2") && h.hash.is_some())
 }
 
 impl AccountStore {
@@ -1442,13 +1452,30 @@ impl AccountStore {
         password: &str,
         checked: Option<&CheckedPassword>,
     ) -> Result<CheckedPassword, String> {
+        self.change_password_where(name, password, |r| {
+            checked.is_none_or(|c| {
+                c.created_ms == r.created_ms && r.password_hash.as_deref() == Some(c.hash.as_str())
+            })
+        })
+    }
+
+    /// [`AccountStore::change_password`] while `allowed` says so of the
+    /// record (asked under the account's lock, after the new hash is made).
+    ///
+    /// # Errors
+    ///
+    /// As [`AccountStore::change_password`]; also when it is not allowed.
+    pub fn change_password_where(
+        &self,
+        name: &str,
+        password: &str,
+        allowed: impl Fn(&AccountRecord) -> bool,
+    ) -> Result<CheckedPassword, String> {
         let hash = Self::hash_password_random(password)?;
         let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
         let mut set = None;
         if self.try_update_managed(name, |r| {
-            if checked.is_some_and(|c| {
-                c.created_ms != r.created_ms || r.password_hash.as_deref() != Some(c.hash.as_str())
-            }) {
+            if !allowed(r) {
                 return false;
             }
             set = Some(CheckedPassword {

@@ -16,7 +16,10 @@ import {
 } from '../src/filecrypt';
 import { mediaKind, previews } from '../src/ui/format';
 import { externalMedia, mayAutoload, setTrustedOrigins } from '../src/trust';
-import { upload } from '../src/upload';
+import { UploadCancelled, type UploadWatch, upload } from '../src/upload';
+import { startUpload, uploadList, uploading } from '../src/ui/uploads';
+import { Scope } from '../src/ui/dom';
+import { fakeChat } from './helpers';
 
 const bytes = (n: number, seed = 7) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
 
@@ -254,6 +257,50 @@ describe('opening encrypted downloads', () => {
   });
 });
 
+/** Stands in for the upload endpoint; each request waits for `answer` if
+ * it is `manual`. */
+function fakeUploads(manual = false) {
+  const requests: FakeRequest[] = [];
+  class FakeRequest {
+    url = '';
+    headers: Record<string, string> = {};
+    body: Blob | null = null;
+    status = 0;
+    responseText = '';
+    aborted = false;
+    upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+    onload?: () => void;
+    onerror?: () => void;
+    onabort?: () => void;
+    open(_method: string, url: string) {
+      this.url = url;
+    }
+    setRequestHeader(name: string, value: string) {
+      this.headers[name] = value;
+    }
+    getResponseHeader() {
+      return '/files/0123456789abcdef0123456789abcdef/encrypted';
+    }
+    send(body: Blob) {
+      this.body = body;
+      requests.push(this);
+      if (!manual) this.answer(201);
+    }
+    abort() {
+      this.aborted = true;
+      this.onabort?.();
+    }
+    answer(status: number, text = '') {
+      this.upload.onload?.();
+      this.status = status;
+      this.responseText = text;
+      this.onload?.();
+    }
+  }
+  vi.stubGlobal('XMLHttpRequest', FakeRequest);
+  return requests;
+}
+
 describe('upload', () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -278,24 +325,17 @@ describe('upload', () => {
   });
 
   it('sends only ciphertext and keeps the key out of the request', async () => {
-    const requests: { url: string; init: RequestInit }[] = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string, init: RequestInit) => {
-        requests.push({ url, init });
-        return new Response('', { status: 201, headers: { Location: '/files/0123456789abcdef0123456789abcdef/encrypted' } });
-      }),
-    );
+    const requests = fakeUploads();
     const link = await upload('https://chat.example.org/upload', { account: 'alice', password: 'pw' }, new Blob(['hello'], { type: 'text/plain' }), 'notes.txt');
     const parsed = parseEncryptedLink(link);
     expect(parsed?.url).toBe('https://chat.example.org/files/0123456789abcdef0123456789abcdef/encrypted');
     expect(parsed?.kind).toBe('file');
 
     const [req] = requests;
-    const headers = req?.init.headers as Record<string, string>;
+    const headers = req?.headers ?? {};
     expect(headers['Content-Type']).toBe(ENCRYPTED_MIME);
     expect(Object.keys(headers)).not.toContain('Content-Disposition');
-    const sent = new Uint8Array(await (req?.init.body as Blob).arrayBuffer());
+    const sent = new Uint8Array(await (req?.body as Blob).arrayBuffer());
     const wire = `${req?.url} ${JSON.stringify(headers)} ${new TextDecoder('latin1').decode(sent)}`;
     expect(wire).not.toContain(parsed?.key);
     expect(wire).not.toContain('notes');
@@ -304,5 +344,76 @@ describe('upload', () => {
     const file = await decryptFile(sent.buffer, parsed?.key ?? '');
     expect(file.name).toBe('notes.txt');
     expect(await file.blob.text()).toBe('hello');
+  });
+
+  const start = (watch: UploadWatch) => upload('https://chat.example.org/upload', { token: 'x' }, new Blob(['hello']), 'notes.txt', watch);
+
+  it('tells how much has been sent', async () => {
+    const requests = fakeUploads(true);
+    const parts: number[] = [];
+    const link = start({ progress: (part) => parts.push(part) });
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    requests[0]?.upload.onprogress?.({ lengthComputable: true, loaded: 25, total: 100 });
+    requests[0]?.answer(201);
+    await link;
+    expect(parts).toEqual([0, 0.25, 1]);
+  });
+
+  it('ends the transfer when it is cancelled', async () => {
+    const requests = fakeUploads(true);
+    const stop = new AbortController();
+    const link = start({ signal: stop.signal });
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    stop.abort();
+    await expect(link).rejects.toBeInstanceOf(UploadCancelled);
+    expect(requests[0]?.aborted).toBe(true);
+  });
+
+  it('deletes the file again when it is cancelled after all of it was sent', async () => {
+    const requests = fakeUploads(true);
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetch);
+    const stop = new AbortController();
+    const link = start({ signal: stop.signal });
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    requests[0]?.upload.onload?.();
+    stop.abort();
+    expect(requests[0]?.aborted).toBe(false);
+    requests[0]?.answer(201);
+    await expect(link).rejects.toBeInstanceOf(UploadCancelled);
+    expect(fetch).toHaveBeenCalledWith('https://chat.example.org/files/0123456789abcdef0123456789abcdef/encrypted', expect.objectContaining({ method: 'DELETE' }));
+  });
+
+  it('shows each file on its own, to be cancelled or tried again', async () => {
+    const requests = fakeUploads(true);
+    const { chat } = fakeChat();
+    const buffer = chat.buffer('#c', 'channel');
+    const target = () => ({ endpoint: 'https://chat.example.org/upload', auth: { token: 'x' } });
+    const scope = new Scope();
+    const list = uploadList(scope, buffer, target);
+    const links: string[] = [];
+    startUpload(buffer, target, new Blob(['a']), 'a.txt', (url) => links.push(url));
+    // Each is encrypted first, and the second could be done before the first.
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    startUpload(buffer, target, new Blob(['b']), 'b.txt', (url) => links.push(url));
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    requests[0]?.upload.onprogress?.({ lengthComputable: true, loaded: 1, total: 2 });
+    const rows = () => [...list.querySelectorAll<HTMLElement>('li')];
+    expect(rows().map((r) => r.querySelector('.upload-text')?.textContent)).toEqual(['a.txt: 50 %', 'b.txt: 0 %']);
+
+    requests[0]?.answer(503, 'busy, try again shortly');
+    await vi.waitFor(() => expect(rows()[0]?.textContent).toContain('busy, try again shortly'));
+    expect(uploading()).toBe(true);
+    [...(rows()[0]?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Try again')?.click();
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    requests[2]?.answer(201);
+    await vi.waitFor(() => expect(links).toHaveLength(1));
+
+    rows()[0]?.querySelector<HTMLButtonElement>('[aria-label="Cancel sending b.txt"]')?.click();
+    await vi.waitFor(() => expect(rows()).toHaveLength(0));
+    expect(requests[1]?.aborted).toBe(true);
+    expect(uploading()).toBe(false);
+    expect(links).toHaveLength(1);
+    scope.dispose();
   });
 });

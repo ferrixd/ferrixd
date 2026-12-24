@@ -60,7 +60,22 @@ const OP_PONG: u8 = 0xA;
 /// # Errors
 ///
 /// Returns an error if the HTTP upgrade handshake is malformed or fails.
-pub async fn accept<S>(mut stream: S, max_line: usize) -> io::Result<WsStream<S>>
+pub async fn accept<S>(stream: S, max_line: usize) -> io::Result<WsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    accept_request(stream, max_line).await.map(|(ws, _)| ws)
+}
+
+/// The headers of an upgrade request, names in lower case.
+pub type Headers = Vec<(String, String)>;
+
+/// [`accept`], with the headers of the request.
+///
+/// # Errors
+///
+/// As [`accept`].
+pub async fn accept_request<S>(mut stream: S, max_line: usize) -> io::Result<(WsStream<S>, Headers)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -122,7 +137,7 @@ where
     let binary = subprotocol == Some(BINARY_SUBPROTOCOL);
     let mut ws = WsStream::new(stream, binary, max_line);
     ws.rx_raw.extend_from_slice(&leftover);
-    Ok(ws)
+    Ok((ws, request.headers))
 }
 
 /// Write a `400 Bad Request` and return an error describing why the handshake
@@ -146,6 +161,7 @@ struct UpgradeRequest {
     key: String,
     version: String,
     protocols: Vec<String>,
+    headers: Headers,
 }
 
 /// Parse the request line and headers of an HTTP upgrade request. Returns `None`
@@ -161,6 +177,7 @@ fn parse_request(bytes: &[u8]) -> Option<UpgradeRequest> {
         key: String::new(),
         version: String::new(),
         protocols: Vec::new(),
+        headers: Vec::new(),
     };
     for line in lines {
         if line.is_empty() {
@@ -168,6 +185,8 @@ fn parse_request(bytes: &[u8]) -> Option<UpgradeRequest> {
         }
         let (name, value) = line.split_once(':')?;
         let (name, value) = (name.trim(), value.trim());
+        req.headers
+            .push((name.to_ascii_lowercase(), value.to_owned()));
         if name.eq_ignore_ascii_case("sec-websocket-key") {
             req.key = value.to_owned();
         } else if name.eq_ignore_ascii_case("sec-websocket-version") {

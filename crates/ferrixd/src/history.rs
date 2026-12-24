@@ -227,6 +227,18 @@ pub struct StoredMessage {
     pub target: String,
     /// The message text.
     pub text: String,
+    /// The recipient (its direct-message identity) this message was not
+    /// delivered to, because it had silenced the sender: it stays out of that
+    /// user's history, and in the sender's.
+    pub withheld_from: Option<String>,
+}
+
+impl StoredMessage {
+    /// Whether `identity` may see this message in its history.
+    #[must_use]
+    pub fn visible_to(&self, identity: &str) -> bool {
+        self.withheld_from.as_deref() != Some(identity)
+    }
 }
 
 /// The longest text a line `:<source> <COMMAND> <target> :<text>` can carry
@@ -335,6 +347,13 @@ pub struct History {
     erase_seq: std::sync::atomic::AtomicU64,
 }
 
+/// Where the msgid counter starts: at the clock, so that a server without
+/// persistence does not give the ids of its last run again. The low bits
+/// leave room for 65,536 messages a millisecond.
+fn first_id() -> u64 {
+    crate::state::now_millis() << 16
+}
+
 impl History {
     /// Create a history keeping at most `max_per_target` messages per target and
     /// at most `max_targets` distinct targets (rings) in memory.
@@ -344,7 +363,7 @@ impl History {
             max_per_target: max_per_target.max(1),
             max_targets: max_targets.max(1),
             log: DashMap::new(),
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(first_id()),
             msgid_prefix: OnceLock::new(),
             persist: OnceLock::new(),
             erasing: ErasePending::default(),
@@ -395,7 +414,7 @@ impl History {
     /// Seed the msgid counter after loading persisted history so new ids stay
     /// unique and monotonic across restarts.
     pub fn seed_next_id(&self, next: u64) {
-        self.next_id.store(next.max(1), Ordering::Relaxed);
+        self.next_id.fetch_max(next, Ordering::Relaxed);
     }
 
     /// Allocate a unique, monotonically-increasing message id.
@@ -825,7 +844,7 @@ impl History {
     /// conversation (see [`pair_key`]), which the stored `target` alone cannot
     /// give (it names whoever received the last message).
     #[must_use]
-    pub fn targets(&self, after: &Selector, before: &Selector) -> Vec<(String, u64)> {
+    pub fn targets(&self, me: &str, after: &Selector, before: &Selector) -> Vec<(String, u64)> {
         let lo = selector_time(after).unwrap_or(0);
         let hi = selector_time(before).unwrap_or(u64::MAX);
         let (lo, hi) = (lo.min(hi), lo.max(hi));
@@ -835,7 +854,10 @@ impl History {
             // A target belongs to the window by its *latest* message (one that
             // has newer messages after the window is not listed); the bounds
             // are exclusive.
-            if let Some(last) = ring.iter().rev().find(|m| m.kind.is_message())
+            if let Some(last) = ring
+                .iter()
+                .rev()
+                .find(|m| m.kind.is_message() && m.visible_to(me))
                 && last.time_ms > lo
                 && last.time_ms < hi
             {
@@ -930,6 +952,7 @@ mod tests {
 
     fn msg(id: u64, t: u64) -> Arc<StoredMessage> {
         Arc::new(StoredMessage {
+            withheld_from: None,
             msgid: format!("{id:016x}"),
             time_ms: t,
             source: "n!u@h".to_owned(),
@@ -1118,5 +1141,20 @@ mod tests {
         assert_eq!(h.latest("#c500", &Selector::Latest, 1, true).len(), 1);
         // A long-evicted early target is gone.
         assert!(h.latest("#c1", &Selector::Latest, 1, true).is_empty());
+    }
+
+    #[test]
+    fn a_new_run_does_not_repeat_ids() {
+        let first = History::new(10, 10);
+        let ids: Vec<String> = (0..1000).map(|_| first.next_msgid()).collect();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // No persistence, so nothing seeds the second one.
+        let second = History::new(10, 10).next_msgid();
+        assert!(ids.is_sorted());
+        assert!(*ids.last().unwrap() < second, "{second}");
+        // An older database does not turn the counter back.
+        let third = History::new(10, 10);
+        third.seed_next_id(5);
+        assert!(third.next_msgid() >= second);
     }
 }

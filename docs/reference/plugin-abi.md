@@ -58,6 +58,7 @@ value is ignored).
 | `ferrix_on_message` | raw message text (v1) | `FAIL PRIVMSG MSG_BLOCKED` |
 | `ferrix_on_message_v2` | `{"source","target","text"}` | `FAIL PRIVMSG MSG_BLOCKED` |
 | `ferrix_on_private_message` | `{"source","target","text"}` | `FAIL PRIVMSG MSG_BLOCKED` (on the sender's server; on a recipient's server it is dropped silently, see below) |
+| `ferrix_on_tagmsg` | `{"source","target","tags":{…}}` (ABI 5) | `FAIL TAGMSG MSG_BLOCKED` |
 | `ferrix_on_join` | `{"nick","channel"}` | `FAIL JOIN JOIN_BLOCKED` |
 | `ferrix_on_nick` | `{"old","new"}` | `432 ERR_ERRONEUSNICKNAME` |
 | `ferrix_on_topic` | `{"nick","channel","topic"}` | `FAIL TOPIC TOPIC_BLOCKED` |
@@ -75,9 +76,10 @@ value is ignored).
 | `ferrix_on_away` | `{"nick","message"}` (`message` is `null` when the user came back) | a registered client set or cleared its away state |
 | `ferrix_on_account` | `{"nick","account"}` (`account` may be `null`) | a client logged in to or out of an account |
 | `ferrix_on_timer` | `{"tick":<n>,"now_ms":<n>}` | every `[plugins].tick_secs` seconds (see below) |
-| `ferrix_on_load` | `{"api":4,"plugin":"<name>","granted":["…"]}` | once at load time, reporting the granted capabilities |
+| `ferrix_on_load` | `{"api":5,"plugin":"<name>","granted":["…"]}` | once at load time, reporting the granted capabilities |
 | `ferrix_on_http_response` | `{"id","status","headers":{…},"body"}` or `{"id","error"}` | an `http_request` finished (ABI 4); delivered only to the plugin that asked. May act |
 | `ferrix_on_bot_message` | `{"source","account","target","channel","private","text","msgid"}` (`channel`/`account`/`msgid` may be `null`) | the plugin's bot was mentioned by name in a channel, or messaged privately (ABI 4). May act |
+| `ferrix_on_bot_status` | `{"nick","connected","reason"}` (`reason` is `null` when `connected`) | the plugin's bot came up or was disconnected (ABI 5); delivered only to that plugin. May act |
 
 Rules:
 
@@ -90,6 +92,13 @@ Rules:
   DMs. It fires on the server of the sender and on the server of a
   recipient relayed over S2S (single lines and multi-line messages alike);
   a server that only passes a DM on towards its recipient does not run it.
+- `ferrix_on_tagmsg` fires for messages that consist of tags only:
+  reactions, typing notices and what else clients send that way. `tags` holds
+  them by name, unescaped, with `null` for one without a value. Notices that
+  someone is typing are left out unless the operator set
+  `[plugins].expose_typing = true`, and private ones, as private messages, unless
+  `expose_private_messages` is on. It fires for local and relayed ones; one
+  from a linked server is dropped without a `FAIL`.
 - `ferrix_on_nick` fires for a **registered** client's nick change (not
   for the nick chosen during the initial handshake); `ferrix_on_topic`,
   `ferrix_on_kick`, `ferrix_on_mode` (channel modes only, after the op
@@ -193,6 +202,12 @@ like to any user.
 | `bot_part` | `bot` | `(cptr, clen, rptr, rlen) -> i32` | leave a channel |
 | `bot_say` | `bot` | `(ptr, len) -> i32` | JSON `{"target","text","reply_to","notice"}`: send a message (or notice). `reply_to` is a `msgid` and becomes a thread reply (`+reply`, plus `+draft/reply` for older clients). Text may contain line breaks; it is split into lines of ≤ 400 bytes, at most 8 per call (longer answers end in `[…]`), up to 4000 bytes in total |
 
+A bot that is killed or loses its connection comes back by itself, after 2
+seconds and then after longer and longer pauses of up to 5 minutes, to its
+configured channels and those it was in. A ban on it keeps it out like any
+user, and `reconnect = false` in `[plugins.bots.<plugin>]` turns this off. While
+it is away, the three functions return `1`.
+
 Action budget: at most **4** actions per hook call and **120** per rolling
 minute per plugin. Server-originated output does **not** re-enter the
 plugin hooks, so a plugin cannot feed itself an event loop.
@@ -227,8 +242,9 @@ Bounds and shapes:
 | total (keys + values) | 64 KiB |
 
 The store is per-plugin and in-memory; with `[plugins].state_dir` set, the
-host persists it to `<state_dir>/<plugin>.kv` (flushed at most every 2
-seconds, off the wasm execution path). Plugins never see the file.
+host persists it to `<state_dir>/<plugin>.kv`: a change is written after at
+most about 3 seconds, off the wasm execution path, and once more when the server
+stops. Plugins never see the file.
 
 ### Operator settings
 
@@ -267,7 +283,7 @@ wins if both exist; a bare `.wasm` with neither loads exactly as before.
 ```toml
 name = "modbot"
 version = "1.2.0"
-abi = 4                                # the ABI it was written against
+abi = 4                                # the ABI it needs
 description = "Kicks flooders"
 capabilities = ["send_notice", "kick"] # what it needs
 sha256 = "…"                           # optional, sidecar only: pin the module bytes
@@ -319,7 +335,7 @@ Payloads are never null-terminated; always use the `len` you're given.
 
 ## Versioning expectations
 
-The current level is ABI 4. Every ABI 1–3 plugin loads and runs unchanged, and
+The current level is ABI 5. Every ABI 1–4 plugin loads and runs unchanged, and
 stays supported for all of 1.x: [Plugin Compatibility](/reference/plugin-compatibility).
 
 What a module can get wrong is caught when it loads: one that imports a

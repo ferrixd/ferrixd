@@ -106,6 +106,7 @@ pub fn open_with_retention(
              CREATE INDEX IF NOT EXISTS idx_history_folded ON history(folded, id);",
         )
         .context("initialising schema")?;
+    ensure_withheld_column(&connection).context("adding the withheld_from column")?;
     ensure_search_index(&connection).context("initialising the search index")?;
 
     // Bound the table size.
@@ -150,6 +151,20 @@ pub fn open_with_retention(
         .context("spawning persistence thread")?;
 
     Ok((loaded, PersistSink::new(tx, progress)))
+}
+
+/// `history.withheld_from` (since 1.16): the recipient that had silenced the
+/// sender. Nullable, so an older server can go on with the table.
+fn ensure_withheld_column(connection: &Connection) -> rusqlite::Result<()> {
+    let present: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('history') WHERE name = 'withheld_from')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        connection.execute_batch("ALTER TABLE history ADD COLUMN withheld_from TEXT")?;
+    }
+    Ok(())
 }
 
 /// The full-text index behind `SEARCH` (soju.im/search): an external-content
@@ -215,12 +230,13 @@ fn ensure_search_index(connection: &Connection) -> rusqlite::Result<()> {
 
 fn load(connection: &Connection, load_limit: usize) -> Result<Loaded> {
     let mut stmt = connection.prepare(
-        "SELECT folded, msgid, time_ms, source, account, kind, target, body
+        "SELECT folded, msgid, time_ms, source, account, kind, target, body, withheld_from
          FROM history ORDER BY id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map(params![load_limit as i64], |row| {
         let folded: String = row.get(0)?;
         let message = StoredMessage {
+            withheld_from: row.get(8)?,
             msgid: row.get(1)?,
             time_ms: row.get::<_, i64>(2)? as u64,
             source: row.get(3)?,
@@ -932,8 +948,9 @@ fn write_batch(
     let tx = connection.unchecked_transaction()?;
     {
         let mut insert = tx.prepare_cached(
-            "INSERT INTO history (folded, msgid, time_ms, source, account, kind, target, body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO history
+                (folded, msgid, time_ms, source, account, kind, target, body, withheld_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for op in batch {
             match op {
@@ -947,6 +964,7 @@ fn write_batch(
                         kind_to_i64(message.kind),
                         message.target,
                         message.text,
+                        message.withheld_from,
                     ])?;
                     last_row = u64::try_from(tx.last_insert_rowid()).ok();
                 }
@@ -1100,7 +1118,8 @@ mod tests {
         Connection::open(&path)
             .unwrap()
             .execute_batch(
-                "CREATE VIRTUAL TABLE history_fts USING fts5(
+                "ALTER TABLE history ADD COLUMN withheld_from TEXT;
+                 CREATE VIRTUAL TABLE history_fts USING fts5(
                     body, content='history', content_rowid='id',
                     tokenize='unicode61 remove_diacritics 2');",
             )
@@ -1123,7 +1142,8 @@ mod tests {
         Connection::open(&path)
             .unwrap()
             .execute_batch(
-                "CREATE VIRTUAL TABLE history_fts USING fts5(
+                "ALTER TABLE history ADD COLUMN withheld_from TEXT;
+                 CREATE VIRTUAL TABLE history_fts USING fts5(
                     body, content='history', content_rowid='id',
                     tokenize='unicode61 remove_diacritics 2');
                  CREATE TRIGGER history_fts_insert AFTER INSERT ON history BEGIN
@@ -1212,6 +1232,7 @@ mod tests {
             .unwrap();
         for n in 0..500u64 {
             let m = Arc::new(StoredMessage {
+                withheld_from: None,
                 msgid: format!("p{n}"),
                 time_ms: n,
                 source: "a!u@h".to_owned(),
@@ -1248,10 +1269,57 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn a_withheld_message_stays_withheld_after_a_restart() {
+        let (_dir, path) = pre_search_database();
+        let name = path.display().to_string();
+        let (loaded, sink) = open(&name, 10).unwrap();
+        assert!(loaded.messages.iter().all(|(_, m)| m.visible_to("a:bob")));
+        let m = Arc::new(StoredMessage {
+            withheld_from: Some("a:bob".to_owned()),
+            msgid: "w1".to_owned(),
+            time_ms: 9,
+            source: "x!u@h".to_owned(),
+            account: None,
+            kind: MessageKind::PrivMsg,
+            target: "bob".to_owned(),
+            text: "needle withheld".to_owned(),
+        });
+        let key = crate::history::pair_key("a:bob", "a:x");
+        assert!(sink.send(PersistOp::Store(key.clone(), m)));
+        let (ack, done) = tokio::sync::oneshot::channel();
+        assert!(sink.send(PersistOp::Flush(ack)));
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(done)
+            .unwrap();
+        let (loaded, _sink) = open(&name, 10).unwrap();
+        let (_, m) = loaded.messages.last().unwrap();
+        assert!(!m.visible_to("a:bob"));
+        assert!(m.visible_to("a:x"));
+        let index = crate::search::SearchIndex::open(&path, 10).unwrap();
+        let found = |reader: &str| {
+            index
+                .search(&crate::search::Query {
+                    targets: vec![key.clone()],
+                    text: Some("withheld".to_owned()),
+                    limit: 5,
+                    reader: reader.to_owned(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len()
+        };
+        assert_eq!((found("a:bob"), found("a:x")), (0, 1));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn expired_rows_are_pruned_without_further_messages() {
         let (_dir, path) = scratch();
         let message = |n: u64| {
             Arc::new(StoredMessage {
+                withheld_from: None,
                 msgid: format!("g{n}"),
                 time_ms: n,
                 source: "a!u@h".to_owned(),
@@ -1310,6 +1378,7 @@ mod tests {
         let send = |range: std::ops::Range<u64>| {
             for n in range {
                 let m = Arc::new(StoredMessage {
+                    withheld_from: None,
                     msgid: format!("r{n}"),
                     time_ms: n,
                     source: "a!u@h".to_owned(),
@@ -1361,6 +1430,7 @@ mod tests {
             .unwrap();
         for n in 0..12_000u64 {
             let m = Arc::new(StoredMessage {
+                withheld_from: None,
                 msgid: format!("m{n}"),
                 time_ms: n,
                 source: "a!u@h".to_owned(),
@@ -1424,7 +1494,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
-                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT, withheld_from TEXT);
                  INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
                  VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'hi');",
             )
@@ -1467,7 +1537,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
-                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT, withheld_from TEXT);
                  INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
                  VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'hi');",
             )
@@ -1506,7 +1576,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
-                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT, withheld_from TEXT);
                  INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
                  VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'old');",
             )
@@ -1525,6 +1595,7 @@ mod tests {
         let store = PersistOp::Store(
             "#a".to_owned(),
             std::sync::Arc::new(crate::history::StoredMessage {
+                withheld_from: None,
                 msgid: "m2".to_owned(),
                 time_ms: 2,
                 source: "x".to_owned(),
@@ -1555,7 +1626,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, folded TEXT, msgid TEXT,
-                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);",
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT, withheld_from TEXT);",
             )
             .unwrap();
         for (folded, msgid) in rows {

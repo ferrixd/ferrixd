@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::config::E2eeConfig;
@@ -89,7 +89,18 @@ pub struct KeyDirectory {
     /// Removal clocks of withdrawn devices, so a stale copy from a peer
     /// (netsplit burst, forwarded sync) cannot bring one back.
     removed: DashMap<(String, String), u64>,
+    /// Removal records dropped since the last [`KeyDirectory::take_evicted`],
+    /// for the caller to delete from the database.
+    evicted: Mutex<Vec<(String, String)>>,
 }
+
+/// How long a removal is remembered. A server that was split off for longer
+/// can bring a removed device back.
+pub const TOMBSTONE_TTL_MS: u64 = 90 * 24 * 3600 * 1000;
+
+/// Removals remembered per account. Without a limit, publishing and removing
+/// devices in a loop would grow the directory and the database for ever.
+const MAX_TOMBSTONES: usize = 100;
 
 impl KeyDirectory {
     /// Replace the policy (config apply / REHASH).
@@ -208,7 +219,51 @@ impl KeyDirectory {
         let (_, record) = self.devices.remove(&key)?;
         let clock = crate::state::now_millis().max(record.updated_ms + 1);
         self.removed.insert(key, clock);
+        self.bound_tombstones(account);
         Some(clock)
+    }
+
+    /// Keep the newest [`MAX_TOMBSTONES`] removals of `account`.
+    fn bound_tombstones(&self, account: &str) {
+        let mut held: Vec<(u64, String)> = self
+            .removed
+            .iter()
+            .filter(|r| r.key().0 == account)
+            .map(|r| (*r.value(), r.key().1.clone()))
+            .collect();
+        if held.len() <= MAX_TOMBSTONES {
+            return;
+        }
+        held.sort_unstable();
+        let excess = held.len() - MAX_TOMBSTONES;
+        for (_, device) in held.into_iter().take(excess) {
+            self.evict((account.to_owned(), device));
+        }
+    }
+
+    /// Forget removals older than [`TOMBSTONE_TTL_MS`].
+    pub fn expire_tombstones(&self, now_ms: u64) {
+        let expired: Vec<(String, String)> = self
+            .removed
+            .iter()
+            .filter(|r| now_ms.saturating_sub(*r.value()) > TOMBSTONE_TTL_MS)
+            .map(|r| r.key().clone())
+            .collect();
+        for key in expired {
+            self.evict(key);
+        }
+    }
+
+    fn evict(&self, key: (String, String)) {
+        if self.removed.remove(&key).is_some() {
+            self.evicted.lock().push(key);
+        }
+    }
+
+    /// The removal records dropped since the last call.
+    #[must_use]
+    pub fn take_evicted(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.evicted.lock())
     }
 
     /// An account's devices: (device id, identity key, one-time prekeys left).
@@ -273,6 +328,7 @@ impl KeyDirectory {
             None => {
                 self.devices.remove(&key);
                 self.removed.insert(key, updated_ms);
+                self.bound_tombstones(account);
             }
         }
         true
@@ -318,6 +374,26 @@ impl KeyDirectory {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removals_are_bounded_per_account_and_in_time() {
+        let keys = KeyDirectory::default();
+        for i in 0..MAX_TOMBSTONES + 5 {
+            let device = format!("d{i}");
+            keys.publish("alice", &device, bundle(&[])).unwrap();
+            assert!(keys.remove("alice", &device).is_some());
+        }
+        keys.publish("bob", "b", bundle(&[])).unwrap();
+        keys.remove("bob", "b").unwrap();
+        assert_eq!(keys.tombstones().len(), MAX_TOMBSTONES + 1);
+        assert_eq!(keys.take_evicted().len(), 5);
+        assert!(keys.take_evicted().is_empty());
+        keys.expire_tombstones(crate::state::now_millis());
+        assert_eq!(keys.tombstones().len(), MAX_TOMBSTONES + 1);
+        keys.expire_tombstones(crate::state::now_millis() + TOMBSTONE_TTL_MS + 60_000);
+        assert!(keys.tombstones().is_empty());
+        assert_eq!(keys.take_evicted().len(), MAX_TOMBSTONES + 1);
+    }
 
     fn bundle(prekeys: &[&str]) -> DeviceRecord {
         DeviceRecord {

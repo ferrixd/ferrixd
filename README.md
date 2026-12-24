@@ -35,14 +35,13 @@ IRCv3 specifications, and documentation that says what is and is not
 guaranteed — for example
 [when a message is durable](https://ferrixd.github.io/ferrixd/guide/persistence).
 
-**Version 1.15.0** is the current release of the 1.x line, which has been
-stable since 1.0 (July 2026). 1.15 is the developer ecosystem release: a
-[guide](https://ferrixd.github.io/ferrixd/guide/plugin-development) and a
-template for writing plugins, a tested
-[compatibility promise](https://ferrixd.github.io/ferrixd/reference/plugin-compatibility)
-for them, and a [catalog](https://ferrixd.github.io/ferrixd/reference/plugin-catalog)
-of plugins to install. It also brings mutes, a mode against CTCP and
-`draft/metadata-3`.
+**Version 1.16.0** is the current release of the 1.x line, which has been
+stable since 1.0 (July 2026). 1.16 is the security and reliability release:
+six [security fixes](CHANGELOG.md), bans that end and survive a restart,
+[operator classes](https://ferrixd.github.io/ferrixd/guide/operators#operator-classes),
+client addresses [behind a proxy](https://ferrixd.github.io/ferrixd/guide/deployment#behind-a-proxy),
+password resets by e-mail, certificates with `dns-01`, and moderation, an
+ignore list and account settings in the web client.
 The 1.x line includes:
 
 - the IRC core with **35 negotiable IRCv3 capabilities**, server-side
@@ -349,7 +348,7 @@ reload when they change, or come from the built-in **ACME** client.
 `ferrix.chat/calls` · `ferrix.chat/e2ee`
 
 Plus `sts` (strict transport security): advertised per connection when a policy
-is configured, but never `REQ`able — so it is not counted among the 34. The
+is configured, but never `REQ`able — so it is not counted above. The
 last four are offered only when their feature is enabled.
 
 Beyond the negotiable set, ferrixd also implements the IRCv3 server features that
@@ -396,7 +395,7 @@ irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.15.0` (PowerShell: `... install v1.15.0`);
+`sh -s -- install --version v1.16.0` (PowerShell: `... install v1.16.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -460,7 +459,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/ferrixd/ferrixd:latest` (or a version tag such as
-`1.15.0`). Map `8443` as well when you enable the `[web]` listener.
+`1.16.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and
@@ -509,7 +508,7 @@ ferrixd/
 ├── examples/plugins/      # example plugins and the template for new ones
 ├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # documentation site (VitePress → GitHub Pages)
-├── fuzz/                  # cargo-fuzz harness for the parser (nightly)
+├── fuzz/                  # cargo-fuzz targets for everything that parses input (nightly)
 ├── loadtest/              # density + message-latency load generator (excluded crate)
 ├── scripts/               # one-line install/update/uninstall (sh + PowerShell)
 └── .github/workflows/     # CI (fmt, clippy, test, cargo-deny) + release builds

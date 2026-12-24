@@ -174,7 +174,7 @@ impl FileHost {
                 };
                 let endpoint = netclient::Url::parse(endpoint).context("filehost S3 endpoint")?;
                 (
-                    Storage::S3(S3 {
+                    Storage::S3(Arc::new(S3 {
                         endpoint,
                         region: region.clone(),
                         bucket: bucket.clone(),
@@ -183,7 +183,7 @@ impl FileHost {
                         path_style: *path_style,
                         prefix: prefix.trim_matches('/').to_owned(),
                         max_body: config.max_bytes,
-                    }),
+                    })),
                     None,
                 )
             }
@@ -450,7 +450,12 @@ impl FileHost {
         Ok(upload)
     }
 
+    /// Count an upload of `account`; `false` beyond `per_hour` (0: no
+    /// limit).
     fn allow_upload(&self, account: &str, per_hour: u32) -> bool {
+        if per_hour == 0 {
+            return true;
+        }
         let now = crate::state::now_millis();
         let mut window = self.windows.entry(account.to_owned()).or_default();
         while window
@@ -485,13 +490,24 @@ impl FileHost {
     }
 
     /// An upload's metadata and content.
-    pub async fn get(&self, id: &str) -> Option<(Upload, Vec<u8>)> {
+    #[cfg(test)]
+    async fn get(&self, id: &str) -> Option<(Upload, Vec<u8>)> {
+        use tokio::io::AsyncReadExt as _;
         let upload = self.find(id)?;
-        match self.storage.get(id).await {
-            Ok(Some(body)) => Some((upload, body)),
-            Ok(None) => None,
+        let mut source = self.read(&upload, 0, upload.size).await?;
+        let mut body = Vec::new();
+        source.read_to_end(&mut body).await.ok()?;
+        Some((upload, body))
+    }
+
+    /// Read `len` bytes of an upload from `start`, piece by piece. `None`
+    /// if the storage does not have it. A failure later on ends the source
+    /// early.
+    pub async fn read(&self, upload: &Upload, start: u64, len: u64) -> Option<Source> {
+        match self.storage.read(&upload.id, start, len).await {
+            Ok(source) => source,
             Err(err) => {
-                warn!(%err, %id, "filehost: reading an upload failed");
+                warn!(%err, id = %upload.id, "filehost: reading an upload failed");
                 None
             }
         }
@@ -763,8 +779,14 @@ pub fn ogg_opus_duration_secs(data: &[u8]) -> Option<u64> {
 #[derive(Debug)]
 enum Storage {
     Local(PathBuf),
-    S3(S3),
+    S3(Arc<S3>),
 }
+
+/// The bytes of a stored upload.
+pub type Source = Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>;
+
+/// How much of an object is fetched from a bucket at once.
+const S3_PIECE: u64 = 4 * 1024 * 1024;
 
 impl Storage {
     async fn put(&self, id: &str, mime: &str, body: Vec<u8>) -> std::io::Result<()> {
@@ -775,26 +797,55 @@ impl Storage {
                 tokio::fs::rename(&tmp, dir.join(id)).await
             }
             Self::S3(s3) => {
-                let response = s3.request("PUT", id, Some((&body, mime))).await?;
+                let response = s3.request("PUT", id, Some((&body, mime)), None).await?;
                 s3_check(&response)
             }
         }
     }
 
-    async fn get(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+    async fn read(&self, id: &str, start: u64, len: u64) -> std::io::Result<Option<Source>> {
+        use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
         match self {
-            Self::Local(dir) => match tokio::fs::read(dir.join(id)).await {
-                Ok(body) => Ok(Some(body)),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err),
-            },
+            Self::Local(dir) => {
+                let mut file = match tokio::fs::File::open(dir.join(id)).await {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                file.seek(std::io::SeekFrom::Start(start)).await?;
+                Ok(Some(Box::new(file.take(len))))
+            }
             Self::S3(s3) => {
-                let response = s3.request("GET", id, None).await?;
-                if response.status == 404 {
+                let end = start + len;
+                let piece = move |from: u64| from..end.min(from + S3_PIECE);
+                // Known to be there before anything is answered.
+                let Some(first) = s3.read_range(id, piece(start)).await? else {
                     return Ok(None);
-                }
-                s3_check(&response)?;
-                Ok(Some(response.body))
+                };
+                let (mut sink, source) = tokio::io::duplex(64 * 1024);
+                let (s3, id) = (s3.clone(), id.to_owned());
+                tokio::spawn(async move {
+                    let mut at = start + first.len() as u64;
+                    let mut bytes = first;
+                    // Ends when the reader is gone.
+                    while tokio::io::AsyncWriteExt::write_all(&mut sink, &bytes)
+                        .await
+                        .is_ok()
+                        && at < end
+                        && !bytes.is_empty()
+                    {
+                        bytes = match s3.read_range(&id, piece(at)).await {
+                            Ok(Some(bytes)) => bytes,
+                            Ok(None) => break,
+                            Err(err) => {
+                                warn!(%err, %id, "filehost: reading an upload failed");
+                                break;
+                            }
+                        };
+                        at += bytes.len() as u64;
+                    }
+                });
+                Ok(Some(Box::new(source)))
             }
         }
     }
@@ -806,7 +857,7 @@ impl Storage {
                 _ => Ok(()),
             },
             Self::S3(s3) => {
-                let response = s3.request("DELETE", id, None).await?;
+                let response = s3.request("DELETE", id, None, None).await?;
                 if response.status == 404 {
                     return Ok(());
                 }
@@ -881,11 +932,36 @@ impl S3 {
         (url, uri)
     }
 
+    /// The bytes `range` of an object, `None` if there is no such object.
+    async fn read_range(
+        &self,
+        id: &str,
+        range: std::ops::Range<u64>,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        if range.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let header = format!("bytes={}-{}", range.start, range.end - 1);
+        let response = self.request("GET", id, None, Some(&header)).await?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        s3_check(&response)?;
+        let mut body = response.body;
+        if response.status == 200 {
+            // A store without ranges sends all of it.
+            let at = |n: u64| usize::try_from(n).unwrap_or(usize::MAX).min(body.len());
+            body = body[at(range.start)..at(range.end)].to_vec();
+        }
+        Ok(Some(body))
+    }
+
     async fn request(
         &self,
         method: &str,
         id: &str,
         body: Option<(&[u8], &str)>,
+        range: Option<&str>,
     ) -> std::io::Result<netclient::Response> {
         let (url, uri) = self.object(id);
         let payload_hash = hex(&Sha256::digest(body.map_or(&[][..], |(b, _)| b)));
@@ -916,6 +992,9 @@ impl S3 {
         if let Some((_, mime)) = body {
             headers.push(("Content-Type", mime));
         }
+        if let Some(range) = range {
+            headers.push(("Range", range));
+        }
         netclient::request(
             method,
             &full,
@@ -923,7 +1002,7 @@ impl S3 {
             body.map(|(b, _)| b),
             netclient::Limits {
                 timeout: std::time::Duration::from_secs(120),
-                max_body: self.max_body.max(64 * 1024),
+                max_body: self.max_body.max(S3_PIECE as usize),
             },
         )
         .await
@@ -1033,6 +1112,75 @@ mod tests {
         assert_eq!(amz_date(1_369_353_600_000), "20130524T000000Z");
     }
 
+    /// A bucket holding `object`, which knows ranges or not. Returns its
+    /// address and the ranges asked for.
+    async fn fake_bucket(object: Vec<u8>, ranges: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let range = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Range: bytes="))
+                    .unwrap();
+                seen.lock().push(range.to_owned());
+                let (first, last) = range.split_once('-').unwrap();
+                let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+                let (status, body) = if head.contains("missing") {
+                    ("404 Not Found", &b""[..])
+                } else if ranges {
+                    ("206 Partial Content", &object[first..=last])
+                } else {
+                    ("200 OK", &object[..])
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                let _ = stream.write_all(body).await;
+            }
+        });
+        (format!("http://{addr}"), asked)
+    }
+
+    #[tokio::test]
+    async fn an_object_is_fetched_in_pieces() {
+        use tokio::io::AsyncReadExt as _;
+        let object: Vec<u8> = (0..9_000_000u32).map(|i| (i % 251) as u8).collect();
+        for ranges in [true, false] {
+            let (endpoint, asked) = fake_bucket(object.clone(), ranges).await;
+            let storage = Storage::S3(Arc::new(S3 {
+                endpoint: netclient::Url::parse(&endpoint).unwrap(),
+                region: "us-east-1".to_owned(),
+                bucket: "b".to_owned(),
+                access_key: "AK".to_owned(),
+                secret_key: "SK".to_owned(),
+                path_style: true,
+                prefix: String::new(),
+                max_body: 10_000_000,
+            }));
+            let mut body = Vec::new();
+            let mut source = storage.read("id", 10, 8_999_000).await.unwrap().unwrap();
+            source.read_to_end(&mut body).await.unwrap();
+            assert!(body == object[10..8_999_010], "ranges: {ranges}");
+            assert_eq!(
+                *asked.lock(),
+                ["10-4194313", "4194314-8388617", "8388618-8999009"]
+            );
+            assert!(storage.read("missing", 0, 1).await.unwrap().is_none());
+        }
+    }
+
     #[test]
     fn s3_object_addressing() {
         let s3 = S3 {
@@ -1105,6 +1253,26 @@ mod tests {
             Some(11)
         );
         assert_eq!(ogg_opus_duration_secs(b"RIFF...."), None);
+    }
+
+    #[tokio::test]
+    async fn an_hourly_limit_of_zero_is_no_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = FilehostConfig {
+            enabled: true,
+            uploads_per_hour: 0,
+            encryption: UploadEncryption::Optional,
+            storage: StorageConfig::Local {
+                path: tmp.path().join("uploads").display().to_string(),
+            },
+            ..FilehostConfig::default()
+        };
+        let host = FileHost::open(&config, "https://chat.test/").unwrap();
+        for _ in 0..5 {
+            host.upload("alice", "x.txt", "text/plain", vec![1])
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

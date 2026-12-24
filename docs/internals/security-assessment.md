@@ -102,14 +102,15 @@ cargo test --workspace --all-features     # must be green before you start
 ./target/release/ferrixd run --dev        # stays in the foreground
 ```
 
-The parser has a fuzz target (needs `cargo-fuzz`):
+Each parser that reads from the network has a fuzz target (needs `cargo-fuzz`):
 
 ```sh
-cargo +nightly fuzz run parse_message
+cargo +nightly fuzz list
+cargo +nightly fuzz run s2s_frame fuzz/corpus/s2s_frame fuzz/seeds/s2s_frame
 ```
 
-Gaps we know of: only the parser is fuzzed (not server links, HTTP or
-WebSocket), and the encryption of uploads and calls has a format
+Gaps we know of: the fuzz targets have run for minutes, not days, and the
+encryption of uploads and calls has a format
 description but no formal analysis.
 
 ## Possible assessors
@@ -193,6 +194,6 @@ risks also appear under [Known Limitations](/guide/known-limitations).
 - [ ] The maintainer confirms responsibilities, version and scope.
 - [ ] Decide on funding. The NLnet call above closes on 3 January 2027.
 - [ ] Ask at least two organisations for an offer, with a link to this page.
-- [ ] Fuzz server links, HTTP and WebSocket before the assessment, so that
+- [ ] Run the fuzz targets for some days before the assessment, so that
       paid time is not spent on what a machine finds.
 - [ ] Commission it, fix the version, and announce the period here.

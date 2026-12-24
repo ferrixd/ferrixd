@@ -61,6 +61,7 @@ fn context(server: &Arc<Server>) -> ConnContext {
         sendq_lines: 1024,
         recv_burst: 100,
         recv_rate: 100,
+        recv_queue: 256,
         ping_interval: Duration::from_secs(60),
     }
 }
