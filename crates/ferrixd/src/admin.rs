@@ -351,7 +351,8 @@ impl AdminService {
             })
             .unwrap_or_default();
         let needed = command_privilege(cmd, &args);
-        if !self.server.oper_privileges(&session.name).has(needed) {
+        let privileges = self.server.oper_privileges(&session.name);
+        if !privileges.has(needed) {
             return Response::json(
                 403,
                 &json!({"error": format!("your operator class lacks the privilege {:?}", needed.as_str())}),
@@ -361,7 +362,19 @@ impl AdminService {
         match crate::control::execute(&self.server, cmd, &args, crate::control::Options::default())
             .await
         {
-            Ok(data) => Response::json(200, &json!({"ok": true, "data": data})),
+            Ok(mut data) => {
+                // Of the lists of channels, what `LIST` would show.
+                if matches!(cmd, "channels" | "channel")
+                    && !privileges.has(Privilege::Inspect)
+                    && let Some(rows) = data.as_array_mut()
+                {
+                    rows.retain(|row| {
+                        let key = row["key"].as_str();
+                        key.is_some_and(|key| !self.server.is_channel_hidden(key))
+                    });
+                }
+                Response::json(200, &json!({"ok": true, "data": data}))
+            }
             Err(error) => Response::json(200, &json!({"ok": false, "error": error})),
         }
     }

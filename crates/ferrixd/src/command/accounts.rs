@@ -455,10 +455,11 @@ impl Session {
             return;
         }
         let folded = self.server.fold(account);
+        let source = self.auth_source();
         let mut valid = None;
         let checked = self.verify_failures < MAX_VERIFY_FAILURES
             && self.with_auth_slot(|this| {
-                valid = this.server.registration.resets.check(&folded, code);
+                valid = this.server.registration.resets.check(&folded, code, source);
                 if valid.is_none() {
                     this.verify_failures += 1;
                     this.count_source_failure();
@@ -1020,7 +1021,12 @@ impl Session {
             }
             PasswordProof::Reset { created_ms } => {
                 accounts.change_password_where(account, new, |r| {
-                    r.verified && r.created_ms == created_ms
+                    let ours = r.verified && r.created_ms == created_ms;
+                    if ours {
+                        // Later than any other, whatever the clocks say.
+                        r.reset_ms = state::now_millis().max(r.reset_ms + 1);
+                    }
+                    ours
                 })
             }
             PasswordProof::Operator => accounts.change_password_if(account, new, None),
@@ -1052,10 +1058,9 @@ impl Session {
             return false;
         };
         if matches!(proof, PasswordProof::Reset { .. }) {
-            self.server.announce_password_reset(account);
-        } else {
-            self.server.announce_account(account);
+            self.server.logout_local_sessions(account);
         }
+        self.server.announce_account(account);
         self.server.revoke_web_tokens_of(account, set.created_ms());
         if !saved {
             // In effect here (old tokens stay revoked), but not on disk: a

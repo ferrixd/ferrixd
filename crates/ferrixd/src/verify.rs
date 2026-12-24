@@ -204,8 +204,8 @@ struct ResetCode {
     /// The registration it is for: not a later one of the same name.
     created_ms: u64,
     expires_ms: u64,
-    /// Wrong codes given meanwhile.
-    failures: u32,
+    /// Wrong codes given meanwhile, by source network.
+    failures: HashMap<IpAddr, u32>,
 }
 
 impl Resets {
@@ -215,8 +215,11 @@ impl Resets {
     const PER_SOURCE: usize = 5;
     /// Codes sent to one account within an hour.
     const PER_ACCOUNT: usize = 3;
-    /// Wrong codes after which the right one is void.
+    /// Wrong codes after which the right one is void for their source: not
+    /// for everybody, or anybody could keep the owner from using it.
     const MAX_FAILURES: u32 = 5;
+    /// Wrong codes of all sources after which it is void for good.
+    const MAX_FAILURES_TOTAL: u32 = 100;
 
     /// Count a request from `ip`.
     ///
@@ -252,21 +255,26 @@ impl Resets {
                 hash: hash_code(code),
                 created_ms,
                 expires_ms: now + Self::TTL_MS,
-                failures: 0,
+                failures: HashMap::new(),
             },
         );
         true
     }
 
-    /// Whether `code` is the one of `account`: the registration it is for.
-    pub fn check(&self, account: &str, code: &str) -> Option<u64> {
+    /// Whether `code`, given from `ip`, is the one of `account`: the
+    /// registration it is for.
+    pub fn check(&self, account: &str, code: &str, ip: IpAddr) -> Option<u64> {
         let mut state = self.state.lock();
         let issued = state.codes.get_mut(account)?;
+        let key = crate::authlimit::source_key(ip);
+        if issued.failures.get(&key).copied().unwrap_or(0) >= Self::MAX_FAILURES {
+            return None;
+        }
         if issued.expires_ms > crate::state::now_millis() && code_matches(code, &issued.hash) {
             return Some(issued.created_ms);
         }
-        issued.failures += 1;
-        if issued.failures >= Self::MAX_FAILURES {
+        *issued.failures.entry(key).or_default() += 1;
+        if issued.failures.values().sum::<u32>() >= Self::MAX_FAILURES_TOTAL {
             state.codes.remove(account);
         }
         None
@@ -509,6 +517,23 @@ pub async fn deliver(config: &RegistrationConfig, message: &CodeMessage) -> Resu
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrong_codes_do_not_void_the_code_for_its_owner() {
+        let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let resets = Resets::default();
+        assert!(resets.issue("alice", 7, "THECODE1"));
+        for _ in 0..Resets::MAX_FAILURES {
+            assert_eq!(resets.check("alice", "WRONGONE", ip(1)), None);
+        }
+        assert_eq!(resets.check("alice", "THECODE1", ip(1)), None);
+        assert_eq!(resets.check("alice", "THECODE1", ip(2)), Some(7));
+        // Many sources together do not get to guess on.
+        for n in 0..Resets::MAX_FAILURES_TOTAL {
+            resets.check("alice", "WRONGONE", ip(10 + n as u8));
+        }
+        assert_eq!(resets.check("alice", "THECODE1", ip(2)), None);
+    }
 
     #[test]
     fn codes_are_random_hashed_and_case_insensitive() {

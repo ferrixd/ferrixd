@@ -6244,19 +6244,20 @@ impl Session {
             let d = channel.data.lock();
             (d.modes.quiet, d.modes.anonymous)
         };
-        let shown = if anonymous && !quiet {
+        let shown_as = |who: &str| {
+            if !anonymous {
+                return event.clone();
+            }
             let (n, u, h) = state::ANONYMOUS;
             Event::new(
                 Line::user(n, u, h)
                     .command("KICK")
                     .param(&display)
-                    .param(n)
+                    .param(who)
                     .trailing(reason)
                     .body(),
             )
             .with_time(self.now_time())
-        } else {
-            event.clone()
         };
         // The victim hears of it once it is out: a client that joins again
         // at once would otherwise still count as a member, and get no answer.
@@ -6266,8 +6267,10 @@ impl Session {
         if !quiet {
             let mut except = vec![self.entry.id];
             except.extend(victim.map(|target| target.id));
-            deliver::to_channel_except(&channel, &shown, &except);
+            deliver::to_channel_except(&channel, &shown_as(state::ANONYMOUS.0), &except);
         }
+        // (The victim has to learn that it is the one.)
+        let told = shown_as(&target_display);
         self.server.record_channel_event(
             &self.server.fold(chan),
             &display,
@@ -6302,7 +6305,7 @@ impl Session {
         });
         self.deliver_self(&event);
         if let Some(target) = victim {
-            deliver::to_client(target, &shown);
+            deliver::to_client(target, &told);
         }
     }
 
@@ -6740,11 +6743,15 @@ impl Session {
         };
         let label = kind.label();
         let default_reason = format!("{label}d");
-        let reason = request.rest.first().copied().unwrap_or(&default_reason);
+        // (Without a colon, every word is a parameter.)
+        let reason = match request.rest.join(" ") {
+            typed if typed.is_empty() => default_reason,
+            typed => typed,
+        };
         let oper = self.entry.nick();
         let placed = self
             .server
-            .place_ban(kind, &mask, reason, &oper, request.duration);
+            .place_ban(kind, &mask, &reason, &oper, request.duration);
         let (length, affected) = (crate::bans::for_text(request.duration), placed.affected);
         tracing::info!(event = "ban.added", kind = kind.as_str(), %mask, %oper, %reason, affected, "server ban added");
         self.server.snotice(

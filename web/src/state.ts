@@ -254,14 +254,20 @@ export class Buffer {
     if (waiting.length) this.add(waiting, false, 'latest');
   }
 
-  /** Start over with `lines`, the newest page. */
+  /** Set aside what is known of all messages: a new window replaces them. */
+  setAside(): void {
+    for (const line of [...this.lines.peek(), ...(this.newer.peek() ?? [])]) this.loose.keep(line);
+  }
+
+  /** Start over with `lines`, the newest page (after `setAside`). */
   restart(lines: Line[]): void {
-    for (const line of this.lines.peek()) this.loose.keep(line);
     const waiting = this.newer.peek() ?? [];
     this.toEnd = true;
     this.lines.value = lines;
     this.start = this.end = this.newer.value = null;
     if (waiting.length) this.add(waiting, false, 'latest');
+    // (Those came with what is known of them.)
+    for (const { msgid } of waiting) if (msgid) this.loose.take(msgid);
   }
 
   /** Drop what is older than `time`: messages after it are missing. */
@@ -270,6 +276,7 @@ export class Buffer {
     for (const line of lines) if (line.time < time) this.loose.keep(line);
     this.lines.value = lines.filter((l) => l.time >= time);
     this.start = null;
+    this.historyDone.value = false;
   }
 
   /** Whether the message `msgid` is there (or waits to be shown). */
@@ -905,6 +912,10 @@ export class Chat {
       buffer.joined.value = true;
       buffer.name.value = channel;
       this.presence.forget(channel);
+      // Whoever has a nick now need not be who had it before.
+      buffer.setMembers((m) => {
+        for (const [key, { account: _, ...member }] of m) m.set(key, member);
+      });
       this.inChannel(channel);
       this.requestHistory(buffer);
       if (this.active.peek() === '*' || this.pendingFocus === this.key(channel)) {
@@ -1245,8 +1256,9 @@ export class Chat {
   }
 
   /** What a page of history contains: its lines, and the reactions to them
-   * and to others. */
-  private readPage(buffer: Buffer, messages: readonly Message[]): Line[] {
+   * and to others. With `restart`, it replaces what is loaded. */
+  private readPage(buffer: Buffer, messages: readonly Message[], restart: boolean): Line[] {
+    if (restart) buffer.setAside();
     const lines: Line[] = [];
     const reactions: Reaction[] = [];
     for (const m of messages) {
@@ -1256,7 +1268,7 @@ export class Chat {
       const reaction = m.command === 'TAGMSG' ? reactionOf(m) : null;
       if (reaction && buffer.loose.first(m.tags.msgid)) reactions.push(reaction);
     }
-    const loaded = new Map(lines.flatMap((l, i) => (l.msgid && !buffer.holds(l.msgid) ? [[l.msgid, i] as const] : [])));
+    const loaded = new Map(lines.flatMap((l, i) => (l.msgid && (restart || !buffer.holds(l.msgid)) ? [[l.msgid, i] as const] : [])));
     const change = (at: number, reaction: Reaction) => (lines[at] = this.withChange(lines[at]!, reaction));
     // What was known of them before, then this page's, then what newer
     // pages (or live messages) said.
@@ -1320,7 +1332,7 @@ export class Chat {
     batch(() => {
       const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0);
       for (const id of deletedIn(buffer.lines.peek(), page, until)) buffer.update(id, redacted);
-      const lines = this.readPage(buffer, b.messages);
+      const lines = this.readPage(buffer, b.messages, kind === 'restart');
       this.placePage(buffer, { kind, lines, page, gap, full: page.length >= HISTORY_PAGE && !ended, lost: kind === 'after' && !page.length && !ended });
       if (buffer.latestNext && !buffer.request) this.toLatest(buffer);
       this.dropConfirmed(buffer, lines.filter((l) => !l.msgid || !known.has(l.msgid)));

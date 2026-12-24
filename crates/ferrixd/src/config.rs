@@ -1541,9 +1541,13 @@ pub struct LinkConfig {
 /// `irc.example.org:6666`. A name is resolved when it is used.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
-pub struct HostPort {
-    host: String,
-    port: u16,
+pub struct HostPort(Target);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    /// As a whole: an IPv6 address can name an interface (`fe80::1%2`).
+    Address(SocketAddr),
+    Name(String, u16),
 }
 
 impl HostPort {
@@ -1553,18 +1557,18 @@ impl HostPort {
     ///
     /// If the name cannot be resolved.
     pub async fn resolve(&self) -> std::io::Result<Vec<SocketAddr>> {
-        tokio::net::lookup_host((self.host.as_str(), self.port))
-            .await
-            .map(Iterator::collect)
+        match &self.0 {
+            Target::Address(addr) => Ok(vec![*addr]),
+            Target::Name(host, port) => tokio::net::lookup_host((host.as_str(), *port))
+                .await
+                .map(Iterator::collect),
+        }
     }
 }
 
 impl From<SocketAddr> for HostPort {
     fn from(addr: SocketAddr) -> Self {
-        Self {
-            host: addr.ip().to_string(),
-            port: addr.port(),
-        }
+        Self(Target::Address(addr))
     }
 }
 
@@ -1587,10 +1591,7 @@ impl TryFrom<String> for HostPort {
         text.rsplit_once(':')
             .and_then(|(host, port)| Some((host, port.parse::<u16>().ok().filter(|p| *p > 0)?)))
             .filter(|(host, _)| name_ok(host))
-            .map(|(host, port)| Self {
-                host: host.to_owned(),
-                port,
-            })
+            .map(|(host, port)| Self(Target::Name(host.to_owned(), port)))
             .ok_or_else(|| {
                 format!(
                     "{text:?} is not host:port (irc.example.org:6666, 192.0.2.1:6666 or [2001:db8::1]:6666)"
@@ -1601,10 +1602,9 @@ impl TryFrom<String> for HostPort {
 
 impl std::fmt::Display for HostPort {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.host.contains(':') {
-            write!(f, "[{}]:{}", self.host, self.port)
-        } else {
-            write!(f, "{}:{}", self.host, self.port)
+        match &self.0 {
+            Target::Address(addr) => addr.fmt(f),
+            Target::Name(host, port) => write!(f, "{host}:{port}"),
         }
     }
 }
@@ -3350,11 +3350,16 @@ mod tests {
         for ok in [
             "192.0.2.1:6666",
             "[2001:db8::1]:6666",
+            "[fe80::1%2]:6666",
             "irc1.example.org:6666",
             "hub:1",
         ] {
             let parsed = HostPort::try_from(ok.to_owned()).unwrap();
             assert_eq!(parsed.to_string(), ok);
+            // An address stays whole, with the interface it names.
+            if let Ok(addr) = ok.parse::<SocketAddr>() {
+                assert_eq!(parsed, addr.into());
+            }
         }
         for bad in [
             "irc1.example.org",

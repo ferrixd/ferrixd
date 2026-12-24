@@ -942,6 +942,7 @@ impl ChanRegStore {
                 tokens_floor_ms: 0,
                 tokens_gen: 0,
                 tokens_gen_seen: Vec::new(),
+                reset_ms: 0,
             };
             record.apply_extra(&extra);
             Ok(record)
@@ -1066,6 +1067,7 @@ mod tests {
             tokens_floor_ms: 5,
             tokens_gen: 2,
             tokens_gen_seen: vec![1],
+            reset_ms: 3,
         };
 
         {
@@ -1086,6 +1088,7 @@ mod tests {
         assert_eq!(got.revoked_tokens, record.revoked_tokens);
         assert_eq!(got.tokens_floor_ms, 5);
         assert_eq!(got.tokens_gen, 2);
+        assert_eq!(got.reset_ms, 3);
         assert_eq!(got.login_tokens[0].generation, 2);
         assert_eq!(got.password_hash.as_deref(), Some("$argon2id$fake"));
         let got_scram = got.scram.as_ref().unwrap();

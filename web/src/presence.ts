@@ -11,7 +11,7 @@ import type { Buffer, Member } from './state';
 
 /** Channels up to this size are asked for at once. */
 export const WHO_MAX = 500;
-/** `WHOX` fields: token, channel, nick, flags, account. */
+/** `WHOX` fields: token, channel, nick, flags, account (`0` for none). */
 const WHO_FIELDS = '%tcnfa,913';
 /** Nicks per `USERHOST`. */
 const USERHOST_MAX = 5;
@@ -89,7 +89,7 @@ export class Presence {
     const found = new Map<string, Partial<Member>>();
     for (const m of answer) {
       const [, , , nick = '', flags = '', account = '0'] = m.params;
-      if (m.command === '354') found.set(this.client.fold(nick), { away: flags.startsWith('G'), ...(account === '0' ? {} : { account }) });
+      if (m.command === '354') found.set(this.client.fold(nick), { away: flags.startsWith('G'), account: account === '0' ? '' : account });
     }
     this.apply(buffer, found);
   }
@@ -98,7 +98,7 @@ export class Presence {
     const members = buffer.members.peek();
     const changes = [...found].flatMap(([key, now]) => {
       const member = members.get(key);
-      if (!member || (member.away === now.away && (now.account === undefined || member.account === now.account))) return [];
+      if (!member || (member.away === now.away && (now.account === undefined || (member.account ?? '') === now.account))) return [];
       return [[key, { ...member, ...now }] as const];
     });
     if (changes.length) buffer.setMembers((m) => changes.forEach(([key, member]) => m.set(key, member)));

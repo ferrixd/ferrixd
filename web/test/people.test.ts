@@ -82,6 +82,33 @@ describe('moderation', () => {
     }
   });
 
+  it('does not take somebody for the last one with that nick', async () => {
+    let account = 'bobacc';
+    const { chat, c, sent, feed } = inChannel('@', (msg) => (msg.command === 'WHO' ? [`:srv 354 me 913 #c bob H ${account}`, ':srv 315 me #c :End'] : undefined));
+    chat.client.isupport.set('WHOX', '');
+    const ban = async () => {
+      sent.length = 0;
+      command(chat, c, 'ban bob');
+      await settled();
+      await settled();
+      return plain(sent).filter((l) => l.startsWith('MODE'));
+    };
+    expect(await ban()).toEqual(['MODE #c +b ~a:bobacc']);
+    // After a reconnect, before and after the server says who it is.
+    account = '0';
+    chat.client.state.value = 'disconnected';
+    chat.client.state.value = 'connected';
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :@me bob ann');
+    chat.active.value = chat.server.name.value;
+    feed(':srv 366 me #c :End');
+    expect(await ban()).toEqual(['MODE #c +b *!*@host.example']);
+    c.setMembers((m) => m.set('bob', { ...m.get('bob')!, account: 'bobacc' }));
+    chat.select('#c');
+    chat.presence.look(c);
+    await settled();
+    expect(await ban()).toEqual(['MODE #c +b *!*@host.example']);
+  });
+
   it('/mode shows the modes, and sets those of the user', () => {
     const { chat, c, feed, sent } = inChannel();
     command(chat, c, 'mode');
@@ -222,6 +249,20 @@ describe('ignoring somebody', () => {
     feed('@msgid=m5 :robert!b@h PRIVMSG #c :thanks');
     expect(texts()).toContain('thanks');
     expect(sent.some((l) => l.includes('SILENCE -'))).toBe(true);
+  });
+
+  it('stays with the guest who did, unless they get an account', () => {
+    const guest = inChannel();
+    command(guest.chat, guest.c, 'ignore bob');
+    expect(guest.chat.ignored.has('bob')).toBe(true);
+    // Somebody logs in to an account in the same browser.
+    const other = fakeChat();
+    other.chat.client.account.value = 'alice';
+    other.chat.client.state.value = 'connected';
+    expect(other.chat.ignored.people.value).toEqual([]);
+    // The guest registers.
+    guest.chat.client.account.value = 'guesty';
+    expect(guest.chat.ignored.has('bob')).toBe(true);
   });
 
   it('includes their calls', () => {

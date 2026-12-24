@@ -12,8 +12,9 @@ use std::time::Duration;
 use crate::mask::Cidr;
 use crate::state::{ClientEntry, GLINE_BY_SETTER, Server, now_unix};
 
-/// The setter of the bans in the configuration file.
-pub const CONFIG_SETTER: &str = "config";
+/// The setter of the bans in the configuration file. (With a space, so it is
+/// no nick: the bans of an operator called `config` are none of these.)
+pub const CONFIG_SETTER: &str = "configuration file";
 
 /// Longest duration of a ban; more than that is meant to be permanent.
 const MAX_DURATION_SECS: u64 = 10 * 365 * 86_400;

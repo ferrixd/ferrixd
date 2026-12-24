@@ -247,7 +247,12 @@ impl Response {
             .headers
             .iter()
             .any(|(k, v)| k == "Content-Type" && v == "application/json");
-        if !json || self.body.len() < MIN_COMPRESSED {
+        // (A file of the web client can be compressed already.)
+        let done = self
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Encoding"));
+        if !json || done || self.body.len() < MIN_COMPRESSED {
             return self;
         }
         let plain = self.and("Vary", "Accept-Encoding");
@@ -1261,6 +1266,18 @@ mod tests {
         }
         let got = get(&[("accept-encoding", "gzip, br")]).await;
         assert_eq!(got.body, b"plain");
+
+        // Nor is a large JSON file compressed again on its way out.
+        std::fs::write(dir.join("app.js.map"), "{}").unwrap();
+        std::fs::write(dir.join("app.js.map.br"), vec![7; 5000]).unwrap();
+        let request = get_with(&[("accept-encoding", "gzip, br")]);
+        let got = static_file(&request, dir, "/app.js.map", "index.html", None)
+            .await
+            .unwrap()
+            .compressed(true);
+        assert_eq!(header(&got, "Content-Type"), Some("application/json"));
+        assert_eq!(header(&got, "Content-Encoding"), Some("br"));
+        assert_eq!(got.body, vec![7; 5000]);
     }
 
     #[test]

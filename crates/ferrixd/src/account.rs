@@ -69,6 +69,8 @@ struct Account {
     /// The generations `tokens_gen` supersedes (see
     /// [`AccountRecord::tokens_gen_seen`]).
     tokens_gen_seen: Vec<u64>,
+    /// See [`AccountRecord::reset_ms`].
+    reset_ms: u64,
     /// This process's revision of the entry: new on every change, also on
     /// a merge that leaves `updated_ms` (the order of account edits) alone.
     /// Rollbacks compare it to tell whether anything changed in between.
@@ -102,6 +104,7 @@ impl Account {
             tokens_floor_ms: 0,
             tokens_gen: 0,
             tokens_gen_seen: Vec::new(),
+            reset_ms: 0,
             rev: next_rev(),
         }
     }
@@ -125,6 +128,7 @@ impl Account {
             tokens_floor_ms: self.tokens_floor_ms,
             tokens_gen: self.tokens_gen,
             tokens_gen_seen: self.tokens_gen_seen.clone(),
+            reset_ms: self.reset_ms,
         }
     }
 
@@ -148,6 +152,7 @@ impl Account {
             tokens_floor_ms: record.tokens_floor_ms,
             tokens_gen: record.tokens_gen,
             tokens_gen_seen: record.tokens_gen_seen,
+            reset_ms: record.reset_ms,
             rev: next_rev(),
         }
     }
@@ -216,6 +221,10 @@ pub struct AccountRecord {
     /// two invalidated independently (during a split) and a token either
     /// side issued since must end too.
     pub tokens_gen_seen: Vec<u64>,
+    /// When the password was last reset (epoch ms), 0 for never. Synced as
+    /// the later of both sides; a server that learns of a reset logs the
+    /// account's sessions out, also after a split.
+    pub reset_ms: u64,
 }
 
 /// A login token revoked before its expiry: the first 16 hex digits of its
@@ -575,6 +584,7 @@ pub fn fits_sync_line(record: &AccountRecord) -> bool {
         tokens_floor_ms: 0,
         tokens_gen: 0,
         tokens_gen_seen: Vec::new(),
+        reset_ms: 0,
         ..record.clone()
     };
     without_reserved.display.len()
@@ -586,8 +596,9 @@ pub fn fits_sync_line(record: &AccountRecord) -> bool {
         <= crate::state::LINK_LINE_LIMIT
 }
 
-/// Room for the `SACCT` source prefix and the frame's other parameters.
-const SYNC_FRAME_OVERHEAD: usize = 128;
+/// Room for the `SACCT` source prefix, the frame's other parameters and the
+/// time of a password reset (`rs`).
+const SYNC_FRAME_OVERHEAD: usize = 128 + 24;
 
 /// Room [`MAX_LOGIN_TOKENS`] login tokens take in a `SACCT` line: per token
 /// a 64-digit hash, two `u64` times, its generation and four separators,
@@ -624,9 +635,6 @@ pub struct IssuedLoginToken {
 const EXTENSIONS_MARKER: &str = "x";
 /// The `SACCT` field that marks a record carrying login tokens (`lt`).
 const LOGIN_TOKENS_MARKER: &str = "x2";
-/// Added to a record announced because its password was reset: every
-/// server logs the sessions of the account out. Not part of the record.
-pub(crate) const RESET_FIELD: &str = ";rs=1";
 
 impl AccountRecord {
     /// Serialise everything but the name and clock as an IRCv3-tag-style
@@ -687,6 +695,9 @@ impl AccountRecord {
             let seen: Vec<String> = self.tokens_gen_seen.iter().map(u64::to_string).collect();
             push("lth", &seen.join(","));
         }
+        if self.reset_ms > 0 {
+            push("rs", &self.reset_ms.to_string());
+        }
         // Marks a record that carries the 1.6 fields, so an empty `pk`/`pf`
         // means "none" — not "sent by a 1.5 server that does not know them".
         push(EXTENSIONS_MARKER, "1");
@@ -730,6 +741,7 @@ impl AccountRecord {
                     || p.starts_with("ltf=")
                     || p.starts_with("ltg=")
                     || p.starts_with("lth=")
+                    || p.starts_with("rs=")
             })
             .collect::<Vec<_>>()
             .join(";")
@@ -746,6 +758,7 @@ impl AccountRecord {
             self.tokens_floor_ms = parsed.tokens_floor_ms;
             self.tokens_gen = parsed.tokens_gen;
             self.tokens_gen_seen = parsed.tokens_gen_seen;
+            self.reset_ms = parsed.reset_ms;
         }
     }
 
@@ -771,6 +784,7 @@ impl AccountRecord {
             tokens_floor_ms: 0,
             tokens_gen: 0,
             tokens_gen_seen: Vec::new(),
+            reset_ms: 0,
         };
         let (mut code, mut expires, mut new_email) = (None, None, None);
         for part in fields.split(';').filter(|p| !p.is_empty()) {
@@ -804,6 +818,7 @@ impl AccountRecord {
                         value.split(',').filter_map(|g| g.parse().ok()).collect();
                     cap_gen_history(&mut record.tokens_gen_seen);
                 }
+                "rs" => record.reset_ms = value.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -1127,6 +1142,7 @@ impl AccountStore {
                     // not push live ones out of the cap).
                     merged.login_tokens.retain(|t| t.expires_ms > now);
                     let before = merged.login_tokens.clone();
+                    merged.reset_ms = merged.reset_ms.max(record.reset_ms);
                     merged.revoked_tokens.extend(record.revoked_tokens);
                     merged.tokens_floor_ms = merged.tokens_floor_ms.max(record.tokens_floor_ms);
                     (merged.tokens_gen, merged.tokens_gen_seen) = merge_generations_at(
@@ -1164,6 +1180,7 @@ impl AccountStore {
                         && merged.tokens_floor_ms == current.tokens_floor_ms
                         && merged.tokens_gen == current.tokens_gen
                         && merged.tokens_gen_seen == current.tokens_gen_seen
+                        && merged.reset_ms == current.reset_ms
                     {
                         return false;
                     }
@@ -1181,6 +1198,9 @@ impl AccountStore {
                 // dropped and registered again meanwhile).
                 let keeps_profile = !extensions && same_account;
                 let same_password = current.password_hash == record.password_hash;
+                if same_account {
+                    record.reset_ms = record.reset_ms.max(current.reset_ms);
+                }
                 if login_tokens && same_account {
                     // Tokens issued here that the peer had not seen yet
                     // survive its newer record, unless its password changed;
@@ -1463,7 +1483,8 @@ impl AccountStore {
     }
 
     /// [`AccountStore::change_password`] while `allowed` says so of the
-    /// record (asked under the account's lock, after the new hash is made).
+    /// record (asked under the account's lock, after the new hash is made; it
+    /// may change more of the record).
     ///
     /// # Errors
     ///
@@ -1472,7 +1493,7 @@ impl AccountStore {
         &self,
         name: &str,
         password: &str,
-        allowed: impl Fn(&AccountRecord) -> bool,
+        allowed: impl Fn(&mut AccountRecord) -> bool,
     ) -> Result<CheckedPassword, String> {
         let hash = Self::hash_password_random(password)?;
         let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
