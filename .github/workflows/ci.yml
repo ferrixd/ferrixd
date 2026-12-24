@@ -416,6 +416,8 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
+          # After a force-push the old head is on no branch: the checkout lacks it.
+          git cat-file -e "$BASE^{commit}" || git fetch origin "$BASE"
           git worktree add ../base "$BASE"
           cargo build --release -p ferrixd --manifest-path ../base/Cargo.toml --target-dir target/base
           cp target/base/release/ferrixd perf-bin/base
