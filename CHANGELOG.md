@@ -156,7 +156,8 @@ client for moderators and long histories.
   reactions (#232), direct conversations (#233), channels with a key (#235)
   and the nick (#236) are there after a reload; who is away (#234); invitations
   of others (#237); notifications on Android (#243); `WALLOPS` and server
-  notes (#244). `/mode` without arguments shows the modes.
+  notes (#244). `/mode` without arguments shows the modes. The security
+  settings no longer jump when the server's answer arrives.
 
 ## [1.15.0] — 2026-12-23
 

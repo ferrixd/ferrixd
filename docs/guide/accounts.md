@@ -299,8 +299,8 @@ Self-registered accounts are managed from IRC. Replies are standard replies
 | `ACCOUNT EMAIL <address\|*>` | change (or with `*` remove) the address; with verification on, the new address takes effect after `VERIFY` |
 | `ACCOUNT DROP <password>` | delete the account and everything tied to it: channel registrations it founded, its read markers, and the direct messages it wrote (right to erasure). Every session logged in to it is logged out, network-wide |
 
-A command that changed something answers with `NOTE ACCOUNT <code>
-<account>`: `PASSWORD_CHANGED`, `CERT_ADDED`, `CERT_REMOVED`,
+A command that changed something answers with a note for programs
+(`NOTE ACCOUNT <code> <account>`): `PASSWORD_CHANGED`, `CERT_ADDED`, `CERT_REMOVED`,
 `EMAIL_CHANGED`, `DROPPED`, `RESET_REQUESTED`; for [passkeys](#passkeys-webauthn)
 `PASSKEY_ADDED`, `PASSKEY_RENAMED`, `PASSKEY_REMOVED`; for revoked tokens
 `LOGINTOKEN_REVOKED`, `TOKEN_REVOKED`.

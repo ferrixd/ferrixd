@@ -674,6 +674,8 @@ dialog.settings {
 
 .security-status { display: flex; gap: 12px; align-items: flex-start; padding: 14px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); }
 .security-status > .icon { width: 28px; height: 28px; flex: none; }
+.security-status > .spinner { margin: 5px; flex: none; }
+.security-status.waiting > div { visibility: hidden; }
 .security-status p { margin: 2px 0 0; color: var(--text-2); font-size: var(--fs-sm); }
 .security-status.pq { background: color-mix(in srgb, var(--ok) 10%, var(--surface)); border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); }
 .security-status.pq > .icon { color: var(--ok); }

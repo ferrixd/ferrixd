@@ -73,7 +73,8 @@ impl ScramCreds {
 
 fn hmac(key: &[u8], msg: &[u8]) -> [u8; LEN] {
     let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
-        return [0; LEN];
+        // Never a fixed value instead: it would be a key everybody knows.
+        unreachable!("HMAC takes keys of any length")
     };
     mac.update(msg);
     mac.finalize().into_bytes().into()

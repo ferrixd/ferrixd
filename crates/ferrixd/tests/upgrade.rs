@@ -34,7 +34,7 @@ fn fixture(version: &str) -> PathBuf {
 
 /// The accounts in every reference database, with their passwords
 /// (`fixtures/upgrade/accounts.txt`; `ci/upgrade/upgrade.py` creates them).
-fn accounts() -> Vec<(String, String)> {
+fn logins() -> Vec<(String, String)> {
     let list = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/upgrade/accounts.txt"),
     )
@@ -99,7 +99,7 @@ fn check_upgrade(version: &str) {
     let server = open(&db);
 
     // Accounts: both restored, and each logs in with its password.
-    for (name, password) in &accounts() {
+    for (name, password) in &logins() {
         assert!(
             server.accounts.names().iter().any(|n| n == name),
             "{version}: account {name} not restored"
