@@ -9,11 +9,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../src/test_secret.rs"]
+mod test_secret;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use test_secret::pw;
 
 use base64::Engine;
 use ferrix_protocol::Limits;
@@ -153,7 +157,7 @@ impl Net {
             node.server.set_config_path(path);
             node.server.rehash().expect("REHASH");
             // Not in the file, so only after the `REHASH`.
-            let hash = AccountStore::hash_password("operpw", "root").unwrap();
+            let hash = AccountStore::hash_password(pw("operpw"), "root").unwrap();
             node.server.opers.upsert_password("root", hash);
             let tls = ferrixd::tls::SharedServerTls::new(
                 ferrixd::tls::build_server_config(&node.tls()).unwrap(),
@@ -486,7 +490,7 @@ async fn three_servers_agree_through_a_partition_and_a_reconnect() {
     alice.run("MODE #hall +ov carol carol").await;
     net.converged().await;
     carol.run("TOPIC #hall :from the far end").await;
-    carol.send("OPER root operpw").await;
+    carol.send(&format!("OPER root {}", pw("operpw"))).await;
     carol.expect(" 381 ").await;
     let mut bob = net.client(1, "bob").await;
     bob.run("JOIN #hall").await;
@@ -565,9 +569,11 @@ async fn profile_changes_are_announced_across_links() {
     let mut net = Net::new(2).await;
     net.link(0, 1).await;
     let mut setup = net.client(0, "setup").await;
-    setup.run("REGISTER zoe * secret-pass-1").await;
+    setup
+        .run(&format!("REGISTER zoe * {}", pw("secret-pass-1")))
+        .await;
     net.converged().await;
-    let mut zoe = net.sasl_client(0, "zoe", "secret-pass-1").await;
+    let mut zoe = net.sasl_client(0, "zoe", pw("secret-pass-1")).await;
     zoe.run("JOIN #hall").await;
     net.converged().await;
     let mut bob = net.client(1, "bob").await;
@@ -606,14 +612,14 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
     accounts
         .register(
             "zoe",
-            "old password",
+            pw("old password"),
             Some("z@example.test".to_owned()),
             None,
         )
         .unwrap();
     net.nodes[0].server.sync_account("zoe");
     net.converged().await;
-    let mut there = net.sasl_client(2, "zoe", "old password").await;
+    let mut there = net.sasl_client(2, "zoe", pw("old password")).await;
     let config = ferrixd::config::RegistrationConfig {
         verification: ferrixd::config::VerificationMode::Command,
         command: vec!["/bin/true".to_owned()],
@@ -625,11 +631,15 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
     assert!(resets.issue("zoe", created, "THECODE1"));
 
     let mut here = net.client(0, "somebody").await;
-    here.run("ACCOUNT RESET zoe THECODE1 :new password").await;
+    here.run(&format!(
+        "ACCOUNT RESET zoe THECODE1 :{}",
+        pw("new password")
+    ))
+    .await;
     there.expect(" 901 ").await;
     there.run("NICK guest").await;
     net.converged().await;
-    let again = net.sasl_client(1, "zoe", "new password").await;
+    let again = net.sasl_client(1, "zoe", pw("new password")).await;
     net.converged().await;
     drop(again);
     // Only the reset did that: a later change leaves the sessions alone.
@@ -638,7 +648,7 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
         gone.find_remote_user("zoe").is_none()
     })
     .await;
-    let mut there = net.sasl_client(2, "zoe", "new password").await;
+    let mut there = net.sasl_client(2, "zoe", pw("new password")).await;
     net.nodes[0].server.sync_account("zoe");
     net.converged().await;
     assert!(there.run("WHOIS zoe").await.contains(" 330 "));
@@ -652,7 +662,8 @@ async fn profiles_follow_remote_joins_logins_and_bursts() {
     net.link(0, 1).await;
     let mut zoe = net.client(0, "zoe").await;
     zoe.run("CAP REQ :draft/metadata-3 batch").await;
-    zoe.run("REGISTER zoe * secret-pass-1").await;
+    zoe.run(&format!("REGISTER zoe * {}", pw("secret-pass-1")))
+        .await;
     zoe.run("METADATA * SET display-name :Zoe").await;
     let mut bob = net.client(1, "bob").await;
     bob.run("CAP REQ :draft/metadata-3 batch").await;
@@ -669,12 +680,12 @@ async fn profiles_follow_remote_joins_logins_and_bursts() {
     lola.run("JOIN #hall").await;
     net.converged().await;
     assert!(!bob.run("PING x").await.contains("display-name"));
-    log_in(&mut lola, "zoe", "secret-pass-1").await;
+    log_in(&mut lola, "zoe", pw("secret-pass-1")).await;
     bob.expect(" 761 bob lola display-name * :Zoe").await;
 
     // A session on bob's own server changes the profile of the others.
     let mut here = net.client(1, "here").await;
-    log_in(&mut here, "zoe", "secret-pass-1").await;
+    log_in(&mut here, "zoe", pw("secret-pass-1")).await;
     here.run("METADATA * SET display-name :Zed").await;
     let changed = bob.run("PING x").await;
     for nick in ["zoe", "lola"] {
@@ -707,7 +718,7 @@ async fn remote_users_are_shown_with_their_server_s_name() {
     net.link(1, 2).await;
     let mut alice = net.client(0, "alice").await;
     alice.run("JOIN #hall").await;
-    alice.send("OPER root operpw").await;
+    alice.send(&format!("OPER root {}", pw("operpw"))).await;
     alice.expect(" 381 ").await;
     let mut bob = net.client(1, "bob").await;
     let mut carol = net.client(2, "carol").await;
@@ -815,9 +826,9 @@ async fn a_registered_channel_s_saved_state_reaches_the_others() {
     net.nodes[0]
         .server
         .accounts
-        .set_password("alice", "pw")
+        .set_password("alice", pw("pw"))
         .unwrap();
-    let mut alice = net.sasl_client(0, "alice", "pw").await;
+    let mut alice = net.sasl_client(0, "alice", pw("pw")).await;
     alice.run("JOIN #reg").await;
     let reply = alice.run("REGISTER #reg").await;
     assert!(
@@ -863,11 +874,11 @@ async fn joining_an_empty_registered_channel_elsewhere_makes_no_operator() {
             net.nodes[node]
                 .server
                 .accounts
-                .set_password(account, "pw")
+                .set_password(account, pw("pw"))
                 .unwrap();
         }
     }
-    let mut alice = net.sasl_client(0, "alice", "pw").await;
+    let mut alice = net.sasl_client(0, "alice", pw("pw")).await;
     alice.run("JOIN #reg").await;
     alice.run("REGISTER #reg").await;
     alice.run("CHANNEL #reg ACCESS ADD bob OP").await;
@@ -876,7 +887,7 @@ async fn joining_an_empty_registered_channel_elsewhere_makes_no_operator() {
 
     // Neither a guest nor an account without access.
     let mut carol = net.client(2, "carol").await;
-    let mut dave = net.sasl_client(2, "dave", "pw").await;
+    let mut dave = net.sasl_client(2, "dave", pw("pw")).await;
     for conn in [&mut carol, &mut dave] {
         conn.run("JOIN #reg").await;
         let state = net.converged().await;
@@ -889,7 +900,7 @@ async fn joining_an_empty_registered_channel_elsewhere_makes_no_operator() {
     }
 
     // Who has access keeps the status.
-    let mut bob = net.sasl_client(2, "bob", "pw").await;
+    let mut bob = net.sasl_client(2, "bob", pw("pw")).await;
     bob.run("JOIN #reg").await;
     let state = net.converged().await;
     assert!(state["#reg members"].contains(":10"), "{state:?}");
@@ -953,7 +964,7 @@ async fn nick_collisions_leave_one_holder_everywhere() {
     for nick in ["near", "edge", "mixed"] {
         let uid = state[&format!("user {nick}")].split(' ').next().unwrap();
         // SIDs ascend with the node number: the left half's users win.
-        assert!(uid.starts_with("10A") || uid.starts_with("20B"), "{uid}");
+        assert!(uid.starts_with("10A") || uid.starts_with("20B"));
         assert!(state["#n members"].contains(uid));
     }
     assert_eq!(state["#n members"].matches(':').count(), 3, "{state:?}");
@@ -984,7 +995,7 @@ async fn random_partitions(seed: u64) {
     let mut clients = Vec::new();
     for i in 0..8 {
         let mut conn = net.client(i % 4, &format!("u{i}")).await;
-        conn.send("OPER root operpw").await;
+        conn.send(&format!("OPER root {}", pw("operpw"))).await;
         conn.expect(" 381 ").await;
         clients.push(conn);
     }
@@ -1051,7 +1062,7 @@ async fn random_partitions(seed: u64) {
                 conn.send(&format!("NICK r{round}x{i}")).await;
                 conn.send(&format!("USER u{i} 0 * :Real u{i}")).await;
                 conn.expect(" 001 ").await;
-                conn.send("OPER root operpw").await;
+                conn.send(&format!("OPER root {}", pw("operpw"))).await;
                 conn.expect(" 381 ").await;
             }
         }
@@ -1137,9 +1148,9 @@ async fn an_operator_changes_modes_for_a_remote_member() {
     net.converged().await;
     bob.run("JOIN #m").await;
     net.converged().await;
-    let hash = AccountStore::hash_password("pw", "root").unwrap();
+    let hash = AccountStore::hash_password(pw("pw"), "root").unwrap();
     net.nodes[1].server.opers.upsert_password("root", hash);
-    bob.run("OPER root pw").await;
+    bob.run(&format!("OPER root {}", pw("pw"))).await;
     let done = bob.run("SAMODE #m -o+o alice bob").await;
     assert!(done.contains("-o+o alice bob"), "{done}");
     alice.expect("-o+o alice bob").await;

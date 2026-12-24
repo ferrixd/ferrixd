@@ -1717,6 +1717,7 @@ impl Style {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     #[test]
     fn cli_definition_is_valid() {
@@ -1900,11 +1901,11 @@ mod tests {
     #[test]
     fn hashing_produces_verifiable_argon2() {
         use argon2::{PasswordHash, PasswordVerifier};
-        let hash = hash_argon2("hunter2").expect("hashing should succeed");
+        let hash = hash_argon2(pw("hunter2")).expect("hashing should succeed");
         let parsed = PasswordHash::new(&hash).expect("valid PHC string");
         assert!(
             Argon2::default()
-                .verify_password(b"hunter2", &parsed)
+                .verify_password(pw("hunter2").as_bytes(), &parsed)
                 .is_ok()
         );
         assert!(

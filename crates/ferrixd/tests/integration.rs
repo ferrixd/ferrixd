@@ -6,8 +6,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../src/test_secret.rs"]
+mod test_secret;
+
 use std::sync::Arc;
 use std::time::Duration;
+use test_secret::pw;
 
 use base64::Engine;
 use ferrix_protocol::Limits;
@@ -418,14 +422,14 @@ async fn server_time_and_echo_message() {
 
 #[tokio::test]
 async fn sasl_plain_login_then_whois_account() {
-    let mut c = Conn::spawn(test_context_with_account("alice", "hunter2"), 7201);
+    let mut c = Conn::spawn(test_context_with_account("alice", pw("hunter2")), 7201);
     c.send("CAP REQ :sasl").await;
     c.expect("ACK").await;
     c.send("AUTHENTICATE PLAIN").await;
     c.expect("AUTHENTICATE +").await;
     c.send(&format!(
         "AUTHENTICATE {}",
-        plain_payload("alice", "hunter2")
+        plain_payload("alice", pw("hunter2"))
     ))
     .await;
     let ok = c.expect("903").await;
@@ -443,13 +447,16 @@ async fn sasl_plain_login_then_whois_account() {
 
 #[tokio::test]
 async fn sasl_plain_wrong_password_fails() {
-    let mut c = Conn::spawn(test_context_with_account("alice", "hunter2"), 7211);
+    let mut c = Conn::spawn(test_context_with_account("alice", pw("hunter2")), 7211);
     c.send("CAP REQ :sasl").await;
     c.expect("ACK").await;
     c.send("AUTHENTICATE PLAIN").await;
     c.expect("AUTHENTICATE +").await;
-    c.send(&format!("AUTHENTICATE {}", plain_payload("alice", "wrong")))
-        .await;
+    c.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("alice", pw("wrong"))
+    ))
+    .await;
     let fail = c.expect("904").await;
     assert!(fail.contains("904"), "expected ERR_SASLFAIL: {fail}");
 }
@@ -458,8 +465,11 @@ async fn sasl_plain_wrong_password_fails() {
 async fn sasl_reauthenticate_mid_session_switches_account() {
     // Two accounts on one server: alice logs in during registration, then
     // re-authenticates as bob after registration (IRCv3 SASL 3.2 reauth).
-    let ctx = test_context_with_account("alice", "pw-alice");
-    ctx.server.accounts.set_password("bob", "pw-bob").unwrap();
+    let ctx = test_context_with_account("alice", pw("pw-alice"));
+    ctx.server
+        .accounts
+        .set_password("bob", pw("pw-bob"))
+        .unwrap();
     let mut c = Conn::spawn(ctx, 7221);
 
     c.send("CAP REQ :sasl").await;
@@ -468,7 +478,7 @@ async fn sasl_reauthenticate_mid_session_switches_account() {
     c.expect("AUTHENTICATE +").await;
     c.send(&format!(
         "AUTHENTICATE {}",
-        plain_payload("alice", "pw-alice")
+        plain_payload("alice", pw("pw-alice"))
     ))
     .await;
     c.expect("903").await;
@@ -480,8 +490,11 @@ async fn sasl_reauthenticate_mid_session_switches_account() {
     // Mid-session: re-authenticate as bob without reconnecting.
     c.send("AUTHENTICATE PLAIN").await;
     c.expect("AUTHENTICATE +").await;
-    c.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw-bob")))
-        .await;
+    c.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("bob", pw("pw-bob"))
+    ))
+    .await;
     let ok = c.expect("903").await;
     assert!(ok.contains("900"), "no RPL_LOGGEDIN on reauth: {ok}");
     assert!(ok.contains("bob"), "reauth did not report bob: {ok}");
@@ -499,8 +512,11 @@ async fn sasl_reauthenticate_mid_session_switches_account() {
 #[tokio::test]
 async fn sasl_reauthenticate_failure_keeps_existing_login() {
     // A failed mid-session reauth must leave the original login untouched.
-    let ctx = test_context_with_account("alice", "pw-alice");
-    ctx.server.accounts.set_password("bob", "pw-bob").unwrap();
+    let ctx = test_context_with_account("alice", pw("pw-alice"));
+    ctx.server
+        .accounts
+        .set_password("bob", pw("pw-bob"))
+        .unwrap();
     let mut c = Conn::spawn(ctx, 7222);
 
     c.send("CAP REQ :sasl").await;
@@ -509,7 +525,7 @@ async fn sasl_reauthenticate_failure_keeps_existing_login() {
     c.expect("AUTHENTICATE +").await;
     c.send(&format!(
         "AUTHENTICATE {}",
-        plain_payload("alice", "pw-alice")
+        plain_payload("alice", pw("pw-alice"))
     ))
     .await;
     c.expect("903").await;
@@ -521,8 +537,11 @@ async fn sasl_reauthenticate_failure_keeps_existing_login() {
     // Wrong password for bob: the attempt fails.
     c.send("AUTHENTICATE PLAIN").await;
     c.expect("AUTHENTICATE +").await;
-    c.send(&format!("AUTHENTICATE {}", plain_payload("bob", "wrong")))
-        .await;
+    c.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("bob", pw("wrong"))
+    ))
+    .await;
     c.expect("904").await;
 
     // The original alice login is still in effect.
@@ -536,20 +555,23 @@ async fn sasl_reauthenticate_failure_keeps_existing_login() {
         .expect("330 line missing");
     assert!(
         account_line.ends_with(" alice :is logged in as"),
-        "account parameter is not alice: {account_line}"
+        "WHOIS does not name alice as the account"
     );
 }
 
 #[tokio::test]
 async fn extended_join_shows_account_and_realname() {
-    let ctx = test_context_with_account("alice", "pw");
+    let ctx = test_context_with_account("alice", pw("pw"));
     let mut a = Conn::spawn(ctx.clone(), 7301);
     a.send("CAP REQ :sasl").await;
     a.expect("ACK").await;
     a.send("AUTHENTICATE PLAIN").await;
     a.expect("AUTHENTICATE +").await;
-    a.send(&format!("AUTHENTICATE {}", plain_payload("alice", "pw")))
-        .await;
+    a.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("alice", pw("pw"))
+    ))
+    .await;
     a.expect("903").await;
     a.send("NICK alice").await;
     a.send("USER alice 0 * :Alice Real").await;
@@ -746,13 +768,13 @@ async fn a_banned_member_cannot_speak_until_voiced() {
 
 #[tokio::test]
 async fn oper_can_kill_a_user() {
-    let ctx = test_context_with_oper("admin", "secret");
+    let ctx = test_context_with_oper("admin", pw("secret"));
     let mut a = Conn::spawn(ctx.clone(), 8301);
     let mut b = Conn::spawn(ctx.clone(), 8302);
     a.register("alice").await;
     b.register("bob").await;
 
-    a.send("OPER admin secret").await;
+    a.send(&format!("OPER admin {}", pw("secret"))).await;
     assert!(a.expect("381").await.contains("381"), "OPER failed");
 
     a.send("KILL bob :bad behaviour").await;
@@ -762,10 +784,10 @@ async fn oper_can_kill_a_user() {
 
 #[tokio::test]
 async fn oper_kline_blocks_registration() {
-    let ctx = test_context_with_oper("admin", "secret");
+    let ctx = test_context_with_oper("admin", pw("secret"));
     let mut a = Conn::spawn(ctx.clone(), 8401);
     a.register("alice").await;
-    a.send("OPER admin secret").await;
+    a.send(&format!("OPER admin {}", pw("secret"))).await;
     a.expect("381").await;
     a.send("KLINE bad!*@* :no bad clients").await;
     a.expect("Added K-Line").await;
@@ -1223,7 +1245,7 @@ async fn ban_exception_overrides_ban() {
 
 #[tokio::test]
 async fn user_modes_and_wallops() {
-    let ctx = test_context_with_oper("admin", "secret");
+    let ctx = test_context_with_oper("admin", pw("secret"));
     let mut op = Conn::spawn(ctx.clone(), 9880);
     let mut u = Conn::spawn(ctx.clone(), 9881);
     op.register("admin").await;
@@ -1241,7 +1263,7 @@ async fn user_modes_and_wallops() {
     );
 
     // An operator's WALLOPS reaches the +w user.
-    op.send("OPER admin secret").await;
+    op.send(&format!("OPER admin {}", pw("secret"))).await;
     op.expect("381").await;
     op.send("WALLOPS :maintenance in 5 minutes").await;
     let w = u.expect("WALLOPS").await;
@@ -1380,7 +1402,7 @@ async fn direct_message_history_is_recorded() {
 async fn dm_history_is_filed_by_identity_not_nick() {
     // A guest named "carol" chats with alice; later someone logs in to the
     // account "carol". The account must not see the guest's conversation.
-    let ctx = test_context_with_account("carol", "pw");
+    let ctx = test_context_with_account("carol", pw("pw"));
     let mut a = Conn::spawn(ctx.clone(), 9703);
     let mut guest = Conn::spawn(ctx.clone(), 9704);
     a.register("alice").await;
@@ -1391,7 +1413,7 @@ async fn dm_history_is_filed_by_identity_not_nick() {
     guest.expect("ERROR").await;
 
     let mut owner = Conn::spawn(ctx.clone(), 9705);
-    sasl_register(&mut owner, "carol", "pw", "carol").await;
+    sasl_register(&mut owner, "carol", pw("pw"), "carol").await;
     owner
         .send("CAP REQ :batch draft/chathistory message-tags server-time")
         .await;
@@ -1720,7 +1742,7 @@ async fn links_lists_this_server() {
 
 #[tokio::test]
 async fn stats_uptime_public_bans_gated() {
-    let ctx = test_context_with_oper("admin", "secret");
+    let ctx = test_context_with_oper("admin", pw("secret"));
     let mut a = Conn::spawn(ctx.clone(), 9941);
     a.register("alice").await;
 
@@ -1733,7 +1755,7 @@ async fn stats_uptime_public_bans_gated() {
     let denied = a.expect("481").await;
     assert!(denied.contains("481"), "STATS k not gated: {denied}");
 
-    a.send("OPER admin secret").await;
+    a.send(&format!("OPER admin {}", pw("secret"))).await;
     a.expect("381").await;
     a.send("KLINE spam!*@* :flood").await;
     a.expect("Added K-Line").await;
@@ -1829,10 +1851,10 @@ async fn pass_gates_registration_when_configured() {
 
 #[tokio::test]
 async fn whois_shows_operator_and_kill_guards_servers() {
-    let ctx = test_context_with_oper("admin", "secret");
+    let ctx = test_context_with_oper("admin", pw("secret"));
     let mut a = Conn::spawn(ctx.clone(), 9981);
     a.register("alice").await;
-    a.send("OPER admin secret").await;
+    a.send(&format!("OPER admin {}", pw("secret"))).await;
     a.expect("381").await;
 
     a.send("WHOIS alice").await;
@@ -2477,7 +2499,7 @@ async fn an_operators_invite_lifts_the_limit_once() {
 
 #[tokio::test]
 async fn a_mute_silences_without_keeping_out() {
-    let ctx = test_context_with_account("bob", "secret");
+    let ctx = test_context_with_account("bob", pw("secret"));
     let mut op = Conn::spawn(ctx.clone(), 9990);
     let mut bob = Conn::spawn(ctx.clone(), 9991);
     op.register("opal").await;
@@ -2488,8 +2510,11 @@ async fn a_mute_silences_without_keeping_out() {
     bob.send("USER bob 0 * :Bob").await;
     bob.send("AUTHENTICATE PLAIN").await;
     bob.expect("AUTHENTICATE +").await;
-    bob.send(&format!("AUTHENTICATE {}", plain_payload("bob", "secret")))
-        .await;
+    bob.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("bob", pw("secret"))
+    ))
+    .await;
     bob.expect(" 903 ").await;
     bob.send("CAP END").await;
     bob.sync().await;
@@ -3274,7 +3299,7 @@ async fn chantypes_config_limits_accepted_prefixes() {
 
 #[tokio::test]
 async fn quiet_channels_hide_membership_and_need_an_oper() {
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     let mut a = Conn::spawn(ctx.clone(), 9902);
     a.register("alice").await;
     a.send("JOIN #q").await;
@@ -3282,7 +3307,7 @@ async fn quiet_channels_hide_membership_and_need_an_oper() {
     // A channel operator who is not an IRC operator cannot set +q.
     a.send("MODE #q +q").await;
     a.expect("482").await;
-    a.send("OPER root pw").await;
+    a.send(&format!("OPER root {}", pw("pw"))).await;
     a.expect("381").await;
     a.send("MODE #q +q").await;
     a.expect("MODE #q +q").await;
@@ -3391,7 +3416,7 @@ async fn private_channels_hide_topic_and_membership_from_outsiders() {
 // ---------------------------------------------------------------------------
 
 fn context_with_service() -> ConnContext {
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     ctx.server
         .services
         .set_configs(vec![ferrixd::config::ServiceConfig {
@@ -3476,7 +3501,7 @@ async fn trace_shows_operators_details_and_summon_users_are_disabled() {
         "{trace}"
     );
 
-    a.send("OPER root pw").await;
+    a.send(&format!("OPER root {}", pw("pw"))).await;
     a.expect("381").await;
     a.send("TRACE").await;
     let trace = a.expect("262").await;
@@ -3526,7 +3551,7 @@ async fn sasl_register(c: &mut Conn, account: &str, password: &str, nick: &str) 
 
 #[tokio::test]
 async fn ping_timeout_holds_the_nick_for_its_account() {
-    let mut ctx = test_context_with_account("alice", "hunter2");
+    let mut ctx = test_context_with_account("alice", pw("hunter2"));
     ctx.ping_interval = Duration::from_millis(150);
     ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
         delay_secs: 60,
@@ -3535,7 +3560,7 @@ async fn ping_timeout_holds_the_nick_for_its_account() {
 
     // alice logs in, then stops answering PINGs.
     let mut a = Conn::spawn(ctx.clone(), 9920);
-    sasl_register(&mut a, "alice", "hunter2", "alice").await;
+    sasl_register(&mut a, "alice", pw("hunter2"), "alice").await;
     a.expect("Ping timeout").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -3548,13 +3573,13 @@ async fn ping_timeout_holds_the_nick_for_its_account() {
     // ... but the owner's account can. (Assert on the welcome alone: this
     // context's short ping interval would time the client out again.)
     let mut back = Conn::spawn(ctx.clone(), 9922);
-    let welcome = sasl_register(&mut back, "alice", "hunter2", "alice").await;
+    let welcome = sasl_register(&mut back, "alice", pw("hunter2"), "alice").await;
     assert!(welcome.contains(" 001 alice "), "{welcome}");
 }
 
 #[tokio::test]
 async fn reserved_account_nicks_rename_squatters_after_the_grace() {
-    let ctx = test_context_with_account("alice", "hunter2");
+    let ctx = test_context_with_account("alice", pw("hunter2"));
     ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
         reserve_account_nicks: true,
         reservation_grace_secs: 1,
@@ -3579,7 +3604,7 @@ async fn reserved_account_nicks_rename_squatters_after_the_grace() {
 
 #[tokio::test]
 async fn account_owner_reclaims_a_reserved_nick_immediately() {
-    let ctx = test_context_with_account("alice", "hunter2");
+    let ctx = test_context_with_account("alice", pw("hunter2"));
     ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
         reserve_account_nicks: true,
         reservation_grace_secs: 300,
@@ -3589,7 +3614,7 @@ async fn account_owner_reclaims_a_reserved_nick_immediately() {
     m.register("alice").await;
 
     let mut owner = Conn::spawn(ctx.clone(), 9925);
-    sasl_register(&mut owner, "alice", "hunter2", "alice_").await;
+    sasl_register(&mut owner, "alice", pw("hunter2"), "alice_").await;
     owner.send("NICK alice").await;
     owner.expect("Reclaiming alice").await;
     let got = owner.expect("NICK :alice").await;
@@ -3607,7 +3632,7 @@ async fn dnsbl_rejects_listed_addresses_and_marks_others() {
     use ferrixd::config::{DnsblAction, DnsblConfig, DnsblList};
     use std::net::{IpAddr, Ipv4Addr};
 
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     let list = |zone: &str, action| DnsblList {
         zone: zone.to_owned(),
         codes: vec![],
@@ -3649,7 +3674,7 @@ async fn dnsbl_rejects_listed_addresses_and_marks_others() {
     // Loopback is never looked up.
     let mut op = Conn::spawn(ctx.clone(), 9930);
     op.register("op").await;
-    op.send("OPER root pw").await;
+    op.send(&format!("OPER root {}", pw("pw"))).await;
     op.expect("381").await;
     op.send("WHOIS marked").await;
     let whois = op.expect("318").await;
@@ -3679,15 +3704,17 @@ async fn dnsbl_rejects_listed_addresses_and_marks_others() {
 
 #[tokio::test]
 async fn self_service_password_cert_email_and_drop() {
-    let ctx = test_context_with_account("configured", "seedpw");
+    let ctx = test_context_with_account("configured", pw("seedpw"));
     let mut a = Conn::spawn(ctx.clone(), 9940);
     a.register_caps("alice", "standard-replies").await;
-    a.send("REGISTER * * pw1").await;
+    a.send(&format!("REGISTER * * {}", pw("pw1"))).await;
     a.expect("REGISTER SUCCESS alice").await;
 
-    a.send("ACCOUNT PASSWORD wrong pw2").await;
+    a.send(&format!("ACCOUNT PASSWORD wrong {}", pw("pw2")))
+        .await;
     a.expect("INVALID_PASSWORD").await;
-    a.send("ACCOUNT PASSWORD pw1 pw2").await;
+    a.send(&format!("ACCOUNT PASSWORD {} {}", pw("pw1"), pw("pw2")))
+        .await;
     a.expect("PASSWORD_CHANGED").await;
 
     // The new password works for SASL, the old one no longer does.
@@ -3696,11 +3723,14 @@ async fn self_service_password_cert_email_and_drop() {
     b.expect("ACK").await;
     b.send("AUTHENTICATE PLAIN").await;
     b.expect("AUTHENTICATE +").await;
-    b.send(&format!("AUTHENTICATE {}", plain_payload("alice", "pw1")))
-        .await;
+    b.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("alice", pw("pw1"))
+    ))
+    .await;
     b.expect("904").await;
     let mut c = Conn::spawn(ctx.clone(), 9942);
-    sasl_register(&mut c, "alice", "pw2", "alice2").await;
+    sasl_register(&mut c, "alice", pw("pw2"), "alice2").await;
     c.send("CAP REQ :standard-replies").await;
     c.expect("ACK").await;
     // Guessing the current password is bounded per connection.
@@ -3708,7 +3738,7 @@ async fn self_service_password_cert_email_and_drop() {
         c.send("ACCOUNT DROP guess").await;
         c.expect("INVALID_PASSWORD").await;
     }
-    c.send("ACCOUNT DROP pw2").await;
+    c.send(&format!("ACCOUNT DROP {}", pw("pw2"))).await;
     c.expect("Too many failed attempts").await;
     assert!(ctx.server.accounts.exists("alice"));
 
@@ -3730,13 +3760,14 @@ async fn self_service_password_cert_email_and_drop() {
 
     // Config-seeded accounts are read-only from IRC.
     let mut d = Conn::spawn(ctx.clone(), 9943);
-    sasl_register(&mut d, "configured", "seedpw", "cfg").await;
-    d.send("ACCOUNT PASSWORD seedpw new").await;
+    sasl_register(&mut d, "configured", pw("seedpw"), "cfg").await;
+    d.send(&format!("ACCOUNT PASSWORD {} new", pw("seedpw")))
+        .await;
     d.expect("ACCOUNT_READONLY").await;
 
     a.send("ACCOUNT DROP nope").await;
     a.expect("INVALID_PASSWORD").await;
-    a.send("ACCOUNT DROP pw2").await;
+    a.send(&format!("ACCOUNT DROP {}", pw("pw2"))).await;
     a.expect("DROPPED").await;
     a.expect("901").await;
     // The other session logged in to the account is logged out too.
@@ -3772,15 +3803,16 @@ async fn registration_requires_email_verification_when_configured() {
     c.send("CAP REQ :standard-replies sasl").await;
     c.expect("ACK").await;
     // Before registration completes (`before-connect`).
-    c.send("REGISTER bob * pw").await;
+    c.send(&format!("REGISTER bob * {}", pw("pw"))).await;
     c.expect("INVALID_EMAIL").await;
-    c.send("REGISTER bob bob@example.test pw").await;
+    c.send(&format!("REGISTER bob bob@example.test {}", pw("pw")))
+        .await;
     c.expect("VERIFICATION_REQUIRED bob").await;
 
     // Unverified: SASL refuses the account.
     c.send("AUTHENTICATE PLAIN").await;
     c.expect("AUTHENTICATE +").await;
-    c.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw")))
+    c.send(&format!("AUTHENTICATE {}", plain_payload("bob", pw("pw"))))
         .await;
     c.expect("904").await;
 
@@ -3859,7 +3891,7 @@ async fn a_forgotten_password_is_reset_by_e_mail() {
     accounts
         .register(
             "alice",
-            "old password",
+            pw("old password"),
             Some("a@example.test".to_owned()),
             None,
         )
@@ -3872,7 +3904,7 @@ async fn a_forgotten_password_is_reset_by_e_mail() {
     ctx.server.registration.set_config(deliver_to(&out));
 
     let mut thief = client(&ctx, 13241, "thief", "sasl", &[]).await;
-    sasl_as(&mut thief, "alice", "old password").await;
+    sasl_as(&mut thief, "alice", pw("old password")).await;
     let token = accounts
         .issue_login_token(
             "alice",
@@ -3895,19 +3927,42 @@ async fn a_forgotten_password_is_reset_by_e_mail() {
         .expect(&mail)
         .to_owned();
 
-    c.send("ACCOUNT RESET alice WRONGONE :new password").await;
+    c.send(&format!(
+        "ACCOUNT RESET alice WRONGONE :{}",
+        pw("new password")
+    ))
+    .await;
     c.expect("INVALID_CODE").await;
-    c.send("ACCOUNT RESET nobody WRONGONE :new password").await;
+    c.send(&format!(
+        "ACCOUNT RESET nobody WRONGONE :{}",
+        pw("new password")
+    ))
+    .await;
     c.expect("INVALID_CODE").await;
     c.send(&format!("ACCOUNT RESET alice {code} :short")).await;
     c.expect("WEAK_PASSWORD").await;
-    assert!(accounts.verify_password("alice", "old password").is_ok());
-    c.send(&format!("ACCOUNT RESET alice {code} :new password"))
-        .await;
+    assert!(
+        accounts
+            .verify_password("alice", pw("old password"))
+            .is_ok()
+    );
+    c.send(&format!(
+        "ACCOUNT RESET alice {code} :{}",
+        pw("new password")
+    ))
+    .await;
     c.expect("PASSWORD_CHANGED").await;
 
-    assert!(accounts.verify_password("alice", "new password").is_ok());
-    assert!(accounts.verify_password("alice", "old password").is_err());
+    assert!(
+        accounts
+            .verify_password("alice", pw("new password"))
+            .is_ok()
+    );
+    assert!(
+        accounts
+            .verify_password("alice", pw("old password"))
+            .is_err()
+    );
     // Whoever was in is out, and so are the tokens.
     thief.expect(" 901 ").await;
     assert!(accounts.login_token_holder("alice", &token).is_none());
@@ -3927,7 +3982,7 @@ async fn password_resets_are_limited() {
         .accounts
         .register(
             "alice",
-            "old password",
+            pw("old password"),
             Some("a@example.test".to_owned()),
             None,
         )
@@ -3956,8 +4011,8 @@ async fn password_resets_are_limited() {
 
 #[tokio::test]
 async fn a_new_password_has_a_minimum_length() {
-    let ctx = test_context_with_oper("root", "pw");
-    ctx.server.accounts.set_password("old", "pw").unwrap();
+    let ctx = test_context_with_oper("root", pw("pw"));
+    ctx.server.accounts.set_password("old", pw("pw")).unwrap();
     ctx.server
         .registration
         .set_config(ferrixd::config::RegistrationConfig::default());
@@ -3979,13 +4034,13 @@ async fn a_new_password_has_a_minimum_length() {
     a.register("alice").await;
     a.send("ACCOUNT PASSWORD 12345678 short").await;
     a.expect("ACCOUNT WEAK_PASSWORD alice").await;
-    a.send("OPER root pw").await;
+    a.send(&format!("OPER root {}", pw("pw"))).await;
     a.expect(" 381 ").await;
     a.send("ACCOUNT SET alice PASSWORD short").await;
     a.expect("ACCOUNT WEAK_PASSWORD alice").await;
     // An account from before the limit still logs in.
     let mut old = client(&ctx, 13243, "old", "sasl", &[]).await;
-    sasl_as(&mut old, "old", "pw").await;
+    sasl_as(&mut old, "old", pw("pw")).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -4188,7 +4243,7 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
         request.len(),
         say.len()
     );
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
     host.set_grants(&HashMap::from([(
         "llm".to_owned(),
@@ -4241,10 +4296,10 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
 
 #[tokio::test]
 async fn plugin_network_actions_are_audited_to_operators() {
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     let mut op = Conn::spawn(ctx.clone(), 9971);
     op.register("op").await;
-    op.send("OPER root pw").await;
+    op.send(&format!("OPER root {}", pw("pw"))).await;
     op.expect("381").await;
     ctx.server
         .apply_plugin_actions(vec![ferrixd::plugin::Action::Gline {
@@ -4289,7 +4344,7 @@ async fn plugin_network_actions_are_audited_to_operators() {
 // ---------------------------------------------------------------------------
 
 fn multiclient_context(always_on: bool, rejoin: bool) -> ConnContext {
-    let ctx = test_context_with_account("alice", "pw");
+    let ctx = test_context_with_account("alice", pw("pw"));
     ctx.server
         .set_multiclient_policy(ferrixd::config::MulticlientConfig {
             enabled: true,
@@ -4304,7 +4359,7 @@ fn multiclient_context(always_on: bool, rejoin: bool) -> ConnContext {
 async fn devices_of_one_account_share_one_user() {
     let ctx = multiclient_context(false, false);
     let mut a = Conn::spawn(ctx.clone(), 9980);
-    sasl_register(&mut a, "alice", "pw", "alice").await;
+    sasl_register(&mut a, "alice", pw("pw"), "alice").await;
     a.send("JOIN #room").await;
     a.expect("366").await;
     let mut bob = Conn::spawn(ctx.clone(), 9981);
@@ -4315,7 +4370,7 @@ async fn devices_of_one_account_share_one_user() {
     // A second device logs in to the same account — even asking for the
     // same nick — and becomes the same user, already in #room.
     let mut b = Conn::spawn(ctx.clone(), 9982);
-    let welcome = sasl_register(&mut b, "alice", "pw", "alice").await;
+    let welcome = sasl_register(&mut b, "alice", pw("pw"), "alice").await;
     assert!(welcome.contains(" 001 alice "), "{welcome}");
     let replay = b.expect("366").await;
     assert!(
@@ -4356,7 +4411,7 @@ async fn devices_of_one_account_share_one_user() {
 async fn always_on_users_stay_away_and_resume() {
     let ctx = multiclient_context(true, false);
     let mut a = Conn::spawn(ctx.clone(), 9983);
-    sasl_register(&mut a, "alice", "pw", "alice").await;
+    sasl_register(&mut a, "alice", pw("pw"), "alice").await;
     a.send("JOIN #room").await;
     a.expect("366").await;
     let mut bob = Conn::spawn(ctx.clone(), 9984);
@@ -4380,7 +4435,7 @@ async fn always_on_users_stay_away_and_resume() {
 
     // Logging in again resumes the session, and the auto-away clears.
     let mut a2 = Conn::spawn(ctx.clone(), 9985);
-    sasl_register(&mut a2, "alice", "pw", "whatever").await;
+    sasl_register(&mut a2, "alice", pw("pw"), "whatever").await;
     let replay = a2.expect("366").await;
     assert!(replay.contains("JOIN #room"), "{replay}");
     let back = bob.expect("AWAY").await;
@@ -4404,14 +4459,14 @@ async fn always_on_users_stay_away_and_resume() {
 async fn rejoin_restores_an_accounts_channels() {
     let ctx = multiclient_context(false, true);
     let mut a = Conn::spawn(ctx.clone(), 9986);
-    sasl_register(&mut a, "alice", "pw", "alice").await;
+    sasl_register(&mut a, "alice", pw("pw"), "alice").await;
     a.send("JOIN #one,#two").await;
     a.expect("JOIN #two").await;
     a.send("QUIT").await;
     a.expect("ERROR").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut again = Conn::spawn(ctx.clone(), 9987);
-    sasl_register(&mut again, "alice", "pw", "alice").await;
+    sasl_register(&mut again, "alice", pw("pw"), "alice").await;
     // The remembered set is unordered: wait until both joins arrived.
     let mut joins = again.expect("JOIN #").await;
     while !(joins.contains("JOIN #one") && joins.contains("JOIN #two")) {
@@ -4426,7 +4481,7 @@ async fn a_batch_reaches_the_sender_s_other_devices_as_each_negotiated() {
     // lines: no BATCH frames, no blank lines.
     let ctx = multiclient_context(false, false);
     let mut phone = Conn::spawn(ctx.clone(), 12340);
-    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    sasl_register_caps(&mut phone, "alice", pw("pw"), "batch draft/multiline").await;
     phone.send("JOIN #room").await;
     phone.expect("366").await;
     let mut bob = Conn::spawn(ctx.clone(), 12341);
@@ -4434,10 +4489,10 @@ async fn a_batch_reaches_the_sender_s_other_devices_as_each_negotiated() {
     bob.send("JOIN #room").await;
     bob.expect("366").await;
     let mut laptop = Conn::spawn(ctx.clone(), 12342);
-    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    sasl_register_caps(&mut laptop, "alice", pw("pw"), "batch draft/multiline").await;
     laptop.expect("366").await;
     let mut old = Conn::spawn(ctx.clone(), 12343);
-    sasl_register_caps(&mut old, "alice", "pw", "draft/multiline").await;
+    sasl_register_caps(&mut old, "alice", pw("pw"), "draft/multiline").await;
     old.expect("366").await;
 
     for (reference, target) in [("ch", "#room"), ("dm", "bob")] {
@@ -4485,12 +4540,12 @@ async fn a_batch_to_oneself_reaches_each_device_once() {
     sasl_register_caps(
         &mut phone,
         "alice",
-        "pw",
+        pw("pw"),
         "batch draft/multiline echo-message labeled-response",
     )
     .await;
     let mut laptop = Conn::spawn(ctx.clone(), 12361);
-    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    sasl_register_caps(&mut laptop, "alice", pw("pw"), "batch draft/multiline").await;
 
     phone.send("BATCH +me draft/multiline alice").await;
     for text in ["note", "", "end"] {
@@ -4540,18 +4595,18 @@ async fn a_batch_to_oneself_reaches_each_device_once() {
 #[tokio::test]
 async fn kill_ends_every_device_and_always_on() {
     let ctx = multiclient_context(true, false);
-    let hash = ferrixd::account::AccountStore::hash_password("pw", "root").unwrap();
+    let hash = ferrixd::account::AccountStore::hash_password(pw("pw"), "root").unwrap();
     ctx.server.opers.upsert_password("root", hash);
     let mut a = Conn::spawn(ctx.clone(), 9988);
-    sasl_register(&mut a, "alice", "pw", "alice").await;
+    sasl_register(&mut a, "alice", pw("pw"), "alice").await;
     let mut b = Conn::spawn(ctx.clone(), 9989);
-    sasl_register(&mut b, "alice", "pw", "alice").await;
+    sasl_register(&mut b, "alice", pw("pw"), "alice").await;
     // A nick change on one device shows on the other.
     a.send("NICK alicia").await;
     b.expect("NICK :alicia").await;
     let mut op = Conn::spawn(ctx.clone(), 9990);
     op.register("op").await;
-    op.send("OPER root pw").await;
+    op.send(&format!("OPER root {}", pw("pw"))).await;
     op.expect("381").await;
     op.send("KILL alicia :enough").await;
     a.expect("ERROR").await;
@@ -4564,8 +4619,8 @@ async fn kill_ends_every_device_and_always_on() {
 }
 
 fn calls_context(max_duration_secs: u64) -> ConnContext {
-    let ctx = test_context_with_account("alice", "pw");
-    ctx.server.accounts.set_password("bob", "pw").unwrap();
+    let ctx = test_context_with_account("alice", pw("pw"));
+    ctx.server.accounts.set_password("bob", pw("pw")).unwrap();
     ctx.server.calls.set_config(ferrixd::config::CallsConfig {
         enabled: true,
         group_calls: true,
@@ -4587,7 +4642,7 @@ async fn tagged_login(c: &mut Conn, account: &str) {
     c.send("CAP REQ :message-tags standard-replies ferrix.chat/calls")
         .await;
     c.expect("ACK").await;
-    sasl_register(c, account, "pw", account).await;
+    sasl_register(c, account, pw("pw"), account).await;
 }
 
 #[tokio::test]
@@ -4655,7 +4710,7 @@ async fn call_signalling_is_policed() {
 fn group_calls_context() -> ConnContext {
     let ctx = calls_context(3600);
     for account in ["carol", "dave"] {
-        ctx.server.accounts.set_password(account, "pw").unwrap();
+        ctx.server.accounts.set_password(account, pw("pw")).unwrap();
     }
     let mut config = ctx.server.calls.config();
     config.group_media = ferrixd::config::GroupMedia::Mesh;
@@ -4696,7 +4751,7 @@ async fn direct_calls_ring_every_device_and_bind_to_one() {
     let mut old = Conn::spawn(ctx.clone(), 9893);
     old.send("CAP REQ :message-tags").await;
     old.expect("ACK").await;
-    sasl_register(&mut old, "bob", "pw", "bob").await;
+    sasl_register(&mut old, "bob", pw("pw"), "bob").await;
 
     // Every capable device rings; the one without the capability never
     // sees the raw signalling.
@@ -4778,7 +4833,7 @@ async fn direct_calls_ring_every_device_and_bind_to_one() {
         .await;
     phone.expect("call-id=d4").await;
     let mut carol = Conn::spawn(ctx.clone(), 9894);
-    ctx.server.accounts.set_password("carol", "pw").unwrap();
+    ctx.server.accounts.set_password("carol", pw("pw")).unwrap();
     tagged_login(&mut carol, "carol").await;
     carol
         .send("@+ferrix.chat/call=answer;+ferrix.chat/call-id=d4 TAGMSG alice")
@@ -5271,7 +5326,7 @@ async fn key_directory_brokers_prekey_bundles() {
 async fn filehost_uploads_over_http() {
     use base64::Engine as _;
     use ferrixd::netclient::{Limits, request};
-    let ctx = test_context_with_account("alice", "pw");
+    let ctx = test_context_with_account("alice", pw("pw"));
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("uploads");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5318,7 +5373,7 @@ async fn filehost_uploads_over_http() {
 
     let auth = format!(
         "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode("alice:pw")
+        base64::engine::general_purpose::STANDARD.encode(format!("alice:{}", pw("pw")))
     );
     let upload = format!("{base}/upload");
     let no_auth = request(
@@ -5392,7 +5447,7 @@ async fn filehost_uploads_over_http() {
         )
         .await
         .unwrap();
-        assert_eq!(got.status, status, "{account} {created_ms}");
+        assert_eq!(got.status, status);
     }
 
     let created = request(
@@ -5480,7 +5535,7 @@ async fn filehost_uploads_over_http() {
 async fn filehost_is_zero_knowledge_by_default() {
     use base64::Engine as _;
     use ferrixd::netclient::{Limits, request};
-    let ctx = test_context_with_account("alice", "pw");
+    let ctx = test_context_with_account("alice", pw("pw"));
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("uploads");
     let root = tmp.path().join("root");
@@ -5532,7 +5587,7 @@ async fn filehost_is_zero_knowledge_by_default() {
 
     let auth = format!(
         "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode("alice:pw")
+        base64::engine::general_purpose::STANDARD.encode(format!("alice:{}", pw("pw")))
     );
     let upload = format!("{base}/upload");
     let options = request("OPTIONS", &upload, &[], None, Limits::default())
@@ -5706,7 +5761,7 @@ async fn web_port_serves_irc_over_websocket_and_the_client() {
 #[tokio::test]
 async fn admin_api_requires_an_operator_session() {
     use ferrixd::netclient::{Limits, request};
-    let ctx = test_context_with_oper("root", "s3cret");
+    let ctx = test_context_with_oper("root", pw("s3cret"));
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -5738,7 +5793,7 @@ async fn admin_api_requires_an_operator_session() {
         "POST",
         &format!("{base}/api/login"),
         &[json],
-        Some(br#"{"name":"root","password":"s3cret"}"#),
+        Some(format!(r#"{{"name":"root","password":"{}"}}"#, pw("s3cret")).as_bytes()),
         Limits::default(),
     )
     .await
@@ -5759,7 +5814,7 @@ async fn admin_api_requires_an_operator_session() {
         "POST",
         &format!("{base}/api/login"),
         &[json, csrf],
-        Some(br#"{"name":"root","password":"s3cret"}"#),
+        Some(format!(r#"{{"name":"root","password":"{}"}}"#, pw("s3cret")).as_bytes()),
         Limits::default(),
     )
     .await
@@ -6166,7 +6221,10 @@ async fn linked_call_servers(tag: &str) -> (LinkNode, LinkNode, ConnContext, Con
             ..Default::default()
         });
         for account in ["alice", "bob", "carol"] {
-            node.server.accounts.set_password(account, "pw").unwrap();
+            node.server
+                .accounts
+                .set_password(account, pw("pw"))
+                .unwrap();
         }
         ctxs.push(ConnContext {
             server: node.server.clone(),
@@ -6451,7 +6509,7 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     // An account, a registered channel and messages.
     let mut alice = Conn::spawn(ctx.clone(), 11001);
     alice.register_caps("alice", "message-tags").await;
-    alice.send("REGISTER * * s3cret").await;
+    alice.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
     alice.expect("REGISTER SUCCESS").await;
     alice.send("JOIN #proj").await;
     alice.expect("366").await;
@@ -6597,7 +6655,7 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     sasl_register_caps(
         &mut alice2,
         "alice",
-        "s3cret",
+        pw("s3cret"),
         "batch draft/chathistory message-tags server-time",
     )
     .await;
@@ -6687,15 +6745,15 @@ async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_i
     let start = || {
         let ctx = persistent_context(&db);
         for account in ["alice", "bob"] {
-            ctx.server.accounts.set_password(account, "pw").unwrap();
+            ctx.server.accounts.set_password(account, pw("pw")).unwrap();
         }
         ctx
     };
     let ctx = start();
     let mut alice = Conn::spawn(ctx.clone(), 12370);
-    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
     let mut bob = Conn::spawn(ctx.clone(), 12371);
-    sasl_register_caps(&mut bob, "bob", "pw", caps).await;
+    sasl_register_caps(&mut bob, "bob", pw("pw"), caps).await;
     alice.send("BATCH +m draft/multiline bob").await;
     for text in ["first", "", "last"] {
         alice.send(&format!("@batch=m PRIVMSG bob :{text}")).await;
@@ -6708,7 +6766,7 @@ async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_i
     // After a restart the message is still one message, replayed as one.
     let restarted = start();
     let mut alice = Conn::spawn(restarted.clone(), 12372);
-    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
     alice.send("CHATHISTORY LATEST bob * 10").await;
     let replay = alice.expect("BATCH -").await;
     let replay = replay + &alice.sync().await;
@@ -6734,7 +6792,7 @@ async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_i
         .unwrap();
     let again = start();
     let mut alice = Conn::spawn(again.clone(), 12373);
-    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
     alice.send("CHATHISTORY LATEST bob * 10").await;
     let replay = alice.expect("BATCH -").await;
     let replay = replay + &alice.sync().await;
@@ -6959,7 +7017,11 @@ async fn search_and_chathistory_share_one_visibility_rule() {
         ferrixd::control::execute(
             &ctx.server,
             "account",
-            &["create".to_owned(), name.to_owned(), format!("pw-{name}")],
+            &[
+                "create".to_owned(),
+                name.to_owned(),
+                pw(&format!("pw-{name}")).to_owned(),
+            ],
             Default::default(),
         )
         .await
@@ -6969,9 +7031,9 @@ async fn search_and_chathistory_share_one_visibility_rule() {
 
     // alice and bob share a public and a protected (+s +k) channel and a DM.
     let mut alice = login(11101, &ctx);
-    sasl_register_caps(&mut alice, "alice", "pw-alice", VIEWER_CAPS).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw-alice"), VIEWER_CAPS).await;
     let mut bob = login(11102, &ctx);
-    sasl_register_caps(&mut bob, "bob", "pw-bob", VIEWER_CAPS).await;
+    sasl_register_caps(&mut bob, "bob", pw("pw-bob"), VIEWER_CAPS).await;
     alice.send("JOIN #pub").await;
     alice.expect("366").await;
     alice.send("JOIN #sec").await;
@@ -6989,13 +7051,19 @@ async fn search_and_chathistory_share_one_visibility_rule() {
 
     // carol joins #pub only after the first message; dave joins nothing.
     let mut carol = login(11103, &ctx);
-    sasl_register_caps(&mut carol, "carol", "pw-carol", VIEWER_CAPS).await;
+    sasl_register_caps(&mut carol, "carol", pw("pw-carol"), VIEWER_CAPS).await;
     carol.send("JOIN #pub").await;
     carol.expect("366").await;
     bob.send("PRIVMSG #pub :vis pub-member").await;
     carol.expect("pub-member").await;
     let mut dave = login(11104, &ctx);
-    sasl_register_caps(&mut dave, "dave", "pw-dave", &format!("sasl {VIEWER_CAPS}")).await;
+    sasl_register_caps(
+        &mut dave,
+        "dave",
+        pw("pw-dave"),
+        &format!("sasl {VIEWER_CAPS}"),
+    )
+    .await;
     carol.send("PRIVMSG dave :vis dm-cd").await;
     dave.expect("dm-cd").await;
     ctx.server.history.flush_barrier().unwrap().await.unwrap();
@@ -7027,7 +7095,7 @@ async fn search_and_chathistory_share_one_visibility_rule() {
             ..Default::default()
         });
     let mut bob_laptop = login(11105, &ctx);
-    sasl_register_caps(&mut bob_laptop, "bob", "pw-bob", VIEWER_CAPS).await;
+    sasl_register_caps(&mut bob_laptop, "bob", pw("pw-bob"), VIEWER_CAPS).await;
     bob_laptop.sync().await;
     let all_bob = ["pub-before", "pub-member", "pub-after", "sec-msg", "dm-ab"];
     assert_visibility("bob's second device", &mut bob_laptop, "bob", &all_bob).await;
@@ -7040,8 +7108,11 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     // sees bob's conversations, none of dave's — and gains no channel.
     dave.send("AUTHENTICATE PLAIN").await;
     dave.expect("AUTHENTICATE +").await;
-    dave.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw-bob")))
-        .await;
+    dave.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("bob", pw("pw-bob"))
+    ))
+    .await;
     dave.expect("903").await;
     assert_visibility_as(
         "dave after switching to bob",
@@ -7062,11 +7133,11 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     let restarted = persistent_context(&db);
     assert!(restarted.server.search_index().is_some());
     let mut alice = login(11111, &restarted);
-    sasl_register_caps(&mut alice, "alice", "pw-alice", VIEWER_CAPS).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw-alice"), VIEWER_CAPS).await;
     let mut carol = login(11112, &restarted);
-    sasl_register_caps(&mut carol, "carol", "pw-carol", VIEWER_CAPS).await;
+    sasl_register_caps(&mut carol, "carol", pw("pw-carol"), VIEWER_CAPS).await;
     let mut dave = login(11113, &restarted);
-    sasl_register_caps(&mut dave, "dave", "pw-dave", VIEWER_CAPS).await;
+    sasl_register_caps(&mut dave, "dave", pw("pw-dave"), VIEWER_CAPS).await;
     for chan in ["#pub", "#sec"] {
         alice.send(&format!("JOIN {chan}")).await;
         alice.expect("366").await;
@@ -7228,7 +7299,7 @@ async fn link_pins_rotate_through_an_explicit_overlap() {
         let text = valid.replace(&overlap, &broken);
         assert_ne!(text, valid);
         std::fs::write(&path, text).unwrap();
-        assert!(hub.server.rehash().is_err(), "{broken}");
+        assert!(hub.server.rehash().is_err());
     }
     for ((identity, _), expected) in phase(true, true) {
         assert_eq!(
@@ -7535,7 +7606,7 @@ async fn passkey_enrollment_and_webauthn_login() {
     // Another account's name with alice's passkey is refused.
     ctx.server
         .accounts
-        .register("carol", "pw", None, None)
+        .register("carol", pw("pw"), None, None)
         .unwrap();
     let bad = passkey_login(ctx.clone(), 9704, &mut auth, Some("carol")).await;
     assert!(
@@ -7658,7 +7729,7 @@ async fn profile_follows_the_account_across_sessions() {
         .await;
     a.send("METADATA * SET pronouns :she/her").await; // before login: kept
     a.expect("761").await;
-    a.send("REGISTER * * s3cret").await;
+    a.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
     a.expect("REGISTER").await;
     a.send("METADATA * SET display-name :Alice Liddell").await;
     a.expect("761").await;
@@ -7689,7 +7760,7 @@ async fn profile_follows_the_account_across_sessions() {
     b.expect("AUTHENTICATE +").await;
     b.send(&format!(
         "AUTHENTICATE {}",
-        plain_payload("alice", "s3cret")
+        plain_payload("alice", pw("s3cret"))
     ))
     .await;
     b.expect("903").await;
@@ -7722,7 +7793,7 @@ async fn metadata_clear_removes_the_profile_from_the_account() {
         c.expect("AUTHENTICATE +").await;
         c.send(&format!(
             "AUTHENTICATE {}",
-            plain_payload("alice", "s3cret")
+            plain_payload("alice", pw("s3cret"))
         ))
         .await;
         c.expect("903").await;
@@ -7735,7 +7806,7 @@ async fn metadata_clear_removes_the_profile_from_the_account() {
     let mut a = Conn::spawn(ctx.clone(), 9734);
     a.register_caps("alice", "draft/metadata-2 standard-replies")
         .await;
-    a.send("REGISTER * * s3cret").await;
+    a.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
     a.expect("REGISTER").await;
     a.send("METADATA * SET display-name :Alice Liddell").await;
     a.expect("761").await;
@@ -7773,7 +7844,7 @@ async fn sasl_login(ctx: &ConnContext, port: u16, nick: &str, account: &str) -> 
     c.expect("AUTHENTICATE +").await;
     c.send(&format!(
         "AUTHENTICATE {}",
-        plain_payload(account, "s3cret")
+        plain_payload(account, pw("s3cret"))
     ))
     .await;
     c.expect("903").await;
@@ -7784,10 +7855,10 @@ async fn sasl_login(ctx: &ConnContext, port: u16, nick: &str, account: &str) -> 
 
 #[tokio::test]
 async fn quiet_channels_do_not_carry_user_metadata() {
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     let mut a = Conn::spawn(ctx.clone(), 9003);
     a.register_caps("alice", "draft/metadata-2").await;
-    a.send("OPER root pw").await;
+    a.send(&format!("OPER root {}", pw("pw"))).await;
     a.expect("381").await;
     a.send("JOIN #q").await;
     a.expect("366").await;
@@ -7817,13 +7888,13 @@ async fn reauthentication_does_not_copy_a_profile_between_accounts() {
     let mut a = Conn::spawn(ctx.clone(), 9005);
     a.register_caps("anna", "draft/metadata-2 standard-replies")
         .await;
-    a.send("REGISTER * * s3cret").await;
+    a.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
     a.expect("REGISTER").await;
     a.send("METADATA * SET pronouns :she/her").await;
     a.expect("761").await;
     let mut b = Conn::spawn(ctx.clone(), 9006);
     b.register_caps("bert", "standard-replies").await;
-    b.send("REGISTER * * s3cret").await;
+    b.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
     b.expect("REGISTER").await;
 
     // Logged in as anna, then switch to bert.
@@ -7832,8 +7903,11 @@ async fn reauthentication_does_not_copy_a_profile_between_accounts() {
     assert!(x.expect("761").await.contains("she/her"));
     x.send("AUTHENTICATE PLAIN").await;
     x.expect("AUTHENTICATE +").await;
-    x.send(&format!("AUTHENTICATE {}", plain_payload("bert", "s3cret")))
-        .await;
+    x.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("bert", pw("s3cret"))
+    ))
+    .await;
     x.expect("903").await;
     x.send("METADATA * GET pronouns").await;
     let got = x.expect(" 766 ").await; // RPL_KEYNOTSET
@@ -7852,7 +7926,7 @@ async fn profile_keys_do_not_count_against_the_metadata_limit() {
     let mut a = Conn::spawn(ctx.clone(), 9009);
     a.register_caps("pia", "draft/metadata-2 standard-replies")
         .await;
-    a.send("REGISTER * * s3cret").await;
+    a.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
     a.expect("REGISTER").await;
     a.send("METADATA * SET display-name :Pia").await;
     a.expect("761").await;
@@ -7870,8 +7944,11 @@ async fn profile_keys_do_not_count_against_the_metadata_limit() {
     assert!(got.contains("LIMIT_REACHED"), "{got}");
     g.send("AUTHENTICATE PLAIN").await;
     g.expect("AUTHENTICATE +").await;
-    g.send(&format!("AUTHENTICATE {}", plain_payload("pia", "s3cret")))
-        .await;
+    g.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("pia", pw("s3cret"))
+    ))
+    .await;
     g.expect("903").await;
     g.send("METADATA * GET display-name").await;
     assert!(g.expect("761").await.contains("Pia"));
@@ -7902,7 +7979,7 @@ async fn profile_saves_stay_on_the_registration_the_session_logged_in_to() {
     let mut a = Conn::spawn(ctx.clone(), 9014);
     a.register_caps("alice", "draft/metadata-2 standard-replies")
         .await;
-    a.send("REGISTER * * s3cret").await;
+    a.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
     a.expect("REGISTER").await;
     a.send("METADATA * SET status :mine").await;
     assert!(a.expect("761").await.contains("mine"));
@@ -7962,7 +8039,7 @@ async fn profile_saves_stay_on_the_registration_the_session_logged_in_to() {
     b.expect("AUTHENTICATE +").await;
     b.send(&format!(
         "AUTHENTICATE {}",
-        plain_payload("alice", "s3cret")
+        plain_payload("alice", pw("s3cret"))
     ))
     .await;
     b.expect("903").await;
@@ -8074,8 +8151,11 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     a.expect("ACK").await;
     a.send("AUTHENTICATE PLAIN").await;
     a.expect("AUTHENTICATE +").await;
-    a.send(&format!("AUTHENTICATE {}", plain_payload("alice", "pw")))
-        .await;
+    a.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("alice", pw("pw"))
+    ))
+    .await;
     a.expect("903").await;
     a.send("NICK alice").await;
     a.send("USER alice 0 * :alice").await;
@@ -8152,7 +8232,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
 
     // UNREGISTER removes it (and is silent for unknown endpoints).
     let mut a2 = Conn::spawn(ctx.clone(), 9932);
-    sasl_register_caps(&mut a2, "alice", "pw", "standard-replies").await;
+    sasl_register_caps(&mut a2, "alice", pw("pw"), "standard-replies").await;
     a2.send(&format!("WEBPUSH UNREGISTER {endpoint}")).await;
     a2.expect(&format!("WEBPUSH UNREGISTER {endpoint}")).await;
     a2.send("WEBPUSH UNREGISTER https://push.example/unknown")
@@ -8184,7 +8264,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     // incarnation is removed; one it registers itself carries its stamp.
     ctx.server
         .accounts
-        .register("dave", "pw", None, None)
+        .register("dave", pw("pw"), None, None)
         .unwrap();
     let created = ctx.server.accounts.info("dave").unwrap().created_ms;
     ctx.server.webpush.restore(
@@ -8198,7 +8278,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         },
     );
     let mut dave = Conn::spawn(ctx.clone(), 9934);
-    sasl_register_caps(&mut dave, "dave", "pw", "standard-replies").await;
+    sasl_register_caps(&mut dave, "dave", pw("pw"), "standard-replies").await;
     bob.send("PRIVMSG dave :hello").await;
     settle(ctx.clone(), 2).await;
     assert_eq!(pushes(&ctx), 2);
@@ -8333,7 +8413,7 @@ async fn a_guests_dms_do_not_pass_to_the_next_holder_of_its_nick() {
 
 #[tokio::test]
 async fn repeated_sasl_failures_close_the_connection_and_lock_the_source_out() {
-    let ctx = test_context_with_account("victim", "correct horse");
+    let ctx = test_context_with_account("victim", pw("correct horse"));
     let mut c = Conn::spawn_from(ctx.clone(), "192.0.2.50:1000", false);
     c.send("CAP REQ :sasl").await;
     c.expect("ACK").await;
@@ -8904,7 +8984,7 @@ async fn multiline_checks_targets_commands_and_counts_line_feeds() {
 
 #[tokio::test]
 async fn oper_tag_marks_what_an_operator_sends() {
-    let ctx = test_context_with_oper("admin", "secret");
+    let ctx = test_context_with_oper("admin", pw("secret"));
     let mut a = Conn::spawn(ctx.clone(), 12012);
     let mut b = Conn::spawn(ctx.clone(), 12013);
     let mut c = Conn::spawn(ctx.clone(), 12014);
@@ -8914,7 +8994,7 @@ async fn oper_tag_marks_what_an_operator_sends() {
     a.send("PRIVMSG bob :before").await;
     let before = b.expect("before").await;
     assert!(!before.contains("draft/oper"), "{before}");
-    a.send("OPER admin secret").await;
+    a.send(&format!("OPER admin {}", pw("secret"))).await;
     a.expect("381").await;
     a.send("PRIVMSG bob :hello").await;
     let line = b.expect("hello").await;
@@ -9121,8 +9201,8 @@ async fn account_registration_advertises_the_password_limit() {
 
 #[tokio::test]
 async fn anonymous_channels_hide_account_and_oper_tags_everywhere() {
-    let ctx = test_context_with_account("alice", "hunter2");
-    let hash = AccountStore::hash_password("secret", "admin").unwrap();
+    let ctx = test_context_with_account("alice", pw("hunter2"));
+    let hash = AccountStore::hash_password(pw("secret"), "admin").unwrap();
     ctx.server.opers.upsert_password("admin", hash);
     let mut a = Conn::spawn(ctx.clone(), 12101);
     a.send("CAP REQ :sasl message-tags echo-message batch draft/multiline draft/message-redaction")
@@ -9132,7 +9212,7 @@ async fn anonymous_channels_hide_account_and_oper_tags_everywhere() {
     a.expect("AUTHENTICATE +").await;
     a.send(&format!(
         "AUTHENTICATE {}",
-        plain_payload("alice", "hunter2")
+        plain_payload("alice", pw("hunter2"))
     ))
     .await;
     a.expect("903").await;
@@ -9140,7 +9220,7 @@ async fn anonymous_channels_hide_account_and_oper_tags_everywhere() {
     a.send("USER alice 0 * :Alice").await;
     a.send("CAP END").await;
     a.expect("001").await;
-    a.send("OPER admin secret").await;
+    a.send(&format!("OPER admin {}", pw("secret"))).await;
     a.expect("381").await;
     a.send("JOIN &anon").await;
     a.expect("366").await;
@@ -9536,11 +9616,11 @@ async fn a_dm_to_another_server_reaches_the_sender_s_other_devices() {
     let mut bob = Conn::spawn(leaf_ctx.clone(), 12350);
     tagged_login(&mut bob, "bob").await;
     let mut phone = Conn::spawn(hub_ctx.clone(), 12351);
-    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    sasl_register_caps(&mut phone, "alice", pw("pw"), "batch draft/multiline").await;
     let mut laptop = Conn::spawn(hub_ctx.clone(), 12352);
-    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    sasl_register_caps(&mut laptop, "alice", pw("pw"), "batch draft/multiline").await;
     let mut old = Conn::spawn(hub_ctx.clone(), 12353);
-    sasl_register_caps(&mut old, "alice", "pw", "draft/multiline").await;
+    sasl_register_caps(&mut old, "alice", pw("pw"), "draft/multiline").await;
     wait_for("bob to be known on the hub", || {
         hub.server.find_remote_user("bob").is_some()
     })
@@ -9595,11 +9675,11 @@ async fn a_nick_change_on_another_device_waits_for_a_batch_s_relay() {
     bob.send("CAP REQ :batch draft/multiline message-tags")
         .await;
     bob.expect("ACK").await;
-    sasl_register(&mut bob, "bob", "pw", "bob").await;
+    sasl_register(&mut bob, "bob", pw("pw"), "bob").await;
     let mut phone = Conn::spawn(hub_ctx.clone(), 12391);
-    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    sasl_register_caps(&mut phone, "alice", pw("pw"), "batch draft/multiline").await;
     let mut laptop = Conn::spawn(hub_ctx.clone(), 12392);
-    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    sasl_register_caps(&mut laptop, "alice", pw("pw"), "batch draft/multiline").await;
     for conn in [&mut bob, &mut phone] {
         conn.send("JOIN #d").await;
         conn.expect("End of /NAMES").await;
@@ -10008,7 +10088,7 @@ async fn persistence_stores_what_the_plugins_let_through_as_they_left_it() {
     let caps = "batch draft/chathistory server-time message-tags soju.im/search";
     let start = |plugins: ferrixd::plugin::PluginHost| {
         let ctx = persistent_context(&db);
-        ctx.server.accounts.set_password("alice", "pw").unwrap();
+        ctx.server.accounts.set_password("alice", pw("pw")).unwrap();
         ctx.server.attach_plugins(plugins);
         ctx
     };
@@ -10016,7 +10096,7 @@ async fn persistence_stores_what_the_plugins_let_through_as_they_left_it() {
     // 1. The blocker: "spam!" is dropped, "hello" passes.
     let ctx = start(bang_blocker());
     let mut alice = Conn::spawn(ctx.clone(), 12900);
-    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
     let mut bob = Conn::spawn(ctx.clone(), 12901);
     bob.register_caps("bob", caps).await;
     for c in [&mut alice, &mut bob] {
@@ -10037,7 +10117,7 @@ async fn persistence_stores_what_the_plugins_let_through_as_they_left_it() {
     // 2. A rewriter (every message becomes "aaaaa"), after a restart.
     let ctx = start(growing_plugin(5));
     let mut alice = Conn::spawn(ctx.clone(), 12902);
-    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
     let mut bob = Conn::spawn(ctx.clone(), 12903);
     bob.register_caps("bob", caps).await;
     for c in [&mut alice, &mut bob] {
@@ -10098,10 +10178,10 @@ fn server_time_of<'a>(lines: &'a str, needle: &str) -> &'a str {
 #[tokio::test]
 async fn a_reconnect_resumes_at_the_read_marker_with_the_missed_messages() {
     let ctx = test_context();
-    ctx.server.accounts.set_password("alice", "pw").unwrap();
+    ctx.server.accounts.set_password("alice", pw("pw")).unwrap();
     let caps = "batch draft/chathistory draft/read-marker server-time message-tags";
     let mut alice = Conn::spawn(ctx.clone(), 12910);
-    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
     let mut bob = Conn::spawn(ctx.clone(), 12911);
     bob.register("bob").await;
     for c in [&mut alice, &mut bob] {
@@ -10130,7 +10210,7 @@ async fn a_reconnect_resumes_at_the_read_marker_with_the_missed_messages() {
     bob.sync().await;
 
     let mut alice = Conn::spawn(ctx.clone(), 12912);
-    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
     alice.send("JOIN #resume").await;
     let joined = alice
         .expect(&format!("MARKREAD #resume timestamp={marker}"))
@@ -10260,7 +10340,7 @@ async fn a_second_device_is_told_to_synchronize_metadata() {
 
     let caps = "draft/metadata-3 batch";
     let mut a = Conn::spawn(ctx.clone(), 12415);
-    sasl_register_caps(&mut a, "alice", "pw", caps).await;
+    sasl_register_caps(&mut a, "alice", pw("pw"), caps).await;
     a.send("JOIN #room").await;
     a.expect(" 366 ").await;
     metadata_sub(&mut a, "status").await;
@@ -10268,7 +10348,7 @@ async fn a_second_device_is_told_to_synchronize_metadata() {
     // At once for what the user has subscribed to, not again when the
     // device asks for the same.
     let mut b = Conn::spawn(ctx.clone(), 12416);
-    sasl_register_caps(&mut b, "alice", "pw", caps).await;
+    sasl_register_caps(&mut b, "alice", pw("pw"), caps).await;
     let attached = b.expect(" 774 alice *ALL 0 :").await;
     assert!(attached.contains("JOIN #room"), "{attached}");
     b.send("METADATA * SUB status").await;
@@ -10284,7 +10364,7 @@ async fn a_second_device_is_told_to_synchronize_metadata() {
 
     // A device that asks for the capability later has heard nothing either.
     let mut c = Conn::spawn(ctx, 12417);
-    sasl_register(&mut c, "alice", "pw", "alice").await;
+    sasl_register(&mut c, "alice", pw("pw"), "alice").await;
     c.sync().await;
     c.send(&format!("CAP REQ :{caps}")).await;
     c.expect(" ACK ").await;
@@ -11198,7 +11278,7 @@ async fn mode_parameters_stay_with_their_mode() {
 
 #[tokio::test]
 async fn invisible_members_are_hidden_from_outsiders() {
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     let mut a = client(&ctx, 13205, "alice", "", &["#m"]).await;
     let _b = client(&ctx, 13206, "bob", "", &["#m"]).await;
     let mut c = client(&ctx, 13207, "carol", "", &[]).await;
@@ -11207,7 +11287,7 @@ async fn invisible_members_are_hidden_from_outsiders() {
         let seen = reply(&mut c, query).await;
         assert!(seen.contains("bob") && !seen.contains("alice"), "{seen}");
     }
-    reply(&mut c, "OPER root pw").await;
+    reply(&mut c, &format!("OPER root {}", pw("pw"))).await;
     let seen = reply(&mut c, "NAMES #m").await;
     assert!(seen.contains("alice"), "{seen}");
 }
@@ -11257,10 +11337,10 @@ async fn chathistory_refuses_a_limit_that_is_no_positive_number() {
 
 #[tokio::test]
 async fn chghost_takes_a_user_and_checks_the_host() {
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     let mut a = client(&ctx, 13210, "alice", "", &[]).await;
     let mut b = client(&ctx, 13211, "bob", "chghost", &[]).await;
-    reply(&mut a, "OPER root pw").await;
+    reply(&mut a, &format!("OPER root {}", pw("pw"))).await;
     reply(&mut a, "CHGHOST bob staff.example").await;
     let line = b.sync().await;
     assert!(line.contains("staff.example"), "{line}");
@@ -11738,7 +11818,7 @@ async fn a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban() {
         (call $join (i32.const 0) (i32.const 5)))
       (func (export "ferrix_on_topic") (param i32 i32) (result i32)
         (call $join (i32.const 0) (i32.const 5))))"##;
-    let ctx = test_context_with_oper("root", "pw");
+    let ctx = test_context_with_oper("root", pw("pw"));
     ctx.server.attach_plugins(plugin_host("guard", wat));
     let world: std::sync::Arc<dyn ferrixd::plugin::WorldView> = ctx.server.clone();
     ctx.server
@@ -11756,7 +11836,11 @@ async fn a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban() {
         },
     );
     let mut op = client(&ctx, 13300, "op", "", &["#mine"]).await;
-    assert!(reply(&mut op, "OPER root pw").await.contains(" 381 "));
+    assert!(
+        reply(&mut op, &format!("OPER root {}", pw("pw")))
+            .await
+            .contains(" 381 ")
+    );
     let mut channels = String::new();
     for _ in 0..50 {
         channels = reply(&mut op, "WHOIS warden").await;

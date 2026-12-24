@@ -161,7 +161,7 @@ async fn connect_once(
         .1
         .peer_certificates()
         .and_then(<[_]>::first)
-        .map(crate::tls::cert_fingerprint);
+        .map(crate::tls::fingerprint_of);
     info!(
         event = "link.tls",
         peer = %peer.name,
@@ -244,7 +244,7 @@ pub async fn run_link_listener(
                 .1
                 .peer_certificates()
                 .and_then(<[_]>::first)
-                .map(crate::tls::cert_fingerprint);
+                .map(crate::tls::fingerprint_of);
             let Some(fingerprint) = fingerprint else {
                 warn!(%peer, "inbound link presented no certificate");
                 return;

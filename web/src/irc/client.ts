@@ -815,7 +815,7 @@ export class IrcClient {
    * anyone did. */
   private answerLabel(label: string | undefined, messages: Message[]): boolean {
     const waiting = label ? this.pendingLabels.get(label) : undefined;
-    if (!label || !waiting) return false;
+    if (!label || typeof waiting !== 'function') return false;
     waiting(messages);
     this.pendingLabels.delete(label);
     return true;

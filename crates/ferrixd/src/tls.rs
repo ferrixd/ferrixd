@@ -282,8 +282,8 @@ pub fn kx_group<D>(conn: &rustls::ConnectionCommon<D>) -> Option<String> {
 /// The SHA-256 fingerprint (lowercase hex) of a certificate's DER encoding —
 /// the identity used for SASL EXTERNAL and S2S link pinning.
 #[must_use]
-pub fn cert_fingerprint(cert: &CertificateDer<'_>) -> String {
-    let digest = Sha256::digest(cert.as_ref());
+pub fn fingerprint_of(der: &CertificateDer<'_>) -> String {
+    let digest = Sha256::digest(der.as_ref());
     let mut hex = String::with_capacity(64);
     for byte in digest {
         hex.push_str(&format!("{byte:02x}"));
@@ -319,7 +319,7 @@ pub fn generate_self_signed_pem(hostnames: &[String]) -> Result<GeneratedCert> {
     };
     let certified =
         rcgen::generate_simple_self_signed(names).context("generating self-signed certificate")?;
-    let fingerprint = cert_fingerprint(certified.cert.der());
+    let fingerprint = fingerprint_of(certified.cert.der());
     Ok(GeneratedCert {
         cert_pem: certified.cert.pem(),
         key_pem: certified.signing_key.serialize_pem(),
@@ -338,7 +338,7 @@ pub fn fingerprint_file(path: &Path) -> Result<String> {
     let certs =
         load_certs(path).with_context(|| format!("reading certificate from {}", path.display()))?;
     let first = certs.first().context("PEM file contained no certificate")?;
-    Ok(cert_fingerprint(first))
+    Ok(fingerprint_of(first))
 }
 
 /// A client-certificate verifier that accepts any certificate without chain

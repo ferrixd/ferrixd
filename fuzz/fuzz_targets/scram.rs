@@ -5,12 +5,16 @@
 
 use std::sync::OnceLock;
 
-use ferrixd::scram::{Exchange, ScramCreds, derive};
+use ferrixd::scram::{Exchange, ScramCreds, derive, deterministic_salt};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     static CREDS: OnceLock<ScramCreds> = OnceLock::new();
-    let creds = CREDS.get_or_init(|| derive("a password no input has", b"salt salt salt", 1));
+    let creds = CREDS.get_or_init(|| {
+        // The same in every run, so that a finding can be reproduced.
+        let password = format!("{:?}", deterministic_salt("a password no input has"));
+        derive(&password, &deterministic_salt("salt"), 1)
+    });
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };

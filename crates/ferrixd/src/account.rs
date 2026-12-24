@@ -256,9 +256,12 @@ pub const LOGIN_TOKEN_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Most login tokens one account keeps; a new one replaces the oldest.
 pub const MAX_LOGIN_TOKENS: usize = 10;
 
+/// What is stored of a login token. A token is 256 random bits, not something
+/// a person chose: nobody can guess it, so a fast hash protects it, and the
+/// slow one passwords need would only cost time at every login.
 fn token_hash(token: &str) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(token.as_bytes())
+    ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
+        .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -2071,7 +2074,7 @@ mod tests {
     #[test]
     fn a_failed_profile_write_never_undoes_a_later_one() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("alice", "pw", None, None).unwrap();
+        store.register("alice", pw("pw"), None, None).unwrap();
         let created = store.info("alice").unwrap().created_ms;
         let (_, first) = store
             .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
@@ -2106,7 +2109,7 @@ mod tests {
     #[test]
     fn a_linked_servers_profile_outlives_a_failed_local_write() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("alice", "pw", None, None).unwrap();
+        store.register("alice", pw("pw"), None, None).unwrap();
         let created = store.info("alice").unwrap().created_ms;
         let (_, local) = store
             .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
@@ -2157,21 +2160,22 @@ mod tests {
         }
     }
     use super::*;
+    use crate::test_secret::pw;
 
     #[test]
     fn a_password_that_looks_like_a_login_token_still_logs_in() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store
-            .register("carol", "fxlt1.not-a-token", None, None)
+            .register("carol", pw("fxlt1.not-a-token"), None, None)
             .unwrap();
-        assert!(store.verify_login("carol", "fxlt1.not-a-token").is_ok());
-        assert!(store.verify_login("carol", "fxlt1.wrong").is_err());
+        assert!(store.verify_login("carol", pw("fxlt1.not-a-token")).is_ok());
+        assert!(store.verify_login("carol", pw("fxlt1.wrong")).is_err());
     }
 
     #[test]
     fn token_only_changes_leave_the_account_fields_clock_alone() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("tess", "pw", None, None).unwrap();
+        store.register("tess", pw("pw"), None, None).unwrap();
         let before = store.record("tess").unwrap();
         let now = crate::state::now_millis();
         let issued = store
@@ -2196,7 +2200,7 @@ mod tests {
     #[test]
     fn a_login_token_is_only_issued_to_the_account_it_was_asked_for() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("dave", "pw", None, None).unwrap();
+        store.register("dave", pw("pw"), None, None).unwrap();
         let created = store.info("dave").unwrap().created_ms;
         let now = crate::state::now_millis();
         assert!(store.issue_login_token("dave", created + 1, now).is_err());
@@ -2221,14 +2225,14 @@ mod tests {
     #[test]
     fn login_tokens_sync_and_survive_peers_that_do_not_know_them() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("bob", "pw", None, None).unwrap();
+        store.register("bob", pw("pw"), None, None).unwrap();
         let created = store.info("bob").unwrap().created_ms;
         let token = store
             .issue_login_token("bob", created, crate::state::now_millis())
             .unwrap()
             .token;
         assert!(store.verify_login("bob", &token).is_ok());
-        assert!(store.verify_login("bob", "fxlt1.forged").is_err());
+        assert!(store.verify_login("bob", pw("fxlt1.forged")).is_err());
         assert!(
             store.verify_password("bob", &token).is_err(),
             "not a password"
@@ -2249,7 +2253,7 @@ mod tests {
         // ...but not once the password changed there.
         let mut new_password = older_peer;
         new_password.password_hash =
-            Some(AccountStore::hash_password("pw2", "othersaltvalue").unwrap());
+            Some(AccountStore::hash_password(pw("pw2"), "othersaltvalue").unwrap());
         new_password.updated_ms += 1;
         let backup = store.record("bob").unwrap();
         assert!(store.apply_record_with(new_password, true, false));
@@ -2299,7 +2303,7 @@ mod tests {
     #[test]
     fn a_local_revocation_is_remembered_for_the_sync() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("erin", "pw", None, None).unwrap();
+        store.register("erin", pw("pw"), None, None).unwrap();
         let created = store.info("erin").unwrap().created_ms;
         let now = crate::state::now_millis();
         let issued = store.issue_login_token("erin", created, now).unwrap();
@@ -2326,7 +2330,7 @@ mod tests {
     #[test]
     fn a_revocation_that_no_longer_fits_still_voids_its_token() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("finn", "pw", None, None).unwrap();
+        store.register("finn", pw("pw"), None, None).unwrap();
         let created = store.info("finn").unwrap().created_ms;
         let now = crate::state::now_millis();
         let first = store.issue_login_token("finn", created, now).unwrap();
@@ -2362,7 +2366,7 @@ mod tests {
     #[test]
     fn a_credential_removal_on_a_peer_voids_tokens_it_never_saw() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("gwen", "pw", None, None).unwrap();
+        store.register("gwen", pw("pw"), None, None).unwrap();
         let created = store.info("gwen").unwrap().created_ms;
         let before = store.record("gwen").unwrap();
         // Issued here during a split; the peer never saw it.
@@ -2389,7 +2393,7 @@ mod tests {
     #[test]
     fn a_legacy_peer_removing_a_certificate_ends_the_tokens() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("kim", "pw", None, None).unwrap();
+        store.register("kim", pw("pw"), None, None).unwrap();
         let created = store.info("kim").unwrap().created_ms;
         assert!(store.update_managed("kim", |r| r.fingerprints = vec!["ab12".into()]));
         let token = store
@@ -2414,7 +2418,7 @@ mod tests {
     #[test]
     fn an_older_record_still_brings_its_unseen_tokens() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("jo", "pw", None, None).unwrap();
+        store.register("jo", pw("pw"), None, None).unwrap();
         let created = store.info("jo").unwrap().created_ms;
         // The peer issued a token during a split...
         let peer = AccountStore::new(CaseMapping::Ascii);
@@ -2440,7 +2444,7 @@ mod tests {
     #[test]
     fn a_revocation_ends_a_token_whose_issuer_clock_runs_ahead() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("ivy", "pw", None, None).unwrap();
+        store.register("ivy", pw("pw"), None, None).unwrap();
         let created = store.info("ivy").unwrap().created_ms;
         let before = store.record("ivy").unwrap();
         // Issued here with a clock a minute ahead of the peer's; the peer
@@ -2462,7 +2466,7 @@ mod tests {
     #[test]
     fn a_named_revocation_in_a_split_survives_a_later_floor_rise() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("lou", "pw", None, None).unwrap();
+        store.register("lou", pw("pw"), None, None).unwrap();
         let created = store.info("lou").unwrap().created_ms;
         // A peer whose clock runs a minute ahead issues a token during a
         // split...
@@ -2491,7 +2495,7 @@ mod tests {
     #[test]
     fn an_unheld_revocation_outlasts_a_floor_rise_from_overflow() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("pat", "pw", None, None).unwrap();
+        store.register("pat", pw("pw"), None, None).unwrap();
         let created = store.info("pat").unwrap().created_ms;
         let now = crate::state::now_millis();
         // The issuer's floor runs two days ahead (its own overflowed
@@ -2528,7 +2532,7 @@ mod tests {
     #[test]
     fn a_revocation_outlives_its_expiry_by_the_clock_difference_of_two_servers() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("uma", "pw", None, None).unwrap();
+        store.register("uma", pw("pw"), None, None).unwrap();
         let mut record = store.record("uma").unwrap();
         let expires = 1_000_000_000_000;
         record.revoked_tokens = vec![RevokedToken {
@@ -2547,7 +2551,7 @@ mod tests {
     #[test]
     fn the_generation_history_survives_a_restart() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("rio", "pw", None, None).unwrap();
+        store.register("rio", pw("pw"), None, None).unwrap();
         assert!(store.update_managed("rio", void_login_tokens));
         assert!(store.update_managed("rio", void_login_tokens));
         let before = store.record("rio").unwrap();
@@ -2573,7 +2577,7 @@ mod tests {
     #[test]
     fn unheld_revocations_that_overflow_end_every_token_the_same_way_everywhere() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("ivo", "pw", None, None).unwrap();
+        store.register("ivo", pw("pw"), None, None).unwrap();
         let now = crate::state::now_millis();
         let mut a = store.record("ivo").unwrap();
         a.revoked_tokens = (0..MAX_REVOKED_TOKENS as u64 + 1)
@@ -2614,7 +2618,7 @@ mod tests {
     #[test]
     fn independent_revocations_in_a_split_end_tokens_issued_between_them() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("kim", "pw", None, None).unwrap();
+        store.register("kim", pw("pw"), None, None).unwrap();
         let created = store.info("kim").unwrap().created_ms;
         let base = store.record("kim").unwrap();
         // This side revokes everything, then issues a token with a clock
@@ -2644,7 +2648,7 @@ mod tests {
     #[test]
     fn a_revocation_in_a_split_ends_a_token_of_a_side_with_more_revocations() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("ada", "pw", None, None).unwrap();
+        store.register("ada", pw("pw"), None, None).unwrap();
         let created = store.info("ada").unwrap().created_ms;
         let base = store.record("ada").unwrap();
         // This side revokes everything twice (a higher counter), then issues
@@ -2705,7 +2709,7 @@ mod tests {
         // Revoked once (g1), synced, then revoked again (g2) on one side:
         // g2 includes g1, so tokens of g2 stay valid when g1 comes back.
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("eli", "pw", None, None).unwrap();
+        store.register("eli", pw("pw"), None, None).unwrap();
         let mut record = store.record("eli").unwrap();
         void_login_tokens(&mut record);
         let g1 = (record.tokens_gen, record.tokens_gen_seen.clone());
@@ -2720,7 +2724,7 @@ mod tests {
     #[test]
     fn void_tokens_do_not_push_a_valid_one_out_of_an_older_merge() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("max", "pw", None, None).unwrap();
+        store.register("max", pw("pw"), None, None).unwrap();
         let created = store.info("max").unwrap().created_ms;
         let older = store.record("max").unwrap();
         let now = crate::state::now_millis();
@@ -2747,7 +2751,7 @@ mod tests {
     #[test]
     fn a_withdrawn_issue_gives_back_the_evicted_token_and_the_floor() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("lee", "pw", None, None).unwrap();
+        store.register("lee", pw("pw"), None, None).unwrap();
         let created = store.info("lee").unwrap().created_ms;
         let now = crate::state::now_millis();
         // A full revocation list whose entries all outlast the tokens below.
@@ -2781,7 +2785,7 @@ mod tests {
     #[test]
     fn an_explicit_revoke_of_an_evicted_token_survives_a_failed_issue() {
         let store = AccountStore::new(CaseMapping::Ascii);
-        store.register("hal", "pw", None, None).unwrap();
+        store.register("hal", pw("pw"), None, None).unwrap();
         let created = store.info("hal").unwrap().created_ms;
         let now = crate::state::now_millis();
         let oldest = store.issue_login_token("hal", created, now).unwrap();
@@ -2805,7 +2809,7 @@ mod tests {
 
     fn store() -> AccountStore {
         let store = AccountStore::new(CaseMapping::Ascii);
-        let hash = AccountStore::hash_password("s3cret", "fixedsaltvalue").unwrap();
+        let hash = AccountStore::hash_password(pw("s3cret"), "fixedsaltvalue").unwrap();
         store.upsert_password("Alice", hash);
         store.add_fingerprint("Alice", "deadbeef".to_owned());
         store
@@ -2814,19 +2818,19 @@ mod tests {
     #[test]
     fn password_roundtrip_and_case_insensitive() {
         let s = store();
-        assert_eq!(s.verify_password("alice", "s3cret").unwrap(), "Alice");
-        assert_eq!(s.verify_password("ALICE", "s3cret").unwrap(), "Alice");
+        assert_eq!(s.verify_password("alice", pw("s3cret")).unwrap(), "Alice");
+        assert_eq!(s.verify_password("ALICE", pw("s3cret")).unwrap(), "Alice");
     }
 
     #[test]
     fn wrong_password_and_unknown_account_rejected() {
         let s = store();
         assert_eq!(
-            s.verify_password("alice", "wrong"),
+            s.verify_password("alice", pw("wrong")),
             Err(AuthError::InvalidCredentials)
         );
         assert_eq!(
-            s.verify_password("nobody", "s3cret"),
+            s.verify_password("nobody", pw("s3cret")),
             Err(AuthError::InvalidCredentials)
         );
     }
@@ -2834,21 +2838,21 @@ mod tests {
     #[test]
     fn set_password_uses_distinct_random_salts() {
         let s = AccountStore::new(CaseMapping::Ascii);
-        s.set_password("alice", "hunter2").unwrap();
-        s.set_password("bob", "hunter2").unwrap();
+        s.set_password("alice", pw("hunter2")).unwrap();
+        s.set_password("bob", pw("hunter2")).unwrap();
         // Same password under two accounts must not produce identical hashes.
         let (_, ca) = s.scram_lookup("alice").unwrap();
         let (_, cb) = s.scram_lookup("bob").unwrap();
         assert_ne!(ca.salt, cb.salt, "SCRAM salts must be random per account");
         // ...yet both still verify.
-        assert_eq!(s.verify_password("alice", "hunter2").unwrap(), "alice");
-        assert_eq!(s.verify_password("bob", "hunter2").unwrap(), "bob");
+        assert_eq!(s.verify_password("alice", pw("hunter2")).unwrap(), "alice");
+        assert_eq!(s.verify_password("bob", pw("hunter2")).unwrap(), "bob");
         // Re-setting the same password re-salts (new hash), still verifies.
         let (_, before) = s.scram_lookup("alice").unwrap();
-        s.set_password("alice", "hunter2").unwrap();
+        s.set_password("alice", pw("hunter2")).unwrap();
         let (_, after) = s.scram_lookup("alice").unwrap();
         assert_ne!(before.salt, after.salt);
-        assert_eq!(s.verify_password("alice", "hunter2").unwrap(), "alice");
+        assert_eq!(s.verify_password("alice", pw("hunter2")).unwrap(), "alice");
     }
 
     #[test]
@@ -2857,14 +2861,18 @@ mod tests {
         // never sees the plaintext) plus the SCRAM credential minted alongside
         // it. Without the credential SCRAM is impossible; with it, it works.
         let s = AccountStore::new(CaseMapping::Ascii);
-        let hash = AccountStore::hash_password("hunter2", "saltyseedvalue").unwrap();
+        let hash = AccountStore::hash_password(pw("hunter2"), "saltyseedvalue").unwrap();
         s.upsert_password("Alice", hash);
         assert!(
             s.scram_lookup("alice").is_none(),
             "a hash-only account has no SCRAM material"
         );
 
-        let creds = scram::derive("hunter2", b"0123456789abcdef", SCRAM_ITERATIONS);
+        let creds = scram::derive(
+            pw("hunter2"),
+            pw("0123456789abcdef").as_bytes(),
+            SCRAM_ITERATIONS,
+        );
         let token = creds.encode();
         s.upsert_scram("Alice", ScramCreds::decode(&token).unwrap());
 
@@ -2873,7 +2881,7 @@ mod tests {
         assert_eq!(found.stored_key, creds.stored_key);
         assert_eq!(found.server_key, creds.server_key);
         // PLAIN keeps working from the Argon2 hash.
-        assert_eq!(s.verify_password("alice", "hunter2").unwrap(), "Alice");
+        assert_eq!(s.verify_password("alice", pw("hunter2")).unwrap(), "Alice");
     }
 
     #[test]

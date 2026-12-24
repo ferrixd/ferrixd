@@ -184,7 +184,6 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
     ) -> None:
         self.create_config()
         directory = Path(getattr(self, "directory", None) or tempfile.mkdtemp())
-        self._ferrixd_dir = directory
         self._control = str(directory / "ctl.sock")
         self.port = port
         self.hostname = hostname
@@ -211,7 +210,6 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
         websocket_hostname: Optional[str],
         websocket_port: Optional[int],
     ) -> None:
-        directory = self._ferrixd_dir
         if ssl:
             tls_port, plain = port, ""
         else:
@@ -232,14 +230,21 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
                 else ""
             ),
         )
-        (directory / "ferrixd.toml").write_text(config)
-        command = [self._binary(), "run", "--config", str(directory / "ferrixd.toml")]
+        # Over a pipe: the configuration can hold a password, which has no
+        # business in a file. (No test reloads it.)
+        command = [self._binary(), "run", "--config", "/dev/stdin"]
         # Time-dependent tests (e.g. LIST C<n) run under libfaketime when it
         # is installed; otherwise they wait in real time.
         if faketime and shutil.which("faketime"):
             command = ["faketime", "-f", faketime, *command]
             self.faketime_enabled = True
-        self.proc = self.execute(command)
+        self.proc = self.execute(command, stdin=subprocess.PIPE)
+        assert self.proc.stdin
+        try:
+            with self.proc.stdin as pipe:
+                pipe.write(config.encode())
+        except BrokenPipeError:
+            pass  # it exited at once, which _started notices
 
     def _started(self, hostname: str, port: int) -> bool:
         """Whether the server came up: False only if it exited first. Up

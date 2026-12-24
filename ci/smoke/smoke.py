@@ -46,6 +46,7 @@ class Client:
         sock = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
         if tls:
             context = ssl.create_default_context()
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE  # a self-signed test certificate
             sock = context.wrap_socket(sock, server_hostname="localhost")

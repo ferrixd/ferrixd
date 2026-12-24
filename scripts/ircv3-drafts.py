@@ -39,7 +39,7 @@ TABLE = ROOT / "ci" / "ircv3-drafts.toml"
 def fetch(url: str, accept: str = "application/vnd.github+json") -> bytes | None:
     headers = {"Accept": accept, "User-Agent": "ferrixd-spec-watch"}
     token = os.environ.get("GITHUB_TOKEN")
-    if token and "api.github.com" in url:
+    if token and urllib.parse.urlsplit(url).netloc == "api.github.com":
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, headers=headers)
     try:

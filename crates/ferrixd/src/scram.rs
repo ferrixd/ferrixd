@@ -76,15 +76,11 @@ fn hmac(key: &[u8], msg: &[u8]) -> [u8; LEN] {
         return [0; LEN];
     };
     mac.update(msg);
-    let mut out = [0u8; LEN];
-    out.copy_from_slice(&mac.finalize().into_bytes());
-    out
+    mac.finalize().into_bytes().into()
 }
 
 fn sha256(data: &[u8]) -> [u8; LEN] {
-    let mut out = [0u8; LEN];
-    out.copy_from_slice(&Sha256::digest(data));
-    out
+    Sha256::digest(data).into()
 }
 
 /// A deterministic 16-byte salt derived from a seed (test fixtures only; real
@@ -114,8 +110,8 @@ pub fn random_nonce() -> Option<String> {
 /// Derive SCRAM credentials from a plaintext password.
 #[must_use]
 pub fn derive(password: &str, salt: &[u8], iterations: u32) -> ScramCreds {
-    let mut salted = [0u8; LEN];
-    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut salted);
+    let salted: [u8; LEN] =
+        pbkdf2::pbkdf2_hmac_array::<Sha256, LEN>(password.as_bytes(), salt, iterations);
     let client_key = hmac(&salted, b"Client Key");
     ScramCreds {
         salt: salt.to_vec(),
@@ -261,11 +257,13 @@ impl Exchange {
             Some((account, creds)) => (account, creds, false),
             None => {
                 let salt = hmac(fake_secret(), fold(&username).as_bytes())[..16].to_vec();
+                // Keys nobody has a password for; `unknown` refuses anyway.
+                let no_key = hmac(fake_secret(), &salt);
                 let creds = ScramCreds {
                     salt,
                     iterations: DEFAULT_ITERATIONS,
-                    stored_key: [0; LEN],
-                    server_key: [0; LEN],
+                    stored_key: no_key,
+                    server_key: no_key,
                 };
                 (username, creds, true)
             }
@@ -353,6 +351,7 @@ impl Exchange {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     // A minimal SCRAM client, to drive the server through a full exchange.
     fn client_final(
@@ -375,12 +374,10 @@ mod tests {
             .split(',')
             .find_map(|f| f.strip_prefix("r="))
             .unwrap();
-        let mut salted = [0u8; LEN];
-        pbkdf2::pbkdf2_hmac::<Sha256>(
+        let salted = pbkdf2::pbkdf2_hmac_array::<Sha256, LEN>(
             password.as_bytes(),
             &creds.salt,
             creds.iterations,
-            &mut salted,
         );
         let client_key = hmac(&salted, b"Client Key");
         let stored = sha256(&client_key);
@@ -396,28 +393,38 @@ mod tests {
 
     #[test]
     fn full_exchange_succeeds() {
-        let creds = derive("hunter2", &deterministic_salt("alice"), 4096);
+        let creds = derive(pw("hunter2"), &deterministic_salt("alice"), 4096);
         let cf = "n,,n=alice,r=clientnonce";
         let creds_clone = creds.clone();
         let (exchange, server_first) = Exchange::start(cf, "servernonce", |u| {
             (u == "alice").then(|| ("Alice".to_owned(), creds_clone.clone()))
         })
         .unwrap();
-        let cfin = client_final(&creds, "n=alice,r=clientnonce", &server_first, "hunter2");
+        let cfin = client_final(
+            &creds,
+            "n=alice,r=clientnonce",
+            &server_first,
+            pw("hunter2"),
+        );
         assert!(exchange.finish(&cfin).is_some());
         assert_eq!(exchange.account, "Alice");
     }
 
     #[test]
     fn the_client_final_keeps_its_attribute_order() {
-        let creds = derive("hunter2", &deterministic_salt("alice"), 4096);
+        let creds = derive(pw("hunter2"), &deterministic_salt("alice"), 4096);
         let cf = "n,,n=alice,r=clientnonce";
         let creds_clone = creds.clone();
         let (exchange, server_first) = Exchange::start(cf, "servernonce", |u| {
             (u == "alice").then(|| ("Alice".to_owned(), creds_clone.clone()))
         })
         .unwrap();
-        let cfin = client_final(&creds, "n=alice,r=clientnonce", &server_first, "hunter2");
+        let cfin = client_final(
+            &creds,
+            "n=alice,r=clientnonce",
+            &server_first,
+            pw("hunter2"),
+        );
         let (without_proof, proof) = cfin.rsplit_once(",p=").unwrap();
         let (c, r) = without_proof.split_once(',').unwrap();
         // `r=` before `c=`, or a repeated `c=`, is malformed.
@@ -432,7 +439,7 @@ mod tests {
 
     #[test]
     fn other_gs2_headers_and_escaped_names_work() {
-        let creds = derive("hunter2", &deterministic_salt("a,b"), 4096);
+        let creds = derive(pw("hunter2"), &deterministic_salt("a,b"), 4096);
         for gs2 in ["y,,", "n,a=a=2Cb,"] {
             let cf = format!("{gs2}n=a=2Cb,r=cn");
             let creds_clone = creds.clone();
@@ -440,12 +447,13 @@ mod tests {
                 (u == "a,b").then(|| ("a,b".to_owned(), creds_clone.clone()))
             })
             .unwrap();
-            let cfin = client_final_with(&creds, gs2, "n=a=2Cb,r=cn", &server_first, "hunter2");
+            let cfin = client_final_with(&creds, gs2, "n=a=2Cb,r=cn", &server_first, pw("hunter2"));
             assert!(exchange.finish(&cfin).is_some(), "{gs2}");
             // A `c=` that does not repeat the header is refused, even with a
             // proof correctly signed over it.
             let other = if gs2 == "y,," { "n,," } else { "y,," };
-            let wrong = client_final_with(&creds, other, "n=a=2Cb,r=cn", &server_first, "hunter2");
+            let wrong =
+                client_final_with(&creds, other, "n=a=2Cb,r=cn", &server_first, pw("hunter2"));
             assert!(exchange.finish(&wrong).is_none(), "{gs2} vs {other}");
         }
         assert!(Exchange::start("p=tls-unique,,n=a,r=x", "sn", |_| None).is_none());
@@ -458,26 +466,26 @@ mod tests {
         let (_, again) = Exchange::start("n,,n=ghost,r=cn", "sn", |_| None).unwrap();
         assert_eq!(first, again, "a stable fake salt");
         assert!(first.contains(",i=4096"));
-        let creds = derive("x", &deterministic_salt("ghost"), 4096);
-        let cfin = client_final(&creds, "n=ghost,r=cn", &first, "x");
+        let creds = derive(pw("x"), &deterministic_salt("ghost"), 4096);
+        let cfin = client_final(&creds, "n=ghost,r=cn", &first, pw("x"));
         assert!(exchange.finish(&cfin).is_none());
     }
 
     #[test]
     fn wrong_password_fails() {
-        let creds = derive("hunter2", &deterministic_salt("alice"), 4096);
+        let creds = derive(pw("hunter2"), &deterministic_salt("alice"), 4096);
         let creds_clone = creds.clone();
         let (exchange, server_first) = Exchange::start("n,,n=alice,r=cn", "sn", |_| {
             Some(("Alice".to_owned(), creds_clone.clone()))
         })
         .unwrap();
-        let cfin = client_final(&creds, "n=alice,r=cn", &server_first, "wrong");
+        let cfin = client_final(&creds, "n=alice,r=cn", &server_first, pw("wrong"));
         assert!(exchange.finish(&cfin).is_none());
     }
 
     #[test]
     fn another_accounts_authzid_is_refused() {
-        let creds = derive("hunter2", &deterministic_salt("alice"), 4096);
+        let creds = derive(pw("hunter2"), &deterministic_salt("alice"), 4096);
         let fold = |s: &str| s.to_ascii_lowercase();
         for (gs2, ok) in [("n,a=Bob,", false), ("n,a=ALICE,", true), ("n,,", true)] {
             let cf = format!("{gs2}n=alice,r=cn");
@@ -486,7 +494,7 @@ mod tests {
                 Some(("Alice".to_owned(), creds_clone.clone()))
             })
             .unwrap();
-            let cfin = client_final_with(&creds, gs2, "n=alice,r=cn", &server_first, "hunter2");
+            let cfin = client_final_with(&creds, gs2, "n=alice,r=cn", &server_first, pw("hunter2"));
             assert_eq!(exchange.finish(&cfin).is_some(), ok, "{gs2}");
         }
     }

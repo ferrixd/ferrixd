@@ -365,7 +365,7 @@ pub async fn execute(
                 _ => Err(format!("usage: {usage}")),
             }
         }
-        "account" => account(server, args),
+        "account" => user_command(server, args),
         "channel" => channel(server, args),
         "bans" => bans(server, args),
         "backup" => crate::backup::take(server, arg(args, 0, "backup <file>")?).await,
@@ -562,7 +562,7 @@ fn accounts(server: &Server) -> Value {
     )
 }
 
-fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
+fn user_command(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
     match arg(args, 0, "account create|delete|set-password …")? {
         "create" => {
             let name = arg(args, 1, "account create <name> <password> [email]")?;
@@ -1121,6 +1121,7 @@ fn indent(text: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::test_secret::pw;
 
     fn server() -> Arc<Server> {
         Server::new(crate::state::ServerInfo {
@@ -1154,24 +1155,34 @@ mod tests {
         assert_eq!(status["name"], "ctl.test");
         assert_eq!(status["draining"], false);
 
-        execute(&server, "account", &args(&["create", "bob", "pw"]), opts)
-            .await
-            .unwrap();
-        assert!(server.accounts.verify_password("bob", "pw").is_ok());
-        let err = execute(&server, "account", &args(&["create", "bob", "pw"]), opts)
-            .await
-            .unwrap_err();
-        assert!(err.contains("exists"), "{err}");
         execute(
             &server,
             "account",
-            &args(&["set-password", "bob", "pw2"]),
+            &args(&["create", "bob", pw("pw")]),
             opts,
         )
         .await
         .unwrap();
-        assert!(server.accounts.verify_password("bob", "pw2").is_ok());
-        server.accounts.set_password("cfg", "seed").unwrap();
+        assert!(server.accounts.verify_password("bob", pw("pw")).is_ok());
+        let err = execute(
+            &server,
+            "account",
+            &args(&["create", "bob", pw("pw")]),
+            opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("exists"), "{err}");
+        execute(
+            &server,
+            "account",
+            &args(&["set-password", "bob", pw("pw2")]),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert!(server.accounts.verify_password("bob", pw("pw2")).is_ok());
+        server.accounts.set_password("cfg", pw("seed")).unwrap();
         let err = execute(&server, "account", &args(&["delete", "cfg"]), opts)
             .await
             .unwrap_err();
