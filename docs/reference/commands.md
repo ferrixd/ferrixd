@@ -134,8 +134,9 @@ The [limits](/reference/limits#metadata-draft-metadata-3) are 20 keys per
 target, 32 bytes per key, 300 bytes per value and 20 subscriptions; the
 [profile keys](/guide/accounts#profiles) have limits of their own.
 
-**`draft/metadata-2`** stays for clients that do not know the new version. A
-client can have only one of the two; a request for both is refused. What
+**`draft/metadata-2`** stays for clients that do not know the new version. For
+a client that negotiated both, `draft/metadata-3` applies. `CAP LIST` shows
+both then, and the old one applies once the client gives up the new one. What
 differs with the old one:
 
 - Changes and `SYNC` rows are `METADATA <target> <key> * :<value>` messages,

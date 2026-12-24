@@ -89,6 +89,7 @@ it came back.
 | 1.16.0 | An invitation was used up by a `JOIN` that a plugin refused | `integration::an_invite_outlasts_a_join_a_plugin_refused` |
 | 1.16.0 | The first to join an empty registered channel became its operator, also from a linked server | `integration::an_empty_registered_channel_gives_nobody_operator_status`, `federation::joining_an_empty_registered_channel_elsewhere_makes_no_operator` |
 | 1.16.0 | `NAMES` and `WHO` showed `+i` users of linked servers | `federation::remote_users_are_as_visible_as_local_ones` |
+| 1.16.1 | A client that requested both versions of `draft/metadata` was refused all its capabilities | `integration::both_metadata_versions_at_once_mean_version_3` |
 
 ## Keeping it current
 

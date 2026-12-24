@@ -1610,21 +1610,6 @@ impl Session {
                                 .trailing(requested),
                         );
                     }
-                    // One version of draft/metadata at a time.
-                    ReqParse::Ok(changes)
-                        if {
-                            let caps = apply_caps(self.caps(), &changes);
-                            caps.has(Cap::Metadata2) && caps.has(Cap::Metadata3)
-                        } =>
-                    {
-                        self.send(
-                            Line::server(self.server_name())
-                                .command("CAP")
-                                .param(&target)
-                                .param("NAK")
-                                .trailing(requested),
-                        );
-                    }
                     ReqParse::Ok(changes) => {
                         let before = self.caps();
                         let caps = apply_caps(before, &changes);
