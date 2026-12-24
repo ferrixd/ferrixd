@@ -10659,7 +10659,7 @@ async fn a_kick_on_an_anonymous_channel_names_nobody() {
     let caps = "message-tags draft/chathistory batch draft/event-playback";
     let mut op = client(&ctx, 13010, "opal", caps, &["&an"]).await;
     let mut wit = client(&ctx, 13011, "wit", caps, &["&an"]).await;
-    let _usr = client(&ctx, 13012, "usr", caps, &["&an"]).await;
+    let mut usr = client(&ctx, 13012, "usr", caps, &["&an"]).await;
     reply(&mut op, "MODE &an +a").await;
     wit.sync().await;
     reply(&mut op, "KICK &an usr").await;
@@ -10669,6 +10669,25 @@ async fn a_kick_on_an_anonymous_channel_names_nobody() {
     let history = reply(&mut wit, "CHATHISTORY LATEST &an * 50").await;
     let kick = history.lines().find(|l| l.contains(" KICK ")).unwrap();
     assert!(kick.contains("KICK &an anonymous :anonymous"), "{kick}");
+    // Whoever was kicked learns that it was them, not by whom.
+    let told = usr.expect("KICK &an").await;
+    assert!(
+        told.contains(":anonymous!anonymous@anonymous. KICK &an usr :"),
+        "{told}"
+    );
+    // The same goes for a plugin's kick.
+    reply(&mut usr, "JOIN &an").await;
+    wit.sync().await;
+    ctx.server
+        .apply_plugin_actions(vec![ferrixd::plugin::Action::Kick {
+            channel: "&an".into(),
+            nick: "usr".into(),
+            reason: "spam".into(),
+        }]);
+    usr.expect("KICK &an usr :spam").await;
+    let seen = wit.sync().await;
+    assert!(seen.contains("KICK &an anonymous :spam"), "{seen}");
+    assert!(!seen.contains("usr"), "{seen}");
 }
 
 #[tokio::test]
@@ -10678,6 +10697,10 @@ async fn read_markers_end_with_their_guest_and_never_lie_ahead() {
     let set = reply(&mut usr, "MARKREAD #m timestamp=2999-01-01T00:00:00.000Z").await;
     assert!(set.contains("MARKREAD #m timestamp="), "{set}");
     assert!(!set.contains("2999"), "{set}");
+    // … but for a linked server's clock that is a little ahead.
+    let ahead = ferrixd::state::format_server_time(ferrixd::state::now_millis() + 5000);
+    let set = reply(&mut usr, &format!("MARKREAD #n timestamp={ahead}")).await;
+    assert!(set.contains(&ahead), "{set}");
     // Kept through a nick change …
     reply(&mut usr, "NICK moved").await;
     let kept = reply(&mut usr, "MARKREAD #m").await;
@@ -10770,6 +10793,87 @@ async fn oper(ctx: &ConnContext, port: u16, nick: &str) -> Conn {
 }
 
 const ROOT: &str = "[[operators]]\nname = \"root\"\npassword = \"pw\"\n";
+
+#[tokio::test]
+async fn a_ban_keeps_its_reason_and_its_setter() {
+    let config = format!("{ROOT}[[bans]]\nmask = \"*@192.0.2.1\"\nreason = \"file\"\n");
+    let ctx = context_with_config(&config);
+    // An operator may be called like anything.
+    let mut op = oper(&ctx, 13109, "config").await;
+    reply(&mut op, "KLINE *@203.0.113.7 spamming several channels").await;
+    let stats = reply(&mut op, "STATS k").await;
+    assert!(
+        stats.contains("spamming several channels (set by config)"),
+        "{stats}"
+    );
+    ctx.server
+        .apply_config(&parse_config(&config).unwrap())
+        .unwrap();
+    let masks: Vec<_> = ctx
+        .server
+        .bans_snapshot(None)
+        .into_iter()
+        .map(|b| b.mask)
+        .collect();
+    assert_eq!(masks.len(), 2, "{masks:?}");
+}
+
+#[tokio::test]
+async fn the_dashboard_hides_channels_from_who_may_not_see_them() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = context_with_config(
+        "[[operator_classes]]\nname = \"viewer\"\nprivileges = [\"dashboard\"]\n\
+         [[operator_classes]]\nname = \"auditor\"\nprivileges = [\"dashboard\", \"inspect\"]\n\
+         [[operators]]\nname = \"vera\"\npassword = \"pw\"\nclass = \"viewer\"\n\
+         [[operators]]\nname = \"axel\"\npassword = \"pw\"\nclass = \"auditor\"\n",
+    );
+    let mut usr = client(&ctx, 13110, "usr", "", &["#open", "#secret"]).await;
+    reply(&mut usr, "MODE #secret +s").await;
+    ctx.server.register_channel("#secret", "usr");
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let service = ferrixd::admin::AdminService::new(
+        ctx.server.clone(),
+        dir.path().to_path_buf(),
+        false,
+        3600,
+        None,
+    );
+    tokio::spawn(ferrixd::httpd::serve(listener, None, service));
+    let post = async |path: &str, cookie: &str, body: String| {
+        let headers = [
+            ("X-Ferrixd-Admin", "1"),
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie),
+        ];
+        let url = format!("{base}{path}");
+        request(
+            "POST",
+            &url,
+            &headers,
+            Some(body.as_bytes()),
+            Limits::default(),
+        )
+        .await
+        .unwrap()
+    };
+    let mut seen = Vec::new();
+    for name in ["vera", "axel"] {
+        let login = format!(r#"{{"name":"{name}","password":"pw"}}"#);
+        let login = post("/api/login", "", login).await;
+        let cookie = login.header("set-cookie").unwrap();
+        let cookie = cookie.split(';').next().unwrap();
+        for ask in [r#""channels""#, r#""channel","args":["list"]"#] {
+            let answer = post("/api/control", cookie, format!(r#"{{"cmd":{ask}}}"#)).await;
+            seen.push(String::from_utf8(answer.body).unwrap().contains("#secret"));
+        }
+    }
+    assert_eq!(seen, [false, false, true, true]);
+    // Nor after everybody left.
+    reply(&mut usr, "PART #secret").await;
+    assert!(ctx.server.is_channel_hidden("#secret"));
+}
 
 #[tokio::test]
 async fn a_ban_exists_once_and_can_end() {
@@ -11029,8 +11133,13 @@ async fn runtime_bans_survive_a_restart() {
     };
     let (mut before, mut after) = (sorted(before), sorted(after));
     for list in [&mut before, &mut after] {
-        assert_eq!(list.iter().filter(|b| b.set_by == "config").count(), 1);
-        list.retain(|b| b.set_by != "config");
+        assert_eq!(
+            list.iter()
+                .filter(|b| b.set_by == ferrixd::bans::CONFIG_SETTER)
+                .count(),
+            1
+        );
+        list.retain(|b| b.set_by != ferrixd::bans::CONFIG_SETTER);
     }
     assert_eq!(before, after);
 }

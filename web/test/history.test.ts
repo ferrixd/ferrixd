@@ -85,6 +85,19 @@ describe('a long history', () => {
     expect(numbers.every((n, i) => i === 0 || n === numbers[i - 1]! + 1)).toBe(true);
   });
 
+  it('goes on before a gap that was too big to close', async () => {
+    const { chat, c, store } = withHistory(20);
+    await settled();
+    expect(c.historyDone.value).toBe(true);
+    // A long absence.
+    for (let i = 20; i < 1000; i++) store(`m${i}`, `:bob!b@h PRIVMSG #c :line ${i}`);
+    chat.requestHistory(c);
+    for (let i = 0; i < 30; i++) await settled();
+    expect(texts(c)).not.toContain('line 19');
+    await toTheTop(chat, c);
+    expect(texts(c)[0]).toBe('line 0');
+  });
+
   it('asks for nothing twice while nobody scrolls', async () => {
     const { chat, c, asked } = withHistory(3000);
     await settled();
@@ -188,6 +201,30 @@ describe('reactions and deletions in the history', () => {
     expect(reactions(fake.c, 'm129')).toEqual({ '👍': ['ann'] });
     await toTheTop(fake.chat, fake.c);
     expect(reactions(fake.c, 'm5')).toEqual({ '👍': ['ann'] });
+  });
+
+  it('stay when the newest page is loaded again', async () => {
+    const { chat, c, feed, store } = withHistory(1200);
+    store('r1', '@+draft/react=👍;+draft/reply=m1199 :ann!a@h TAGMSG #c');
+    chat.requestHistory(c);
+    await settled();
+    await settled();
+    const thumbs = { '👍': ['ann'] };
+    expect(reactions(c, 'm1199')).toEqual(thumbs);
+    for (let i = 0; i < 2; i++) {
+      chat.toLatest(c);
+      await settled();
+      expect(reactions(c, 'm1199')).toEqual(thumbs);
+    }
+    // And on messages that waited while the user was reading further up.
+    await toTheTop(chat, c);
+    const at = formatTime(START + 5000 * 1000);
+    store('new', ':bob!b@h PRIVMSG #c :just now', 5000);
+    store('r2', '@+draft/react=👍;+draft/reply=new :ann!a@h TAGMSG #c', 5001);
+    feed(`@msgid=new;time=${at} :bob!b@h PRIVMSG #c :just now`, '@msgid=r2;+draft/react=👍;+draft/reply=new :ann!a@h TAGMSG #c');
+    chat.toLatest(c);
+    await settled();
+    expect(reactions(c, 'new')).toEqual(thumbs);
   });
 
   it('show a message deleted while this client was away as deleted', async () => {

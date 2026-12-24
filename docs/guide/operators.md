@@ -84,7 +84,7 @@ class = "helper"
 | `link` | `CONNECT`, `SQUIT` |
 | `accounts` | changing other people's accounts and channel registrations |
 | `override` | joining past a channel's bans and `+i`; `SAMODE`, `SAJOIN` |
-| `inspect` | seeing real addresses, hidden channels and users, `STATS` on bans and operators, and [server notices](#server-notices) |
+| `inspect` | seeing real addresses, hidden channels (also in the dashboard) and users, `STATS` on bans and operators, and [server notices](#server-notices) |
 | `dashboard` | logging in to the [admin dashboard](/guide/web-client#admin-dashboard), where the other privileges apply as well |
 
 A command that is not allowed answers `723 ERR_NOPRIVS` with the missing
@@ -173,7 +173,8 @@ UNKLINE *!*@203.0.113.7
   sets it anyway.
 - **A G-line** goes to every linked server, with its end. Servers older than
   1.16 do not know the end; they lift the ban when the server it was set on
-  tells them, so not while the link is down.
+  tells them. If the link is down at that moment, they keep it: lift it with
+  `UNGLINE`.
 - `STATS k`, `STATS g` and `STATS d` list each kind with who set it and when
   it ends.
 

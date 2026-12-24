@@ -652,6 +652,16 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
     net.nodes[0].server.sync_account("zoe");
     net.converged().await;
     assert!(there.run("WHOIS zoe").await.contains(" 330 "));
+
+    // A reset while the servers are split does it once they are linked.
+    net.cut(0, 1).await;
+    let resets = &net.nodes[0].server.registration.resets;
+    assert!(resets.issue("zoe", created, "THECODE2"));
+    here.run(&format!("ACCOUNT RESET zoe THECODE2 :{}", pw("password 3")))
+        .await;
+    assert!(there.run("WHOIS zoe").await.contains(" 330 "));
+    net.link(0, 1).await;
+    there.expect(" 901 ").await;
 }
 
 /// A profile comes and goes with its user on another server: at a join, a

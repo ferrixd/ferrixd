@@ -69,7 +69,8 @@ client for moderators and long histories.
   linked servers without the registration. The lists that come back with the
   channel now also reach these servers.
 - **`KICK` in an anonymous channel (`+a`)** named the operator in the default
-  reason, and the history named the person kicked.
+  reason, and the history named the person kicked. A plugin's kick named them
+  to everybody. The person kicked now learns that it was them.
 - **Removal records of end-to-end encryption devices** were kept without limit.
 - **`SILENCE` covers tag messages and invitations** (#183), and messages it
   withheld no longer come back through the history or search (#184).
@@ -130,6 +131,8 @@ client for moderators and long histories.
   of a server-local (`&`) channel on its way through.
 - **Stopping the server** tells clients and linked servers (#207), `SIGHUP` reloads
   (#208), and `ferrixd check` finds more mistakes (#209).
+- **`KLINE`, `GLINE` and `DLINE`** keep the whole reason when it is typed without
+  a colon, not only its first word.
 - **Long answers** no longer end the connection of who asked: `LIST` on large
   networks (#178). `LIST` takes several names (#179). Lines stay within 512
   bytes (#191).
@@ -158,7 +161,8 @@ client for moderators and long histories.
   and the nick (#236) are there after a reload; who is away (#234); invitations
   of others (#237); notifications on Android (#243); `WALLOPS` and server
   notes (#244). `/mode` without arguments shows the modes. The security
-  settings no longer jump when the server's answer arrives.
+  settings no longer jump when the server's answer arrives. After a long
+  absence, older messages can be loaded again.
 
 ## [1.15.0] — 2026-12-23
 

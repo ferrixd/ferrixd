@@ -202,6 +202,13 @@ pub async fn run(server: Arc<Server>) {
     let mut listening: Option<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> = None;
     let mut backoff = FIRST_BACKOFF;
     loop {
+        // What changed until now is in the configuration read next (at the
+        // start, too): it does not end the wait after a failure.
+        tokio::select! {
+            biased;
+            () = server.tls_changed.notified() => {}
+            () = std::future::ready(()) => {}
+        }
         let config = server.tls_config().and_then(|tls| tls.acme);
         let http_bind = config.as_ref().and_then(|c| c.http_bind);
         if listening.as_ref().map(|(addr, _)| *addr) != http_bind
@@ -1189,6 +1196,36 @@ mod tests {
             .await
             .unwrap();
         assert!(external_binding(EAB.0, "not base64!", &url, &client.jwk).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_order_waits_also_at_the_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme");
+        create_private_dir(&dir).unwrap();
+        // An authority that hangs up on everybody.
+        let ca = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::Config::from_toml(&format!(
+            "[server]\nname = \"t\"\ntls_bind = \"127.0.0.1:0\"\n[tls.acme]\n\
+             domains = [\"irc.test\"]\ndirectory = \"http://{}\"\ndir = {:?}\n\
+             http_bind = \"127.0.0.1:0\"\naccept_terms = true\n",
+            ca.local_addr().unwrap(),
+            dir.display().to_string()
+        ))
+        .unwrap();
+        let server = test_server();
+        server.apply_config(&config).unwrap();
+        tokio::spawn(run(server.clone()));
+        let asked = async || {
+            tokio::time::timeout(Duration::from_secs(1), ca.accept())
+                .await
+                .is_ok()
+        };
+        assert!(asked().await);
+        assert!(!asked().await, "asked again at once");
+        // An operator who repaired something does not have to wait.
+        server.apply_config(&config).unwrap();
+        assert!(asked().await);
     }
 
     #[tokio::test]

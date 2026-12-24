@@ -6826,19 +6826,6 @@ impl Server {
 
     /// Announce an account's current record to the network (`SACCT`).
     pub fn announce_account(&self, name: &str) {
-        self.announce_account_with(name, "");
-    }
-
-    /// The password of `name` was reset: log its sessions out, here and on
-    /// linked servers, and announce the new record.
-    pub fn announce_password_reset(&self, name: &str) {
-        self.logout_local_sessions(name);
-        self.announce_account_with(name, crate::account::RESET_FIELD);
-    }
-
-    /// [`Server::announce_account`] with a field for this announcement
-    /// alone.
-    fn announce_account_with(&self, name: &str, extra: &str) {
         if self.links.is_empty() {
             return;
         }
@@ -6852,7 +6839,7 @@ impl Server {
             let msg = crate::s2s::LinkMessage::AccountSync {
                 account: record.display.clone(),
                 updated_ms: record.updated_ms,
-                fields: record.encode_fields() + extra,
+                fields: record.encode_fields(),
             };
             self.propagate_to_links(&msg.to_line());
         }
@@ -6905,8 +6892,10 @@ impl Server {
         // (password change, certificate or passkey removal) and this server
         // must not keep honouring what was issued before that.
         let gen_before = current.as_ref().map(|r| r.tokens_gen);
+        let reset_before = current.as_ref().map(|r| r.reset_ms);
         let after = self.accounts.record(account);
         let gen_after = after.as_ref().map(|r| r.tokens_gen);
+        let reset_after = after.as_ref().map(|r| r.reset_ms);
         let after = after.map(|r| Credentials::of(&r));
         let lost = matches!((&before, &after), (Some(b), Some(a)) if b.lost_any(a));
         let invalidated = matches!((gen_before, gen_after), (Some(b), Some(a)) if a > b);
@@ -6919,7 +6908,7 @@ impl Server {
         // was replaced by an unverified registration) are logged out.
         // So are those of an account whose password was reset.
         if !self.accounts.info(account).is_some_and(|i| i.verified)
-            || fields.ends_with(crate::account::RESET_FIELD)
+            || matches!((reset_before, reset_after), (Some(b), Some(a)) if a > b)
         {
             self.logout_local_sessions(account);
         }
@@ -7372,10 +7361,12 @@ impl Server {
     /// Advance the read marker (markers only move forward — an older timestamp
     /// leaves the stored one untouched). Returns the effective marker.
     ///
-    /// Nothing was read in the future, so a later time counts as now. An owner
-    /// has at most [`MAX_READ_MARKERS`]; beyond that the oldest one goes.
+    /// Nothing was read in the future, so a later time counts as now, give or
+    /// take what the clock of a linked server (the time of its messages) may
+    /// be ahead. An owner has at most [`MAX_READ_MARKERS`]; beyond that the
+    /// oldest one goes.
     pub fn read_marker_advance(&self, owner: &str, folded_target: &str, time_ms: u64) -> u64 {
-        let time_ms = time_ms.min(now_millis());
+        let time_ms = time_ms.min(now_millis() + MARKER_TOLERANCE_MS);
         let mut markers = self.read_markers.entry(owner.to_owned()).or_default();
         if let Some(slot) = markers.get_mut(folded_target) {
             *slot = (*slot).max(time_ms);
@@ -8101,6 +8092,19 @@ impl Server {
             None if self.find_channel(folded).is_none() => 2,
             None => 0,
         }
+    }
+
+    /// Whether a channel is hidden from outsiders (`+s` or `+p`), also while
+    /// nobody is in a registered one.
+    #[must_use]
+    pub fn is_channel_hidden(&self, folded: &str) -> bool {
+        if let Some(channel) = self.find_channel(folded) {
+            let d = channel.data.lock();
+            return d.modes.secret || d.modes.private;
+        }
+        self.registered_channels
+            .get(folded)
+            .is_some_and(|r| r.mode_flags & (chanreg::MODE_SECRET | chanreg::MODE_PRIVATE) != 0)
     }
 
     /// Whether a channel is registered.
@@ -9931,23 +9935,31 @@ impl Server {
             let Some(target) = self.by_id.get(&id).map(|e| e.clone()) else {
                 return;
             };
-            let (display, is_member) = {
+            let (display, is_member, quiet, anonymous) = {
                 let d = channel.data.lock();
-                (d.name.clone(), d.has_member(id))
+                let member = d.has_member(id);
+                (d.name.clone(), member, d.modes.quiet, d.modes.anonymous)
             };
             if !is_member {
                 return;
             }
-            let kick = self.remote_event(
-                &mask,
-                Line::server(&mask)
-                    .command("KICK")
-                    .param(&display)
-                    .param(&target.nick())
-                    .trailing(reason)
-                    .body(),
-            );
-            crate::deliver::to_channel(&channel, &kick, Some(id));
+            let kick = |who: &str| {
+                self.remote_event(
+                    &mask,
+                    Line::server(&mask)
+                        .command("KICK")
+                        .param(&display)
+                        .param(who)
+                        .trailing(reason)
+                        .body(),
+                )
+            };
+            let nick = target.nick();
+            // As for a `KICK` here: the others do not learn who it was.
+            if !quiet {
+                let who = if anonymous { ANONYMOUS.0 } else { &nick };
+                crate::deliver::to_channel(&channel, &kick(who), Some(id));
+            }
             self.record_channel_event(
                 &folded,
                 &display,
@@ -9958,7 +9970,7 @@ impl Server {
             channel.data.lock().members.remove(&id);
             target.data.lock().channels.remove(&folded);
             // Once it is out: it may join again at once.
-            crate::deliver::to_client(&target, &kick);
+            crate::deliver::to_client(&target, &kick(&nick));
         } else {
             let (removed, display) = {
                 let mut d = channel.data.lock();
@@ -11385,6 +11397,9 @@ pub(crate) fn apply_list_mode(
 
 /// Read markers kept per account (or, without one, per connected nick).
 pub(crate) const MAX_READ_MARKERS: usize = 1000;
+
+/// How far ahead of this server's clock a read marker may lie (ms).
+const MARKER_TOLERANCE_MS: u64 = 60_000;
 
 /// Pending invitations kept per channel.
 const MAX_PENDING_INVITES: usize = 256;

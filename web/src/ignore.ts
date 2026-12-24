@@ -34,6 +34,8 @@ export class IgnoreList {
   readonly people = signal<Ignored[]>([]);
   /** Whose list it is: the folded account name, or '' for a guest. */
   private owner = '';
+  /** This connection has been a guest's so far. */
+  private guest = false;
   /** The masks this connection has silenced on the server. */
   private readonly silenced = new Set<string>();
 
@@ -42,8 +44,10 @@ export class IgnoreList {
     effect(() => {
       const owner = client.account.value ? client.fold(client.account.value) : '';
       // (Offline there is no account; the list stays what it was.)
-      if (client.state.value !== 'connected') this.silenced.clear();
+      const connected = client.state.value === 'connected';
+      if (!connected) this.silenced.clear();
       else if (owner !== this.owner) this.change(owner);
+      this.guest = connected && !owner;
     });
   }
 
@@ -95,8 +99,9 @@ export class IgnoreList {
   }
 
   private change(owner: string): void {
-    // A guest who registers takes the list along.
-    const list = load(owner) ?? (this.owner === '' ? this.people.peek() : []);
+    // A guest who registers takes the list along. (Not whoever logs in where
+    // a guest was before.)
+    const list = load(owner) ?? (this.guest ? this.people.peek() : []);
     this.owner = owner;
     this.people.value = list;
   }
