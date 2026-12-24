@@ -87,6 +87,7 @@ it came back.
 | 1.16.0 | Another spelling of a nick under `rfc1459` got around a ban | `integration::a_nick_ban_covers_the_rfc1459_spellings` |
 | 1.16.0 | An IPv4 client of an IPv6 listener got around bans on IPv4 addresses | `integration::an_ipv4_client_on_a_dual_stack_listener_is_an_ipv4_client` |
 | 1.16.0 | An invitation was used up by a `JOIN` that a plugin refused | `integration::an_invite_outlasts_a_join_a_plugin_refused` |
+| 1.16.0 | The first to join an empty registered channel became its operator, also from a linked server | `integration::an_empty_registered_channel_gives_nobody_operator_status`, `federation::joining_an_empty_registered_channel_elsewhere_makes_no_operator` |
 | 1.16.0 | `NAMES` and `WHO` showed `+i` users of linked servers | `federation::remote_users_are_as_visible_as_local_ones` |
 
 ## Keeping it current

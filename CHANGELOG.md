@@ -65,8 +65,9 @@ client for moderators and long histories.
 - **Bans on IPv4 addresses did not match** clients that connected to a listener on
   an IPv6 address that also takes IPv4 (`[::]`).
 - **The first to join an empty registered channel** was let in whatever its bans
-  and modes said, and became its operator. The lists that come back with the
-  channel now also reach the linked servers.
+  and modes said, and became its operator. The latter also went for users of
+  linked servers without the registration. The lists that come back with the
+  channel now also reach these servers.
 - **`KICK` in an anonymous channel (`+a`)** named the operator in the default
   reason, and the history named the person kicked.
 - **Removal records of end-to-end encryption devices** were kept without limit.

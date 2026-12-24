@@ -850,6 +850,62 @@ async fn a_registered_channel_s_saved_state_reaches_the_others() {
     assert!(reply.contains(" 474 "), "{reply}");
 }
 
+/// The server a user is on may not know that a channel is registered, and
+/// makes the first to join its operator. The one with the registration takes
+/// that back everywhere, unless the account has a right to it.
+#[tokio::test]
+async fn joining_an_empty_registered_channel_elsewhere_makes_no_operator() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    for node in [0, 2] {
+        for account in ["alice", "bob", "dave"] {
+            net.nodes[node]
+                .server
+                .accounts
+                .set_password(account, "pw")
+                .unwrap();
+        }
+    }
+    let mut alice = net.sasl_client(0, "alice", "pw").await;
+    alice.run("JOIN #reg").await;
+    alice.run("REGISTER #reg").await;
+    alice.run("CHANNEL #reg ACCESS ADD bob OP").await;
+    alice.run("PART #reg").await;
+    net.converged().await;
+
+    // Neither a guest nor an account without access.
+    let mut carol = net.client(2, "carol").await;
+    let mut dave = net.sasl_client(2, "dave", "pw").await;
+    for conn in [&mut carol, &mut dave] {
+        conn.run("JOIN #reg").await;
+        let state = net.converged().await;
+        assert!(state["#reg members"].contains(":00"), "{state:?}");
+        assert!(!state["#reg members"].contains(":10"), "{state:?}");
+        let reply = conn.run("MODE #reg +m").await;
+        assert!(reply.contains(" 482 "), "{reply}");
+        conn.run("PART #reg").await;
+        net.converged().await;
+    }
+
+    // Who has access keeps the status.
+    let mut bob = net.sasl_client(2, "bob", "pw").await;
+    bob.run("JOIN #reg").await;
+    let state = net.converged().await;
+    assert!(state["#reg members"].contains(":10"), "{state:?}");
+
+    // An operator the channel got meanwhile stays one when the server with
+    // the registration comes back.
+    carol.run("JOIN #reg").await;
+    bob.run("MODE #reg +o carol").await;
+    net.converged().await;
+    net.cut(0, 1).await;
+    net.link(0, 1).await;
+    let state = net.converged().await;
+    assert_eq!(state["#reg members"].matches(":10").count(), 2, "{state:?}");
+    assert!(net.nodes[0].server.channel_founder("#reg").is_some());
+}
+
 /// The same after a split: `+nt` nobody touched on one half, `-nt` set on
 /// the other. Both halves have to come to the same, whoever bursts first.
 #[tokio::test]

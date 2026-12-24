@@ -832,6 +832,7 @@ where
                     server.forward_to_links(peer_sid, &raw);
                     if let Some(channel) = created {
                         server.propagate_created_channel(&channel, Some(peer_sid));
+                        server.hold_to_access_list(&channel, &uid);
                     }
                 } else {
                     warn!(%peer_sid, %uid, "rejecting SJOIN with unauthorised origin");
@@ -1681,6 +1682,8 @@ where
                     // new one may be registered while this waits.
                     + server.saved_lines(&server.fold(&channel));
                 let mut created = None;
+                let mut revived = None;
+                let joined: Vec<String> = members.iter().map(|(uid, _)| uid.clone()).collect();
                 let mut settled = None;
                 let mut restored = Vec::new();
                 server
@@ -1751,12 +1754,18 @@ where
                         if let Some(channel) = created {
                             restored = server.created_channel_lines(&channel);
                             forward.extend(restored.iter().cloned());
+                            revived = Some(channel);
                         }
                         forward
                     })
                     .await;
                 for line in settled.into_iter().chain(restored) {
                     server.send_to_link(peer_sid, line);
+                }
+                if let Some(channel) = revived {
+                    for uid in &joined {
+                        server.hold_to_access_list(&channel, uid);
+                    }
                 }
             }
             Ts6In::Bmask {
@@ -3109,6 +3118,65 @@ mod tests {
                 && forwarded.contains("SAWAY 42XAAAAAB :bbl")
                 && forwarded.contains("SACCOUNT 42XAAAAAB bobby"),
             "TS6 events were not forwarded natively: {forwarded:?}"
+        );
+    }
+
+    /// The first to join a channel registered here gets no operator status
+    /// from a TS6 server either, unless the access list says so.
+    #[tokio::test]
+    async fn a_ts6_join_to_an_empty_registered_channel_makes_no_operator() {
+        let server = test_server();
+        assert!(server.register_channel("#mine", "bob"));
+        assert!(server.register_channel("#other", "alice"));
+        let (tx, mut rx) = mpsc::channel::<Bytes>(256);
+        server
+            .try_register_link(LinkHandle::new(
+                "3DD".to_owned(),
+                "irc.d".to_owned(),
+                "D".to_owned(),
+                tx,
+            ))
+            .expect("observer link registers");
+        let (mut peer, srv) = tokio::io::duplex(16_384);
+        for line in [
+            ":42X EUID bob 1 1748000000 +i ~bob bhost 10.0.0.2 42XAAAAAB bhost bob :Bob",
+            ":42X SJOIN 1748000001 #mine +nt :@42XAAAAAB",
+            ":42X SJOIN 1748000001 #other +nt :@42XAAAAAB",
+        ] {
+            peer.write_all(format!("{line}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        drop(peer);
+        let ctx = Ts6Ctx {
+            mapper: Arc::new(Mutex::new(UidMapper::default())),
+            caps: Arc::new(HashSet::new()),
+        };
+        let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+        let done = tokio::sync::Notify::new();
+        ts6_read_loop(&mut reader, "42X", &server, &ctx, &done)
+            .await
+            .unwrap();
+
+        let op = |name: &str| {
+            let channel = server.find_channel(name).unwrap();
+            let d = channel.data.lock();
+            d.remote_members["42XAAAAAB"].prefix.op
+        };
+        assert!(op("#mine"));
+        assert!(!op("#other"));
+        let mut forwarded = String::new();
+        while let Ok(bytes) = rx.try_recv() {
+            forwarded.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        let name = &server.info.name;
+        assert!(
+            forwarded.contains(&format!("SMODE #other {name} 1748000001 -o 42XAAAAAB")),
+            "{forwarded}"
+        );
+        assert!(
+            !forwarded.contains(&format!("SMODE #mine {name}")),
+            "{forwarded}"
         );
     }
 

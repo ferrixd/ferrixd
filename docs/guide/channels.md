@@ -212,9 +212,11 @@ The list holds up to 100 accounts and decides at the next join; it does not
 change the status somebody has now. After `UNREGISTER` (or
 `CHANNEL #forge DROP`) the channel is an ordinary one: it lives as long as
 somebody is in it. Registrations are kept by each server for itself, so do
-this on the server where the channel was registered. On a linked server that
-does not have the registration, the first to join an empty channel is its
-operator, as in any new channel.
+this on the server where the channel was registered. That server also keeps
+operator status to the founder and the access list when somebody joins the
+empty channel on another server: it takes the `+o` that their server gave them
+back at once. While the two servers are not linked it cannot, and the
+operators the channel got meanwhile stay.
 
 ::: tip Registration + extbans = services, without services
 Founder auto-op, account bans (`~a:`), and persisted modes cover most of

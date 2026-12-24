@@ -3550,25 +3550,30 @@ impl Server {
                 _ => {}
             }
         }
+        self.server_mode_on_wire(&display, flags, &wire);
+    }
+
+    /// [`Self::server_mode`] with UIDs, not nicks, as arguments of `o` and `v`.
+    fn server_mode_on_wire(&self, display: &str, flags: &str, wire: &[String]) {
         // Locally `*` renders as this server's own name; the propagated frame
         // names it explicitly so peers attribute it here and not to themselves.
         let Some((applied_flags, applied_args, applied_wire)) =
-            self.apply_mode_change(&display, "*", 0, flags, &wire)
+            self.apply_mode_change(display, "*", 0, flags, wire)
         else {
             return;
         };
         self.record_channel_event(
-            &self.fold(&display),
-            &display,
+            &self.fold(display),
+            display,
             &self.info.name,
             crate::history::MessageKind::Mode,
             mode_text(&applied_flags, &applied_args),
         );
         if !self.links.is_empty() {
             let msg = crate::s2s::LinkMessage::Smode {
-                channel: display.clone(),
+                channel: display.to_owned(),
                 source: self.info.name.clone(),
-                ts: self.channel_ts(&display),
+                ts: self.channel_ts(display),
                 flags: applied_flags,
                 args: applied_wire,
             };
@@ -8284,6 +8289,34 @@ impl Server {
                     link.send(line.clone());
                 }
             }
+        }
+    }
+
+    /// A user of another server was the first to join a channel that is
+    /// registered here. Their server may not know the registration and made
+    /// them its operator, which only the founder and the access list may be:
+    /// take that back, network-wide. Not for a burst, whose channels lived on
+    /// while this server was away and have the operators they were given.
+    /// Call after [`Self::propagate_created_channel`].
+    pub fn hold_to_access_list(&self, channel: &ChannelEntry, uid: &str) {
+        let (display, op) = {
+            let d = channel.data.lock();
+            let op = d.remote_members.get(uid).is_some_and(|m| m.prefix.op);
+            (d.name.clone(), op)
+        };
+        let folded = self.fold(&display);
+        if !op || !self.is_channel_registered(&folded) {
+            return;
+        }
+        let Some(user) = self.remote_user_by_uid(uid) else {
+            return;
+        };
+        let allowed = user
+            .account
+            .as_deref()
+            .is_some_and(|account| self.channel_access(&folded, account).op);
+        if !allowed && self.netjoin_for(&user.server_sid).is_none() {
+            self.server_mode_on_wire(&display, "-o", &[uid.to_owned()]);
         }
     }
 
