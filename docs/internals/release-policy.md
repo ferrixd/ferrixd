@@ -34,7 +34,7 @@ production, or follow `X.Y` to receive patch releases of one minor line.
 | Line | Support | Until |
 | --- | --- | --- |
 | **current minor** (1.16.x) | bug fixes and security fixes | the next minor release |
-| **superseded minor lines** (1.15.x, 1.14.x, 1.13.x, 1.12.x, 1.11.x, 1.10.x, 1.9.x) | security fixes and fixes for data loss only | **90 days** after the release of their successor — for 1.15, 1.14 and 1.13: 2027-03-23, for 1.12, 1.11 and 1.10: 2027-03-22, for 1.9: 2027-03-21 |
+| **superseded minor lines** (1.15.x, 1.14.x, 1.13.x, 1.12.x, 1.11.x, 1.10.x, 1.9.x) | security fixes and fixes for data loss only | **90 days** after the release of their successor — for 1.15: 2027-03-24, for 1.14 and 1.13: 2027-03-23, for 1.12, 1.11 and 1.10: 2027-03-22, for 1.9: 2027-03-21 |
 | older 1.x (≤ 1.8) | none — upgrade, which is drop-in within 1.x | — |
 | < 1.0 | none | — |
 

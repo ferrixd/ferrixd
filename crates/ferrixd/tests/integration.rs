@@ -11102,6 +11102,39 @@ async fn an_empty_registered_channel_keeps_out_whom_it_bans() {
     assert!(joined.contains(" JOIN #c"), "{joined}");
 }
 
+#[tokio::test]
+async fn an_empty_registered_channel_gives_nobody_operator_status() {
+    let ctx = test_context();
+    let mut alice = account_user(&ctx, 13128, "alice").await;
+    let mut bob = account_user(&ctx, 13129, "bob").await;
+    let mut carol = account_user(&ctx, 13130, "carol").await;
+    let mut eve = client(&ctx, 13131, "eve", "", &[]).await;
+    // A new channel belongs to whoever creates it.
+    let names = reply(&mut alice, "JOIN #c").await;
+    assert!(names.contains(" = #c :@alice"), "{names}");
+    reply(&mut alice, "REGISTER #c").await;
+    reply(&mut alice, "CHANNEL #c ACCESS ADD bob OP").await;
+    reply(&mut alice, "CHANNEL #c ACCESS ADD carol VOICE").await;
+    reply(&mut alice, "PART #c").await;
+    // A registered one that is empty belongs to those with access.
+    for (who, shown) in [
+        (&mut eve, "eve"),
+        (&mut carol, "+carol"),
+        (&mut bob, "@bob"),
+        (&mut alice, "@alice"),
+    ] {
+        let names = reply(who, "JOIN #c").await;
+        assert!(names.contains(&format!(" = #c :{shown}")), "{names}");
+        reply(who, "PART #c").await;
+    }
+    // Without its registration it is an ordinary channel again.
+    reply(&mut alice, "JOIN #c").await;
+    reply(&mut alice, "UNREGISTER #c").await;
+    reply(&mut alice, "PART #c").await;
+    let names = reply(&mut eve, "JOIN #c").await;
+    assert!(names.contains(" = #c :@eve"), "{names}");
+}
+
 /// The longest line of `reply` without its tags, with CRLF.
 fn longest_line(reply: &str) -> usize {
     reply

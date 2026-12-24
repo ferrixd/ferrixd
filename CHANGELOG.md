@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.16.0] — 2026-12-23
+## [1.16.0] — 2026-12-24
 
 The security and reliability release: the results of a review of the whole
 project, about 90 issues. Six security fixes, bans that last and end, operators
@@ -32,7 +32,8 @@ client for moderators and long histories.
   instead of a nick.
 - **An empty registered channel keeps people out**: its bans, `+i`, `+k` and `+l`
   hold for the first to join as well, except for the founder and accounts with
-  `OP` access.
+  `OP` access. Only these get `+o` there, so put everybody who should have it
+  on the access list: `CHANNEL <#channel> ACCESS ADD <account> OP`.
 - **`SIGHUP` reloads the configuration** instead of ending the server, and
   `systemctl reload` works with the new
   [unit file](https://ferrixd.github.io/ferrixd/guide/deployment).
@@ -64,8 +65,8 @@ client for moderators and long histories.
 - **Bans on IPv4 addresses did not match** clients that connected to a listener on
   an IPv6 address that also takes IPv4 (`[::]`).
 - **The first to join an empty registered channel** was let in whatever its bans
-  and modes said. The lists that come back with the channel now also reach the
-  linked servers.
+  and modes said, and became its operator. The lists that come back with the
+  channel now also reach the linked servers.
 - **`KICK` in an anonymous channel (`+a`)** named the operator in the default
   reason, and the history named the person kicked.
 - **Removal records of end-to-end encryption devices** were kept without limit.
