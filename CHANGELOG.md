@@ -126,7 +126,8 @@ client for moderators and long histories.
 
 - **Links**: a dead peer is noticed after two minutes (#169), an attempt to
   connect ends after some seconds instead of never (#170), and `connect` takes
-  host names (#171).
+  host names (#171). A malformed name of a linked server cannot turn into that
+  of a server-local (`&`) channel on its way through.
 - **Stopping the server** tells clients and linked servers (#207), `SIGHUP` reloads
   (#208), and `ferrixd check` finds more mistakes (#209).
 - **Long answers** no longer end the connection of who asked: `LIST` on large

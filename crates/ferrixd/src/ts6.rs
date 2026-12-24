@@ -375,8 +375,9 @@ impl Ts6In {
     #[must_use]
     pub fn names_local_channel(&self) -> bool {
         let local = |name: &str| {
-            name.split(',')
-                .any(|name| crate::casemap::is_local_channel(name.trim_start_matches(['@', '+'])))
+            name.split(',').any(|name| {
+                crate::casemap::is_local_channel(name.trim_start_matches(['@', '+', ':']))
+            })
         };
         match self {
             Ts6In::Sjoin { channel, .. }
@@ -1550,6 +1551,18 @@ mod tests {
 
     fn parse_line(line: &str) -> Ts6In {
         parse_ts6(&Message::parse(line.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn local_channels_are_recognised_as_they_would_be_written() {
+        for (line, local) in [
+            (":1AAAAAAAB KICK &ops 1AAAAAAAC :bye", true),
+            (":1AAAAAAAB PART ::&ops", true),
+            (":1AAAAAAAB PART #a,&ops", true),
+            (":1AAAAAAAB PART #a :&bye", false),
+        ] {
+            assert_eq!(parse_line(line).names_local_channel(), local, "{line}");
+        }
     }
 
     /// A plugin can change any number of modes at once.

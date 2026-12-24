@@ -406,8 +406,10 @@ impl LinkMessage {
     /// arrival — one chokepoint each way, so no propagation path can leak one.
     #[must_use]
     pub fn names_local_channel(&self) -> bool {
+        // (`:` too: a parameter loses leading colons when it is written, so
+        // `:&name` would go out as `&name`.)
         let local =
-            |name: &str| crate::casemap::is_local_channel(name.trim_start_matches(['@', '+']));
+            |name: &str| crate::casemap::is_local_channel(name.trim_start_matches(['@', '+', ':']));
         match self {
             LinkMessage::Sjoin { channel, .. }
             | LinkMessage::Spart { channel, .. }
@@ -1310,6 +1312,11 @@ mod tests {
             new: "&priv".to_owned(),
             reason: String::new(),
         };
+        assert!(rename.to_line().is_empty());
+        // Not a name yet, but it would be written as one.
+        let msg = Message::parse(b"SRENAME 42TAAAAAB #pub ::&priv").unwrap();
+        let rename = LinkMessage::from_message(&msg).unwrap();
+        assert!(rename.names_local_channel());
         assert!(rename.to_line().is_empty());
         let network = LinkMessage::Spart {
             channel: "#pub".to_owned(),
