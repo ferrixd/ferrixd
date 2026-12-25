@@ -60,6 +60,7 @@ Test references are `<file>::<test>`:
 | 23 | Host names of clients | Bans, operator hosts | Cloaking | P2 | covered | `integration::bans_and_operator_hosts_may_name_a_host`, `integration::a_cloak_hides_the_host_name` |
 | 24 | `SILENCE` | `TAGMSG`, `INVITE`, multiline | Message history, search | P1 | covered | `integration::silence_covers_tagmsg_invite_and_the_history` |
 | 25 | WASM plugins | Bots | `KILL` and bans | P2 | covered | `integration::a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban` |
+| 26 | Reactions (`TAGMSG`) | `CHATHISTORY` pages and their limit | `draft/event-playback`, `SILENCE` | P1 | covered | `integration::reactions_come_with_their_message_in_the_history`, `integration::a_silenced_reaction_does_not_come_with_its_message` |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover

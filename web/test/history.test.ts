@@ -57,6 +57,41 @@ async function toTheTop(chat: Chat, c: Buffer): Promise<void> {
 describe('a long history', () => {
   afterEach(() => vi.useRealTimers());
 
+  it('takes reactions that come with their message, which do not fill the page', () => {
+    const { chat, feed } = fakeChat();
+    feed(':srv 001 me :Welcome', ':me!u@h JOIN #c');
+    chat.select('#c');
+    const c = chat.find('#c')!;
+    const stored = (i: number) => `@batch=h;msgid=m${i};time=${formatTime(START + i * 1000)} :bob!b@h PRIVMSG #c :line ${i}`;
+    const context = (id: string, tag: string, parent: string) => `@draft/chathistory-context;batch=h;msgid=${id};time=${formatTime(START + 5_000_000)};${tag};+draft/reply=${parent} :bob!b@h TAGMSG #c`;
+    const page = (from: number, count: number, ...after: string[]) =>
+      feed(':srv BATCH +h chathistory #c', ...Array.from({ length: count }, (_, i) => stored(from + i)), ...after, ':srv BATCH -h');
+    page(200, 50);
+    chat.loadOlder(c);
+    // Much newer than the page, which starts and ends where it did.
+    page(151, 49, context('r1', '+draft/react=x', 'm199'), context('r2', '+draft/react=y', 'm199'), context('r3', '+draft/unreact=y', 'm199'));
+    const line = (id: string) => c.lines.peek().find((l) => l.msgid === id);
+    expect(line('m199')?.reactions).toEqual({ x: ['bob'] });
+    // 49 messages are not a full page, whatever came along with them.
+    expect(c.historyDone.value).toBe(true);
+  });
+
+  it('goes on down after the last message of a page, not after a newer reaction to it', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed(':srv 001 me :Welcome', ':me!u@h JOIN #c');
+    chat.select('#c');
+    const c = chat.find('#c')!;
+    const page = (from: number, ...after: string[]) =>
+      feed(':srv BATCH +h chathistory #c', ...Array.from({ length: 50 }, (_, i) => `@batch=h;msgid=m${from + i};time=${formatTime(START + (from + i) * 1000)} :bob!b@h PRIVMSG #c :line ${from + i}`), ...after, ':srv BATCH -h');
+    page(0);
+    // (Newer messages are not loaded.)
+    c.newer.value = [];
+    chat.loadNewer(c);
+    page(50, `@draft/chathistory-context;batch=h;msgid=r1;time=${formatTime(START + 5_000_000)};+draft/react=x;+draft/reply=m99 :bob!b@h TAGMSG #c`);
+    chat.loadNewer(c);
+    expect(sent.at(-1)).toContain('AFTER #c msgid=m99');
+  });
+
   it('is not asked for the log of the server, which goes on while it is read', () => {
     const { chat, feed } = withHistory(0);
     const { server } = chat;

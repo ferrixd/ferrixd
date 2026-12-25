@@ -16,6 +16,11 @@ export interface Cursor {
 /** Tag of an answer that reached the end of the history. */
 export const HISTORY_END = 'draft/chathistory-end';
 
+/** Tag of a message sent along with the one before it (a reaction to it). It
+ * can be much newer than the page, so it says nothing about where the page
+ * ends or how full it is. */
+export const HISTORY_CONTEXT = 'draft/chathistory-context';
+
 /** The `CHATHISTORY` selector for `cursor`. */
 export function selector(cursor: Cursor): string {
   return cursor.msgid ? `msgid=${cursor.msgid}` : `timestamp=${formatTime(cursor.time)}`;

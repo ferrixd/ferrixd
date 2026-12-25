@@ -5,7 +5,7 @@
 //! `msgid` it was delivered with, so a `CHATHISTORY` replay references the exact
 //! same ids the client saw live.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -239,6 +239,77 @@ impl StoredMessage {
     pub fn visible_to(&self, identity: &str) -> bool {
         self.withheld_from.as_deref() != Some(identity)
     }
+
+    /// For a stored reaction, or its withdrawal: the msgid of the message it
+    /// belongs to, and the reaction.
+    #[must_use]
+    pub fn reaction(&self) -> Option<(&str, &str)> {
+        if self.kind != MessageKind::Tagmsg {
+            return None;
+        }
+        let tag = |names: [&str; 2]| {
+            names.iter().find_map(|name| {
+                self.text
+                    .split(';')
+                    .filter_map(|tag| tag.split_once('='))
+                    .find_map(|(key, value)| (key == *name && !value.is_empty()).then_some(value))
+            })
+        };
+        Some((
+            tag(["+reply", "+draft/reply"])?,
+            tag(["+draft/react", "+draft/unreact"])?,
+        ))
+    }
+}
+
+/// The most reactions sent with one message of a history page: its newest.
+pub const MAX_MESSAGE_CONTEXT: usize = 50;
+
+/// The most reactions sent with all messages of a history page.
+pub const MAX_PAGE_CONTEXT: usize = 500;
+
+/// What a history page sends along with its messages, by their msgid
+/// (`draft/chathistory-context`), oldest first.
+pub type PageContext<'a> = HashMap<&'a str, Vec<&'a StoredMessage>>;
+
+/// The reactions among `msgs` (a [`History::view`] with events) to the
+/// messages of `page`. Of one user's same reaction to a message only the last
+/// word counts, so nobody pushes out the others by toggling theirs; beyond
+/// [`MAX_MESSAGE_CONTEXT`] and [`MAX_PAGE_CONTEXT`] the oldest are left out.
+#[must_use]
+pub fn page_context<'a>(
+    msgs: &'a [Arc<StoredMessage>],
+    page: &'a [Arc<StoredMessage>],
+) -> PageContext<'a> {
+    let parents: HashSet<&str> = page
+        .iter()
+        .filter(|m| m.kind != MessageKind::Tagmsg)
+        .map(|m| m.msgid.as_str())
+        .collect();
+    let mut context = PageContext::new();
+    let mut settled = HashSet::new();
+    let mut total = 0;
+    for message in msgs.iter().rev() {
+        if total == MAX_PAGE_CONTEXT {
+            break;
+        }
+        let Some((parent, reaction)) = message.reaction() else {
+            continue;
+        };
+        let nick = message.source.split('!').next().unwrap_or_default();
+        if !parents.contains(parent) || !settled.insert((parent, nick, reaction)) {
+            continue;
+        }
+        let of_parent = context.entry(parent).or_default();
+        if of_parent.len() < MAX_MESSAGE_CONTEXT {
+            of_parent.push(message.as_ref());
+            total += 1;
+        }
+    }
+    for reactions in context.values_mut() {
+        reactions.reverse();
+    }
+    context
 }
 
 /// The longest text a line `:<source> <COMMAND> <target> :<text>` can carry
@@ -786,9 +857,12 @@ impl History {
             return Vec::new();
         };
         let half = limit / 2;
-        let start = anchor.saturating_sub(half);
-        let end = anchor.saturating_add(half + 1).min(msgs.len());
-        take_first(msgs[start..end].to_vec(), limit)
+        let anchor = anchor.min(msgs.len());
+        let mut page = take_last(msgs[..anchor].to_vec(), half);
+        let room = (half + 1).min(limit - page.len());
+        let after = take_first_after(&page, msgs[anchor..].to_vec(), room);
+        page.extend(after);
+        page
     }
 
     /// Up to `limit` messages strictly between the two points, chronological.
@@ -933,16 +1007,69 @@ fn filter_after(msgs: &[Arc<StoredMessage>], point: &Selector) -> Vec<Arc<Stored
     }
 }
 
-fn take_last(mut v: Vec<Arc<StoredMessage>>, limit: usize) -> Vec<Arc<StoredMessage>> {
-    if v.len() > limit {
-        v.drain(..v.len() - limit);
+/// The last `limit` of `msgs`. A reaction to a message of the page does not
+/// count and is left out: it comes with its message (see [`page_context`]).
+fn take_last(msgs: Vec<Arc<StoredMessage>>, limit: usize) -> Vec<Arc<StoredMessage>> {
+    let mut page: Vec<Arc<StoredMessage>> = Vec::new();
+    // Reactions on the page whose message is not (yet), and the messages
+    // that turned out to be on it.
+    let mut waiting: HashMap<String, usize> = HashMap::new();
+    let mut found: HashSet<String> = HashSet::new();
+    let mut count = 0;
+    for message in msgs.into_iter().rev() {
+        if count == limit {
+            break;
+        }
+        count += 1;
+        if let Some((parent, _)) = message.reaction() {
+            *waiting.entry(parent.to_owned()).or_default() += 1;
+        } else if let Some(reactions) = waiting.remove(&message.msgid) {
+            count -= reactions;
+            found.insert(message.msgid.clone());
+        }
+        page.push(message);
     }
-    v
+    if !found.is_empty() {
+        page.retain(|m| {
+            m.reaction()
+                .is_none_or(|(parent, _)| !found.contains(parent))
+        });
+    }
+    page.reverse();
+    page
 }
 
-fn take_first(mut v: Vec<Arc<StoredMessage>>, limit: usize) -> Vec<Arc<StoredMessage>> {
-    v.truncate(limit);
-    v
+/// The first `limit` of `msgs`, without the reactions as in [`take_last`].
+fn take_first(msgs: Vec<Arc<StoredMessage>>, limit: usize) -> Vec<Arc<StoredMessage>> {
+    take_first_after(&[], msgs, limit)
+}
+
+/// [`take_first`] for the rest of a page that starts with `start`.
+fn take_first_after(
+    start: &[Arc<StoredMessage>],
+    msgs: Vec<Arc<StoredMessage>>,
+    limit: usize,
+) -> Vec<Arc<StoredMessage>> {
+    let mut on_page: HashSet<String> = start
+        .iter()
+        .filter(|m| m.kind != MessageKind::Tagmsg)
+        .map(|m| m.msgid.clone())
+        .collect();
+    let mut page = Vec::new();
+    for message in msgs {
+        if page.len() == limit {
+            break;
+        }
+        match message.reaction() {
+            Some((parent, _)) if on_page.contains(parent) => continue,
+            Some(_) => {}
+            None => {
+                on_page.insert(message.msgid.clone());
+            }
+        }
+        page.push(message);
+    }
+    page
 }
 
 #[cfg(test)]
@@ -961,6 +1088,121 @@ mod tests {
             target: "#c".to_owned(),
             text: format!("m{id}"),
         })
+    }
+
+    fn reaction(id: u64, tags: &str) -> Arc<StoredMessage> {
+        Arc::new(StoredMessage {
+            kind: MessageKind::Tagmsg,
+            text: tags.to_owned(),
+            ..(*msg(id, id * 10)).clone()
+        })
+    }
+
+    #[test]
+    fn a_reaction_names_its_message_under_either_tag() {
+        let of = |tags: &str| {
+            let r = reaction(1, tags);
+            r.reaction().map(|(p, e)| (p.to_owned(), e.to_owned()))
+        };
+        let expected = Some(("a".to_owned(), "x".to_owned()));
+        assert_eq!(of("+draft/react=x;+draft/reply=a"), expected);
+        assert_eq!(of("+draft/reply=b;+reply=a;+draft/unreact=x"), expected);
+        assert_eq!(of("+draft/react=x"), None);
+        assert_eq!(of("+draft/persist;+reply=a"), None);
+        assert_eq!(msg(1, 1).reaction(), None);
+    }
+
+    #[test]
+    fn a_reaction_to_a_message_of_the_page_does_not_use_up_the_limit() {
+        // 1, 2, two reactions to 2, 5, a reaction to 1, 7.
+        let to = |id: u64, parent: u64| {
+            reaction(id, &format!("+draft/react=x{id};+reply={parent:016x}"))
+        };
+        let msgs = vec![
+            msg(1, 10),
+            msg(2, 20),
+            to(3, 2),
+            to(4, 2),
+            msg(5, 50),
+            to(6, 1),
+            msg(7, 70),
+        ];
+        let ids = |page: Vec<Arc<StoredMessage>>| {
+            page.iter()
+                .map(|m| u64::from_str_radix(&m.msgid, 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let at = |id: u64| Selector::MsgId(format!("{id:016x}"));
+        let newest = &Selector::Latest;
+        // Of a message that is not on the page, a reaction keeps its place.
+        assert_eq!(ids(History::latest_in(&msgs, newest, 4)), [4, 5, 6, 7]);
+        // With its message there, it makes room for others.
+        assert_eq!(ids(History::latest_in(&msgs, newest, 6)), [1, 2, 5, 7]);
+        assert_eq!(ids(History::before_in(&msgs, &at(5), 2)), [3, 4]);
+        assert_eq!(ids(History::before_in(&msgs, &at(5), 3)), [1, 2]);
+        assert_eq!(ids(History::after_in(&msgs, &at(1), 3)), [2, 5, 6]);
+        assert_eq!(ids(History::around_in(&msgs, &at(5), 6)), [1, 2, 5, 7]);
+        assert_eq!(
+            ids(History::between_in(&msgs, &at(1), &at(7), 9)),
+            [2, 5, 6]
+        );
+        assert_eq!(
+            ids(History::between_in(&msgs, &at(7), &at(1), 3)),
+            [4, 5, 6]
+        );
+
+        let page = History::before_in(&msgs, &at(5), 3);
+        let context = page_context(&msgs, &page);
+        let of = |id: u64| {
+            context[format!("{id:016x}").as_str()]
+                .iter()
+                .map(|m| m.time_ms / 10)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(1), [6]);
+        assert_eq!(of(2), [3, 4]);
+    }
+
+    #[test]
+    fn the_context_of_a_page_is_bounded_and_has_the_last_word_of_each_user() {
+        let by = |id: u64, nick: &str, tags: &str| {
+            let mut r = (*reaction(id, tags)).clone();
+            r.source = format!("{nick}!u@h");
+            Arc::new(r)
+        };
+        let page = vec![msg(1, 10)];
+        let mut msgs = page.clone();
+        msgs.push(by(2, "eve", "+draft/react=y;+reply=0000000000000001"));
+        for i in 0..100 {
+            let verb = if i % 2 == 0 { "react" } else { "unreact" };
+            let tags = format!("+draft/{verb}=x;+reply=0000000000000001");
+            msgs.push(by(10 + i, "bob", &tags));
+        }
+        let context = page_context(&msgs, &page);
+        let texts: Vec<&str> = context["0000000000000001"]
+            .iter()
+            .map(|m| m.text.split(';').next().unwrap())
+            .collect();
+        assert_eq!(texts, ["+draft/react=y", "+draft/unreact=x"]);
+
+        // More reactions than fit: the newest of each message.
+        let page: Vec<_> = (1..=20).map(|i| msg(i, i)).collect();
+        let mut msgs = page.clone();
+        for parent in 1..=20 {
+            for i in 0..60 {
+                let tags = format!("+draft/react=e{i};+reply={parent:016x}");
+                msgs.push(reaction(1000 * parent + i, &tags));
+            }
+        }
+        let context = page_context(&msgs, &page);
+        assert_eq!(
+            context.values().map(Vec::len).sum::<usize>(),
+            MAX_PAGE_CONTEXT
+        );
+        let last = &context[format!("{:016x}", 20).as_str()];
+        assert_eq!(last.len(), MAX_MESSAGE_CONTEXT);
+        assert!(last[0].text.starts_with("+draft/react=e10;"));
+        assert!(!context.contains_key(format!("{:016x}", 1).as_str()));
     }
 
     fn seeded() -> History {

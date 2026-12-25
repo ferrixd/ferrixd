@@ -8,7 +8,7 @@ import { batch, effect, persistedSignal, signal, type Signal } from '@bquery/bqu
 
 import { isCallFailure } from './calls/codes';
 import { plainError } from './errors';
-import { type Cursor, type Gap, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
+import { type Cursor, type Gap, HISTORY_CONTEXT, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
 import { t } from './i18n';
 import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
@@ -1322,7 +1322,7 @@ export class Chat {
     }
     const target = b.params[0] ?? '';
     const buffer = this.find(target) ?? (this.client.isChannel(target) ? this.buffer(target, 'channel') : this.buffer(target, 'query'));
-    const page = b.messages.map(cursorOf);
+    const page = b.messages.filter((m) => !(HISTORY_CONTEXT in m.tags)).map(cursorOf);
     const ended = HISTORY_END in b.tags;
     const { gap } = buffer;
     const { kind, from } = buffer.request ?? { kind: 'before' as const, from: null };
