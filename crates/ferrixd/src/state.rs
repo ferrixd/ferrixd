@@ -1833,6 +1833,34 @@ impl Server {
         self.multiclient.read().clone()
     }
 
+    /// The user logged in to the account `folded`, here or on a linked server.
+    #[must_use]
+    pub fn user_of_account(&self, folded: &str) -> (Option<Arc<ClientEntry>>, Option<RemoteUser>) {
+        let local = self.clients.iter().find_map(|entry| {
+            if entry.was_killed() || entry.torn_down.load(Ordering::SeqCst) {
+                return None;
+            }
+            let same = {
+                let d = entry.data.lock();
+                d.registered
+                    && !d.service
+                    && d.account.as_deref().is_some_and(|a| self.fold(a) == folded)
+            };
+            same.then(|| entry.clone())
+        });
+        let remote = local.is_none().then(|| {
+            self.remote_users
+                .iter()
+                .find(|user| {
+                    user.account
+                        .as_deref()
+                        .is_some_and(|a| self.fold(a) == folded)
+                })
+                .map(|user| user.clone())
+        });
+        (local, remote.flatten())
+    }
+
     /// Set the `[multiclient]` policy (config apply, tests).
     pub fn set_multiclient_policy(&self, policy: crate::config::MulticlientConfig) {
         *self.multiclient.write() = policy;
@@ -2597,16 +2625,30 @@ impl Server {
         let Some(account) = account else {
             return;
         };
-        let folded = self.fold(&account);
-        if sender_account.is_some_and(|s| self.fold(s) == folded) || !self.webpush.has(&folded) {
-            return;
-        }
-        let incarnation = self.account_incarnation(&account);
         // A session left over from a replaced account of the same name
         // does not wake its successor's devices; their subscriptions stay.
-        if login != incarnation {
+        if login == self.account_incarnation(&account) {
+            self.push_to_account(&account, dest.caps(), event, sender_account);
+        }
+    }
+
+    /// [`Server::push_to`] for the account itself, logged in or not.
+    /// `caps` decide what the pushed line carries.
+    pub fn push_to_account(
+        &self,
+        account: &str,
+        caps: crate::cap::CapSet,
+        event: &crate::deliver::Event,
+        sender_account: Option<&str>,
+    ) {
+        let folded = self.fold(account);
+        if !self.webpush.available()
+            || sender_account.is_some_and(|s| self.fold(s) == folded)
+            || !self.webpush.has(&folded)
+        {
             return;
         }
+        let incarnation = self.account_incarnation(account);
         let (mut targets, mut stale) = self.webpush.take_targets(&folded, now_millis());
         // A subscription made for another account of the same name (one
         // deleted since, whose clean-up failed to reach the database) is
@@ -2633,7 +2675,7 @@ impl Server {
         let Some(server) = self.self_ref.upgrade() else {
             return;
         };
-        let rendered = event.render_for(dest.caps());
+        let rendered = event.render_for(caps);
         let payload = crate::webpush::fit_payload(&String::from_utf8_lossy(&rendered));
         let subject = self
             .webpush

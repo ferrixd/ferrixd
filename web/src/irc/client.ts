@@ -16,6 +16,8 @@ import { ACTION_OVERHEAD, restoreFormatting, splitStandalone, splitText, textBud
  * inbound limit (a burst of 20, then 10 a second), with room for a margin. */
 const SEND_BURST = 14;
 const SEND_RATE = 6;
+/** What a piece of a key upload costs (`KEYS DATA`). */
+const KEY_PIECE_COST = 0.1;
 /** The least a line of a multiline batch may cost (see `batchLineCost`). */
 const MIN_BATCH_LINE_COST = 0.1;
 
@@ -86,6 +88,7 @@ export const WANTED_CAPS = [
   'draft/metadata-3',
   'draft/metadata-2',
   'draft/webpush',
+  'ferrix.chat/e2ee',
 ];
 
 /** Batch types whose lines are processed individually when the batch ends. */
@@ -308,6 +311,11 @@ export class IrcClient {
     if (this.options) this.options = { ...this.options, credentials };
   }
 
+  /** The server's address. */
+  get url(): string {
+    return this.options?.url ?? '';
+  }
+
   /** The credentials in use, if any. */
   get credentials(): Credentials | undefined {
     return this.options?.credentials;
@@ -373,6 +381,12 @@ export class IrcClient {
       return Number.isInteger(value) && value > 0 ? value : fallback;
     };
     return { maxBytes: limit('max-bytes', 4096), maxLines: limit('max-lines', Infinity) };
+  }
+
+  private costOf(command: string, params: readonly string[], tags: Tags): number {
+    // A piece of a key upload: the server charges a tenth.
+    if (command === 'KEYS' && params[0] === 'DATA' && tags['+ferrix.chat/data']) return KEY_PIECE_COST;
+    return tags.batch ? this.batchLineCost() : 1;
   }
 
   /** What a line of a multiline batch costs in the send bucket: what the
@@ -502,7 +516,7 @@ export class IrcClient {
     if (command === 'NICK' && this.state.peek() === 'connected') this.askedNick = params[0] ?? null;
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
-    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, command, params, tags, ...hooks };
+    const item: OutLine = { line: serialize(command, params, tags), cost: this.costOf(command, params, tags), command, params, tags, ...hooks };
     if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, bytes: 0, open: item, text: '' });
     const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
     if (batch) {

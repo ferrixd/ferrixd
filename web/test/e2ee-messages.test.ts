@@ -1,0 +1,421 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { type Bundle, Engine, SealError } from '../src/e2ee/engine';
+import { certify, newAccountKey, readCode, readCredential, encodeCredential, safetyNumber } from '../src/e2ee/identity';
+import { MAX_MESSAGES } from '../src/e2ee/mls';
+import { cutText, decodeContent, decodeLetter, encodeContent, encodeLetter, fromTagValue, tagValue } from '../src/e2ee/wire';
+import { fromBase64Url, toBase64Url } from '../src/filecrypt';
+import { AB, Network, approved, at, device, idOf, say } from './e2ee-network';
+
+const DAY = 86_400_000;
+const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
+afterEach(() => vi.useRealTimers());
+
+describe('encrypted messages between two people', () => {
+  it('are read by the other side and hide the text from the server', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const value = await say(alice, AB, 'geheimes Treffen', ['bob'], { reply: 'm0' });
+    expect(value).toMatch(/^1:AAEAA[g-v][A-Za-z0-9_-]{100,}$/);
+    await bob.receive();
+    expect(await bob.open(value, at('alice', AB))).toMatchObject({ ok: true, content: { text: 'geheimes Treffen', reply: 'm0' }, account: 'alice', trust: 'known' });
+    // Back from the server on the device that sent it.
+    expect(await alice.open(value, at('alice', AB))).toMatchObject({ ok: true, content: { text: 'geheimes Treffen' } });
+    const answer = await say(bob, AB, 'ja', ['alice']);
+    await alice.receive();
+    expect(await alice.open(answer, at('bob', AB))).toMatchObject({ ok: true, content: { text: 'ja' } });
+    for (const line of [...net.seen, value]) {
+      expect(line).not.toContain('Treffen');
+      expect(line).not.toContain(Buffer.from('geheimes Treffen').toString('base64url').slice(4, -4));
+    }
+  });
+
+  it('reach a device that was away, in any order, once', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const values = [];
+    for (let i = 0; i < 5; i++) values.push(await say(alice, AB, `Nachricht ${i}`, ['bob']));
+    await bob.receive();
+    for (const i of [3, 0, 4, 1, 2]) expect(await bob.open(values[i]!, at('alice', AB, `id${i}`))).toMatchObject({ ok: true, content: { text: `Nachricht ${i}` } });
+    // Seen again in the history: from the device's own store.
+    expect(await bob.open(values[0]!, at('alice', AB, 'id0'))).toMatchObject({ ok: true });
+    // The server passes the same one off as another.
+    expect(await bob.open(values[0]!, at('alice', AB, 'id9'))).toEqual({ ok: false, reason: 'replay' });
+  });
+
+  it('cannot be moved to another conversation or sender', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const value = await say(alice, AB, 'nur für dich', ['bob']);
+    await bob.receive();
+    expect(await bob.open(value, at('alice', '#all'))).toEqual({ ok: false, reason: 'foreign' });
+    expect(await bob.open(value, { ...at('mallory', AB), id: undefined })).toEqual({ ok: false, reason: 'foreign' });
+    const forged = value.slice(0, -1) + (value.endsWith('A') ? 'Q' : 'A');
+    expect(await bob.open(forged, at('alice', AB))).toMatchObject({ ok: false });
+    expect(await bob.open('2:AAEAAg', at('alice', AB))).toEqual({ ok: false, reason: 'broken' });
+  });
+
+  it('are not sent to somebody without keys', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    await expect(say(alice, AB, 'x', ['bob'])).rejects.toMatchObject({ reason: 'nobody', account: 'bob' });
+    // Nor to somebody whose key packages are not genuine.
+    const bob = await device(net, 'bob');
+    const [record] = net.of('bob');
+    const [other] = net.of('alice');
+    record![1].prekeys = [];
+    record![1].signed_prekey = other![1].signed_prekey;
+    await expect(say(alice, AB, 'x', ['bob'])).rejects.toBeInstanceOf(SealError);
+    expect(bob.status).toBe('ready');
+  });
+
+  it('go on when a device lost the keys of a group', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const lost = await say(alice, AB, 'eins', ['bob']);
+    net.mailbox.clear();
+    await bob.receive();
+    const result = await bob.open(lost, at('alice', AB));
+    if (result.ok || !result.group) throw new Error('should not open');
+    expect(result.reason).toBe('unknown');
+    await bob.askAgain('alice', result.group);
+    await alice.receive();
+    const next = await say(alice, AB, 'zwei', ['bob']);
+    await bob.receive();
+    expect(await bob.open(next, at('alice', AB))).toMatchObject({ ok: true, content: { text: 'zwei' } });
+  });
+});
+
+describe('several devices', () => {
+  it('a new one waits until another approves it with its code', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    await say(alice, AB, 'x', ['bob']);
+    await alice.trust('bob', (await alice.safetyNumber('bob'))!.key, true);
+    await alice.setEncrypts('#geheim', true);
+    const phone = await device(net, 'alice');
+    expect(phone.status).toBe('pending');
+    await expect(say(phone, AB, 'x', ['bob'])).rejects.toMatchObject({ reason: 'not-ready' });
+    // Nothing is encrypted for it yet.
+    const before = await say(bob, AB, 'vorher', ['alice']);
+    await phone.receive();
+    expect(await phone.open(before, at('bob', AB))).toMatchObject({ ok: false, reason: 'unknown' });
+
+    const code = await phone.code();
+    expect(code).toMatch(/^([0-9A-Z]{4} ){5}[0-9A-Z]{4}$/);
+    const { device: id } = await idOf(phone);
+    expect(await alice.approve(id, code.replace(/^./, (c) => (c === 'A' ? 'B' : 'A')))).toBe(false);
+    expect(await alice.approve(id, code.toLowerCase().replaceAll(' ', ''))).toBe(true);
+    await phone.receive();
+    expect(phone.status).toBe('ready');
+    // It took over what the other one knew.
+    expect(await phone.safetyNumber('bob')).toMatchObject({ verified: true });
+    expect(await phone.encrypts('#geheim')).toBe(true);
+
+    const value = await say(bob, AB, 'nachher', ['alice']);
+    await phone.receive();
+    await alice.receive();
+    for (const one of [phone, alice]) expect(await one.open(value, at('bob', AB))).toMatchObject({ ok: true, content: { text: 'nachher' } });
+    // What one of them writes, the other one reads as its own.
+    const own = await say(phone, AB, 'vom Handy', ['bob']);
+    await alice.receive();
+    expect(await alice.open(own, at('alice', AB))).toMatchObject({ ok: true, trust: 'verified' });
+  });
+
+  it('a code whose secret part is wrong does not let anyone in', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const phone = await device(net, 'alice');
+    const { device: id } = await idOf(phone);
+    const code = await phone.code();
+    const wrong = code.slice(0, -1) + (code.endsWith('A') ? 'B' : 'A');
+    for (let i = 0; i < 3; i++) {
+      expect(await phone.code()).toBe(code);
+      // (The fingerprint is right: only the new device can tell.)
+      expect(await alice.approve(id, wrong)).toBe(true);
+      await phone.receive();
+      expect(phone.status).toBe('pending');
+    }
+    expect(await phone.code()).not.toBe(code);
+  });
+
+  it('a removed one cannot read on', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const phone = await approved(net, 'alice', alice);
+    const first = await say(bob, AB, 'eins', ['alice']);
+    await phone.receive();
+    expect(await phone.open(first, at('bob', AB))).toMatchObject({ ok: true });
+    await alice.removeDevice((await idOf(phone)).device);
+    const second = await say(bob, AB, 'zwei', ['alice']);
+    await phone.receive().catch(() => undefined);
+    expect(await phone.open(second, at('bob', AB))).toMatchObject({ ok: false, reason: 'unknown' });
+    const again = await device(net, 'alice', {}, phone.store);
+    expect(again.status).toBe('removed');
+    await again.rejoin();
+    expect(again.status).toBe('pending');
+  });
+});
+
+describe('a channel', () => {
+  it('is read by its members until they leave', async () => {
+    const net = new Network();
+    const [alice, bob, carol] = [await device(net, 'alice'), await device(net, 'bob'), await device(net, 'carol')];
+    const one = await say(alice, '#team', 'zu dritt', ['bob', 'carol', 'nokeys']);
+    for (const member of [bob, carol]) {
+      await member.receive();
+      expect(await member.open(one, at('alice', '#team'))).toMatchObject({ ok: true, content: { text: 'zu dritt' } });
+    }
+    // Carol left or was removed: the others' groups change.
+    const two = await say(alice, '#team', 'zu zweit', ['bob', 'nokeys']);
+    await carol.receive();
+    expect(await carol.open(two, at('alice', '#team'))).toMatchObject({ ok: false, reason: 'unknown' });
+    await bob.receive();
+    expect(await bob.open(two, at('alice', '#team'))).toMatchObject({ ok: true });
+    // Back again, she reads what comes, not what she missed.
+    const three = await say(alice, '#team', 'wieder da', ['bob', 'carol']);
+    await carol.receive();
+    expect(await carol.open(three, at('alice', '#team'))).toMatchObject({ ok: true });
+    expect(await carol.open(two, at('alice', '#team'))).toMatchObject({ ok: false });
+  });
+
+  it('a member with broken keys does not stop the others', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    await device(net, 'mallory');
+    const [record] = net.of('mallory');
+    // One flipped bit: the certificate holds, the package's signature not.
+    const bad = fromBase64Url(record![1].signed_prekey);
+    bad[bad.length - 1]! ^= 1;
+    Object.assign(record![1], { prekeys: [], signed_prekey: toBase64Url(bad) });
+    const value = await say(alice, '#team', 'geht', ['mallory', 'bob']);
+    await bob.receive();
+    expect(await bob.open(value, at('alice', '#team'))).toMatchObject({ ok: true });
+  });
+
+  it('a member cannot speak in another one\'s group', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const carol = await device(net, 'carol');
+    await say(alice, '#team', 'x', ['bob', 'carol']);
+    await bob.receive();
+    await carol.receive();
+    const [[, state]] = (await bob.store.list<Uint8Array>('s/')) as [[string, Uint8Array]];
+    const { message } = await bob.mls.seal(state, encodeContent({ to: '#team', text: 'ich bin alice' }));
+    expect(await carol.open(tagValue(message), at('alice', '#team'))).toEqual({ ok: false, reason: 'broken' });
+  });
+});
+
+describe('changed keys', () => {
+  it('stop a direct message until the user accepts them', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    await say(alice, AB, 'x', ['bob']);
+    const before = await alice.safetyNumber('bob');
+    expect(before!.number).toBe((await bob.safetyNumber('alice'))!.number);
+    expect(before!.number).toMatch(/^(\d{5} ){11}\d{5}$/);
+
+    // The server puts its own key in the place of bob's.
+    const evil = new Network();
+    await device(evil, 'bob');
+    const real = new Map(net.records);
+    for (const [name] of net.of('bob')) net.records.delete(name);
+    for (const [name, b] of evil.records) net.records.set(name, b);
+    await expect(say(alice, AB, 'geheim', ['bob'])).rejects.toMatchObject({ reason: 'changed', account: 'bob' });
+    expect(await alice.readers(['bob'])).toEqual([{ account: 'bob', trust: 'changed', devices: 1 }]);
+    expect(await alice.safetyNumber('bob')).toMatchObject({ changed: true, verified: false });
+    expect((await alice.safetyNumber('bob'))!.number).not.toBe(before!.number);
+
+    // Or adds a device next to the real ones.
+    for (const [name, b] of real) net.records.set(name, b);
+    await expect(say(alice, AB, 'geheim', ['bob'])).rejects.toMatchObject({ reason: 'changed' });
+    expect(await alice.safetyNumber('bob')).toBeNull();
+    for (const [name] of evil.records) net.records.delete(name);
+    await say(alice, AB, 'wieder gut', ['bob']);
+
+    // Bob really starts over; alice compares and accepts.
+    await bob.reset();
+    await expect(say(alice, AB, 'x', ['bob'])).rejects.toMatchObject({ reason: 'changed' });
+    const fresh = (await alice.safetyNumber('bob'))!;
+    expect(fresh.number).toBe((await bob.safetyNumber('alice'))!.number);
+    await alice.trust('bob', fresh.key, true);
+    const value = await say(alice, AB, 'neu', ['bob']);
+    await bob.receive();
+    expect(await bob.open(value, at('alice', AB))).toMatchObject({ ok: true });
+  });
+
+  it('are shown on what somebody with another key wrote, and keep them out of a channel', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const first = await say(bob, '#team', 'x', ['alice']);
+    await alice.receive();
+    expect(await alice.open(first, at('bob', '#team'))).toMatchObject({ ok: true, trust: 'known' });
+    await bob.reset();
+    const second = await say(bob, '#team', 'neu', ['alice']);
+    await alice.receive();
+    expect(await alice.open(second, at('bob', '#team'))).toMatchObject({ ok: true, trust: 'changed' });
+    const value = await say(alice, '#team', 'nicht für bob', ['bob']);
+    await bob.receive();
+    expect(await bob.open(value, at('alice', '#team'))).toMatchObject({ ok: false, reason: 'unknown' });
+  });
+});
+
+describe('stolen keys', () => {
+  it('do not open what was read before (forward secrecy)', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const value = await say(alice, AB, 'schon gelesen', ['bob']);
+    const [letter] = [...net.mailbox.values()].flat();
+    await bob.receive();
+    expect(await bob.open(value, at('alice', AB))).toMatchObject({ ok: true });
+    for (const victim of [alice, bob]) {
+      const thief = victim.store.copy();
+      // The text itself is on the device; the keys are to be of no use.
+      await thief.write((await thief.list('m/')).map(([key]) => [key, undefined]));
+      const stolen = await device(net, victim === alice ? 'alice' : 'bob', {}, thief);
+      net.mailbox.set(`bob/${(await idOf(bob)).device}`, [letter!]);
+      await stolen.receive();
+      expect(await stolen.open(value, at('alice', AB))).toMatchObject({ ok: false });
+    }
+  });
+
+  it('do not open what is written after the next change of keys (recovery)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const first = await say(alice, AB, 'x', ['bob']);
+    await bob.receive();
+    const thief = bob.store.copy();
+    const spy = async (value: string) => {
+      const eve = new Engine(bob.mls, thief, { ...net.directory('bob'), acknowledge: () => Promise.resolve(), publish: () => Promise.resolve(), addPrekeys: () => Promise.resolve() }, { account: 'bob' });
+      eve.status = 'ready';
+      await eve.receive();
+      return eve.open(value, at('alice', AB));
+    };
+    // The theft is real: it opens what comes next.
+    expect(await spy(first)).toMatchObject({ ok: true });
+    // A day later both devices have replaced their keys.
+    later(DAY + 1000);
+    await bob.tend();
+    const value = await say(alice, AB, 'wieder geheim', ['bob']);
+    expect(await spy(value)).toMatchObject({ ok: false });
+    await bob.receive();
+    expect(await bob.open(value, at('alice', AB))).toMatchObject({ ok: true });
+  });
+
+  it('groups end after a number of messages', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const values = [];
+    for (let i = 0; i <= MAX_MESSAGES; i++) values.push(await say(alice, AB, String(i), ['bob']));
+    expect(new Set(values.map((v) => alice.mls.groupOf(fromTagValue(v)!))).size).toBe(2);
+    await bob.receive();
+    // Even when the last one arrives first.
+    for (const v of values.reverse()) expect(await bob.open(v, at('alice', AB))).toMatchObject({ ok: true });
+  }, 60_000);
+});
+
+describe('keys of a device', () => {
+  it('are used once while there are any, and replaced', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const [[, record]] = net.of('bob') as [[string, Bundle]];
+    expect(record.prekeys).toHaveLength(20);
+    const secrets = async () => (await bob.store.list('kp/')).length;
+    const before = await secrets();
+    await say(alice, AB, 'x', ['bob']);
+    await bob.receive();
+    expect(await secrets()).toBe(before - 1);
+    record.prekeys.splice(0);
+    await bob.tend();
+    expect(net.of('bob')[0]![1].prekeys).toHaveLength(20);
+  });
+
+  it('open a handshake that waited while they were replaced, then go', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    later(29 * DAY);
+    const value = await say(alice, AB, 'spät', ['bob']);
+    await bob.receive();
+    expect(await bob.open(value, at('alice', AB))).toMatchObject({ ok: true });
+    later(4 * DAY);
+    await bob.tend();
+    later(4 * DAY);
+    await bob.tend();
+    // This batch and the one before; not the first.
+    expect((await bob.store.list('kp/')).length).toBeLessThanOrEqual(42);
+  });
+});
+
+describe('what is kept on the device', () => {
+  it('can be searched and forgotten', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const value = await say(alice, AB, 'Der Schlüssel liegt unter der Matte', ['bob']);
+    await bob.receive();
+    await bob.open(value, at('alice', AB, 'gone'));
+    expect(await bob.search(['matte', 'SCHLÜSSEL'], {}, 10)).toMatchObject([{ id: 'gone', content: { to: AB } }]);
+    expect(await bob.search(['matte'], { to: '#team' }, 10)).toEqual([]);
+    await bob.forget('gone');
+    expect(await bob.search(['matte'], {}, 10)).toEqual([]);
+  });
+});
+
+describe('the wire format', () => {
+  it('hides the exact length and reads back', () => {
+    const short = encodeContent({ to: '#a', text: 'ja' });
+    expect(short.length).toBe(encodeContent({ to: '#a', text: 'nein, auf keinen Fall' }).length);
+    expect(decodeContent(short)).toEqual({ to: '#a', text: 'ja' });
+    expect(decodeContent(new TextEncoder().encode('{"to":"#a","text":5}'))).toBeNull();
+    expect(decodeContent(new Uint8Array([0xff]))).toBeNull();
+    const letter = encodeLetter(new Uint8Array([1, 2, 3]), new Uint8Array([4]));
+    expect(decodeLetter(letter)).toEqual({ welcome: new Uint8Array([1, 2, 3]), message: new Uint8Array([4]) });
+    expect(decodeLetter(toBase64Url(new Uint8Array([1, 0, 0, 0, 9, 1])))).toBeNull();
+  });
+
+  it('cuts long texts without losing anything', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    for (const text of ['wort '.repeat(3000), '🦀'.repeat(3000), '"\\\n'.repeat(3000), 'x'.repeat(9000)]) {
+      const pieces = cutText(text);
+      expect(pieces.join('')).toBe(text);
+      for (const p of pieces.slice(0, 2)) await say(alice, `#${'k'.repeat(63)}`, p, [], { reply: 'r'.repeat(64) });
+    }
+    expect(cutText('')).toEqual(['']);
+  });
+
+  it('certificates hold for one account, device and key', () => {
+    const key = newAccountKey();
+    const pub = fromBase64Url(newAccountKey().pub);
+    const cert = certify(key, 'alice', 'web-1', pub);
+    const good = { account: 'alice', device: 'web-1', key: key.pub, cert };
+    expect(readCredential(encodeCredential(good), pub)).toEqual(good);
+    for (const bad of [{ account: 'bob' }, { device: 'web-2' }, { key: newAccountKey().pub }, { cert: 'AAAA' }, { pending: true as const }]) expect(readCredential(encodeCredential({ ...good, ...bad }), pub)).toBeNull();
+    expect(readCredential(encodeCredential(good), fromBase64Url(newAccountKey().pub))).toBeNull();
+    expect(readCode('abcd-efgh iloU')).toBe('ABCD EFGH 110V');
+  });
+
+  it('the safety number does not depend on who asks', async () => {
+    const a = { account: 'alice', key: newAccountKey().pub };
+    const b = { account: 'bob', key: newAccountKey().pub };
+    expect(await safetyNumber(a, b)).toBe(await safetyNumber(b, a));
+    expect(await safetyNumber(a, b)).not.toBe(await safetyNumber(a, { ...b, account: 'carol' }));
+  });
+});

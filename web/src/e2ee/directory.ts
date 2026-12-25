@@ -1,0 +1,299 @@
+/**
+ * The server's key directory and mailbox (`KEYS`, see the command's
+ * reference), as the engine wants them. Answers are told apart by what they
+ * name, not by labels: they come in many lines.
+ */
+
+import type { IrcClient } from '../irc/client';
+import type { Message } from '../irc/message';
+import type { Bundle, Directory, Letter, Listed } from './engine';
+import { fromBase64Url, toBase64Url } from '../filecrypt';
+import { DATA_TAG, UPLOAD_TAG } from './wire';
+
+/** Characters of an upload in one line. */
+const PIECE = 4000;
+/** Bytes of names in one line. */
+const NAMES = 380;
+const TIMEOUT_MS = 30_000;
+/** Over the server's limit of key requests: it counts the last minute. */
+const LIMITED_WAIT_MS = 5000;
+const LIMITED_TRIES = 14;
+
+/** The server said no. */
+export class KeysRefused extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** One question to the server. `take` gets each line that may answer it and
+ * returns whether that is all. */
+interface Question {
+  take: (msg: Message) => boolean;
+  fail: (err: Error) => void;
+}
+
+export class ServerDirectory implements Directory {
+  private readonly questions = new Set<Question>();
+  /** Device lists, kept as long as the server reports changes. */
+  private readonly lists = new Map<string, Promise<Listed[]>>();
+  /** Uploads go one after the other: the server collects one at a time. */
+  private uploads: Promise<unknown> = Promise.resolve();
+  private readonly off: (() => void)[];
+
+  /** `changed`: an account's devices did; `mail`: something came for one of
+   * this account's devices. */
+  constructor(
+    private readonly client: IrcClient,
+    private readonly events: { changed: (account: string) => void; mail: (device: string) => void },
+    private readonly wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+  ) {
+    this.off = [client.onMessage((msg) => this.heard(msg)), client.onClose(() => this.reset())];
+  }
+
+  dispose(): void {
+    for (const off of this.off) off();
+    this.reset();
+  }
+
+  /** Nothing asked before is answered any more, and no change reported. */
+  private reset(): void {
+    this.lists.clear();
+    for (const question of [...this.questions]) question.fail(new KeysRefused('CLOSED', 'The connection closed'));
+  }
+
+  private heard(msg: Message): void {
+    const refusal = msg.command === 'FAIL' && msg.params[0] === 'KEYS';
+    if (msg.command !== 'KEYS' && !refusal) return;
+    const [verb, name = ''] = msg.params;
+    if (verb === 'CHANGED') {
+      this.lists.delete(this.client.fold(name));
+      this.events.changed(this.client.fold(name));
+    } else if (verb === 'WAITING') this.events.mail(name);
+    else for (const question of [...this.questions]) if (question.take(msg)) break;
+  }
+
+  private ask<T>(send: () => boolean, read: (msg: Message, done: (value: T) => void) => boolean, refused: (context: readonly string[]) => boolean): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const end = () => {
+        clearTimeout(timer);
+        this.questions.delete(question);
+      };
+      const question: Question = {
+        take: (msg) => {
+          if (msg.command === 'FAIL') {
+            if (!refused(msg.params.slice(2, -1))) return false;
+            question.fail(new KeysRefused(msg.params[1] ?? '', msg.params.at(-1) ?? ''));
+            return true;
+          }
+          return read(msg, (value) => {
+            end();
+            resolve(value);
+          });
+        },
+        fail: (err) => {
+          end();
+          reject(err);
+        },
+      };
+      const timer = setTimeout(() => question.fail(new KeysRefused('TIMEOUT', 'The server did not answer')), TIMEOUT_MS);
+      this.questions.add(question);
+      if (!send()) question.fail(new KeysRefused('CLOSED', 'Not connected'));
+    });
+  }
+
+  /** Again after a while when the server says it is too much. */
+  private async patiently<T>(task: () => Promise<T>): Promise<T> {
+    for (let tries = 1; ; tries++) {
+      try {
+        return await task();
+      } catch (err) {
+        if (!(err instanceof KeysRefused) || err.code !== 'RATE_LIMITED' || tries >= LIMITED_TRIES) throw err;
+        await this.wait(LIMITED_WAIT_MS);
+      }
+    }
+  }
+
+  private keys(...params: string[]): boolean {
+    return this.client.send('KEYS', params);
+  }
+
+  async devices(accounts: readonly string[]): Promise<Map<string, Listed[]>> {
+    const missing = accounts.filter((a) => !this.lists.has(a));
+    const answers = new Map<string, (list: Listed[] | Error) => void>();
+    for (const account of missing) {
+      const list = new Promise<Listed[]>((resolve, reject) => answers.set(account, (v) => (v instanceof Error ? reject(v) : resolve(v))));
+      list.catch(() => this.lists.get(account) === list && this.lists.delete(account));
+      this.lists.set(account, list);
+    }
+    // (Fourteen names fit the parameters of a line.)
+    for (const some of inLines(missing, 14)) {
+      const found = new Map(some.map((a) => [a, [] as Listed[]]));
+      let left = some.length;
+      this.ask<void>(
+        () => this.keys('DEVICES', ...some),
+        (msg, done) => {
+          const [verb, account = '', device = '', key = ''] = msg.params;
+          const list = found.get(account);
+          if (!list || (verb !== 'DEVICE' && verb !== 'ENDDEVICES')) return false;
+          if (verb === 'DEVICE') list.push({ device, key });
+          else {
+            answers.get(account)?.(list);
+            if (--left === 0) done();
+          }
+          return true;
+        },
+        () => false,
+      ).catch((err: Error) => {
+        for (const account of some) answers.get(account)?.(err);
+      });
+    }
+    return new Map(await Promise.all(accounts.map(async (a) => [a, (await this.lists.get(a)) ?? []] as [string, Listed[]])));
+  }
+
+  async fetch(account: string, device: string): Promise<Bundle | null> {
+    let data = '';
+    try {
+      return await this.patiently(() => {
+        data = '';
+        return this.ask<Bundle>(
+          () => this.keys('FETCH', account, device),
+          (msg, done) => {
+            const [verb, a, d, last = ''] = msg.params;
+            if (verb !== 'BUNDLE' || a !== account || d !== device) return false;
+            const piece = msg.tags[DATA_TAG];
+            if (piece === undefined) done(JSON.parse(last) as Bundle);
+            else {
+              data += piece;
+              if (isLast(last)) done(JSON.parse(new TextDecoder().decode(fromBase64Url(data))) as Bundle);
+            }
+            return true;
+          },
+          ([sub, a, d]) => sub === 'FETCH' && a === account && d === device,
+        );
+      });
+    } catch (err) {
+      if (err instanceof KeysRefused && err.code === 'NO_SUCH_DEVICE') return null;
+      throw err;
+    }
+  }
+
+  /** Run `task` when no other upload is under way. */
+  private upload<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.uploads.then(() => this.patiently(task));
+    this.uploads = run.catch(() => undefined);
+    return run;
+  }
+
+  private pieces(data: string): void {
+    this.keys('DATA');
+    for (let at = 0; at < data.length; at += PIECE) this.client.send('KEYS', ['DATA'], { [UPLOAD_TAG]: data.slice(at, at + PIECE) });
+  }
+
+  private put(sub: 'PUBLISH' | 'PREKEYS', device: string, value: string): Promise<void> {
+    return this.upload(() =>
+      this.ask<void>(
+        () => {
+          this.pieces(toBase64Url(new TextEncoder().encode(value)));
+          return this.keys(sub, device, '@');
+        },
+        (msg, done) => {
+          if (msg.params[0] !== 'PUBLISHED' || msg.params[1] !== device) return false;
+          done();
+          return true;
+        },
+        ([verb]) => verb === sub || verb === 'DATA',
+      ),
+    );
+  }
+
+  async publish(device: string, bundle: Bundle): Promise<void> {
+    await this.put('PUBLISH', device, JSON.stringify(bundle));
+  }
+
+  async addPrekeys(device: string, keys: readonly string[]): Promise<void> {
+    await this.put('PREKEYS', device, keys.join(' '));
+  }
+
+  async remove(device: string): Promise<void> {
+    await this.ask<void>(
+      () => this.keys('REMOVE', device),
+      (msg, done) => {
+        if (msg.params[0] !== 'REMOVED' || msg.params[1] !== device) return false;
+        done();
+        return true;
+      },
+      ([sub, d]) => sub === 'REMOVE' && d === device,
+    ).catch((err: unknown) => {
+      if (!(err instanceof KeysRefused) || err.code !== 'NO_SUCH_DEVICE') throw err;
+    });
+  }
+
+  async send(to: readonly string[], letter: string): Promise<void> {
+    await this.upload(() =>
+      this.ask<void>(
+        () => {
+          this.pieces(letter);
+          for (const some of inLines(to, Infinity)) this.keys('TO', some.join(' '));
+          return this.keys('SEND');
+        },
+        (msg, done) => {
+          if (msg.params[0] !== 'SENT') return false;
+          done();
+          return true;
+        },
+        ([sub]) => sub === 'SEND' || sub === 'TO' || sub === 'DATA',
+      ),
+    );
+  }
+
+  async mail(device: string): Promise<{ letters: Letter[]; more: boolean; prekeys: number }> {
+    const letters: Letter[] = [];
+    let current: Letter | null = null;
+    return this.ask(
+      () => this.keys('MAIL', device),
+      (msg, done) => {
+        const [verb, d, id = '', sender = '', part = ''] = msg.params;
+        if (d !== device || (verb !== 'LETTER' && verb !== 'ENDMAIL')) return false;
+        if (verb === 'ENDMAIL') {
+          done({ letters, more: id === '+', prekeys: Number(sender) || 0 });
+          return true;
+        }
+        if (current?.id !== id) current = { id, sender: this.client.fold(sender), data: '' };
+        current.data += msg.tags[DATA_TAG] ?? '';
+        if (isLast(part)) letters.push(current);
+        return true;
+      },
+      ([sub, d]) => sub === 'MAIL' && d === device,
+    );
+  }
+
+  acknowledge(device: string, ids: readonly string[]): Promise<void> {
+    for (const some of inLines(ids, 12)) this.keys('ACK', device, ...some);
+    return Promise.resolve();
+  }
+}
+
+/** Whether `n/m` is the last piece. */
+function isLast(part: string): boolean {
+  const [n, m] = part.split('/');
+  return n === m;
+}
+
+/** `names` in groups that fit a line, of at most `count`. */
+function inLines(names: readonly string[], count: number): string[][] {
+  const lines: string[][] = [];
+  let size = Infinity;
+  for (const name of names) {
+    size += name.length + 1;
+    if (size > NAMES || (lines.at(-1)?.length ?? 0) >= count) {
+      lines.push([]);
+      size = name.length + 1;
+    }
+    lines.at(-1)!.push(name);
+  }
+  return lines;
+}

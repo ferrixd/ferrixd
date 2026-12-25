@@ -514,6 +514,25 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 .composer:not(.has-text) .composer-row .icon-button.primary:last-child { display: none; }
 .composer.has-text .composer-row .icon-button:nth-last-child(2) { display: none; }
 .reply-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-sm); padding: 6px 10px; margin-bottom: 4px; background: var(--surface-2); border-radius: var(--radius-sm); border-left: 3px solid var(--accent); }
+/* Message encryption: the lock, what is in its way, keys and devices. */
+.lock-button.on { color: var(--ok); }
+.crypt-note { display: flex; align-items: center; gap: 10px; margin: 0 12px 6px; padding: 8px 12px; font-size: var(--fs-sm); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--warn) 7%, var(--surface)); border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.crypt-note[hidden] { display: none; }
+.crypt-note > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.crypt-note .icon { width: 18px; height: 18px; flex: none; color: var(--warn); }
+.crypt-mark { display: inline-flex; color: var(--muted); }
+.crypt-mark .icon, .crypt-locked .icon { width: 13px; height: 13px; }
+.crypt-mark.bad { color: var(--warn); }
+.crypt-locked { display: inline-flex; align-items: center; gap: 6px; }
+.readers, .crypt-devices { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; }
+.reader, .crypt-device { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.reader > span, .crypt-device-name { display: grid; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.reader > .icon, .crypt-device > .icon { width: 18px; height: 18px; flex: none; color: var(--muted); }
+.reader.verified > .icon { color: var(--ok); }
+.reader.changed > .icon, .crypt-device.foreign > .icon { color: var(--warn); }
+.crypt-approve { flex-basis: 100%; display: grid; gap: 6px; font-size: var(--fs-sm); }
+.safety-number { display: grid; grid-template-columns: repeat(auto-fit, minmax(5.5ch, 1fr)); gap: 8px 14px; max-width: 32ch; margin: 12px 0; font-family: var(--mono, monospace); font-size: var(--fs-lg); user-select: all; }
+
 /* Emoji picker (fixed on <body>, placed by emoji.ts). */
 .emoji-picker {
   position: fixed; z-index: 50; display: flex; flex-direction: column; background: var(--raised); border: 1px solid var(--border);

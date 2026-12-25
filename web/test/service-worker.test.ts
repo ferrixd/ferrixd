@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { FALLBACK_TEXT, MESSAGE_TAG } from '../src/e2ee/wire';
+
 const origin = 'https://chat.example.org';
 const source = readFileSync(resolve(__dirname, '../public/sw.js'), 'utf8');
 
@@ -63,6 +65,12 @@ describe('service worker notification routing', () => {
     } else {
       expect(worker.showNotification).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(['', `@${MESSAGE_TAG}=1:AAEAAg;msgid=x `])('says no more of an encrypted message than that it is one (%s)', async (tags) => {
+    const worker = loadWorker([]);
+    await worker.dispatch('push', { data: { text: () => `${tags}:Bob!b@host PRIVMSG me :${FALLBACK_TEXT}` } });
+    expect(worker.showNotification).toHaveBeenCalledExactlyOnceWith('Bob', expect.objectContaining({ body: 'Encrypted message', data: { target: 'Bob' } }));
   });
 
   it('focuses an existing chat and sends it the selected conversation', async () => {

@@ -5467,6 +5467,58 @@ async fn a_channel_that_requires_encryption_refuses_plaintext() {
     b.expect("404 bob &anon").await;
 }
 
+#[tokio::test]
+async fn an_encrypted_message_waits_for_an_account_that_is_away() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    let mut guest = Conn::spawn(ctx.clone(), 9998);
+    guest.send("CAP REQ :message-tags").await;
+    guest.expect("ACK").await;
+    guest.send("CAP END").await;
+    guest.register("guest").await;
+
+    // Under another nick: still the same account.
+    b.send("NICK robert").await;
+    b.expect("NICK").await;
+    let one = ciphertext("one");
+    a.send(&format!("@+ferrix.chat/e2ee={one} PRIVMSG bob :x"))
+        .await;
+    b.expect(&one).await;
+    b.send("QUIT").await;
+    b.expect("ERROR").await;
+    a.send("PING :gone").await;
+    a.expect("PONG").await;
+
+    let two = ciphertext("two");
+    a.send(&format!("@+ferrix.chat/e2ee={two} PRIVMSG Bob :x"))
+        .await;
+    let echo = a.expect(&two).await;
+    assert!(!echo.contains(" 401 "), "{echo}");
+    // Only that: no plaintext, nothing from a guest, nothing for a name
+    // that is no account.
+    a.send("PRIVMSG bob :plain").await;
+    a.expect(" 401 ").await;
+    let three = ciphertext("three");
+    guest
+        .send(&format!("@+ferrix.chat/e2ee={three} PRIVMSG bob :x"))
+        .await;
+    guest.expect(" 401 ").await;
+    a.send(&format!("@+ferrix.chat/e2ee={three} PRIVMSG nobody :x"))
+        .await;
+    a.expect(" 401 ").await;
+
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("CHATHISTORY TARGETS timestamp=2020-01-01T00:00:00.000Z timestamp=2100-01-01T00:00:00.000Z 10")
+        .await;
+    b.expect("CHATHISTORY TARGETS alice").await;
+    b.send("CHATHISTORY LATEST alice * 10").await;
+    b.expect("BATCH +").await;
+    let got = b.expect("BATCH -").await;
+    assert!(got.contains(&one) && got.contains(&two), "{got}");
+    assert!(!got.contains("plain") && !got.contains(&three), "{got}");
+}
+
 /// The value of the `ferrix.chat/data` tags of the `KEYS <verb>` lines in
 /// `text`, put together.
 fn key_pieces(text: &str, verb: &str) -> String {

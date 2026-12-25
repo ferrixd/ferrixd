@@ -9,6 +9,7 @@ import { effect, signal } from '@bquery/bquery/reactive';
 import './styles.css';
 import { loadConfig } from './config';
 import { clearDrafts } from './drafts';
+import { forgetEncryption } from './encryption';
 import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
 import { watchInstall } from './install';
@@ -313,6 +314,8 @@ async function main(): Promise<void> {
       // Push belongs to the account: unregister it while still logged in,
       // so a shared browser stops showing this account's messages.
       const results = [await logoutPush(client)];
+      // This device can no longer read: its keys go, here and there.
+      await chat.encryption.leave();
       // End this account's upload tokens too: a logout is a logout everywhere.
       const account = client.account.peek();
       if (account) {
@@ -360,6 +363,7 @@ async function main(): Promise<void> {
       screen.dispose();
       clearDrafts();
       forgetPeople();
+      forgetEncryption();
       location.reload();
     };
 

@@ -2930,6 +2930,15 @@ impl Session {
             .then(|| self.server.client_dm_identity(dest))
     }
 
+    /// Whether an encrypted message of ours to `folded`, under which nobody
+    /// is online, is kept for later: between two accounts, the other of
+    /// which has published encryption keys.
+    fn keeps_sealed(&self, folded: &str) -> bool {
+        self.account().is_some()
+            && self.server.accounts.exists(folded)
+            && !self.server.keys.devices(folded).is_empty()
+    }
+
     fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
         // A STATUSMSG batch (`@#chan`) goes to the members its lines reach.
         let (status, channel_name) = split_status(&self.server, target);
@@ -4564,7 +4573,16 @@ impl Session {
                 None => text,
             };
             let folded = self.server.fold(target);
-            let (local, remote) = self.dm_destination(batch_ref, &folded);
+            let (mut local, mut remote) = self.dm_destination(batch_ref, &folded);
+            // Encrypted for an account, whatever nick it has at the moment,
+            // and also if it has none.
+            let kept = sealed.is_some()
+                && local.is_none()
+                && remote.is_none()
+                && self.keeps_sealed(&folded);
+            if kept {
+                (local, remote) = self.server.user_of_account(&folded);
+            }
             let Some(dest) = local else {
                 // Not local: relay to a remote user over the S2S link if known.
                 if let Some(remote) = remote {
@@ -4641,6 +4659,56 @@ impl Session {
                     }
                     if !is_notice && let Some(away) = &remote.away {
                         self.numeric(RPL_AWAY, &[&remote.nick], Some(away));
+                    }
+                } else if kept {
+                    // Nobody is there: the message waits in the history, as
+                    // its keys do in the mailbox.
+                    let key = crate::history::pair_key(
+                        &self.server.dm_identity(&nick),
+                        &format!("a:{folded}"),
+                    );
+                    self.record_message(
+                        &key,
+                        HistoryDestination::Private,
+                        StoredMessage {
+                            withheld_from: None,
+                            msgid: msgid.clone(),
+                            time_ms: now_ms,
+                            source: source_mask,
+                            account: account.clone(),
+                            kind,
+                            target: target.to_owned(),
+                            text: crate::e2ee::stored_text(text, sealed),
+                        },
+                        false,
+                    );
+                    let mut event = Event::new(
+                        Line::user(&nick, &user, &host)
+                            .command(command)
+                            .param(target)
+                            .trailing(text)
+                            .body(),
+                    )
+                    .with_time(state::format_server_time(now_ms))
+                    .with_account(account.clone())
+                    .with_bot(is_bot)
+                    .with_oper(is_oper)
+                    .with_msgid(msgid);
+                    if let Some(tags) = client_tags {
+                        event = event.with_client_tags(tags);
+                    }
+                    if !is_notice {
+                        let mut caps = crate::cap::CapSet::empty();
+                        caps.insert(Cap::MessageTags);
+                        caps.insert(Cap::ServerTime);
+                        caps.insert(Cap::AccountTag);
+                        self.server
+                            .push_to_account(target, caps, &event, account.as_deref());
+                    }
+                    if echo {
+                        self.deliver_self(&event);
+                    } else {
+                        self.deliver_siblings(&event);
                     }
                 } else if !is_notice {
                     self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
