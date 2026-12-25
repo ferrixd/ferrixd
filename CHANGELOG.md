@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Servers only for people with an account** (#261): with
+  `[account_registration] required = true`, a connection without a login ends
+  with `FAIL * ACCOUNT_REQUIRED`. Clients learn it from
+  `ISUPPORT draft/ACCOUNTREQUIRED`, also when `REHASH` changes it. An account can
+  still be registered before connecting, and the web client does that: it offers
+  login and registration, no session without an account. Services, plugin bots and
+  linked servers are not affected.
+
 ## [1.16.1] — 2026-12-24
 
 Patch release for clients that ask for every version of a capability, such as

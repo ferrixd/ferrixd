@@ -74,7 +74,9 @@ impl WebService {
                     .filehost
                     .get()
                     .map(|h| h.config().encryption.as_str()),
-                "registration": self.server.registration_open(),
+                "registration": self.server.registration_open()
+                    && self.server.registration.reachable(),
+                "account_required": self.server.registration.account_required(),
                 "min_password_length": self.server.registration.config().min_password_length,
                 "password_reset": self.server.registration.reset_offered(),
                 "calls": self.server.cap_available(crate::cap::Cap::Calls),

@@ -12083,3 +12083,195 @@ async fn an_invite_outlasts_a_join_a_plugin_refused() {
     reply(&mut bob, "PART #c").await;
     assert!(reply(&mut bob, "JOIN #c").await.contains(" 473 "));
 }
+
+/// Everything up to the end of a connection that the server closes.
+async fn until_closed(conn: &mut Conn) -> String {
+    conn.expect("ERROR ").await
+}
+
+const REQUIRED: &str = "[[accounts]]\nname = \"alice\"\npassword = \"alice-secret\"\n\
+    [account_registration]\nmin_password_length = 1\nrequired = ";
+
+#[tokio::test]
+async fn a_required_account_keeps_guests_out() {
+    let ctx = context_with_config(&format!("{REQUIRED}true\n"));
+
+    // Without capability negotiation, and with it, whatever was negotiated.
+    let mut old = Conn::spawn(ctx.clone(), 13500);
+    old.send("NICK old").await;
+    old.send("USER old 0 * :Old").await;
+    let mut guest = Conn::spawn(ctx.clone(), 13501);
+    guest
+        .send("CAP REQ :batch message-tags draft/extended-isupport")
+        .await;
+    guest.expect("ACK").await;
+    guest.send("ISUPPORT").await;
+    let told = guest.expect("BATCH -").await;
+    assert!(told.contains(" draft/ACCOUNTREQUIRED "), "{told}");
+    guest.send("NICK guest").await;
+    guest.send("USER guest 0 * :Guest").await;
+    guest.send("CAP END").await;
+    for conn in [&mut old, &mut guest] {
+        let got = until_closed(conn).await;
+        assert!(got.contains(":irc.test FAIL * ACCOUNT_REQUIRED :"), "{got}");
+        assert!(!got.contains(" 001 "), "{got}");
+        assert!(got.contains("Account required"), "{got}");
+    }
+
+    // With an account one gets in, also a new one.
+    let mut alice = Conn::spawn(ctx.clone(), 13502);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    assert!(alice.sync().await.contains(" draft/ACCOUNTREQUIRED "));
+    let mut carol = Conn::spawn(ctx.clone(), 13503);
+    carol.send("CAP LS 302").await;
+    let offer = carol.expect("draft/account-registration").await;
+    assert!(offer.contains("before-connect"), "{offer}");
+    carol.send("NICK carol").await;
+    carol.send("USER carol 0 * :Carol").await;
+    carol.send("REGISTER carol * carol-secret").await;
+    carol.expect("REGISTER SUCCESS carol").await;
+    carol.send("CAP END").await;
+    carol.expect(" 001 carol ").await;
+
+    // Whose account ends has to leave; the others stay.
+    ctx.server.drop_account("carol", None, true);
+    let got = until_closed(&mut carol).await;
+    assert!(
+        got.contains(" 901 ") && got.contains("FAIL * ACCOUNT_REQUIRED"),
+        "{got}"
+    );
+    assert!(
+        reply(&mut alice, "ISON carol alice")
+            .await
+            .contains(":alice")
+    );
+}
+
+#[tokio::test]
+async fn an_account_verified_before_connecting_is_enough() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("mail.txt");
+    ctx.server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            required: true,
+            ..deliver_to(&out)
+        });
+    let mut dora = Conn::spawn(ctx.clone(), 13510);
+    dora.send("CAP LS 302").await;
+    dora.expect("CAP * LS").await;
+    dora.send("NICK dora").await;
+    dora.send("USER dora 0 * :Dora").await;
+    dora.send("REGISTER dora dora@example.org dora-secret")
+        .await;
+    dora.expect("REGISTER VERIFICATION_REQUIRED dora").await;
+    let mail = delivered(&out).await;
+    let code = mail.rsplit(' ').next().unwrap();
+    // Not verified is not logged in.
+    dora.send("CAP END").await;
+    assert!(
+        until_closed(&mut dora)
+            .await
+            .contains("FAIL * ACCOUNT_REQUIRED")
+    );
+    // The code can be entered on another connection.
+    let mut dora = Conn::spawn(ctx.clone(), 13511);
+    dora.send("CAP LS 302").await;
+    dora.send(&format!("VERIFY dora {code}")).await;
+    dora.expect("VERIFY SUCCESS dora").await;
+    dora.send("NICK dora").await;
+    dora.send("USER dora 0 * :Dora").await;
+    dora.send("CAP END").await;
+    dora.expect(" 001 dora ").await;
+}
+
+#[tokio::test]
+async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() {
+    let ctx = context_with_config(&format!("{REQUIRED}false\n"));
+    let caps = "batch message-tags draft/extended-isupport";
+    let mut guest = client(&ctx, 13520, "guest", caps, &[]).await;
+    let mut plain = client(&ctx, 13521, "plain", "", &[]).await;
+    let mut third = Conn::spawn(ctx.clone(), 13522);
+    let burst = third.register("third").await + &third.sync().await;
+    assert!(!burst.contains("ACCOUNTREQUIRED"), "{burst}");
+    let set = |on: bool| {
+        let config = parse_config(&format!("{REQUIRED}{on}\n")).unwrap();
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(true);
+    let got = guest.expect(" 005 ").await;
+    let line = got.lines().last().unwrap();
+    assert!(
+        line.starts_with("@batch=") && line.contains(" 005 guest draft/ACCOUNTREQUIRED :"),
+        "{got}"
+    );
+    plain.expect(" 005 plain draft/ACCOUNTREQUIRED :").await;
+    // Once more with the same setting is no news.
+    set(true);
+    assert!(!plain.sync().await.contains(" 005 "));
+    set(false);
+    plain.expect(" 005 plain -draft/ACCOUNTREQUIRED :").await;
+    guest.expect(" 005 guest -draft/ACCOUNTREQUIRED :").await;
+    let mut late = Conn::spawn(ctx.clone(), 13523);
+    late.register("late").await;
+}
+
+#[tokio::test]
+async fn services_and_plugin_bots_need_no_account() {
+    let wat = r#"(module (memory (export "memory") 1)
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024)))"#;
+    let ctx = context_with_config(&format!(
+        "{REQUIRED}true\n[[services]]\nname = \"stats\"\npassword = \"svc-secret\"\n"
+    ));
+    ctx.server.attach_plugins(plugin_host("guard", wat));
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "guard",
+        &ferrixd::config::BotConfig {
+            nick: "warden".to_owned(),
+            realname: "Guard".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: false,
+        },
+    );
+    for _ in 0..100 {
+        if ctx.server.bots.is_up("guard") && ctx.server.find_client("warden").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut alice = Conn::spawn(ctx.clone(), 13530);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    let whois = reply(&mut alice, "WHOIS warden").await;
+    assert!(whois.contains("#help"), "{whois}");
+    let mut stats = Conn::spawn(ctx.clone(), 13531);
+    stats.send("PASS svc-secret").await;
+    stats.send("SERVICE stats * * 0 0 :Statistics").await;
+    stats.expect(" 383 ").await;
+}
+
+#[tokio::test]
+async fn users_of_linked_servers_need_no_account_here() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("required").await;
+    leaf_ctx
+        .server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            required: true,
+            min_password_length: 1,
+            ..Default::default()
+        });
+    leaf_ctx
+        .server
+        .accounts
+        .set_password("bob", "bob-secret")
+        .unwrap();
+    let mut guest = client(&hub_ctx, 13540, "guest", "", &["#t"]).await;
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 13541);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    bob.send("JOIN #t").await;
+    guest.expect("bob!").await;
+    guest.send("PRIVMSG #t :hello").await;
+    bob.expect("guest!~guest@127.0.0.1 PRIVMSG #t :hello").await;
+}

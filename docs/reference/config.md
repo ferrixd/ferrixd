@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.17 | `[account_registration] required` |
 | 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
 | 1.11 | `[persistence] retain_messages` |
@@ -232,6 +233,7 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
+| `required` | bool | `false` | nobody can connect without logging in to an account ([Accounts](/guide/accounts#only-with-an-account)); sent as `ISUPPORT draft/ACCOUNTREQUIRED` |
 | `verification` | string | `"none"` | `"none"` (accounts usable at once), `"smtp"` or `"command"` (code must be confirmed with `VERIFY`; the cap advertises `email-required`) |
 | `code_ttl_secs` | int | `86400` | how long a code is valid; an account still unverified then is deleted |
 | `code_length` | int | `8` | code length, 6–32 |

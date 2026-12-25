@@ -259,6 +259,36 @@ relays refuse a name that does not exist in the DNS: set `helo_name` in
 `[account_registration.smtp]`. Failed deliveries are in the log.
 :::
 
+### Only with an account
+
+<Maturity since="1.17" />
+
+For a private network, make an account the condition for connecting:
+
+```toml
+[account_registration]
+required = true
+```
+
+- Whoever does not log in is refused with `FAIL * ACCOUNT_REQUIRED` when the
+  connection would be complete.
+- **New accounts** can still be registered, and verified, before connecting. To
+  decide yourself who gets one, close the registration
+  (`ferrixd ctl set registration off`, or `before_connect = false`) and add
+  accounts as [`[[accounts]]`](/reference/config).
+- **Clients** learn it from `ISUPPORT draft/ACCOUNTREQUIRED`: with
+  `draft/extended-isupport` before they register, and with `REHASH` when the
+  setting changes. The [web client](/guide/web-client) then offers login and
+  registration only.
+- **Who is connected already** without an account stays when you turn the
+  setting on. Who loses their account later, because it is deleted, has to
+  leave.
+- **Services, plugin bots and linked servers** need no account. The setting
+  counts for one server: users of a linked server without it can still talk to
+  yours, so set it on all of them.
+
+`ferrixd check` warns when nobody could get an account.
+
 ### Forgotten password
 
 <Maturity since="1.16" />

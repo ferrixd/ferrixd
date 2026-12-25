@@ -2010,11 +2010,18 @@ impl Server {
     /// Tell registered connections that `ISUPPORT VAPID` appeared (with
     /// the key) or went away, as Web Push is switched on or off live.
     fn announce_vapid(&self, on: bool) {
-        let token = match (on, self.webpush.vapid()) {
-            (true, Some(vapid)) => format!("VAPID={}", vapid.public_key()),
-            (true, None) => return,
-            (false, _) => "-VAPID".to_owned(),
-        };
+        match (on, self.webpush.vapid()) {
+            (true, Some(vapid)) => {
+                self.announce_isupport(&format!("VAPID={}", vapid.public_key()));
+            }
+            (true, None) => {}
+            (false, _) => self.announce_isupport("-VAPID"),
+        }
+    }
+
+    /// Tell registered connections that one `ISUPPORT` token appeared or
+    /// changed, or (with a `-` in front) went away.
+    fn announce_isupport(&self, token: &str) {
         for user in self.clients_snapshot() {
             for conn in user.connections() {
                 // A connection still registering gets the current state
@@ -2026,7 +2033,7 @@ impl Server {
                 let line = Line::server(&self.info.name)
                     .command("005")
                     .param(&nick)
-                    .param(&token)
+                    .param(token)
                     .trailing("are supported by this server")
                     .build();
                 // draft/extended-isupport: with `batch` too, a 005 travels
@@ -6671,8 +6678,15 @@ impl Server {
         if let Some(host) = self.filehost.get() {
             host.set_config(config.filehost.clone());
         }
+        let required_before = self.registration.account_required();
         self.registration
             .set_config(config.account_registration.clone());
+        let required = self.registration.account_required();
+        if required != required_before {
+            let sign = if required { "" } else { "-" };
+            let token = crate::verify::ACCOUNT_REQUIRED_TOKEN;
+            self.announce_isupport(&format!("{sign}{token}"));
+        }
         *self.link_configs.write() = config.links.clone();
         *self.toggle_base.write() = crate::overrides::Base {
             registration: true,

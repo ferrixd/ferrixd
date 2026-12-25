@@ -90,6 +90,9 @@ pub struct Session {
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
+    /// A client of the server itself (a plugin's bot), which has no account
+    /// and needs none (`[account_registration] required`).
+    pub internal: bool,
     /// Whether `RPL_ISUPPORT` has already been sent (draft/extended-isupport
     /// sends it during CAP negotiation; the registration burst then skips it).
     pub isupport_sent: bool,
@@ -386,6 +389,7 @@ impl Session {
             sasl: SaslSession::default(),
             registered: false,
             is_service: false,
+            internal: false,
             verify_failures: 0,
             auth_failures: 0,
             auth_slot: None,
@@ -1257,7 +1261,8 @@ impl Session {
     /// defines its replies *as* standard replies: commands that exist only
     /// in IRCv3 specs written around `FAIL` (`REGISTER`/`VERIFY`, client
     /// `BATCH`, `REDACT`, `MARKREAD`, `CHATHISTORY`, `RENAME`, `METADATA`,
-    /// `SEARCH`) — a client using them understands `FAIL`.
+    /// `SEARCH`) — a client using them understands `FAIL`. `FAIL *
+    /// ACCOUNT_REQUIRED` is one of them: the connection ends with it.
     fn standard_reply(&self, kind: &str, command: &str, code: &str, context: &[&str], text: &str) {
         let caps = self.caps();
         let spec_mandated = matches!(
@@ -1272,7 +1277,7 @@ impl Session {
                 | "METADATA"
                 | "SEARCH"
                 | "WEBPUSH"
-        );
+        ) || code == "ACCOUNT_REQUIRED" && command == "*";
         // The setname spec defines `FAIL SETNAME` itself: a client that
         // negotiated `setname` handles it without `standard-replies`.
         let setname = command == "SETNAME" && caps.has(Cap::SetName);
@@ -1361,6 +1366,36 @@ impl Session {
         self.complete_registration();
     }
 
+    /// Whether this client may not be here because it is not logged in
+    /// (`[account_registration] required`).
+    fn account_missing(&self) -> bool {
+        self.server.registration.account_required()
+            && !self.internal
+            && !self.is_service
+            && self.account().is_none()
+    }
+
+    /// `FAIL * ACCOUNT_REQUIRED` (draft/account-registration), and the end of
+    /// the connection.
+    fn refuse_without_account(&mut self) {
+        self.fail(
+            "*",
+            "ACCOUNT_REQUIRED",
+            &[],
+            "You must log in to an account to connect to this server",
+        );
+        self.quit = Some("Account required".to_owned());
+    }
+
+    /// After a logout the server forced (the account was dropped, say): where
+    /// an account is required, the user has to leave, on every device.
+    pub(crate) fn leave_without_account(&mut self) {
+        if self.registered && self.account_missing() {
+            self.refuse_without_account();
+            self.entry.request_kill("Account required");
+        }
+    }
+
     /// Emit the post-registration burst (001–005, LUSERS, MOTD) and flip state.
     fn complete_registration(&mut self) {
         // A configured connection password must have been supplied via PASS.
@@ -1386,6 +1421,16 @@ impl Session {
                 &format!("{mask} refused by the {label} on {}", ban.mask),
             );
             self.quit = Some(format!("{label}d: {reason}"));
+            return;
+        }
+        if self.account_missing() {
+            tracing::info!(
+                event = "connection.rejected",
+                peer = %self.peer,
+                cause = "account_required",
+                "registration refused: not logged in"
+            );
+            self.refuse_without_account();
             return;
         }
 
@@ -1706,6 +1751,10 @@ impl Session {
                 "ferrix.chat/FILEHOST-E2EE={}",
                 host.config().encryption.as_str()
             ));
+        }
+        // draft/account-registration: nobody gets in without an account.
+        if self.server.registration.account_required() {
+            tokens.push(crate::verify::ACCOUNT_REQUIRED_TOKEN.to_owned());
         }
         // What a line of a multiline batch costs in the inbound flood limit
         // (a command costs 1): clients may pace batch lines by it.

@@ -503,6 +503,7 @@ impl Session {
             &[&format!("{nick}!{user}@{host}")],
             Some("You are now logged out"),
         );
+        self.leave_without_account();
     }
 
     /// `ACCOUNT <subcommand> …` — self-service account management.

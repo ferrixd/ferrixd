@@ -1,4 +1,5 @@
 import { connect, expect, open, register, say, test, unique } from './fixtures.ts';
+import { Ferrixd } from './server.ts';
 
 const PASSWORD = 'correct horse battery staple';
 
@@ -53,6 +54,30 @@ test('leads a newcomer to a channel', async ({ page, server }) => {
   await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { name: `#${nick}` }).first()).toBeVisible();
   await expect(page.getByRole('heading', { name: /^Welcome to/ })).toBeHidden();
+});
+
+test('where an account is required, registers it before connecting', async ({ page, server }) => {
+  const closed = new Ferrixd(server.port + 5, '', 'required = true');
+  await closed.start();
+  try {
+    const account = unique('cat');
+    await page.goto(closed.url);
+    await expect(page.getByText('This server can only be used with an account.')).toBeVisible();
+    await expect(page.getByRole('tab', { name: 'Connect without an account' })).toHaveCount(0);
+    await register(page, closed, account, PASSWORD);
+    await expect(page.locator('.sidebar')).toContainText(account);
+    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Log out' }).click();
+    // The name is taken now: said on the form, which keeps it.
+    await page.getByRole('tab', { name: 'Create an account' }).click();
+    await page.locator('#login-account').fill(account);
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-panel button[type=submit]').click();
+    await expect(page.getByRole('alert')).toContainText('exists');
+    await expect(page.locator('#login-account')).toHaveValue(account);
+  } finally {
+    await closed.destroy();
+  }
 });
 
 test('nothing keeps moving while nothing happens', async ({ page, server }) => {

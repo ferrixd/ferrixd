@@ -40,6 +40,7 @@ const en = {
     nickHint: 'Letters, digits and - _ [ ] { } \\ ` ^ |; no spaces, not starting with a digit or -.',
     noAccountHint: 'No sign-up needed: just pick a nickname. It is yours while you are connected; create an account later to keep it.',
     autoConnect: 'Reconnect automatically with this nickname',
+    accountRequired: 'This server can only be used with an account.',
   },
   state: {
     offline: "Not connected. You can read what is loaded; messages can be sent once you reconnect.",
@@ -798,6 +799,7 @@ const de: typeof en = {
     nickHint: 'Buchstaben, Ziffern und - _ [ ] { } \\ ` ^ |; keine Leerzeichen, nicht mit einer Ziffer oder - beginnen.',
     noAccountHint: 'Keine Anmeldung nötig: Wähl einfach einen Nickname. Er gehört dir, solange du verbunden bist; leg später ein Konto an, um ihn zu behalten.',
     autoConnect: 'Mit diesem Nickname automatisch wieder verbinden',
+    accountRequired: 'Dieser Server ist nur mit einem Konto nutzbar.',
   },
   state: {
     offline: "Nicht verbunden. Geladene Nachrichten bleiben lesbar; senden kannst du wieder nach dem Verbinden.",

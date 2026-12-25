@@ -28,7 +28,7 @@ function webRoot(): string {
   return root;
 }
 
-const config = (dir: string, port: number, extra: string) => `
+const config = (dir: string, port: number, extra: string, registration: string) => `
 [server]
 name = "e2e.ferrixd.local"
 network = "TestNet"
@@ -53,6 +53,7 @@ max_connections = 8
 
 [account_registration]
 max_per_ip_per_hour = 1000
+${registration}
 
 [web]
 bind = "127.0.0.1:${port}"
@@ -94,9 +95,10 @@ export class Ferrixd {
   private readonly file = join(this.dir, 'ferrixd.toml');
   readonly port: number;
 
-  constructor(port: number, extra = '') {
+  /** `registration`: more settings for `[account_registration]`. */
+  constructor(port: number, extra = '', registration = '') {
     this.port = port;
-    writeFileSync(this.file, config(this.dir, port, extra));
+    writeFileSync(this.file, config(this.dir, port, extra, registration));
   }
 
   /** Browsers treat `localhost` as a secure context: microphone, passkeys,

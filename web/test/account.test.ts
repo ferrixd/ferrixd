@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { changePassword, endLogins, minPasswordLength, resetPassword } from '../src/account';
+import { changePassword, endLogins, minPasswordLength, registerBefore, resetPassword, verifyBefore } from '../src/account';
 import type { Message } from '../src/irc/message';
 import { accountSettings } from '../src/ui/account-settings';
 import { Scope } from '../src/ui/dom';
@@ -171,8 +171,40 @@ describe('a forgotten password', () => {
     scope.dispose();
   });
 
+  it('has a counterpart for registering before connecting', async () => {
+    answer = (line) =>
+      line === 'REGISTER alice a@example.org secret-1' ? ':srv REGISTER VERIFICATION_REQUIRED alice :Check your mail' : line === 'REGISTER bob * secret-1' ? ':srv REGISTER SUCCESS bob :Created' : line.startsWith('REGISTER') ? ':srv FAIL REGISTER ACCOUNT_EXISTS carol :Account already exists' : line === 'VERIFY alice 4711' ? ':srv VERIFY SUCCESS alice :ok' : line.startsWith('VERIFY') ? ':srv FAIL VERIFY INVALID_CODE alice :Invalid' : undefined;
+    expect(await registerBefore('wss://x/irc', 'alice', 'a@example.org', 'secret-1')).toEqual({ done: 'VERIFICATION_REQUIRED' });
+    expect(await registerBefore('wss://x/irc', 'bob', '', 'secret-1')).toEqual({ done: 'SUCCESS' });
+    expect((await registerBefore('wss://x/irc', 'carol', '', 'secret-1')).refused).toBe('Account already exists');
+    expect((await verifyBefore('wss://x/irc', 'alice', '1')).refused).toBe('The code is wrong or has expired.');
+    expect(await verifyBefore('wss://x/irc', 'alice', '4711')).toEqual({ done: 'VERIFIED' });
+    // Neither logs in: the connection ends without a nick.
+    expect(lines.some((l) => /^(NICK|USER|CAP END)/.test(l))).toBe(false);
+  });
+
   it('says so when the server does not answer', async () => {
     answer = () => undefined;
     expect((await resetPassword('wss://x/irc', 'alice', undefined, undefined, 5)).refused).toContain('No answer');
+  });
+});
+
+describe('a server that requires an account', () => {
+  const config = { registration: true, accountRequired: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false };
+
+  it('offers login and registration, but no guest session', () => {
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, {}, () => null, () => undefined));
+    const tabs = [...document.querySelectorAll('[role=tab]')].map((x) => x.textContent);
+    expect(tabs).toEqual(['Log in with an account', 'Create an account']);
+    expect(document.querySelector('[aria-selected=true]')?.textContent).toBe('Log in with an account');
+    expect(document.body.textContent).toContain('only be used with an account');
+    scope.dispose();
+  });
+
+  it('is recognised when it refuses the connection', () => {
+    const { chat, feed } = fakeChat();
+    expect(() => feed(':srv FAIL * ACCOUNT_REQUIRED :You must log in')).toThrow('only be used with an account');
+    expect(chat.client.accountRequired).toBe(true);
   });
 });

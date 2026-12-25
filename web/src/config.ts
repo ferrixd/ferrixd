@@ -11,7 +11,11 @@ export interface ServerConfig {
   /** Absolute `wss://…/irc` URL derived from `websocket_path`. */
   websocketUrl?: string;
   filehost?: string;
+  /** Accounts can be registered (here: also before connecting, if that
+   * takes an account). */
   registration: boolean;
+  /** Nobody can connect without an account. */
+  accountRequired?: boolean;
   calls: boolean;
   e2ee: boolean;
   /** Passkey login (SASL `WEBAUTHN`); undefined when unknown. */
@@ -35,6 +39,7 @@ export async function loadConfig(): Promise<ServerConfig> {
       minPasswordLength: typeof raw.min_password_length === 'number' ? Math.max(1, raw.min_password_length) : 1,
       passwordReset: raw.password_reset === true,
     };
+    if (raw.account_required === true) config.accountRequired = true;
     if (typeof raw.network === 'string') config.network = raw.network;
     if (typeof raw.server === 'string') config.server = raw.server;
     if (typeof raw.version === 'string') config.version = raw.version;

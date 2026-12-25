@@ -60,6 +60,7 @@ Test references are `<file>::<test>`:
 | 23 | Host names of clients | Bans, operator hosts | Cloaking | P2 | covered | `integration::bans_and_operator_hosts_may_name_a_host`, `integration::a_cloak_hides_the_host_name` |
 | 24 | `SILENCE` | `TAGMSG`, `INVITE`, multiline | Message history, search | P1 | covered | `integration::silence_covers_tagmsg_invite_and_the_history` |
 | 25 | WASM plugins | Bots | `KILL` and bans | P2 | covered | `integration::a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban` |
+| 27 | Required account | Registration before connecting, `REHASH` | Services, plugin bots, federation | P1 | covered | `integration::a_required_account_keeps_guests_out`, `integration::an_account_verified_before_connecting_is_enough`, `integration::requiring_an_account_is_announced_by_rehash_and_spares_the_connected`, `integration::services_and_plugin_bots_need_no_account`, `integration::users_of_linked_servers_need_no_account_here`. The web client in a real browser: `web/e2e/auth.spec.ts` |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover

@@ -7,6 +7,7 @@
 import { effect, signal } from '@bquery/bquery/reactive';
 
 import './styles.css';
+import { registerBefore, verifyBefore } from './account';
 import { loadConfig } from './config';
 import { clearDrafts } from './drafts';
 import { setTrustedOrigins } from './trust';
@@ -24,7 +25,7 @@ import { Scope, h } from './ui/dom';
 import { previewText } from './ui/format';
 import { forgetPeople } from './remember';
 import { notify } from './notify';
-import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
+import { type LoginResult, type Mode, type SavedLogin, loginView, verifyView } from './ui/login';
 import { PushOpener, validTarget } from './pushopen';
 import { type RegisterOp, RegisterQueue } from './register';
 import { hasUnsent } from './ui/messages';
@@ -208,16 +209,45 @@ async function main(): Promise<void> {
   // A remembered login whose connection failed before the server checked
   // its token: offered again as is (the token was not rejected).
   let retryLogin: LoginResult | null = null;
-  const showLogin = (mode?: 'account') => {
+  const showLogin = (mode?: Mode, fields = savedLogin()) => {
     const retry = retryLogin;
     retryLogin = null;
     show((scope) =>
-      loginView(scope, config, savedLogin(), () => loginError, (result) => start(result), retry ? () => {
+      loginView(scope, config, fields, () => loginError, (result) => (result.register && config.accountRequired ? void registerFirst(result) : start(result)), retry ? () => {
         // The token another tab saved meanwhile, if any, is the one to use.
         const token = savedTokenFor(retry.url, retry.account);
         start(token ? { ...retry, password: token, retried: false } : retry);
       } : undefined, mode),
     );
+  };
+
+  /** Where nobody can connect without an account, it is registered (and its
+   * e-mail address confirmed) before connecting. */
+  let registeringFirst = false;
+  const registerFirst = async ({ register, ...login }: LoginResult) => {
+    const { url, account, password } = login;
+    if (registeringFirst || !register || !account || !password) return;
+    registeringFirst = true;
+    const outcome = await registerBefore(url, account, register.email, password);
+    registeringFirst = false;
+    if (outcome.refused !== undefined) {
+      loginError = outcome.refused;
+      showLogin('register', { ...savedLogin(), url, account });
+      return;
+    }
+    if (outcome.done !== 'VERIFICATION_REQUIRED') return start(login);
+    show(() => {
+      const view = verifyView(
+        account,
+        async (code) => {
+          const { refused } = await verifyBefore(url, account, code);
+          if (refused === undefined) start(login);
+          else view.fail(refused);
+        },
+        () => showLogin('account', { ...savedLogin(), url, account }),
+      );
+      return view.view;
+    });
   };
 
   const start = (login: LoginResult) => {
@@ -632,7 +662,7 @@ async function main(): Promise<void> {
       if (state !== 'connected') pushOpener.unready();
       const error = client.lastError.value;
       // (A remembered login the server asked to retry later keeps retrying.)
-      const terminal = (!welcomed && !(usingToken && client.authRetry)) || (usingToken && client.authRejected);
+      const terminal = (!welcomed && !(usingToken && client.authRetry)) || (usingToken && client.authRejected) || client.accountRequired;
       if (terminal && state === 'disconnected' && error) {
         client.disconnect();
         // A token that no longer works (revoked, expired) is forgotten; a
@@ -656,6 +686,11 @@ async function main(): Promise<void> {
         // A transport failure before SASL (server down, network gone) says
         // nothing about the token: keep it and offer to try again with it.
         if (usingToken && !client.authRejected && savedTokenFor(login.url, login.account)) retryLogin = login;
+        if (client.accountRequired) {
+          // Learned only now (no `config.json` of this server, or a change).
+          config.accountRequired = true;
+          if (login.register && !welcomed) return void registerFirst(login);
+        }
         loginError = error;
         showLogin();
       }
@@ -700,7 +735,7 @@ async function main(): Promise<void> {
     showLogin('account');
   } else if (saved.url && saved.nick && secret && saved.account) {
     start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true, fromToken: Boolean(saved.token) });
-  } else if (saved.url && saved.nick && saved.autoConnect && !saved.account) {
+  } else if (saved.url && saved.nick && saved.autoConnect && !saved.account && !config.accountRequired) {
     // Without an account, asked to come back with the same nick.
     start({ url: saved.url, nick: saved.nick, remember: true, autoConnect: true });
   } else {

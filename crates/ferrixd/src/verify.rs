@@ -23,6 +23,10 @@ use crate::config::{RegistrationConfig, VerificationMode};
 /// `0`/`O`, `1`/`I`/`L` — codes are typed by hand.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
+/// The `ISUPPORT` token of a server that nobody can connect to without an
+/// account (draft/account-registration).
+pub const ACCOUNT_REQUIRED_TOKEN: &str = "draft/ACCOUNTREQUIRED";
+
 /// Most source networks whose registrations are tracked at once.
 const MAX_SOURCES: usize = 100_000;
 
@@ -56,6 +60,20 @@ impl Registration {
     #[must_use]
     pub fn config(&self) -> RegistrationConfig {
         self.config.read().clone()
+    }
+
+    /// Whether a client must log in to connect (`required`).
+    #[must_use]
+    pub fn account_required(&self) -> bool {
+        self.config.read().required
+    }
+
+    /// Whether whoever has no account can get as far as registering one:
+    /// not when connecting takes an account and registering a connection.
+    #[must_use]
+    pub fn reachable(&self) -> bool {
+        let config = self.config.read();
+        !config.required || config.before_connect
     }
 
     /// Whether new accounts must verify an e-mail address.

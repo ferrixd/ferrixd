@@ -169,8 +169,7 @@ pinned = "9f65105eda718666dbc6cf4409d2c68f2dd9c73f"
 name = "draft/ACCOUNTREQUIRED"
 kind = "isupport"
 path = "extensions/account-registration.md"
-# Not advertised: ferrixd has no setting that makes an account mandatory
-# for connecting. Tracked so a change to that rule is noticed.
+# Advertised while `[account_registration] required` is on.
 status = "draft"
 pinned = "f6c0370d43d3e70d4bdbff186e0bc668b822e8c3"
 

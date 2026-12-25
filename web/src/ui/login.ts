@@ -49,7 +49,7 @@ export function validNick(nick: string, max = 30): boolean {
   return nick.length > 0 && nick.length <= max && /^[A-Za-z[\]\\`_^{|}][A-Za-z0-9[\]\\`_^{|}-]*$/.test(nick);
 }
 
-type Mode = 'nick' | 'account' | 'register';
+export type Mode = 'nick' | 'account' | 'register';
 
 export function loginView(
   scope: Scope,
@@ -66,6 +66,7 @@ export function loginView(
   /** Where the login screen opens: the account tab for "Log in" from a
    * session without an account. */
   if (initialMode) mode.value = initialMode;
+  if (config.accountRequired && mode.value === 'nick') mode.value = 'account';
   const id = (name: string) => `login-${name}`;
 
   const field = (name: string, label: string, input: HTMLInputElement) =>
@@ -121,6 +122,7 @@ export function loginView(
   const nickField = field('nick', t('login.nick'), nick);
   nickField.append(nickHint);
   const noAccountHint = h('p', { class: 'hint login-hint' }, icon('user'), h('span', {}, t('login.noAccountHint')));
+  const accountHint = config.accountRequired ? h('p', { class: 'hint login-hint' }, icon('user'), h('span', {}, t('login.accountRequired'))) : null;
   const accountField = field('account', t('login.account'), account);
   const passwordField = field('password', t('login.password'), password);
   const emailField = field('email', t('login.email'), email);
@@ -202,7 +204,7 @@ export function loginView(
     scope.attr(b, 'tabindex', () => (mode.value === m ? '0' : '-1'));
     return b;
   };
-  const tabs = h('div', { class: 'tabs', role: 'tablist' }, tab('nick', t('login.noAccount')), tab('account', t('login.useAccount')));
+  const tabs = h('div', { class: 'tabs', role: 'tablist' }, config.accountRequired ? null : tab('nick', t('login.noAccount')), tab('account', t('login.useAccount')));
   if (config.registration) tabs.append(tab('register', t('login.register')));
   // Arrow keys move between the tabs (the ARIA tabs pattern).
   tabs.addEventListener('keydown', (e) => {
@@ -240,6 +242,7 @@ export function loginView(
     h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('div', {}, h('h1', {}, t('login.heading', { network: config.network ?? 'IRC' })), h('p', { class: 'muted' }, t('login.tagline')))),
     tabs,
     noAccountHint,
+    accountHint,
     serverField,
     nickField,
     accountField,
