@@ -588,6 +588,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                     );
                 }
                 housekeeping.expire_device_tombstones();
+                housekeeping.expire_key_mail();
                 for ban in housekeeping.expire_bans() {
                     info!(event = "ban.expired", kind = ban.kind.as_str(), mask = %ban.mask, "server ban ended");
                     housekeeping.snotice(

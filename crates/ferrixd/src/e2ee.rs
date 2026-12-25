@@ -1,22 +1,27 @@
-//! End-to-end encryption key directory (`ferrix.chat/e2ee`, `[e2ee]`).
+//! End-to-end encryption: the key directory and the message carrier
+//! (`ferrix.chat/e2ee`, `[e2ee]`). The mailbox for handshake messages is in
+//! [`crate::mailbox`]; the protocol is described in ADR 0010 and
+//! `docs/internals/message-encryption.md`.
 //!
-//! A *blind* prekey broker for Signal/OMEMO-style clients: each logged-in
-//! account publishes, per device, its public identity key, a signed prekey
-//! with its signature, and a batch of one-time prekeys. Anyone may list an
+//! The server is a *blind* broker. Each logged-in account publishes, per
+//! device, its account key, a last-resort key package with the device's
+//! certificate, and a batch of one-time key packages. Anyone may list an
 //! account's devices and fetch a device's bundle; each fetch hands out (and
-//! removes) one one-time prekey, so it is used once.
+//! removes) one one-time key, so it is used once.
 //!
 //! The server only ever stores **public** material, opaque to it (bounded
 //! base64-ish strings); it cannot decrypt anything. Records are persisted and
 //! synced over S2S (`SKEY`, last writer wins), so every server answers for
-//! every account. Encrypted messages themselves are ordinary `PRIVMSG`s whose
-//! text starts with [`CIPHERTEXT_PREFIX`]; history keeps them for offline
-//! devices, the search index never sees them.
+//! every account.
 //!
-//! This vendor extension is experimental: it will follow the IRCv3 E2EE work
-//! once that stabilises.
+//! An encrypted message is a `PRIVMSG`, `NOTICE` or `TAGMSG` with the
+//! ciphertext in the client tag [`MESSAGE_TAG`]. The text of such a message
+//! is always [`FALLBACK_TEXT`], set by the server: a client that cannot read
+//! it, a plugin, a push service or a TS6 server sees that line and nothing
+//! else. The history keeps the ciphertext as [`CIPHERTEXT_PREFIX`] followed
+//! by the tag value; the search index never sees it.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -24,11 +29,117 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::E2eeConfig;
 
-/// Text prefix marking an end-to-end encrypted message body.
+/// Marks the text of an end-to-end encrypted message in the history.
 pub const CIPHERTEXT_PREFIX: &str = "ferrix-e2ee:";
 
-/// Longest single key string accepted (base64 of large post-quantum keys fits).
-const MAX_KEY_LEN: usize = 2048;
+/// The client tag that carries the ciphertext of an encrypted message:
+/// `1:<base64url of an MLS PrivateMessage>`.
+pub const MESSAGE_TAG: &str = "+ferrix.chat/e2ee";
+
+/// The text of every encrypted message, for whoever cannot read it.
+pub const FALLBACK_TEXT: &str = "[Encrypted message: this client cannot show it]";
+
+/// The client tag that carries one piece of an upload to `KEYS DATA`.
+pub const UPLOAD_TAG: &str = "+ferrix.chat/data";
+
+/// The tag that carries one piece of a long `KEYS` reply.
+pub const DATA_TAG: &str = "ferrix.chat/data";
+
+/// The longest piece in an [`UPLOAD_TAG`] or [`DATA_TAG`], and the longest
+/// value of a [`MESSAGE_TAG`]: with the tag's name it stays below the 4094
+/// bytes IRCv3 gives a client's tags.
+pub const MAX_PIECE: usize = 4000;
+
+/// The longest upload one connection may collect (base64url).
+pub const MAX_UPLOAD: usize = 384 * 1024;
+
+/// Longest single key string accepted: a key package with post-quantum keys
+/// and a device certificate takes about 4 KB as base64.
+const MAX_KEY_LEN: usize = 8192;
+
+/// All keys of one device together, so that an account cannot use the
+/// directory as storage.
+const MAX_RECORD_LEN: usize = 256 * 1024;
+
+/// One-time keys longer than this stay on the server they were published on:
+/// a batch of them does not fit a link line. Fetched on another server, the
+/// device's bundle comes with its last-resort key alone.
+const MAX_SYNCED_PREKEY: usize = 512;
+
+/// The longest record sent over a link in one `SKEY` line.
+const MAX_SYNCED_RECORD: usize = 14 * 1024;
+
+/// Accounts whose device changes one user may be told about.
+const MAX_WATCHED: usize = 2000;
+
+/// Whether `text` is only base64url, without padding.
+#[must_use]
+pub fn is_base64url(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Whether `value` is a [`MESSAGE_TAG`] value: version 1 and the base64url of
+/// something that starts like an MLS 1.0 `PrivateMessage`. A server cannot
+/// tell ciphertext from anything else, but a client that puts readable text
+/// there by mistake is stopped.
+#[must_use]
+pub fn valid_message(value: &str) -> bool {
+    // The bytes 00 01 (mls10) 00 02 (mls_private_message).
+    value.len() <= MAX_PIECE
+        && value.strip_prefix("1:").is_some_and(|body| {
+            is_base64url(body)
+                && body.strip_prefix("AAEAA").is_some_and(|rest| {
+                    rest.len() > 32 && rest.starts_with(|c| ('g'..='v').contains(&c))
+                })
+        })
+}
+
+/// The ciphertext in a message's client tags (`key=value;…`): the value of
+/// [`MESSAGE_TAG`], if there is a valid one.
+#[must_use]
+pub fn sealed_value(tags: &str) -> Option<&str> {
+    tags.split(';')
+        .find_map(|tag| tag.strip_prefix(MESSAGE_TAG)?.strip_prefix('='))
+        .filter(|value| valid_message(value))
+}
+
+/// The text the history keeps for a message: its ciphertext if it is
+/// encrypted, `text` otherwise.
+#[must_use]
+pub fn stored_text(text: &str, sealed: Option<&str>) -> String {
+    match sealed {
+        Some(value) => format!("{CIPHERTEXT_PREFIX}{value}"),
+        None => text.to_owned(),
+    }
+}
+
+/// The client tags of a stored encrypted message, or `None` if `text` is not
+/// one.
+#[must_use]
+pub fn stored_tag(text: &str) -> Option<String> {
+    let value = text.strip_prefix(CIPHERTEXT_PREFIX)?;
+    valid_message(value).then(|| format!("{MESSAGE_TAG}={value}"))
+}
+
+/// Whether the tags of a `TAGMSG` say anything about the content of a
+/// conversation: more than that somebody is typing, and not encrypted.
+#[must_use]
+pub fn tags_are_plaintext(tags: &str) -> bool {
+    tags.split(';').any(|tag| {
+        let key = tag.split('=').next().unwrap_or(tag);
+        !matches!(
+            key,
+            MESSAGE_TAG
+                | "+typing"
+                | "+draft/typing"
+                | "+draft/persist"
+                | crate::calls::CALL_TAG
+                | crate::calls::CALL_ID_TAG
+                | crate::calls::REASON_TAG
+        )
+    })
+}
 
 /// One device's published public material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +156,44 @@ pub struct DeviceRecord {
     /// Last change (epoch ms) — the S2S sync clock.
     #[serde(default)]
     pub updated_ms: u64,
+}
+
+impl DeviceRecord {
+    /// What a linked server gets: the record without one-time keys that are
+    /// too long for a link (see [`MAX_SYNCED_PREKEY`]).
+    #[must_use]
+    pub fn synced_json(&self) -> Option<String> {
+        if !self.has_local_keys() {
+            let json = serde_json::to_string(self).ok()?;
+            if json.len() <= MAX_SYNCED_RECORD {
+                return Some(json);
+            }
+        }
+        let bare = Self {
+            prekeys: Vec::new(),
+            ..self.clone()
+        };
+        serde_json::to_string(&bare).ok()
+    }
+
+    /// Whether one-time keys here are too long to be sent to other servers.
+    #[must_use]
+    pub fn has_local_keys(&self) -> bool {
+        self.prekeys.iter().any(|k| k.len() > MAX_SYNCED_PREKEY)
+    }
+
+    fn len(&self) -> usize {
+        self.identity_key.len()
+            + self.signed_prekey.len()
+            + self.signature.len()
+            + self.prekeys.iter().map(String::len).sum::<usize>()
+    }
+
+    /// Whether other devices must take this for another device than `other`:
+    /// not for a new last-resort key alone.
+    fn same_device(&self, other: &Self) -> bool {
+        self.identity_key == other.identity_key && self.signature == other.signature
+    }
 }
 
 /// Why a publish was refused.
@@ -92,6 +241,14 @@ pub struct KeyDirectory {
     /// Removal records dropped since the last [`KeyDirectory::take_evicted`],
     /// for the caller to delete from the database.
     evicted: Mutex<Vec<(String, String)>>,
+    /// Folded account → the users told when its devices change: those that
+    /// asked for its devices.
+    watchers: DashMap<String, HashSet<u64>>,
+    /// The accounts each of those users watches.
+    watched: DashMap<u64, HashSet<String>>,
+    /// Accounts whose devices changed since the last
+    /// [`KeyDirectory::take_changed`].
+    changed: Mutex<Vec<String>>,
 }
 
 /// How long a removal is remembered. A server that was split off for longer
@@ -141,6 +298,9 @@ impl KeyDirectory {
         if record.prekeys.len() > config.max_prekeys {
             return Err(PublishError::TooManyPrekeys);
         }
+        if record.len() > MAX_RECORD_LEN {
+            return Err(PublishError::TooManyPrekeys);
+        }
         let key = (account.to_owned(), device.to_owned());
         let others = self
             .devices
@@ -157,7 +317,10 @@ impl KeyDirectory {
             .max(self.removed.get(&key).map_or(0, |t| *t));
         record.updated_ms = crate::state::now_millis().max(previous + 1);
         self.removed.remove(&key);
-        self.devices.insert(key, record.clone());
+        let replaced = self.devices.insert(key, record.clone());
+        if !replaced.is_some_and(|old| old.same_device(&record)) {
+            self.note_changed(account);
+        }
         Ok(record)
     }
 
@@ -182,7 +345,9 @@ impl KeyDirectory {
             .devices
             .get_mut(&(account.to_owned(), device.to_owned()))
             .ok_or(PublishError::Invalid)?;
-        if entry.prekeys.len() + keys.len() > max {
+        if entry.prekeys.len() + keys.len() > max
+            || entry.len() + keys.iter().map(|k| k.len()).sum::<usize>() > MAX_RECORD_LEN
+        {
             return Err(PublishError::TooManyPrekeys);
         }
         entry.prekeys.extend(keys.iter().map(|k| (*k).to_owned()));
@@ -208,9 +373,73 @@ impl KeyDirectory {
         true
     }
 
-    /// Drop a disconnected client's rate window.
+    /// Drop a disconnected client's rate window and watches.
     pub fn forget_client(&self, id: u64) {
         self.fetches.remove(&id);
+        let watched = self.watched.remove(&id).map(|(_, accounts)| accounts);
+        for account in watched.into_iter().flatten() {
+            if let Some(mut watchers) = self.watchers.get_mut(&account) {
+                watchers.remove(&id);
+            }
+            self.watchers.remove_if(&account, |_, w| w.is_empty());
+        }
+    }
+
+    /// Tell user `id` from now on when `account`'s devices change. Past
+    /// [`MAX_WATCHED`] accounts it is not told about further ones.
+    pub fn watch(&self, id: u64, account: &str) {
+        {
+            let mut watched = self.watched.entry(id).or_default();
+            if watched.len() >= MAX_WATCHED || !watched.insert(account.to_owned()) {
+                return;
+            }
+        }
+        self.watchers
+            .entry(account.to_owned())
+            .or_default()
+            .insert(id);
+    }
+
+    /// The users to tell when `account`'s devices change.
+    #[must_use]
+    pub fn watchers(&self, account: &str) -> Vec<u64> {
+        self.watchers
+            .get(account)
+            .map(|w| w.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn note_changed(&self, account: &str) {
+        self.changed.lock().push(account.to_owned());
+    }
+
+    /// The accounts whose devices changed since the last call.
+    #[must_use]
+    pub fn take_changed(&self) -> Vec<String> {
+        std::mem::take(&mut *self.changed.lock())
+    }
+
+    /// The record of a device, with its one-time keys.
+    #[must_use]
+    pub fn record(&self, account: &str, device: &str) -> Option<DeviceRecord> {
+        self.devices
+            .get(&(account.to_owned(), device.to_owned()))
+            .map(|r| r.value().clone())
+    }
+
+    /// Whether `account` has published `device`.
+    #[must_use]
+    pub fn has_device(&self, account: &str, device: &str) -> bool {
+        self.devices
+            .contains_key(&(account.to_owned(), device.to_owned()))
+    }
+
+    /// The one-time keys `device` has left here.
+    #[must_use]
+    pub fn prekeys_left(&self, account: &str, device: &str) -> usize {
+        self.devices
+            .get(&(account.to_owned(), device.to_owned()))
+            .map_or(0, |r| r.prekeys.len())
     }
 
     /// Remove a device. Returns its tombstone clock when it existed.
@@ -219,6 +448,7 @@ impl KeyDirectory {
         let (_, record) = self.devices.remove(&key)?;
         let clock = crate::state::now_millis().max(record.updated_ms + 1);
         self.removed.insert(key, clock);
+        self.note_changed(account);
         self.bound_tombstones(account);
         Some(clock)
     }
@@ -280,23 +510,27 @@ impl KeyDirectory {
     }
 
     /// Fetch a device's bundle, consuming one one-time prekey (if any is
-    /// left). Returns the bundle to hand out and the updated record to sync.
-    pub fn fetch(&self, account: &str, device: &str) -> Option<(DeviceRecord, DeviceRecord)> {
+    /// left). Returns the bundle to hand out and the updated record to store
+    /// and sync, `None` if the fetch changed nothing.
+    pub fn fetch(
+        &self,
+        account: &str,
+        device: &str,
+    ) -> Option<(DeviceRecord, Option<DeviceRecord>)> {
         let mut entry = self
             .devices
             .get_mut(&(account.to_owned(), device.to_owned()))?;
-        let one_time = if entry.prekeys.is_empty() {
-            None
-        } else {
-            Some(entry.prekeys.remove(0))
-        };
+        if entry.prekeys.is_empty() {
+            return Some((entry.clone(), None));
+        }
+        let one_time = entry.prekeys.remove(0);
         entry.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
         let updated = entry.clone();
         let handed = DeviceRecord {
-            prekeys: one_time.into_iter().collect(),
+            prekeys: vec![one_time],
             ..updated.clone()
         };
-        Some((handed, updated))
+        Some((handed, Some(updated)))
     }
 
     /// Apply a record (or a removal, `None`) from a peer or persistence;
@@ -323,10 +557,23 @@ impl KeyDirectory {
             Some(mut record) => {
                 record.updated_ms = updated_ms;
                 self.removed.remove(&key);
+                let old = self.devices.get(&key).map(|r| r.value().clone());
+                let same = old.as_ref().is_some_and(|old| old.same_device(&record));
+                // A peer does not send one-time keys that are too long for a
+                // link: those published here are still good.
+                if let Some(old) = old.filter(|_| same && record.prekeys.is_empty()) {
+                    record.prekeys = old.prekeys;
+                    record.prekeys.retain(|k| k.len() > MAX_SYNCED_PREKEY);
+                }
                 self.devices.insert(key, record);
+                if !same {
+                    self.note_changed(account);
+                }
             }
             None => {
-                self.devices.remove(&key);
+                if self.devices.remove(&key).is_some() {
+                    self.note_changed(account);
+                }
                 self.removed.insert(key, updated_ms);
                 self.bound_tombstones(account);
             }
@@ -410,6 +657,7 @@ mod tests {
         let dir = KeyDirectory::default();
         dir.set_config(E2eeConfig {
             enabled: true,
+            policy: crate::config::MessageE2ee::Optional,
             max_devices: 2,
             max_prekeys: 3,
             fetches_per_minute: 30,
@@ -439,10 +687,60 @@ mod tests {
     }
 
     #[test]
+    fn long_one_time_keys_stay_on_their_server() {
+        let long = "k".repeat(4000);
+        let record = bundle(&[&long, "short"]);
+        let sent: DeviceRecord = serde_json::from_str(&record.synced_json().unwrap()).unwrap();
+        assert!(sent.prekeys.is_empty());
+        assert!(record.synced_json().unwrap().len() < MAX_SYNCED_RECORD);
+        let short = bundle(&["short"]);
+        assert!(short.synced_json().unwrap().contains("short"));
+
+        // A record from a peer, which never has them, does not lose them,
+        // unless it is another device by then.
+        let dir = KeyDirectory::default();
+        dir.publish("a", "d", bundle(&[&long])).unwrap();
+        let later = crate::state::now_millis() + 1000;
+        assert!(dir.apply("a", "d", Some(bundle(&[])), later));
+        assert_eq!(dir.prekeys_left("a", "d"), 1);
+        let mut other = bundle(&[]);
+        other.signature = "b3RoZXI".into();
+        let _ = dir.take_changed();
+        assert!(dir.apply("a", "d", Some(other), later + 1));
+        assert_eq!(dir.prekeys_left("a", "d"), 0);
+        assert_eq!(dir.take_changed(), ["a"]);
+    }
+
+    #[test]
+    fn a_ciphertext_is_told_from_text() {
+        let body = format!("1:AAEAAh{}", "A".repeat(40));
+        assert!(valid_message(&body));
+        for bad in [
+            "1:aGVsbG8gd29ybGQgdGhpcyBpcyBwbGFpbiB0ZXh0IG9mIGEgdXNlcg".to_owned(),
+            body.replacen('1', "2", 1),
+            format!("{body} text"),
+            format!("1:AAEAAh{}", "A".repeat(MAX_PIECE)),
+            "1:AAEAAh".to_owned(),
+        ] {
+            assert!(!valid_message(&bad), "{bad}");
+        }
+        let tags = format!("+draft/persist;{MESSAGE_TAG}={body}");
+        assert_eq!(sealed_value(&tags), Some(body.as_str()));
+        assert_eq!(sealed_value("+ferrix.chat/e2eex=1:AAEAAh"), None);
+        let stored = stored_text(FALLBACK_TEXT, Some(&body));
+        assert_eq!(stored_tag(&stored), Some(format!("{MESSAGE_TAG}={body}")));
+        assert_eq!(stored_tag("ferrix-e2ee:Y2lwaGVy"), None);
+        assert!(!tags_are_plaintext("+typing=active"));
+        assert!(!tags_are_plaintext(&tags));
+        assert!(tags_are_plaintext("+typing=active;+draft/react=x"));
+    }
+
+    #[test]
     fn bounds_and_validation() {
         let dir = KeyDirectory::default();
         dir.set_config(E2eeConfig {
             enabled: true,
+            policy: crate::config::MessageE2ee::Optional,
             max_devices: 1,
             max_prekeys: 1,
             fetches_per_minute: 30,

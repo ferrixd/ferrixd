@@ -323,6 +323,24 @@ pub enum LinkMessage {
         updated_ms: u64,
         record: String,
     },
+    /// `SKMAIL <id> <time_ms> <account> :<account/device> …` — an encryption
+    /// handshake for these devices begins; `SKDATA` lines with its content
+    /// follow. Added in 1.17; older peers ignore it.
+    KeyMail {
+        id: String,
+        time_ms: u64,
+        sender: String,
+        recipients: String,
+    },
+    /// `SKDATA <id> <+|.> :<base64url>` — the next piece of the content of
+    /// a `SKMAIL`; `.` marks the last one.
+    KeyMailData {
+        id: String,
+        last: bool,
+        piece: String,
+    },
+    /// `SKACK <account/device> :<id> …` — the device has these handshakes.
+    KeyMailAck { device: String, ids: String },
     /// `SACCTDEL <account> <updated_ms>` — the account was dropped.
     AccountDrop { account: String, updated_ms: u64 },
     /// `SNICKHOLD <nick> <secs> <account|*>` — RFC 2811 nick delay: a user
@@ -741,6 +759,29 @@ impl LinkMessage {
                 .param(&updated_ms.to_string())
                 .trailing(record)
                 .build(),
+            LinkMessage::KeyMail {
+                id,
+                time_ms,
+                sender,
+                recipients,
+            } => Line::bare()
+                .command("SKMAIL")
+                .param(id)
+                .param(&time_ms.to_string())
+                .param(sender)
+                .trailing(recipients)
+                .build(),
+            LinkMessage::KeyMailData { id, last, piece } => Line::bare()
+                .command("SKDATA")
+                .param(id)
+                .param(if *last { "." } else { "+" })
+                .trailing(piece)
+                .build(),
+            LinkMessage::KeyMailAck { device, ids } => Line::bare()
+                .command("SKACK")
+                .param(device)
+                .trailing(ids)
+                .build(),
             LinkMessage::AccountDrop {
                 account,
                 updated_ms,
@@ -1010,6 +1051,21 @@ impl LinkMessage {
                 device: s(1)?,
                 updated_ms: s(2)?.parse().ok()?,
                 record: s(3)?,
+            }),
+            "SKMAIL" => Some(LinkMessage::KeyMail {
+                id: s(0)?,
+                time_ms: s(1)?.parse().ok()?,
+                sender: s(2)?,
+                recipients: s(3)?,
+            }),
+            "SKDATA" => Some(LinkMessage::KeyMailData {
+                id: s(0)?,
+                last: s(1)? == ".",
+                piece: s(2)?,
+            }),
+            "SKACK" => Some(LinkMessage::KeyMailAck {
+                device: s(0)?,
+                ids: s(1)?,
             }),
             "SACCTDEL" => Some(LinkMessage::AccountDrop {
                 account: s(0)?,

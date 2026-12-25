@@ -247,6 +247,14 @@ impl Event {
         self
     }
 
+    /// Whether the message is end-to-end encrypted (see [`crate::e2ee`]).
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.client_tags
+            .as_deref()
+            .is_some_and(|tags| crate::e2ee::sealed_value(tags).is_some())
+    }
+
     /// Attach client-only tags (shown to `message-tags` recipients).
     #[must_use]
     pub fn with_client_tags(mut self, tags: String) -> Self {

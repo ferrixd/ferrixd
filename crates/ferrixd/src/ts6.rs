@@ -1399,6 +1399,9 @@ pub fn encode_outbound(
         | LinkMessage::AccountSync { .. }
         | LinkMessage::AccountDrop { .. }
         | LinkMessage::KeySync { .. }
+        | LinkMessage::KeyMail { .. }
+        | LinkMessage::KeyMailData { .. }
+        | LinkMessage::KeyMailAck { .. }
         | LinkMessage::CallSync { .. }
         | LinkMessage::CallEnd { .. }
         | LinkMessage::CallParticipant { .. }

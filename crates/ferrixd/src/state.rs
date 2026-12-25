@@ -725,6 +725,56 @@ fn boot_id() -> String {
 /// The longest link line (including CRLF) a native peer accepts.
 pub const LINK_LINE_LIMIT: usize = 16_384;
 
+/// The longest piece of an encryption handshake in one `SKDATA` line.
+const LINK_KEY_PIECE: usize = 12_000;
+
+/// Encryption handshakes sent in a burst, in bytes: a client whose device
+/// misses an older one asks the sender to start again.
+const MAX_BURST_KEY_MAIL: usize = 8 * 1024 * 1024;
+
+/// A mailbox entry as link lines: `SKMAIL`, then its content in pieces.
+fn key_mail_lines(
+    mail: &crate::mailbox::Mail,
+    recipients: &[crate::mailbox::Device],
+) -> Vec<Bytes> {
+    use crate::s2s::LinkMessage;
+    let names: Vec<String> = recipients.iter().map(crate::mailbox::device_name).collect();
+    let mut lines = vec![
+        LinkMessage::KeyMail {
+            id: mail.id.clone(),
+            time_ms: mail.time_ms,
+            sender: mail.sender.clone(),
+            recipients: names.join(" "),
+        }
+        .to_line(),
+    ];
+    let mut rest: &str = &mail.content;
+    loop {
+        // The content is base64url: any cut is a character boundary.
+        let (piece, after) = rest.split_at_checked(LINK_KEY_PIECE).unwrap_or((rest, ""));
+        rest = after;
+        lines.push(
+            LinkMessage::KeyMailData {
+                id: mail.id.clone(),
+                last: rest.is_empty(),
+                piece: piece.to_owned(),
+            }
+            .to_line(),
+        );
+        if rest.is_empty() {
+            return lines;
+        }
+    }
+}
+
+fn key_ack_line(device: &crate::mailbox::Device, ids: &[String]) -> Bytes {
+    crate::s2s::LinkMessage::KeyMailAck {
+        device: crate::mailbox::device_name(device),
+        ids: ids.join(" "),
+    }
+    .to_line()
+}
+
 /// Free queue slots a link's read loop waits for on every other link before
 /// it applies its next line (see [`Server::room_on_other_links`]): more than
 /// one inbound line ever fans out into.
@@ -1404,6 +1454,8 @@ pub struct Server {
     pub calls: crate::calls::Calls,
     /// The E2EE key directory (`[e2ee]`).
     pub keys: crate::e2ee::KeyDirectory,
+    /// End-to-end encryption handshakes waiting for their devices.
+    pub mailbox: crate::mailbox::Mailbox,
     /// Web Push subscriptions and the VAPID key (`[webpush]`).
     pub webpush: crate::webpush::WebPush,
     /// The check for newer releases (`[updates]`).
@@ -1659,6 +1711,7 @@ impl Server {
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
+            mailbox: crate::mailbox::Mailbox::default(),
             webpush: crate::webpush::WebPush::default(),
             updates: crate::update::Updates::default(),
             reporting: crate::reporting::Reporting::default(),
@@ -1768,7 +1821,7 @@ impl Server {
         match cap {
             crate::cap::Cap::Search => self.search.get().is_some(),
             crate::cap::Cap::Calls => self.calls.config().enabled,
-            crate::cap::Cap::E2ee => self.keys.config().enabled,
+            crate::cap::Cap::E2ee => self.keys.config().offered(),
             crate::cap::Cap::WebPush => self.webpush.available(),
             _ => true,
         }
@@ -1867,6 +1920,7 @@ impl Server {
         }
         self.calls.forget_client(user.id);
         self.keys.forget_client(user.id);
+        self.mailbox.forget_client(user.id);
         if self.multiclient.read().rejoin {
             let (account, channels) = {
                 let d = user.data.lock();
@@ -2164,9 +2218,207 @@ impl Server {
                 account: account.to_owned(),
                 device: device.to_owned(),
                 updated_ms,
-                record: json.unwrap_or_else(|| "*".to_owned()),
+                record: record
+                    .and_then(crate::e2ee::DeviceRecord::synced_json)
+                    .unwrap_or_else(|| "*".to_owned()),
             };
             self.propagate_to_links(&msg.to_line());
+        }
+        if record.is_none() {
+            self.forget_device_mail(account, device);
+        }
+        self.announce_device_changes();
+    }
+
+    /// Store a device whose keys changed only on this server: a one-time key
+    /// that no peer has was handed out or added.
+    pub fn save_device(&self, account: &str, device: &str, record: &crate::e2ee::DeviceRecord) {
+        if let Some(store) = self.chanreg.get()
+            && let Ok(json) = serde_json::to_string(record)
+        {
+            store.save_device(account, device, Some(&json), record.updated_ms);
+        }
+    }
+
+    /// Tell those who asked for an account's devices that they changed:
+    /// `KEYS CHANGED <account>`.
+    fn announce_device_changes(&self) {
+        let changed: HashSet<String> = self.keys.take_changed().into_iter().collect();
+        for account in changed {
+            let watchers = self.keys.watchers(&account);
+            self.tell_key_users(&watchers, "CHANGED", &account);
+        }
+    }
+
+    /// Send `KEYS <verb> <param>` to every connection of `users` that
+    /// negotiated `ferrix.chat/e2ee`.
+    fn tell_key_users(&self, users: &[u64], verb: &str, param: &str) {
+        let line = Line::server(&self.info.name)
+            .command("KEYS")
+            .param(verb)
+            .param(param)
+            .build();
+        for id in users {
+            let user = self.by_id.get(id).map(|e| e.value().clone());
+            if let Some(user) = user {
+                user.for_each_connection(|conn| {
+                    if conn.own_caps().has(crate::cap::Cap::E2ee) {
+                        conn.send_direct(line.clone());
+                    }
+                });
+            }
+        }
+    }
+
+    /// Keep an encryption handshake for `recipients` and pass it on to the
+    /// other servers. Returns its id and the number of devices it waits for.
+    pub fn send_key_mail(
+        &self,
+        sender: &str,
+        content: &str,
+        recipients: Vec<crate::mailbox::Device>,
+    ) -> (String, usize) {
+        let mail = crate::mailbox::Mail {
+            id: format!("{}{}", boot_id(), boot_id()),
+            time_ms: now_millis(),
+            sender: sender.to_owned(),
+            content: content.into(),
+        };
+        let id = mail.id.clone();
+        let lines = key_mail_lines(&mail, &recipients);
+        // Stored first: a link that comes up now gets it with the burst.
+        let stored = self.mailbox.store(mail, recipients);
+        if !self.links.is_empty() {
+            for line in &lines {
+                self.propagate_to_links(line);
+            }
+        }
+        let count = stored.recipients.len();
+        self.key_mail_stored(&id, &stored);
+        (id, count)
+    }
+
+    /// Write a new mailbox entry to the database and tell its recipients.
+    fn key_mail_stored(&self, id: &str, stored: &crate::mailbox::Stored) {
+        if let Some(store) = self.chanreg.get() {
+            for (dropped, device) in &stored.dropped {
+                store.delete_key_mail(dropped, device.as_ref());
+            }
+            if let Some((mail, waiting)) = self.mailbox.get(id) {
+                store.save_key_mail(&mail, &waiting);
+            }
+        }
+        for device in &stored.recipients {
+            let listeners = self.mailbox.listeners(device);
+            // A user that logged in to another account since is not told.
+            let listeners: Vec<u64> = listeners
+                .into_iter()
+                .filter(|id| self.user_has_account(*id, &device.0))
+                .collect();
+            self.tell_key_users(&listeners, "WAITING", &device.1);
+        }
+    }
+
+    fn user_has_account(&self, id: u64, folded: &str) -> bool {
+        self.by_id.get(&id).is_some_and(|user| {
+            let account = user.data.lock().account.clone();
+            account.is_some_and(|a| self.fold(&a) == folded)
+        })
+    }
+
+    /// `device` has fetched these mailbox entries.
+    pub fn acknowledge_key_mail(&self, device: &crate::mailbox::Device, ids: &[&str]) -> usize {
+        let done = self.mailbox.acknowledge(device, ids);
+        if let Some(store) = self.chanreg.get() {
+            for id in &done {
+                store.delete_key_mail(id, Some(device));
+            }
+        }
+        if !done.is_empty() && !self.links.is_empty() {
+            self.propagate_to_links(&key_ack_line(device, &done));
+        }
+        done.len()
+    }
+
+    /// A peer's `SKACK`. Returns whether it changed anything here.
+    pub fn apply_remote_key_ack(&self, device: &str, ids: &str) -> bool {
+        let Some(device) = crate::mailbox::parse_device(device) else {
+            return false;
+        };
+        let ids: Vec<&str> = ids.split(' ').collect();
+        let done = self.mailbox.acknowledge(&device, &ids);
+        if let Some(store) = self.chanreg.get() {
+            for id in &done {
+                store.delete_key_mail(id, Some(&device));
+            }
+        }
+        !done.is_empty()
+    }
+
+    /// A peer's `SKMAIL`: an entry begins to arrive.
+    pub fn begin_remote_key_mail(
+        &self,
+        peer_sid: &str,
+        id: &str,
+        time_ms: u64,
+        sender: &str,
+        recipients: &str,
+    ) {
+        let recipients: Vec<_> = recipients
+            .split(' ')
+            .filter_map(crate::mailbox::parse_device)
+            .collect();
+        let now = now_millis();
+        // The peer does not know yet that some have it (they were connected
+        // here while the servers were apart).
+        for device in &recipients {
+            if self.mailbox.settled(id, device) {
+                self.send_to_link(peer_sid, key_ack_line(device, &[id.to_owned()]));
+            }
+        }
+        let mail = crate::mailbox::Mail {
+            id: id.to_owned(),
+            time_ms: time_ms.min(now),
+            sender: sender.to_owned(),
+            content: "".into(),
+        };
+        self.mailbox.begin(peer_sid, mail, recipients, now);
+    }
+
+    /// A peer's `SKDATA`: a piece of an arriving entry. A complete one is
+    /// stored, then passed on: never in part, or a link that comes up in the
+    /// middle would miss its start.
+    pub fn remote_key_mail_piece(&self, peer_sid: &str, id: &str, last: bool, piece: &str) {
+        let Some(stored) = self.mailbox.piece(peer_sid, id, piece, last) else {
+            return;
+        };
+        if let Some((mail, waiting)) = self.mailbox.get(id) {
+            for line in key_mail_lines(&mail, &waiting) {
+                self.forward_to_links(peer_sid, &line);
+            }
+        }
+        self.key_mail_stored(id, &stored);
+    }
+
+    /// Delete the mail of a removed device. The other servers do the same
+    /// when they hear of the removal.
+    fn forget_device_mail(&self, account: &str, device: &str) {
+        let device = (account.to_owned(), device.to_owned());
+        let ids = self.mailbox.forget_device(&device);
+        if let Some(store) = self.chanreg.get() {
+            for id in ids {
+                store.delete_key_mail(&id, Some(&device));
+            }
+        }
+    }
+
+    /// Delete mailbox entries nobody fetched in time (housekeeping).
+    pub fn expire_key_mail(&self) {
+        let old = self.mailbox.expire(now_millis());
+        if let Some(store) = self.chanreg.get() {
+            for id in old {
+                store.delete_key_mail(&id, None);
+            }
         }
     }
 
@@ -2455,6 +2707,10 @@ impl Server {
         except: Option<u64>,
         sender_account: Option<&str>,
     ) {
+        // Whom an encrypted message mentions, only its readers know.
+        if event.is_sealed() {
+            return;
+        }
         if !self.webpush.available() || !self.webpush.any() {
             return;
         }
@@ -2510,18 +2766,24 @@ impl Server {
                 Err(_) => return false,
             }
         };
+        let removed = parsed.is_none();
         if !self.keys.apply(account, device, parsed, updated_ms) {
             return false;
         }
         if let Some(store) = self.chanreg.get() {
-            store.save_device(
-                account,
-                device,
-                (record != "*").then_some(record),
-                updated_ms,
-            );
+            // What is held here now: with the one-time keys only this server
+            // has.
+            let json = self
+                .keys
+                .record(account, device)
+                .and_then(|r| serde_json::to_string(&r).ok());
+            store.save_device(account, device, json.as_deref(), updated_ms);
         }
         self.forget_evicted_devices();
+        if removed {
+            self.forget_device_mail(account, device);
+        }
+        self.announce_device_changes();
         true
     }
 
@@ -4914,7 +5176,7 @@ impl Server {
 
         // 1c. The E2EE key directory.
         for (account, device, record) in self.keys.snapshot() {
-            if let Ok(json) = serde_json::to_string(&record) {
+            if let Some(json) = record.synced_json() {
                 link.send(
                     LinkMessage::KeySync {
                         account,
@@ -4936,6 +5198,13 @@ impl Server {
                 }
                 .to_line(),
             );
+        }
+        // Encryption handshakes nobody fetched yet: a server that was away
+        // did not get those sent meanwhile.
+        for (mail, waiting) in self.mailbox.newest(MAX_BURST_KEY_MAIL) {
+            for line in key_mail_lines(&mail, &waiting) {
+                link.send(line);
+            }
         }
 
         // 1b. Network-wide services we know of (ours and those we route),
@@ -5224,12 +5493,16 @@ impl Server {
     ) {
         let folded_target = self.fold(target);
         let source_nick = source.split('!').next().unwrap_or(source);
+        let sealed = tags.as_deref().and_then(crate::e2ee::sealed_value);
         if let Some(client) = self.find_client(&folded_target) {
             let target_nick = client.nick();
+            if sealed.is_none() && self.refuse_remote_plaintext(source, &target_nick, notice) {
+                return;
+            }
             let Some(text) = self.relayed_private_policy(source, &target_nick, notice, text) else {
                 return;
             };
-            let text = text.as_str();
+            let text = sealed.map_or(text.as_str(), |_| crate::e2ee::FALLBACK_TEXT);
             let (account, bot, oper) = self.remote_source_meta(source);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
@@ -5262,7 +5535,7 @@ impl Server {
                         crate::history::MessageKind::PrivMsg
                     },
                     target: target_nick.clone(),
-                    text: text.to_owned(),
+                    text: crate::e2ee::stored_text(text, sealed),
                 }),
             );
             let command = if notice { "NOTICE" } else { "PRIVMSG" };
@@ -5294,6 +5567,37 @@ impl Server {
             };
             self.send_towards(&remote.server_sid, msg.to_line());
         }
+    }
+
+    /// Whether only end-to-end encrypted messages may go to `channel`: its
+    /// mode `+E`, or the policy of this server.
+    #[must_use]
+    pub fn channel_requires_encryption(&self, channel: &ChannelEntry) -> bool {
+        channel.data.lock().modes.encrypted || self.keys.config().required()
+    }
+
+    /// Whether a plaintext message from a user of another server is refused,
+    /// because this server requires encryption. The sender is told.
+    fn refuse_remote_plaintext(&self, source: &str, target_nick: &str, notice: bool) -> bool {
+        if !self.keys.config().required() || self.server_source_sid(source).is_some() {
+            return false;
+        }
+        let nick = source.split('!').next().unwrap_or(source);
+        if !notice && let Some(user) = self.find_remote_user(&self.fold(nick)) {
+            let msg = crate::s2s::LinkMessage::UserMessage {
+                source: self.info.name.clone(),
+                target: user.nick.clone(),
+                notice: true,
+                msgid: Some(self.history.next_msgid()),
+                time_ms: Some(now_millis()),
+                tags: None,
+                text: format!(
+                    "Your message to {target_nick} was not delivered: its server accepts only end-to-end encrypted messages"
+                ),
+            };
+            self.send_towards(&user.server_sid, msg.to_line());
+        }
+        true
     }
 
     /// The plugin policy on a private message relayed to the local user
@@ -5920,6 +6224,13 @@ impl Server {
             self.remote_batches.lock().remove(msgid);
             return;
         };
+        // A batch is never encrypted (see `deliver_channel_message`).
+        if self.server_source_sid(&snapshot.source).is_none()
+            && self.channel_requires_encryption(&bound)
+        {
+            self.remote_batches.lock().remove(msgid);
+            return;
+        }
         let base_name = bound.data.lock().name.clone();
         let source_nick = snapshot
             .source
@@ -6060,6 +6371,16 @@ impl Server {
             self.remote_batches.lock().remove(msgid);
             return;
         };
+        if matches!(recipient, BatchRecipient::Local(_))
+            && self.refuse_remote_plaintext(
+                &snapshot.source,
+                &self.remote_batch_target(snapshot),
+                snapshot.notice,
+            )
+        {
+            self.remote_batches.lock().remove(msgid);
+            return;
+        }
         let policed = matches!(recipient, BatchRecipient::Local(_)).then(|| {
             let target_nick = self.remote_batch_target(snapshot);
             snapshot
@@ -6302,6 +6623,9 @@ impl Server {
             if !self.relayed_tags_pass(source, &display, tags, false) {
                 return;
             }
+            if self.channel_requires_encryption(&channel) && crate::e2ee::tags_are_plaintext(tags) {
+                return;
+            }
             // The origin's id and time where it sent them (a 1.8 server), so a
             // redaction of the event finds this copy too.
             let (msgid, now_ms) = origin
@@ -6355,6 +6679,9 @@ impl Server {
                 Some((msgid.as_str(), now_ms)),
             );
         } else if let Some(client) = self.find_client(&self.fold(target)) {
+            if self.keys.config().required() && crate::e2ee::tags_are_plaintext(tags) {
+                return;
+            }
             if client.silences(source, self.info.casemapping)
                 || !self.relayed_tags_pass(source, target, tags, true)
             {
@@ -7104,7 +7431,9 @@ impl Server {
             if let Some(store) = self.chanreg.get() {
                 store.save_device(&folded, &device, None, clock);
             }
+            self.forget_device_mail(&folded, &device);
         }
+        self.announce_device_changes();
         // Log sessions out first, then remove push subscriptions under the
         // subscription lock: a concurrent WEBPUSH REGISTER either finished
         // before (and is removed here) or sees the pending logout.
@@ -8055,6 +8384,10 @@ impl Server {
             } else if let Ok(record) = serde_json::from_str(&json) {
                 self.keys.apply(&account, &device, Some(record), updated_ms);
             }
+        }
+        let _ = self.keys.take_changed();
+        for (mail, waiting) in store.load_key_mail() {
+            self.mailbox.store(mail, waiting);
         }
         for record in records {
             self.note_registration(&record.folded);
@@ -10118,6 +10451,16 @@ impl Server {
         let Some(channel) = self.find_channel(&folded) else {
             return;
         };
+        let sealed = tags.as_deref().and_then(crate::e2ee::sealed_value);
+        // Another server (an older one, or a TS6 one) may let through what is
+        // not allowed here: it is not kept, shown or passed on.
+        if sealed.is_none()
+            && self.server_source_sid(source).is_none()
+            && self.channel_requires_encryption(&channel)
+        {
+            tracing::debug!(channel = %base_name, "dropping a plaintext message from another server");
+            return;
+        }
         let source_nick = source.split('!').next().unwrap_or(source);
         // Server-originated output (another node's plugin) does not re-enter the
         // hooks — the same rule that keeps a plugin from feeding itself locally,
@@ -10149,6 +10492,7 @@ impl Server {
             ),
             None => text,
         };
+        let text = sealed.map_or(text, |_| crate::e2ee::FALLBACK_TEXT);
         let display = channel.data.lock().name.clone();
         let (account, bot, oper) = self.remote_source_meta(source);
         let push_account = account.clone();
@@ -10174,7 +10518,7 @@ impl Server {
                         crate::history::MessageKind::PrivMsg
                     },
                     target: display.clone(),
-                    text: text.to_owned(),
+                    text: crate::e2ee::stored_text(text, sealed),
                 }),
             );
         }
@@ -11738,6 +12082,8 @@ pub struct ChannelModes {
     pub anonymous: bool,
     /// `+C`: no CTCP, except `ACTION`.
     pub no_ctcp: bool,
+    /// `+E`: only end-to-end encrypted messages (see [`crate::e2ee`]).
+    pub encrypted: bool,
     /// `+k`: channel key (password).
     pub key: Option<String>,
     /// `+l`: member limit.
@@ -11756,6 +12102,7 @@ impl Default for ChannelModes {
             quiet: false,
             anonymous: false,
             no_ctcp: false,
+            encrypted: false,
             key: None,
             limit: None,
         }
@@ -11797,6 +12144,12 @@ pub(crate) const BOOL_MODES: &[BoolMode] = &[
         get: |m| m.no_ctcp,
         set: |m, v| m.no_ctcp = v,
         persist_bit: chanreg::MODE_NO_CTCP,
+    },
+    BoolMode {
+        letter: 'E',
+        get: |m| m.encrypted,
+        set: |m, v| m.encrypted = v,
+        persist_bit: chanreg::MODE_ENCRYPTED,
     },
     BoolMode {
         letter: 'a',
@@ -11863,7 +12216,7 @@ pub(crate) fn bool_mode_allowed(name: &str, letter: char) -> bool {
     letter != 'a' || crate::casemap::is_local_channel(name)
 }
 
-/// The boolean channel-mode letters as a string (e.g. `Caimnpqst`), for the
+/// The boolean channel-mode letters as a string (e.g. `CEaimnpqst`), for the
 /// `ISUPPORT CHANMODES` type-D group and `RPL_MYINFO`.
 #[must_use]
 pub(crate) fn bool_mode_letters() -> String {
@@ -13539,7 +13892,7 @@ mod tests {
     fn bool_mode_table_drives_letters_and_render() {
         // Single source of truth: the advertised letters and a full render match
         // the table exactly, so ISUPPORT/MYINFO/apply/render cannot drift.
-        assert_eq!(bool_mode_letters(), "Caimnpqst");
+        assert_eq!(bool_mode_letters(), "CEaimnpqst");
         // Explicit all-off state (channels default to +nt, so don't use Default).
         let mut modes = ChannelModes {
             no_external: false,
@@ -13551,6 +13904,7 @@ mod tests {
             quiet: false,
             anonymous: false,
             no_ctcp: false,
+            encrypted: false,
             key: None,
             limit: None,
         };
@@ -13559,7 +13913,7 @@ mod tests {
             assert!((bm.get)(&modes), "get/set mismatch for +{}", bm.letter);
         }
         let (flags, _) = modes.render(false);
-        assert_eq!(flags, "+Caimnpqst");
+        assert_eq!(flags, "+CEaimnpqst");
     }
 
     #[test]

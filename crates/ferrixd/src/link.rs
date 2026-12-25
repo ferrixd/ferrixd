@@ -648,6 +648,22 @@ where
                     server.forward_to_links(peer_sid, &raw);
                 }
             }
+            LinkMessage::KeyMail {
+                id,
+                time_ms,
+                sender,
+                recipients,
+            } => {
+                server.begin_remote_key_mail(peer_sid, &id, time_ms, &sender, &recipients);
+            }
+            LinkMessage::KeyMailData { id, last, piece } => {
+                server.remote_key_mail_piece(peer_sid, &id, last, &piece);
+            }
+            LinkMessage::KeyMailAck { device, ids } => {
+                if server.apply_remote_key_ack(&device, &ids) {
+                    server.forward_to_links(peer_sid, &raw);
+                }
+            }
             LinkMessage::CallSync { id, channel, state } => {
                 crate::calls::on_link_sync(server, peer_sid, &id, &channel, &state, &raw);
             }

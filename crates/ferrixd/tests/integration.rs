@@ -4631,6 +4631,7 @@ fn calls_context(max_duration_secs: u64) -> ConnContext {
     });
     ctx.server.keys.set_config(ferrixd::config::E2eeConfig {
         enabled: true,
+        policy: ferrixd::config::MessageE2ee::Optional,
         max_devices: 2,
         max_prekeys: 3,
         fetches_per_minute: 30,
@@ -5320,6 +5321,255 @@ async fn key_directory_brokers_prekey_bundles() {
     b.send("KEYS DEVICES alice").await;
     let listed = b.expect("ENDDEVICES").await;
     assert!(!listed.contains("KEYS DEVICE "), "{listed}");
+}
+
+/// Log in with what an encrypting client negotiates, and publish `device`.
+async fn sealed_login(ctx: &ConnContext, port: u16, account: &str, device: &str) -> Conn {
+    let mut c = Conn::spawn(ctx.clone(), port);
+    c.send(
+        "CAP REQ :message-tags standard-replies server-time batch echo-message \
+         draft/chathistory draft/event-playback ferrix.chat/e2ee",
+    )
+    .await;
+    c.expect("ACK").await;
+    sasl_register(&mut c, account, pw("pw"), account).await;
+    c.send(&format!(
+        r#"KEYS PUBLISH {device} :{{"identity_key":"SWQ","signed_prekey":"U1BL","signature":"U2ln-{device}"}}"#
+    ))
+    .await;
+    c.expect(&format!("KEYS PUBLISHED {device} 0")).await;
+    c
+}
+
+/// A ciphertext as the server sees one: opaque, with the header of an MLS
+/// `PrivateMessage`.
+fn ciphertext(mark: &str) -> String {
+    format!("1:AAEAAh{mark}{}", "A".repeat(60))
+}
+
+const SEALED_TEXT: &str = ferrixd::e2ee::FALLBACK_TEXT;
+
+#[tokio::test]
+async fn encrypted_messages_show_no_text_to_anyone_who_cannot_read_them() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    let mut old = Conn::spawn(ctx.clone(), 9998);
+    old.register("old").await;
+    for c in [&mut a, &mut b, &mut old] {
+        c.send("JOIN #room").await;
+        c.expect("366").await;
+    }
+    let one = ciphertext("one");
+    // Whatever the client writes next to the ciphertext does not get out.
+    a.send(&format!(
+        "@+ferrix.chat/e2ee={one};+draft/reply=secretid PRIVMSG #room :the secret text"
+    ))
+    .await;
+    let got = b.expect("PRIVMSG #room").await;
+    assert!(got.contains(&format!("+ferrix.chat/e2ee={one}")), "{got}");
+    assert!(got.contains(&format!(":{SEALED_TEXT}")), "{got}");
+    assert!(!got.contains("secret"), "{got}");
+    let got = old.expect("PRIVMSG #room").await;
+    assert!(
+        got.trim_end().ends_with(&format!(":{SEALED_TEXT}")),
+        "{got}"
+    );
+    assert!(!got.contains("AAEAA") && !got.contains("secret"), "{got}");
+
+    // The history has the ciphertext, and replays it to whoever can use it.
+    b.send("CHATHISTORY LATEST #room * 10").await;
+    let got = b.expect("BATCH -").await;
+    assert!(got.contains(&format!("+ferrix.chat/e2ee={one}")), "{got}");
+    assert!(
+        got.contains(SEALED_TEXT) && !got.contains("secret"),
+        "{got}"
+    );
+
+    // A direct message, and what a tag that is no ciphertext does: nothing.
+    let two = ciphertext("two");
+    a.send(&format!("@+ferrix.chat/e2ee={two} PRIVMSG bob :hidden"))
+        .await;
+    let got = b.expect("PRIVMSG bob").await;
+    assert!(got.contains(&two) && !got.contains("hidden"), "{got}");
+    a.send("@+ferrix.chat/e2ee=1:cGxhaW50ZXh0 PRIVMSG bob :shown")
+        .await;
+    b.expect("PRIVMSG bob :shown").await;
+
+    // A reaction is encrypted too, and kept.
+    let three = ciphertext("three");
+    a.send(&format!(
+        "@+ferrix.chat/e2ee={three};+draft/persist TAGMSG #room"
+    ))
+    .await;
+    b.expect(&three).await;
+    b.send("CHATHISTORY LATEST #room * 10").await;
+    b.expect("BATCH +").await;
+    b.expect(&three).await;
+}
+
+#[tokio::test]
+async fn a_channel_that_requires_encryption_refuses_plaintext() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    a.send("JOIN #room").await;
+    a.expect("366").await;
+    b.send("JOIN #room").await;
+    b.expect("366").await;
+    a.send("MODE #room +E").await;
+    b.expect("MODE #room +E").await;
+    for line in [
+        "PRIVMSG #room :plain",
+        "@+draft/react=x;+draft/reply=id TAGMSG #room",
+        "@+ferrix.chat/e2ee=1:cGxhaW4 PRIVMSG #room :plain",
+    ] {
+        b.send(line).await;
+        b.expect("404 bob #room").await;
+    }
+    b.send("CAP REQ :draft/multiline").await;
+    b.expect("ACK").await;
+    b.send("BATCH +1 draft/multiline #room").await;
+    b.send("@batch=1 PRIVMSG #room :plain").await;
+    b.send("BATCH -1").await;
+    b.expect("404 bob #room").await;
+    // That somebody types is no content.
+    b.send("@+typing=active TAGMSG #room").await;
+    let sealed = ciphertext("room");
+    b.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG #room :x"))
+        .await;
+    let got = a.expect("PRIVMSG #room").await;
+    assert!(got.contains(&sealed) && !got.contains("plain"), "{got}");
+
+    // Encryption required everywhere: private messages too.
+    let mut config = ctx.server.keys.config();
+    config.policy = ferrixd::config::MessageE2ee::Required;
+    ctx.server.keys.set_config(config);
+    b.send("PRIVMSG alice :plain").await;
+    b.expect("FAIL PRIVMSG ENCRYPTION_REQUIRED alice").await;
+    b.send("@+draft/react=x TAGMSG alice").await;
+    b.expect("FAIL TAGMSG ENCRYPTION_REQUIRED alice").await;
+    a.send("MODE #room -E").await;
+    b.expect("MODE #room -E").await;
+    b.send("PRIVMSG #room :plain").await;
+    b.expect("404 bob #room").await;
+    b.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG alice :x"))
+        .await;
+    let got = a.expect("PRIVMSG alice").await;
+    assert!(!got.contains("plain"), "{got}");
+    // An encrypted message would name its author in an anonymous channel.
+    b.send("JOIN &anon").await;
+    b.expect("366").await;
+    b.send("MODE &anon +a").await;
+    b.expect("MODE &anon +a").await;
+    b.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG &anon :x"))
+        .await;
+    b.expect("404 bob &anon").await;
+}
+
+/// The value of the `ferrix.chat/data` tags of the `KEYS <verb>` lines in
+/// `text`, put together.
+fn key_pieces(text: &str, verb: &str) -> String {
+    text.lines()
+        .filter(|l| l.contains(&format!(" KEYS {verb} ")))
+        .filter_map(|l| l.split("ferrix.chat/data=").nth(1))
+        .map(|rest| rest.split([' ', ';']).next().unwrap())
+        .collect()
+}
+
+async fn upload(c: &mut Conn, data: &str) {
+    for piece in data.as_bytes().chunks(ferrixd::e2ee::MAX_PIECE) {
+        let piece = std::str::from_utf8(piece).unwrap();
+        c.send(&format!("@+ferrix.chat/data={piece} KEYS DATA"))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn long_keys_travel_in_pieces_and_device_changes_are_announced() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("KEYS DEVICES alice nobody").await;
+    let listed = b.expect("KEYS ENDDEVICES nobody").await;
+    assert!(listed.contains("KEYS DEVICE alice phone SWQ 0"), "{listed}");
+
+    let (last, once) = ("L".repeat(4000), "O".repeat(4000));
+    let json = format!(
+        r#"{{"identity_key":"SWQ","signed_prekey":"{last}","signature":"other","prekeys":["{once}"]}}"#
+    );
+    upload(&mut a, &B64.encode(json)).await;
+    a.send("KEYS PUBLISH laptop @").await;
+    a.expect("KEYS PUBLISHED laptop 1").await;
+    b.expect("KEYS CHANGED alice").await;
+
+    b.send("KEYS FETCH alice laptop").await;
+    let got = b.expect("KEYS BUNDLE alice laptop 3/3").await;
+    let bundle = String::from_utf8(B64.decode(key_pieces(&got, "BUNDLE")).unwrap()).unwrap();
+    assert!(bundle.contains(&last) && bundle.contains(&once), "{bundle}");
+    b.send("KEYS FETCH alice laptop").await;
+    let got = b.expect("KEYS BUNDLE alice laptop 2/2").await;
+    let bundle = String::from_utf8(B64.decode(key_pieces(&got, "BUNDLE")).unwrap()).unwrap();
+    assert!(!bundle.contains(&once), "a one-time key twice: {bundle}");
+
+    upload(&mut a, &B64.encode(&once)).await;
+    a.send("KEYS PREKEYS laptop @").await;
+    a.expect("KEYS PUBLISHED laptop 1").await;
+    // New one-time keys are no change of the devices; a removal is one.
+    a.send("KEYS REMOVE laptop").await;
+    a.expect("KEYS REMOVED laptop").await;
+    let got = b.expect("KEYS CHANGED alice").await;
+    assert_eq!(got.matches("KEYS CHANGED").count(), 1, "{got}");
+    b.send("@+ferrix.chat/data=no*base64 KEYS DATA").await;
+    b.expect("FAIL KEYS INVALID_DATA").await;
+}
+
+#[tokio::test]
+async fn the_mailbox_keeps_handshakes_for_devices_that_are_away() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("KEYS MAIL phone").await;
+    b.expect("KEYS ENDMAIL phone . 0").await;
+
+    let welcome = "W".repeat(9000);
+    a.send("KEYS TO bob/phone bob/gone").await;
+    upload(&mut a, &welcome).await;
+    a.send("KEYS SEND").await;
+    a.expect("KEYS SENT").await;
+    b.expect("KEYS WAITING phone").await;
+    b.send("KEYS MAIL phone").await;
+    let got = b.expect("KEYS ENDMAIL phone . 0").await;
+    assert_eq!(key_pieces(&got, "LETTER"), welcome);
+    let letter = got.lines().find(|l| l.contains("KEYS LETTER")).unwrap();
+    let fields: Vec<&str> = letter
+        .split("KEYS LETTER ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .collect();
+    assert_eq!((fields[0], fields[2], fields[3]), ("phone", "alice", "1/3"));
+    // Kept until it is acknowledged, also over a reconnect.
+    b.send("QUIT").await;
+    b.expect("ERROR").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("KEYS MAIL phone").await;
+    b.expect("KEYS LETTER phone").await;
+    b.expect("KEYS ENDMAIL phone").await;
+    b.send(&format!("KEYS ACK phone {}", fields[1])).await;
+    b.send("KEYS MAIL phone").await;
+    let got = b.expect("KEYS ENDMAIL phone").await;
+    assert!(!got.contains("LETTER"), "{got}");
+
+    // Nobody reads the mail of another account's device.
+    a.send("KEYS REMOVE phone").await;
+    a.expect("KEYS REMOVED phone").await;
+    a.send("KEYS MAIL phone").await;
+    a.expect("FAIL KEYS NO_SUCH_DEVICE MAIL phone").await;
+    a.send("KEYS SEND").await;
+    a.expect("FAIL KEYS NOTHING_TO_SEND").await;
 }
 
 #[tokio::test]

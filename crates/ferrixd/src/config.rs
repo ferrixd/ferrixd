@@ -1336,6 +1336,31 @@ fn default_pushes_per_minute() -> u32 {
     30
 }
 
+/// Whether messages may or must be end-to-end encrypted (`[e2ee] policy`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageE2ee {
+    /// As if `enabled` were false.
+    Off,
+    /// Clients may encrypt; a channel can require it (`+E`).
+    #[default]
+    Optional,
+    /// Messages that are not encrypted are refused, everywhere.
+    Required,
+}
+
+impl MessageE2ee {
+    /// The value as in the configuration and `ISUPPORT ferrix.chat/E2EE`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+}
+
 /// End-to-end encryption key directory (`[e2ee]`), see [`crate::e2ee`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1343,13 +1368,17 @@ pub struct E2eeConfig {
     /// Offer the experimental `ferrix.chat/e2ee` capability.
     #[serde(default)]
     pub enabled: bool,
+    /// Whether messages must be encrypted, once this is enabled.
+    #[serde(default)]
+    pub policy: MessageE2ee,
     /// Devices one account may publish.
     #[serde(default = "default_max_devices")]
     pub max_devices: usize,
     /// One-time prekeys one device may hold.
     #[serde(default = "default_max_prekeys")]
     pub max_prekeys: usize,
-    /// Bundle fetches one user may make per minute.
+    /// Bundle fetches, and messages to the mailbox of other devices, one
+    /// user may make per minute.
     #[serde(default = "default_key_fetches")]
     pub fetches_per_minute: u32,
 }
@@ -1358,10 +1387,25 @@ impl Default for E2eeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            policy: MessageE2ee::default(),
             max_devices: default_max_devices(),
             max_prekeys: default_max_prekeys(),
             fetches_per_minute: default_key_fetches(),
         }
+    }
+}
+
+impl E2eeConfig {
+    /// Whether the key directory is offered.
+    #[must_use]
+    pub fn offered(&self) -> bool {
+        self.enabled && self.policy != MessageE2ee::Off
+    }
+
+    /// Whether every message must be encrypted.
+    #[must_use]
+    pub fn required(&self) -> bool {
+        self.enabled && self.policy == MessageE2ee::Required
     }
 }
 
@@ -1372,7 +1416,7 @@ fn default_max_prekeys() -> usize {
     100
 }
 fn default_key_fetches() -> u32 {
-    30
+    120
 }
 
 /// Several connections per account, bouncer-style (`[multiclient]`).
