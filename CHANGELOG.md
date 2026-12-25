@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Web client: a conversation opened while still connecting is loaded.** The chat
+  shows before the login is done. A conversation opened that early stayed at
+  "Loading messages…" with several `You have not registered` errors, or looked empty.
+  Its history and read marker are now requested once connected, also after a lost
+  connection, and only registration commands go out before that.
+
 ## [1.16.1] — 2026-12-24
 
 Patch release for clients that ask for every version of a capability, such as

@@ -355,6 +355,11 @@ export class Chat {
   readonly opened = signal(0);
   /** Channels asked for before the connection was ready, with their keys. */
   private readonly waitingJoins = new Map<string, string | undefined>();
+  /** Conversations opened while not connected: their history is asked for
+   * after the welcome. */
+  private readonly waitingHistory = new Set<Buffer>();
+  /** Conversations read while not connected: the server is told then. */
+  private readonly waitingMarks = new Set<Buffer>();
   /** Channel keys by folded name: those that worked, and those just tried. */
   private readonly keys = savedKeys();
   private readonly triedKeys = new Map<string, string>();
@@ -434,7 +439,8 @@ export class Chat {
     for (const { buffer, id } of this.sending.values()) this.outgoingUnconfirmed(buffer, id);
     this.sending.clear();
     for (const buffer of this.buffers.peek()) {
-      if (buffer.loadingHistory.peek()) buffer.setLoading(false);
+      // (What waits for the next welcome is still to come.)
+      if (buffer.loadingHistory.peek() && !this.waitingHistory.has(buffer)) buffer.setLoading(false);
       buffer.gap = null;
     }
   }
@@ -774,6 +780,7 @@ export class Chat {
     ['001', (_msg, params) => {
       this.rejoin();
       this.restoreQueries();
+      this.askWaiting();
       this.info(params.at(-1) ?? '');
     }],
     ['376', (msg) => this.greeted(msg)],
@@ -1405,8 +1412,29 @@ export class Chat {
 
   // ----- actions ---------------------------------------------------------
 
+  /** Connected: ask for what was opened before, and tell what was read. */
+  private askWaiting(): void {
+    const open = new Set(this.buffers.peek());
+    const history = [...this.waitingHistory].filter((b) => open.has(b));
+    const marks = [...this.waitingMarks].filter((b) => open.has(b));
+    this.waitingHistory.clear();
+    this.waitingMarks.clear();
+    for (const buffer of history) {
+      buffer.setLoading(false);
+      this.requestHistory(buffer);
+    }
+    for (const buffer of marks) this.sendMarker(buffer);
+  }
+
   /** Ask for the latest history (and the read marker) of a buffer. */
   requestHistory(buffer: Buffer): void {
+    if (!this.client.ready) {
+      // Too early (the chat shows while it still connects). What the server
+      // supports is not known yet either.
+      this.waitingHistory.add(buffer);
+      buffer.setLoading(true);
+      return;
+    }
     const name = buffer.name.peek();
     if (this.client.has('draft/read-marker')) this.client.send('MARKREAD', [name]);
     if (!this.client.has('draft/chathistory')) return;
@@ -1433,7 +1461,8 @@ export class Chat {
     buffer.request = request;
     buffer.setLoading(true);
     const [sub, at] = kind === 'before' || kind === 'after' ? [kind.toUpperCase(), from ? selector(from) : '*'] : ['LATEST', '*'];
-    this.client.send('CHATHISTORY', [sub, buffer.name.peek(), at, String(HISTORY_PAGE)]);
+    // Not sent: there will be no answer to wait for.
+    if (!this.client.send('CHATHISTORY', [sub, buffer.name.peek(), at, String(HISTORY_PAGE)])) buffer.setLoading('failed');
   }
 
   /** Whether history can be asked for now; repeats what failed instead. */
@@ -1478,9 +1507,14 @@ export class Chat {
     const time = last?.time ?? Date.now();
     const had = buffer.unread.peek() > 0 || time > buffer.readMarker.peek();
     buffer.markRead(time);
-    if (had && buffer.kind !== 'server' && this.client.has('draft/read-marker')) {
-      this.client.send('MARKREAD', [buffer.name.peek(), `timestamp=${formatTime(time)}`]);
-    }
+    if (!had || buffer.kind === 'server') return;
+    if (this.client.ready) this.sendMarker(buffer);
+    else this.waitingMarks.add(buffer);
+  }
+
+  /** Tell the server (and with it my other devices) what is read. */
+  private sendMarker(buffer: Buffer): void {
+    if (this.client.has('draft/read-marker')) this.client.send('MARKREAD', [buffer.name.peek(), `timestamp=${formatTime(buffer.readMarker.peek())}`]);
   }
 
   select(key: string): void {

@@ -1,0 +1,136 @@
+/** The chat shows before the server has let one in: what is done in it by
+ * then waits for the welcome. */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { IrcClient } from '../src/irc/client';
+import { parse } from '../src/irc/message';
+import { Chat } from '../src/state';
+
+/** A server that, like ferrixd, takes only registration commands before the
+ * welcome and answers the others with 451. */
+class Socket {
+  static OPEN = 1;
+  static all: Socket[] = [];
+  readyState = 1;
+  welcomed = false;
+  sent: string[] = [];
+  onopen?: () => void;
+  onmessage?: (e: { data: string }) => void;
+  onclose?: () => void;
+  constructor() {
+    Socket.all.push(this);
+  }
+  send(line: string) {
+    this.sent.push(line);
+    if (!this.welcomed && !/^(CAP|NICK|USER|AUTHENTICATE|PING|PONG) /.test(line)) this.says(':srv 451 * :You have not registered');
+  }
+  close() {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+  says(...lines: string[]) {
+    for (const data of lines) this.onmessage?.({ data });
+  }
+  /** Up to the middle of the SASL exchange. */
+  login() {
+    this.onopen?.();
+    this.says(':srv CAP * LS :sasl=PLAIN batch message-tags server-time draft/chathistory draft/read-marker');
+    this.says(':srv CAP * ACK :sasl batch message-tags server-time draft/chathistory draft/read-marker', 'AUTHENTICATE +');
+  }
+  welcome() {
+    this.welcomed = true;
+    this.says(':srv 900 me me!u@h me :You are now logged in', ':srv 903 me :SASL authentication successful', ':srv 001 me :Welcome', ':srv 422 me :No MOTD');
+  }
+  /** The lines about the conversation `name`. */
+  about(name: string) {
+    return this.sent.filter((l) => parse(l)?.params.includes(name));
+  }
+}
+
+const HISTORY = [':srv BATCH +h chathistory zoe', '@batch=h;msgid=1;time=2026-01-01T00:00:00.000Z :zoe!u@h PRIVMSG me :hello', ':srv BATCH -h'];
+
+describe('before the welcome', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime('2026-02-01T00:00:00Z');
+    localStorage.clear();
+    Socket.all = [];
+    vi.stubGlobal('WebSocket', Socket);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function connecting() {
+    const client = new IrcClient();
+    const chat = new Chat(client);
+    client.connect({ url: 'wss://x/irc', nick: 'me', credentials: { account: 'me', password: 'secret' } });
+    return { client, chat, socket: Socket.all.at(-1)! };
+  }
+  const asked = ['MARKREAD zoe', 'CHATHISTORY LATEST zoe * 50', 'MARKREAD zoe timestamp=2026-02-01T00:00:00.000Z'];
+
+  it('a conversation opened during the login is loaded once it is done', () => {
+    const { chat, socket } = connecting();
+    socket.login();
+    chat.openQuery('zoe');
+    const zoe = chat.find('zoe')!;
+    expect(socket.about('zoe')).toEqual([]);
+    expect(zoe.loadingHistory.value).toBe(true);
+    socket.welcome();
+    expect(socket.about('zoe')).toEqual(asked);
+    socket.says(...HISTORY);
+    expect(zoe.lines.value.map((l) => l.text)).toEqual(['hello']);
+    expect(zoe.loadingHistory.value).toBe(false);
+    expect(chat.toasts.value).toEqual([]);
+  });
+
+  it('one opened before the connection is even open is, too', () => {
+    const { chat, socket } = connecting();
+    socket.readyState = 0;
+    chat.openQuery('zoe');
+    socket.readyState = 1;
+    socket.login();
+    expect(chat.find('zoe')!.loadingHistory.value).toBe(true);
+    socket.welcome();
+    expect(socket.about('zoe')).toEqual(asked);
+  });
+
+  it('one opened while a lost connection comes back is, too', async () => {
+    const { chat, socket } = connecting();
+    socket.login();
+    socket.welcome();
+    socket.close();
+    chat.openQuery('zoe');
+    await vi.advanceTimersByTimeAsync(5000);
+    const next = Socket.all.at(-1)!;
+    expect(next).not.toBe(socket);
+    next.login();
+    expect(next.about('zoe')).toEqual([]);
+    next.welcome();
+    expect(next.about('zoe')).toEqual(asked);
+    expect(chat.toasts.value).toEqual([]);
+  });
+
+  it('one closed again by then is not asked for', () => {
+    const { chat, socket } = connecting();
+    socket.login();
+    chat.openQuery('zoe');
+    chat.part(chat.find('zoe')!);
+    socket.welcome();
+    expect(socket.about('zoe')).toEqual([]);
+  });
+
+  it('nothing but the registration goes out', async () => {
+    const { client, socket } = connecting();
+    socket.login();
+    const dropped = vi.fn();
+    expect(client.send('PRIVMSG', ['zoe', 'hi'])).toBe(false);
+    expect(await client.sendFirst('ACCOUNT', ['TOKEN', 'REVOKE'])).toBe(false);
+    await client.request('WHOIS', ['zoe'], {}, { lost: dropped });
+    expect(socket.sent.map((l) => l.split(' ')[0])).toEqual(['CAP', 'NICK', 'USER', 'CAP', 'AUTHENTICATE', 'AUTHENTICATE']);
+    socket.welcome();
+    expect(client.send('PRIVMSG', ['zoe', 'hi'])).toBe(true);
+    expect(socket.sent).toContain('PRIVMSG zoe hi');
+  });
+});
