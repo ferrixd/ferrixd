@@ -60,6 +60,7 @@ Test references are `<file>::<test>`:
 | 23 | Host names of clients | Bans, operator hosts | Cloaking | P2 | covered | `integration::bans_and_operator_hosts_may_name_a_host`, `integration::a_cloak_hides_the_host_name` |
 | 24 | `SILENCE` | `TAGMSG`, `INVITE`, multiline | Message history, search | P1 | covered | `integration::silence_covers_tagmsg_invite_and_the_history` |
 | 25 | WASM plugins | Bots | `KILL` and bans | P2 | covered | `integration::a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban` |
+| 26 | Bot mode | Multiline, message history | Federation, anonymous channels | P2 | covered | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
 | 27 | Required account | Registration before connecting, `REHASH` | Services, plugin bots, federation | P1 | covered | `integration::a_required_account_keeps_guests_out`, `integration::an_account_verified_before_connecting_is_enough`, `integration::a_registration_is_answered_while_its_mail_is_still_on_the_way`, `integration::a_mail_that_fails_later_frees_the_name_also_without_its_client`, `integration::requiring_an_account_is_announced_by_rehash_and_spares_the_connected`, `integration::requiring_an_account_is_also_news_while_connecting`, `integration::services_and_plugin_bots_need_no_account`, `integration::users_of_linked_servers_need_no_account_here`. The web client in a real browser: `web/e2e/auth.spec.ts` |
 
 Rows 1–8 are the initial matrix from
@@ -91,6 +92,7 @@ it came back.
 | 1.16.0 | The first to join an empty registered channel became its operator, also from a linked server | `integration::an_empty_registered_channel_gives_nobody_operator_status`, `federation::joining_an_empty_registered_channel_elsewhere_makes_no_operator` |
 | 1.16.0 | `NAMES` and `WHO` showed `+i` users of linked servers | `federation::remote_users_are_as_visible_as_local_ones` |
 | 1.16.1 | A client that requested both versions of `draft/metadata` was refused all its capabilities | `integration::both_metadata_versions_at_once_mean_version_3` |
+| 1.17.0 | The start of a bot's multiline batch, and its messages in history, had no `bot` tag | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
 
 ## Keeping it current
 

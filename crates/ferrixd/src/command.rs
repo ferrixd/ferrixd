@@ -970,6 +970,10 @@ fn render_stored_line(
         out.push_str("account=");
         out.push_str(account);
     }
+    if message.bot && caps.has(Cap::MessageTags) {
+        sep(&mut out, &mut wrote);
+        out.push_str("bot");
+    }
     // A stored TAGMSG keeps its client-only tags (they are the message).
     if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) && !message.text.is_empty()
     {
@@ -2919,11 +2923,18 @@ impl Session {
         let mut event = Event::new(line.body());
         if open {
             // The batch start carries the identity of the whole message.
+            let (is_bot, is_oper) = if anonymous {
+                (false, false)
+            } else {
+                let d = self.entry.data.lock();
+                (d.bot, d.oper)
+            };
             event = event
                 .with_msgid(send.msgid.clone())
                 .with_time(state::format_server_time(send.time_ms))
                 .with_account(if anonymous { None } else { self.account() })
-                .with_oper(!anonymous && self.entry.data.lock().oper);
+                .with_bot(is_bot)
+                .with_oper(is_oper);
             if let Some(tags) = &send.client_tags {
                 event = event.with_client_tags(tags.clone());
             }
@@ -4336,6 +4347,7 @@ impl Session {
                     HistoryDestination::Channel(channel.clone()),
                     StoredMessage {
                         withheld_from: None,
+                        bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source_mask.clone(),
@@ -4493,6 +4505,7 @@ impl Session {
                         HistoryDestination::Private,
                         StoredMessage {
                             withheld_from: None,
+                            bot: is_bot,
                             msgid: msgid.clone(),
                             time_ms: now_ms,
                             source: source_mask.clone(),
@@ -4580,6 +4593,7 @@ impl Session {
                 HistoryDestination::Private,
                 StoredMessage {
                     withheld_from,
+                    bot: is_bot,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: source_mask.clone(),
@@ -4813,6 +4827,7 @@ impl Session {
                     Some(&channel),
                     Arc::new(StoredMessage {
                         withheld_from: None,
+                        bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: shown.clone(),
@@ -4847,6 +4862,7 @@ impl Session {
                             &self.server.dm_key(&nick, &folded),
                             Arc::new(StoredMessage {
                                 withheld_from: None,
+                                bot: is_bot,
                                 msgid: msgid.clone(),
                                 time_ms: now_ms,
                                 source: source_mask.clone(),
@@ -4893,6 +4909,7 @@ impl Session {
                     &self.server.dm_key(&nick, &dest.nick()),
                     Arc::new(StoredMessage {
                         withheld_from,
+                        bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source_mask.clone(),
@@ -7094,6 +7111,9 @@ impl Session {
                 && caps.has(Cap::AccountTag)
             {
                 tags.push(format!("account={account}"));
+            }
+            if message.bot && caps.has(Cap::MessageTags) {
+                tags.push("bot".to_owned());
             }
             if !tags.is_empty() {
                 start.push('@');
@@ -9475,6 +9495,7 @@ mod stored_lines_tests {
     fn stored(text: &str) -> StoredMessage {
         StoredMessage {
             withheld_from: None,
+            bot: false,
             msgid: "m1".to_owned(),
             time_ms: 0,
             source: "a!b@c".to_owned(),

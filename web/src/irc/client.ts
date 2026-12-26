@@ -98,6 +98,10 @@ const MEMBERSHIP_BATCHES = new Set(['netsplit', 'netjoin']);
 /** A batch whose lines are still arriving. */
 type OpenBatch = Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> };
 
+/** What may be sent before the welcome (001); the server refuses the rest
+ * with 451. */
+const REGISTRATION_COMMANDS = new Set(['CAP', 'AUTHENTICATE', 'NICK', 'USER', 'PING', 'PONG']);
+
 type Listener<T> = (value: T) => void;
 
 /** Close codes/reasons that should not be retried automatically. */
@@ -290,6 +294,17 @@ export class IrcClient {
     return this.caps.has(cap);
   }
 
+  /** Whether there is an open connection. */
+  private get isOpen(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /** Whether the server takes ordinary commands now: connected, and past
+   * the welcome (the chat shows before that). */
+  get ready(): boolean {
+    return this.isOpen && this.state.peek() !== 'registering';
+  }
+
   /** Connect (and keep reconnecting until {@link disconnect}). */
   connect(options: ConnectOptions): void {
     this.options = options;
@@ -344,7 +359,8 @@ export class IrcClient {
     }
   }
 
-  /** Send a line; false when there is no open connection to send it on.
+  /** Send a line; false when there is no open connection to send it on, or
+   * the server would not take it yet (see `ready`).
    * Lines go out through a token bucket below the server's inbound flood
    * limit: joining (or rejoining after a reconnect) many channels at once
    * queues the extra lines instead of getting the connection dropped as a
@@ -500,7 +516,7 @@ export class IrcClient {
   }
 
   private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
-    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    if (!(REGISTRATION_COMMANDS.has(command) ? this.isOpen : this.ready)) return false;
     if (command === 'NICK' && this.state.peek() === 'connected') this.askedNick = params[0] ?? null;
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
