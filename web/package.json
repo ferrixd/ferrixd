@@ -17,8 +17,12 @@
   },
   "dependencies": {
     "@bquery/bquery": "^1.18.0",
+    "@hpke/hybridkem-x-wing": "0.7.1",
+    "@hpke/ml-kem": "0.3.1",
+    "@noble/curves": "2.5.1",
     "@noble/post-quantum": "^0.8.0",
-    "livekit-client": "^2.26.2"
+    "livekit-client": "^2.26.2",
+    "ts-mls": "2.0.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",

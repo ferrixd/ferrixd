@@ -34,6 +34,8 @@ pub const MODE_QUIET: u32 = 64;
 pub const MODE_ANONYMOUS: u32 = 128;
 /// `+C` (no CTCP).
 pub const MODE_NO_CTCP: u32 = 256;
+/// `+E` (only end-to-end encrypted messages).
+pub const MODE_ENCRYPTED: u32 = 512;
 
 /// A stored JSON value; the default for a row from before the column, or
 /// one that cannot be read.
@@ -197,6 +199,22 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising the key directory table")?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS e2ee_mail (
+                    id      TEXT PRIMARY KEY,
+                    sender  TEXT NOT NULL,
+                    time_ms INTEGER NOT NULL,
+                    content TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS e2ee_mail_to (
+                    id      TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    device  TEXT NOT NULL,
+                    PRIMARY KEY (id, account, device)
+                 );",
+            )
+            .context("initialising the encryption mailbox tables")?;
         connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS webpush_vapid (
@@ -616,6 +634,90 @@ impl ChanRegStore {
         }
     }
 
+    /// Store an encryption handshake and the devices waiting for it.
+    pub fn save_key_mail(&self, mail: &crate::mailbox::Mail, waiting: &[crate::mailbox::Device]) {
+        let connection = self.connection.lock();
+        let result = connection.unchecked_transaction().and_then(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO e2ee_mail (id, sender, time_ms, content)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![mail.id, mail.sender, mail.time_ms as i64, &*mail.content],
+            )?;
+            for (account, device) in waiting {
+                tx.execute(
+                    "INSERT OR IGNORE INTO e2ee_mail_to (id, account, device) VALUES (?1, ?2, ?3)",
+                    params![mail.id, account, device],
+                )?;
+            }
+            tx.commit()
+        });
+        if let Err(err) = result {
+            warn!(%err, id = %mail.id, "saving an encryption handshake failed");
+        }
+    }
+
+    /// `device` no longer waits for handshake `id` (`None`: nobody does). The
+    /// handshake goes with its last device.
+    pub fn delete_key_mail(&self, id: &str, device: Option<&crate::mailbox::Device>) {
+        let connection = self.connection.lock();
+        let result = match device {
+            Some((account, device)) => connection.execute(
+                "DELETE FROM e2ee_mail_to WHERE id = ?1 AND account = ?2 AND device = ?3",
+                params![id, account, device],
+            ),
+            None => connection.execute("DELETE FROM e2ee_mail_to WHERE id = ?1", params![id]),
+        }
+        .and_then(|_| {
+            connection.execute(
+                "DELETE FROM e2ee_mail WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM e2ee_mail_to WHERE id = ?1)",
+                params![id],
+            )
+        });
+        if let Err(err) = result {
+            warn!(%err, %id, "deleting an encryption handshake failed");
+        }
+    }
+
+    /// Every stored encryption handshake with the devices waiting for it.
+    #[must_use]
+    pub fn load_key_mail(&self) -> Vec<(crate::mailbox::Mail, Vec<crate::mailbox::Device>)> {
+        let connection = self.connection.lock();
+        let read = || -> rusqlite::Result<_> {
+            let mut waiting: std::collections::HashMap<String, Vec<crate::mailbox::Device>> =
+                std::collections::HashMap::new();
+            let mut stmt = connection.prepare("SELECT id, account, device FROM e2ee_mail_to")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?)))
+            })?;
+            for row in rows {
+                let (id, device) = row?;
+                waiting.entry(id).or_default().push(device);
+            }
+            let mut stmt = connection
+                .prepare("SELECT id, sender, time_ms, content FROM e2ee_mail ORDER BY time_ms")?;
+            let rows = stmt.query_map([], |row| {
+                Ok(crate::mailbox::Mail {
+                    id: row.get(0)?,
+                    sender: row.get(1)?,
+                    time_ms: row.get::<_, i64>(2)? as u64,
+                    content: row.get::<_, String>(3)?.into(),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let mail = row?;
+                let devices = waiting.remove(&mail.id).unwrap_or_default();
+                out.push((mail, devices));
+            }
+            Ok(out)
+        };
+        read().unwrap_or_else(|err| {
+            warn!(%err, "loading the encryption handshakes failed");
+            Vec::new()
+        })
+    }
+
     /// Delete a device's row: a removal that need not be remembered any more.
     pub fn delete_device(&self, account: &str, device: &str) {
         let result = self.connection.lock().execute(
@@ -996,6 +1098,35 @@ mod tests {
         assert_eq!(got.mode_flags, MODE_NO_EXTERNAL | MODE_NO_CTCP);
         assert_eq!(got.key.as_deref(), Some("sekret"));
         assert_eq!(got.limit, Some(42));
+    }
+
+    #[test]
+    fn encryption_handshakes_survive_reopen_until_every_device_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db").display().to_string();
+        let device = |name: &str| ("bob".to_owned(), name.to_owned());
+        let mail = |id: &str, time_ms| crate::mailbox::Mail {
+            id: id.to_owned(),
+            time_ms,
+            sender: "alice".to_owned(),
+            content: "V2VsY29tZQ".into(),
+        };
+        {
+            let (store, _) = ChanRegStore::open(&path).unwrap();
+            store.save_key_mail(&mail("m1", 1), &[device("laptop"), device("phone")]);
+            store.save_key_mail(&mail("m2", 2), &[device("phone")]);
+            store.save_key_mail(&mail("m3", 3), &[device("phone")]);
+            store.delete_key_mail("m1", Some(&device("phone")));
+            store.delete_key_mail("m2", Some(&device("phone")));
+            store.delete_key_mail("m3", None);
+        }
+        let (store, _) = ChanRegStore::open(&path).unwrap();
+        assert_eq!(
+            store.load_key_mail(),
+            [(mail("m1", 1), vec![device("laptop")])]
+        );
+        store.delete_key_mail("m1", Some(&device("laptop")));
+        assert!(store.load_key_mail().is_empty());
     }
 
     #[test]

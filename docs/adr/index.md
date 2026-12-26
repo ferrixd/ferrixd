@@ -19,6 +19,7 @@ shaped the way it is — and what it would cost to change it.
 | [0007](/adr/0007-update-check) | Update check against a static manifest | Accepted |
 | [0008](/adr/0008-reporting-protocol) | Opt-in reporting with signed, separate identities | Accepted |
 | [0009](/adr/0009-plugin-abi-policy) | One additive plugin ABI number, tested with frozen plugins | Accepted |
+| [0010](/adr/0010-message-encryption) | Messages are encrypted with MLS, one group per sending device | Proposed |
 
 ADRs 0002–0005 record decisions taken before the ADR process existed
 (1.0–1.9). They were written retroactively in December 2026 from the code,

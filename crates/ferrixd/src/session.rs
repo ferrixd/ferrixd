@@ -109,6 +109,8 @@ pub struct Session {
     /// [`MAX_IGNORED_BATCHES`]: when full, no new batch is opened until a
     /// close frees room (none is forgotten early).
     pub ignored_batches: std::collections::VecDeque<String>,
+    /// What `KEYS DATA` and `KEYS TO` collected for the next `KEYS` command.
+    pub key_upload: KeyUpload,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
     /// The history record of the multiline batch being delivered: its lines
@@ -135,6 +137,16 @@ pub struct Session {
     /// (see [`Session::open_reply_batch`]): every reply sent meanwhile is
     /// tagged with it.
     reply_batch: RefCell<Option<String>>,
+}
+
+/// A value too long for one line, sent ahead of the `KEYS` command that uses
+/// it, and the devices a `KEYS SEND` is for.
+#[derive(Debug, Default)]
+pub struct KeyUpload {
+    /// base64url, at most [`crate::e2ee::MAX_UPLOAD`].
+    pub data: String,
+    /// The recipients so far.
+    pub to: Vec<crate::mailbox::Device>,
 }
 
 /// An inbound `draft/multiline` batch being assembled.
@@ -400,6 +412,7 @@ impl Session {
             first_command_received: false,
             multiline: None,
             ignored_batches: std::collections::VecDeque::new(),
+            key_upload: KeyUpload::default(),
             multiline_send: None,
             multiline_history: None,
             label: RefCell::new(None),
@@ -587,6 +600,21 @@ impl Session {
         self.multiline.as_ref().is_some_and(|m| {
             m.reference == batch.as_ref() && !m.failed && m.overflow(text.len(), concat).is_none()
         })
+    }
+
+    /// Whether `msg` is a piece of an upload that still has room
+    /// (`KEYS DATA`): like a batch line it costs a fraction of a command.
+    #[must_use]
+    pub fn is_upload_piece(&self, msg: &Message<'_>) -> bool {
+        matches!(msg.command, Command::Named(name) if name.eq_ignore_ascii_case("KEYS"))
+            && msg
+                .params
+                .first()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("DATA"))
+            && msg
+                .tag(crate::e2ee::UPLOAD_TAG)
+                .flatten()
+                .is_some_and(|p| self.key_upload.data.len() + p.len() <= crate::e2ee::MAX_UPLOAD)
     }
 
     /// If `msg` is a PRIVMSG/NOTICE tagged for the open multiline batch, absorb
@@ -1705,6 +1733,13 @@ impl Session {
             tokens.push(format!(
                 "ferrix.chat/FILEHOST-E2EE={}",
                 host.config().encryption.as_str()
+            ));
+        }
+        // Whether messages may or must be end-to-end encrypted.
+        if self.server.cap_available(Cap::E2ee) {
+            tokens.push(format!(
+                "ferrix.chat/E2EE={}",
+                self.server.keys.config().policy.as_str()
             ));
         }
         // What a line of a multiline batch costs in the inbound flood limit

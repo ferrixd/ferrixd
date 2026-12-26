@@ -20,6 +20,7 @@ import { type AccountEvents, accountSettings } from './account-settings';
 import { privacyField } from './call';
 import { deviceSelects } from './call-preview';
 import { Scope, h, icon } from './dom';
+import { encryptionSettings } from './encryption';
 import { type Option, optionList } from './listbox';
 import { validNick } from './login';
 import { profileEditor } from './profile';
@@ -75,6 +76,7 @@ const INDEX: { tab: SettingsTab; id: string; text: string; also?: string[] }[] =
   { tab: 'calls', id: 'set-audio', text: 'call.microphone', also: ['call.devices'] },
   { tab: 'calls', id: 'set-video', text: 'call.camera', also: ['call.devices'] },
   { tab: 'security', id: 'settings-panel', text: 'security.connection', also: ['security.tls'] },
+  { tab: 'security', id: 'crypt-heading', text: 'crypt.heading', also: ['crypt.devices', 'crypt.safetyNumber'] },
   { tab: 'security', id: 'account-heading', text: 'account.heading', also: ['account.changePassword', 'account.changeEmail', 'account.devices', 'account.delete', 'login.password'] },
   { tab: 'security', id: 'set-ignore', text: 'ignore.heading', also: ['ignore.add'] },
   { tab: 'security', id: 'passkey-label', text: 'passkey.heading', also: ['passkey.add'] },
@@ -197,7 +199,7 @@ function section(scope: Scope, options: SettingsOptions, tab: SettingsTab): HTML
     case 'calls':
       return callsSection(scope, options.calls);
     case 'security':
-      return h('div', {}, connectionSection(scope, options), options.chat.client.account.peek() && options.accountEvents ? accountSettings(scope, options.chat, options.accountEvents) : null, passkeySection(scope, options), ignoreSection(scope, options.chat));
+      return h('div', {}, connectionSection(scope, options), encryptionSettings(scope, options.chat), options.chat.client.account.peek() && options.accountEvents ? accountSettings(scope, options.chat, options.accountEvents) : null, passkeySection(scope, options), ignoreSection(scope, options.chat));
   }
 }
 

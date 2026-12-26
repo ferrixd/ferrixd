@@ -84,7 +84,7 @@ experimental) is a separate question, answered in
 | `draft/webpush` | proposed | [open proposal](https://github.com/ircv3/ircv3-specifications/pulls?q=webpush) | `[webpush] enabled = true` | Web Push subscriptions via `WEBPUSH REGISTER`/`UNREGISTER`; direct messages and mentions are pushed, encrypted for the browser (RFC 8291), to a closed tab. Also offered as `soju.im/webpush`; the VAPID key is in `ISUPPORT VAPID` — [guide](/guide/web-push). Offered only with `[webpush] enabled = true` |
 | `soju.im/search` | vendor | [soju docs](https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md) | `[persistence]` with `search = true` (default on) | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
 | `ferrix.chat/calls` | vendor | [ferrixd docs](/guide/calls-e2ee#calls) | `[calls] enabled = true` | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
-| `ferrix.chat/e2ee` | vendor | [ferrixd docs](/guide/calls-e2ee#end-to-end-encryption-key-directory) | `[e2ee] enabled = true` | **experimental**: end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
+| `ferrix.chat/e2ee` | vendor | [ferrixd docs](/guide/calls-e2ee#end-to-end-encryption-key-directory) | `[e2ee] enabled = true` | **experimental**: end-to-end encrypted messages, with a key directory and mailbox via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
 
 Counted as **35**: every row except `sts`. The matrix is checked
 against the implementation by a unit test (`cap::tests::capability_matrix_matches_the_implementation`):
@@ -110,6 +110,7 @@ rather than `CAP`, so clients never `REQ` them:
 | Feature | Advertised as | Notes |
 | --- | --- | --- |
 | File uploads | `ISUPPORT soju.im/FILEHOST=<url>` | the HTTPS upload endpoint when `[filehost]` is enabled — [guide](/guide/uploads) |
+| Encrypted messages | `ISUPPORT ferrix.chat/E2EE=required\|optional`, tag `+ferrix.chat/e2ee` | whether messages may or must be end-to-end encrypted, and their ciphertext — [specification](/internals/message-encryption) |
 | Encrypted uploads | `ISUPPORT ferrix.chat/FILEHOST-E2EE=required\|optional` | whether uploads must be end-to-end encrypted client-side (`application/vnd.ferrix.encrypted`) — [guide](/guide/uploads#end-to-end-encryption) |
 | Multiline flood cost | `ISUPPORT ferrix.chat/MULTILINE-COST=0.1` | what one line of an open `draft/multiline` batch (within its `max-lines`/`max-bytes`) costs in the inbound flood limit, where a command costs 1; clients may pace batch lines by it |
 | Web Push key | `ISUPPORT VAPID=<base64url>` | the server's VAPID public key (P-256), for `PushManager.subscribe`; present while Web Push is offered — [guide](/guide/web-push) |

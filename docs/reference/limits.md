@@ -149,7 +149,10 @@ All of these are off by default; values are the defaults when enabled.
 | Call ban decisions (merged) | 1.5 MiB per call | fixed | room for 256 servers' full lists; past it the oldest decisions drop out on every server alike (`calls.ban_limit`), and nothing as old comes back |
 | E2EE devices | 10 per account | `[e2ee] max_devices` | `FAIL KEYS TOO_MANY_DEVICES` |
 | One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
-| Key-bundle fetches | 30 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
+| Key-bundle fetches and handshakes sent | 120 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
+| Size of a key or handshake upload | 384 KiB | fixed | `FAIL KEYS INVALID_DATA` |
+| Handshakes waiting for a device | 256, for 30 days; 128 MiB in total | fixed | the oldest are deleted |
+| Devices in an encrypted conversation | 80 | fixed in the web client | the message is not sent |
 | Push subscriptions | 10 per account | `[webpush] max_subscriptions` | `FAIL WEBPUSH MAX_REGISTRATIONS` |
 | Pushes | 30 triggering messages per account per minute | `[webpush] pushes_per_minute` | further messages are not pushed; each admitted message goes to every subscription of the account |
 | Push endpoint | 1024 bytes, `https://`, public addresses only | fixed | `FAIL WEBPUSH INVALID_PARAMS`; a non-public address is refused when pushing |

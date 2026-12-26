@@ -591,6 +591,279 @@ async fn profile_changes_are_announced_across_links() {
     bob.expect(" 766 bob zoe display-name :").await;
 }
 
+/// Encrypted messages, keys and handshakes work between users of different
+/// servers, and a handshake sent while the servers were apart arrives after.
+#[tokio::test]
+async fn end_to_end_encryption_spans_the_network() {
+    let mut net = Net::new(3).await;
+    for node in &net.nodes {
+        node.server.keys.set_config(ferrixd::config::E2eeConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut setup = net.client(0, "setup").await;
+    for name in ["alice", "bob"] {
+        let mut c = net.client(0, &format!("{name}-new")).await;
+        c.run(&format!("NICK {name}")).await;
+        c.run(&format!("REGISTER * * {}", pw("secret-pass-1")))
+            .await;
+        c.send("QUIT").await;
+        c.expect("ERROR").await;
+    }
+    net.converged().await;
+    let mut alice = net.sasl_client(0, "alice", pw("secret-pass-1")).await;
+    let mut bob = net.sasl_client(2, "bob", pw("secret-pass-1")).await;
+    for c in [&mut alice, &mut bob] {
+        c.run("CAP REQ :message-tags ferrix.chat/e2ee").await;
+    }
+    net.converged().await;
+
+    // Keys too long for a link line: elsewhere there are no one-time ones,
+    // and what was published here is still there after that.
+    let long = |c: char| c.to_string().repeat(4000);
+    let (last, once) = (long('L'), long('O'));
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let bundle = b64.encode(format!(
+        r#"{{"identity_key":"SWQ","signed_prekey":"{last}","signature":"U2ln","prekeys":["{once}"]}}"#
+    ));
+    alice.run("KEYS DEVICES bob").await;
+    for piece in bundle.as_bytes().chunks(4000) {
+        let piece = std::str::from_utf8(piece).unwrap();
+        bob.send(&format!("@+ferrix.chat/data={piece} KEYS DATA"))
+            .await;
+    }
+    bob.send("KEYS PUBLISH phone @").await;
+    bob.expect("KEYS PUBLISHED phone 1").await;
+    alice.expect("KEYS CHANGED bob").await;
+    alice.send("KEYS FETCH bob phone").await;
+    alice.expect("KEYS BUNDLE bob phone 2/2").await;
+    assert_eq!(net.nodes[2].server.keys.prekeys_left("bob", "phone"), 1);
+
+    // A handshake in several link lines, and its acknowledgement.
+    bob.run("KEYS MAIL phone").await;
+    let welcome = "W".repeat(30_000);
+    let send = async |c: &mut Conn| {
+        c.send("KEYS TO bob/phone").await;
+        for piece in welcome.as_bytes().chunks(4000) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            c.send(&format!("@+ferrix.chat/data={piece} KEYS DATA"))
+                .await;
+        }
+        c.send("KEYS SEND").await;
+        c.expect("KEYS SENT").await;
+    };
+    send(&mut alice).await;
+    bob.expect("KEYS WAITING phone").await;
+    let waiting = |net: &Net, i: usize| {
+        let device = ("bob".to_owned(), "phone".to_owned());
+        net.nodes[i].server.mailbox.waiting(&device, usize::MAX).0
+    };
+    let letter = waiting(&net, 2).remove(0);
+    assert_eq!(&*letter.content, welcome);
+    assert_eq!(letter.sender, "alice");
+    bob.run(&format!("KEYS ACK phone {}", letter.id)).await;
+    wait_for("the acknowledgement to reach every server", || {
+        (0..3).all(|i| waiting(&net, i).is_empty())
+    })
+    .await;
+
+    // More recipients than fit a link line.
+    let many: Vec<_> = (0..200)
+        .map(|i| (format!("{i:020}"), "d".repeat(64)))
+        .collect();
+    let (id, count) = net.nodes[0]
+        .server
+        .send_key_mail("alice", "AAAA", many.clone());
+    assert_eq!(count, 200);
+    wait_for("the handshake to reach the last server", || {
+        net.nodes[2].server.mailbox.get(&id).is_some()
+    })
+    .await;
+    assert_eq!(net.nodes[2].server.mailbox.get(&id).unwrap().1, many);
+
+    // Sent while bob's server is away, it comes with the burst; and what bob
+    // acknowledged meanwhile does not come back.
+    net.cut(1, 2).await;
+    send(&mut alice).await;
+    net.link(1, 2).await;
+    bob.expect("KEYS WAITING phone").await;
+    assert_eq!(waiting(&net, 2).len(), 1);
+    net.cut(1, 2).await;
+    let id = waiting(&net, 2)[0].id.clone();
+    bob.run(&format!("KEYS ACK phone {id}")).await;
+    assert_eq!(waiting(&net, 0).len(), 1);
+    net.link(1, 2).await;
+    wait_for("the late acknowledgement", || {
+        (0..3).all(|i| waiting(&net, i).is_empty())
+    })
+    .await;
+
+    // Messages: the ciphertext arrives, the text next to it does not, and a
+    // channel that requires encryption does so everywhere.
+    alice.run("JOIN #hall").await;
+    net.converged().await;
+    bob.run("JOIN #hall").await;
+    setup.run("JOIN #hall").await;
+    alice.run("MODE #hall +E").await;
+    let state = net.converged().await;
+    assert!(state["#hall modes"].contains('E'), "{state:?}");
+    let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+    for target in ["#hall", "bob"] {
+        alice
+            .run(&format!(
+                "@+ferrix.chat/e2ee={sealed} PRIVMSG {target} :the text"
+            ))
+            .await;
+        let got = bob.expect(&format!("PRIVMSG {target}")).await;
+        assert!(got.contains(&sealed) && !got.contains("the text"), "{got}");
+        assert!(got.contains(ferrixd::e2ee::FALLBACK_TEXT), "{got}");
+    }
+    assert!(bob.run("PRIVMSG #hall :plain").await.contains(" 404 "));
+    // An older server would let it through: it is not shown here.
+    net.nodes[0]
+        .server
+        .find_channel("#hall")
+        .unwrap()
+        .data
+        .lock()
+        .modes
+        .encrypted = false;
+    alice.run("PRIVMSG #hall :let through").await;
+    alice
+        .run(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG bob :x"))
+        .await;
+    let got = bob.expect("PRIVMSG bob").await;
+    assert!(!got.contains("let through"), "{got}");
+    for node in &net.nodes[1..] {
+        let kept = format!(
+            "{:?}",
+            node.server
+                .history
+                .latest("#hall", &ferrixd::history::Selector::Latest, 50, true)
+        );
+        assert!(kept.contains(&sealed) || node.server.info.name == "s1.test");
+        assert!(!kept.contains("let through") && !kept.contains("the text"));
+    }
+}
+
+/// An encrypted message for an account that is away waits on every server:
+/// nobody knows where the account logs in. So does its deletion.
+#[tokio::test]
+async fn an_encrypted_message_waits_wherever_the_account_logs_in() {
+    let mut net = Net::new(3).await;
+    for node in &net.nodes {
+        node.server.keys.set_config(ferrixd::config::E2eeConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    for name in ["alice", "bob"] {
+        let mut c = net.client(0, &format!("{name}-new")).await;
+        c.run(&format!("NICK {name}")).await;
+        c.run(&format!("REGISTER * * {}", pw("secret-pass-1")))
+            .await;
+        if name == "bob" {
+            c.run("CAP REQ ferrix.chat/e2ee").await;
+            c.run(r#"KEYS PUBLISH phone :{"identity_key":"SWQ","signed_prekey":"U1BL","signature":"U2ln"}"#)
+                .await;
+        }
+        c.send("QUIT").await;
+        c.expect("ERROR").await;
+    }
+    net.converged().await;
+    wait_for("the keys to arrive", || {
+        net.nodes
+            .iter()
+            .all(|n| !n.server.keys.devices("bob").is_empty())
+    })
+    .await;
+    let caps = "CAP REQ :message-tags server-time batch account-tag echo-message \
+                draft/chathistory draft/message-redaction ferrix.chat/e2ee";
+    let mut alice = net.sasl_client(0, "alice", pw("secret-pass-1")).await;
+    alice.run(caps).await;
+    net.converged().await;
+    let sealed = |mark: &str| format!("1:AAEAAh{mark}{}", "A".repeat(60));
+    let mut ids = Vec::new();
+    for (mark, command) in [("one", "PRIVMSG"), ("two", "NOTICE")] {
+        alice
+            .send(&format!(
+                "@+ferrix.chat/e2ee={} {command} bob :hidden",
+                sealed(mark)
+            ))
+            .await;
+        let echo = alice.expect(&format!("{command} bob")).await;
+        let line = echo
+            .lines()
+            .find(|l| l.contains(&sealed(mark)))
+            .unwrap()
+            .to_owned();
+        let id = line.split("msgid=").nth(1).unwrap();
+        ids.push(id.split([';', ' ']).next().unwrap().to_owned());
+    }
+    // Plain text is not kept for anybody.
+    assert!(alice.run("PRIVMSG bob :plain").await.contains(" 401 "));
+    let key = ferrixd::history::pair_key("a:alice", "a:bob");
+    let servers: Vec<_> = net.nodes.iter().map(|n| n.server.clone()).collect();
+    let kept = |node: usize| {
+        servers[node]
+            .history
+            .latest(&key, &ferrixd::history::Selector::Latest, 50, true)
+    };
+    wait_for("the messages to arrive", || {
+        (0..3).all(|n| kept(n).len() == 2)
+    })
+    .await;
+    for node in 1..3 {
+        for (here, there) in kept(node).iter().zip(kept(0).iter()) {
+            assert_eq!(format!("{here:?}"), format!("{there:?}"));
+        }
+    }
+    let mut bob = net.sasl_client(2, "bob", pw("secret-pass-1")).await;
+    bob.run(caps).await;
+    let got = bob.run("CHATHISTORY LATEST alice * 10").await;
+    for (mark, id) in [("one", &ids[0]), ("two", &ids[1])] {
+        assert!(got.contains(&sealed(mark)) && got.contains(id), "{got}");
+    }
+    assert!(got.contains("account=alice"), "{got}");
+    assert!(
+        !got.contains("hidden") && got.contains(ferrixd::e2ee::FALLBACK_TEXT),
+        "{got}"
+    );
+    bob.send("QUIT").await;
+    bob.expect("ERROR").await;
+    net.converged().await;
+
+    // Taken back while nobody is there: gone everywhere.
+    alice.run(&format!("REDACT bob {}", ids[0])).await;
+    wait_for("the deletion to arrive", || {
+        (0..3).all(|n| kept(n).iter().map(|m| &m.msgid).eq([&ids[1]]))
+    })
+    .await;
+
+    // Taken back from one who is there under another nick, two servers away.
+    let mut bob = net.sasl_client(2, "bob", pw("secret-pass-1")).await;
+    bob.run(caps).await;
+    bob.run("NICK robert").await;
+    net.converged().await;
+    alice
+        .send(&format!(
+            "@+ferrix.chat/e2ee={} PRIVMSG bob :hidden",
+            sealed("three")
+        ))
+        .await;
+    alice.expect(&sealed("three")).await;
+    let got = bob.expect(&sealed("three")).await;
+    let id = got.split("msgid=").last().unwrap();
+    let id = id.split([';', ' ']).next().unwrap().to_owned();
+    alice.run(&format!("REDACT bob {id}")).await;
+    bob.expect(&format!("REDACT robert {id}")).await;
+}
+
 /// Log a registered connection in to `account`.
 async fn log_in(conn: &mut Conn, account: &str, password: &str) {
     conn.run("CAP REQ :sasl").await;

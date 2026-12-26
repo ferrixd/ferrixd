@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.17 | `[e2ee] policy` |
 | 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
 | 1.11 | `[persistence] retain_messages` |
@@ -417,15 +418,17 @@ The [LiveKit](https://livekit.io)-compatible SFU for channel calls.
 
 ## `[e2ee]` — optional {#e2ee-optional}
 
-The experimental end-to-end encryption key directory (`ferrix.chat/e2ee`).
-`REHASH`-reloadable. See [Calls & E2EE](/guide/calls-e2ee#end-to-end-encryption-key-directory).
+The experimental [end-to-end encryption of messages](/guide/encryption#end-to-end-encryption-of-messages)
+and its key directory (`ferrix.chat/e2ee`). `REHASH`-reloadable. See
+[Calls & E2EE](/guide/calls-e2ee#end-to-end-encryption-key-directory).
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | offer the capability and the `KEYS` command |
+| `policy` | `"off"` \| `"optional"` \| `"required"` | `"optional"` | with `enabled`: `optional` lets clients encrypt, `required` refuses all messages that are not encrypted, `off` is the same as `enabled = false`. Since 1.17 |
 | `max_devices` | int | `10` | devices per account |
 | `max_prekeys` | int | `100` | one-time prekeys per device |
-| `fetches_per_minute` | int | `30` | bundle fetches per user per minute |
+| `fetches_per_minute` | int | `120` | bundle fetches, and handshakes sent, per user per minute (`30` before 1.17) |
 
 ## `[webpush]` — optional {#webpush-optional}
 

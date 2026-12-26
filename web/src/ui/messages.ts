@@ -17,6 +17,7 @@ import type { UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { COMMANDS, attachCompletion } from './complete';
 import { Scope, h, icon } from './dom';
+import { cryptMark, cryptText, encryptionNote } from './encryption';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
 import { previewText, previews, previewsOf, renderText } from './format';
 import { avatar, openProfileCard } from './profile';
@@ -72,6 +73,8 @@ export function place(parent: HTMLElement, wanted: readonly HTMLElement[]): void
 /** Whether `line` goes on with what `prev` said, without a head of its own. */
 function continues(prev: Line | undefined, line: Line): boolean {
   if (!prev || !isMessage(prev.kind) || !isMessage(line.kind)) return false;
+  // (The head says how a message was encrypted.)
+  if (prev.crypt?.state !== line.crypt?.state || prev.crypt?.trust !== line.crypt?.trust) return false;
   return prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo;
 }
 
@@ -86,6 +89,8 @@ interface Look {
   external: unknown;
   /** The user is an operator here. */
   moderating: boolean;
+  /** The conversation is encrypted. */
+  encrypted: boolean;
 }
 
 export interface ComposerState {
@@ -223,7 +228,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     if (!parent) return h('button', look, icon('reply'), ' ', h('span', { class: 'quote-text' }, '…'));
     const name = h('strong', { class: `nick c${nickColour(parent.nick)}` });
     rowScope.text(name, () => chat.profiles.displayName(parent.nick));
-    const text = parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : previewText(parent.text, markdown);
+    const text = parent.redacted ? t('chat.deleted') : parent.crypt && parent.crypt.state !== 'open' ? cryptText(parent.crypt) : parent.voice ? t('voice.message') : previewText(parent.text, markdown);
     return h('button', { ...look, onclick: () => goTo(parent.key) }, icon('reply'), name, ' ', h('span', { class: 'quote-text' }, text));
   };
 
@@ -246,6 +251,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       name,
       handle,
       line.account && !line.self ? h('span', { class: 'verified', title: t('profile.loggedInAs', { account: line.account }) }, icon('check')) : null,
+      cryptMark(chat, buffer, line),
       h('time', { datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)),
     );
   };
@@ -286,6 +292,10 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const body = h('div', { class: 'body' });
     if (line.redacted) {
       body.append(h('em', { class: 'muted' }, t('chat.deleted')));
+      return [body];
+    }
+    if (line.crypt && line.crypt.state !== 'open') {
+      body.append(h('em', { class: `muted crypt-locked ${line.crypt.state}` }, icon(line.crypt.state === 'waiting' ? 'clock' : 'lock'), cryptText(line.crypt)));
       return [body];
     }
     if (line.kind === 'action') body.append(h('span', { class: 'muted' }, `* ${line.nick} `));
@@ -571,7 +581,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
 
   /** The row of `line`: the one there is, unless it would look different. */
   const rowFor = (line: Line, continuation: boolean, look: Look): HTMLElement => {
-    const sig = `${continuation}|${look.markdown}|${look.external}|${look.moderating}`;
+    // (What it answers may be decrypted only later.)
+    const quoted = line.replyTo ? byMsgid(line.replyTo)?.crypt?.state : '';
+    const sig = `${continuation}|${look.markdown}|${look.external}|${look.moderating}|${look.encrypted}|${quoted}`;
     const cached = cache.get(line);
     if (cached?.sig === sig) return cached.el;
     cached?.scope.dispose();
@@ -672,7 +684,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const markdown = ctx.markdown();
     // Rows are rebuilt when the external-media setting changes, so a switch
     // turned off stops previews that have not been fetched yet.
-    const look: Look = { markdown, external: externalMedia.value, moderating: chat.operates(buffer) };
+    const look: Look = { markdown, external: externalMedia.value, moderating: chat.operates(buffer), encrypted: chat.encryption.encrypts(buffer) };
     moveMarker();
     const last = lines.at(-1);
     // Sending a message brings the view back to the newest one. Compared by
@@ -809,7 +821,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
 
   const view = h('div', { class: 'view' }, firstUnread, scroller, latest);
   const pane = h('section', { class: 'pane', 'aria-label': buffer.kind === 'server' ? t('nav.server') : buffer.name.peek() }, view, announcer, typing);
-  if (buffer.kind !== 'server') pane.append(composer(scope, ctx, buffer, replyTo, pane));
+  if (buffer.kind !== 'server') pane.append(encryptionNote(scope, chat, buffer), composer(scope, ctx, buffer, replyTo, pane));
   return pane;
 }
 
@@ -827,7 +839,7 @@ function giveBack(buffer: Buffer, text: string): void {
 function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: ReturnType<typeof signal<Line | null>>, pane: HTMLElement): HTMLElement {
   const { chat } = ctx;
   const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
-  scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
+  scope.attr(input, 'placeholder', () => t(chat.encryption.encrypts(buffer) ? 'crypt.placeholder' : 'chat.placeholder', { target: buffer.name.value }));
   const draftKey = () => chat.key(buffer.name.peek());
   input.value = drafts.get(buffer) ?? savedDraft(draftKey());
   // This composer holds it from now on.
@@ -1169,6 +1181,14 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
     case 'raw':
       if (arg) {
         const [cmd = '', ...params] = arg.split(' ');
+        // Not even this way does a plain text get into an encrypted
+        // conversation by mistake: not with tags before the command, to the
+        // operators of a channel only, or to somebody whose conversation is
+        // closed either.
+        const words = arg.split(' ').filter(Boolean);
+        const [verb = '', targets = ''] = words.slice(words.findIndex((w) => !/^[@:]/.test(w)));
+        const into = /^(privmsg|notice|tagmsg)$/i.test(verb) && targets.split(',').filter(Boolean).map((name) => chat.conversation(chat.wholeChannel(name))).find((b) => chat.encryption.encrypts(b) || chat.encryption.undecided(b));
+        if (into) throw new Error(t('crypt.raw', { target: into.name.peek() }));
         const trailing = arg.indexOf(' :');
         if (trailing !== -1) {
           const head = arg.slice(0, trailing).split(' ').slice(1);

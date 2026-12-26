@@ -226,12 +226,9 @@ holding the 1.x stability promise:
 
 Direction, not commitment:
 
-- **E2EE for messages**: calls can already encrypt their media end to end
-  (where enabled — see [Calls & E2EE](/guide/calls-e2ee#end-to-end-encrypted-media));
-  for text, ferrixd follows the IRCv3 end-to-end encryption work as it
-  stabilises, including group sessions for channels. That would also keep
-  the keys of [encrypted uploads](/guide/uploads#end-to-end-encryption),
-  which travel inside messages, away from the server.
+- **E2EE for messages** exists since 1.17 as an [experimental feature](/guide/encryption#end-to-end-encryption-of-messages).
+  Next: an independent review of the design, call keys signed with the same identities,
+  older messages on new devices, and the IRCv3 format once there is one.
 - **Tighter latency limits in CI**: a pull request is
   [compared with its base](/internals/benchmarks#regression-checks-in-ci), with
   wide tolerances until enough measurements allow narrower ones.

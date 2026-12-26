@@ -9,7 +9,7 @@ import { openSheet } from './dialog';
 import { type Scope, h, icon } from './dom';
 
 /** The switches, in this order (`docs/reference/modes.md`). */
-const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C'] as const;
+const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C', 'E'] as const;
 
 export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Scope): Promise<void> {
   await loadModes(chat, buffer);
@@ -20,7 +20,9 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
 
   const topic = h('textarea', { id: 'channel-topic', rows: 2, ...(max ? { maxlength: max } : {}) });
   topic.value = buffer.topic.peek();
-  const switches = new Map<string, HTMLInputElement>(SWITCHES.map((mode) => [mode, h('input', { id: `channel-mode-${mode}`, type: 'checkbox', role: 'switch', checked: modes.has(mode) })]));
+  // (Only where the server carries encrypted messages.)
+  const offered = SWITCHES.filter((mode) => mode !== 'E' || modes.has('E') || chat.encryption.policy.peek() !== 'off');
+  const switches = new Map<string, HTMLInputElement>(offered.map((mode) => [mode, h('input', { id: `channel-mode-${mode}`, type: 'checkbox', role: 'switch', checked: modes.has(mode) })]));
   const key = h('input', { id: 'channel-key', value: modes.get('k') ?? '', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', pattern: '[^\\s,:][^\\s,]*', title: t('channel.keyHelp') });
   const limit = h('input', { id: 'channel-limit', type: 'number', min: 1, step: 1, value: modes.get('l') ?? '' });
 

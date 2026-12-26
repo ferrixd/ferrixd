@@ -9,6 +9,8 @@ import { effect, signal } from '@bquery/bquery/reactive';
 import './styles.css';
 import { loadConfig } from './config';
 import { clearDrafts } from './drafts';
+import { finishDrops } from './e2ee/drop';
+import { forgetEncryption } from './encryption';
 import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
 import { watchInstall } from './install';
@@ -191,6 +193,8 @@ async function main(): Promise<void> {
   applyTheme(theme.peek());
   document.documentElement.lang = i18n.$locale.peek();
   trackViewport();
+  // What a logout before this page had no time for.
+  void finishDrops();
   const config = await loadConfig();
   setTrustedOrigins(config.filehost);
   const network = config.network ?? 'IRC';
@@ -313,6 +317,8 @@ async function main(): Promise<void> {
       // Push belongs to the account: unregister it while still logged in,
       // so a shared browser stops showing this account's messages.
       const results = [await logoutPush(client)];
+      // This device can no longer read: its keys go, here and there.
+      const keysGone = await chat.encryption.leave();
       // End this account's upload tokens too: a logout is a logout everywhere.
       const account = client.account.peek();
       if (account) {
@@ -339,18 +345,26 @@ async function main(): Promise<void> {
         results.push(...(await revokeKnownTokens(client, known, revoked)));
         forgetRevocations(login.url, account);
       }
-      if (!results.every(Boolean)) {
+      forgetAndLeave([...(results.every(Boolean) ? [] : [t('nav.logoutNotRevoked')]), ...(keysGone ? [] : [t('nav.logoutKeysLeft')])]);
+    };
+
+    /** The account was deleted, its devices on the server with it. */
+    const accountDeleted = async () => {
+      loggingOut = true;
+      calls.hangup();
+      forgetAndLeave((await chat.encryption.leave(false)) ? [] : [t('nav.logoutKeysLeft')]);
+    };
+
+    /** Back to the login screen, with nothing of this account left here but
+     * `warnings`, to be shown there. */
+    const forgetAndLeave = (warnings: readonly string[]) => {
+      if (warnings.length) {
         try {
-          sessionStorage.setItem('ferrix.logoutError', t('nav.logoutNotRevoked'));
+          sessionStorage.setItem('ferrix.logoutError', warnings.join(' '));
         } catch {
           // The login screen then opens without the warning.
         }
       }
-      forgetAndLeave();
-    };
-
-    /** Back to the login screen, with nothing of this account left here. */
-    const forgetAndLeave = () => {
       loggingOut = true;
       calls.hangup();
       abandon();
@@ -360,6 +374,7 @@ async function main(): Promise<void> {
       screen.dispose();
       clearDrafts();
       forgetPeople();
+      forgetEncryption();
       location.reload();
     };
 
@@ -494,7 +509,7 @@ async function main(): Promise<void> {
           },
           logout,
           open: openTarget,
-          accountEvents: { loginsEnded: renewLogin, deleted: forgetAndLeave },
+          accountEvents: { loginsEnded: renewLogin, deleted: () => void accountDeleted() },
           accountOffer: {
             login: loginWithAccount,
             ...(config.registration ? { register: registerAccount } : {}),

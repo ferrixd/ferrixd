@@ -13,6 +13,7 @@ import type { Message } from '../irc/message';
 import { SEARCH_LIMIT, parseSearch, searchAttributes, searchAvailable } from '../search';
 import type { Buffer, Chat, Line } from '../state';
 import { openSheet } from './dialog';
+import { cryptText } from './encryption';
 import { type Scope, h, icon } from './dom';
 import { previewText } from './format';
 import { nickColour } from './messages';
@@ -34,6 +35,7 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
   const status = h('p', { class: 'muted small', role: 'status' });
   const results = h('ol', { class: 'search-results', 'aria-label': t('search.results') });
   const context = h('div', { class: 'search-context', hidden: true, tabindex: '-1' });
+  const more = h('p', { class: 'muted small', hidden: true });
   let run = 0;
 
   openSheet(t('search.heading'), 'search', ({ scope, close }) => {
@@ -49,7 +51,7 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
     const row = (name: string, line: Line, words: string[], open?: () => void) => {
       const content = [
         h('span', { class: 'result-head' }, h('strong', { class: `c${nickColour(line.nick)}` }, chat.profiles.displayName(line.nick)), h('span', { class: 'muted small' }, name), h('time', { class: 'muted small', datetime: new Date(line.time).toISOString() }, formatDateTime(line.time))),
-        h('span', { class: 'result-text' }, ...marked(line.voice ? t('voice.message') : previewText(line.text, true, 400), words)),
+        h('span', { class: 'result-text' }, ...marked(line.crypt && line.crypt.state !== 'open' ? cryptText(line.crypt) : line.voice ? t('voice.message') : previewText(line.text, true, 400), words)),
       ];
       return h('li', {}, open ? h('button', { type: 'button', class: 'result', onclick: open }, ...content) : h('div', { class: 'result' }, ...content));
     };
@@ -59,7 +61,8 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       status.textContent = t('search.loading');
       const messages = await client.request('CHATHISTORY', ['AROUND', name, `msgid=${line.msgid}`, String(CONTEXT)], {}, { quiet: true });
       if (mine !== run || !scope.alive) return;
-      const lines = chat.historyLines(messages);
+      const lines = await chat.readable(name, chat.historyLines(messages));
+      if (mine !== run || !scope.alive) return;
       if (!lines.length) {
         status.textContent = t('search.failed');
         return;
@@ -86,10 +89,12 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       list.querySelector('.found')?.scrollIntoView({ block: 'center' });
     };
 
-    const search = async () => {
+    /** `remote`: ask the server also for words that may stand in encrypted
+     * messages. */
+    const search = async (remote = false) => {
       const query = parseSearch(input.value);
       const mine = ++run;
-      context.hidden = true;
+      context.hidden = more.hidden = true;
       results.hidden = false;
       if (!query.text && !query.from) {
         results.replaceChildren();
@@ -102,8 +107,11 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       }
       if (!query.in && here.peek()) query.in = active.name.peek();
       status.textContent = t('search.loading');
+      const where = query.in ? chat.conversation(query.in) : undefined;
+      // What one looks for tells what encrypted messages are about.
+      const spared = !remote && !!query.text && searchAvailable(client) && chat.encryption.secrets(where);
       let lost = false;
-      const answer: Message[] = await client.request('SEARCH', [searchAttributes(query)], {}, { quiet: true, lost: () => (lost = true) });
+      const answer: Message[] = searchAvailable(client) && !spared ? await client.request('SEARCH', [searchAttributes(query)], {}, { quiet: true, lost: () => (lost = true) }) : [];
       if (mine !== run || !scope.alive) return;
       const refusal = answer.find((m) => m.command === 'FAIL');
       // (No answer is not the same as no match.)
@@ -113,21 +121,29 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
         return;
       }
       const words = query.text.split(/\s+/);
+      // What was encrypted is only found here.
+      const secret = await chat.encryption.search(words, query.from, where, SEARCH_LIMIT);
+      if (mine !== run || !scope.alive) return;
       const found = answer.filter((m) => m.command === 'PRIVMSG' || m.command === 'NOTICE').reverse();
-      const rows = found.flatMap((m) => {
+      const show = (name: string, line: Line) => {
+        const item = row(name, line, words, () => {
+          if (!jump(chat.find(name), line)) void showContext(name, line);
+        });
+        item.dataset.msgid = line.msgid ?? '';
+        return { time: line.time, item };
+      };
+      const plain = found.flatMap((m) => {
         const [line] = chat.historyLines([m]);
-        if (!line) return [];
+        // (Of an encrypted one the server only knows the stand-in.)
+        if (!line || line.crypt) return [];
         // The conversation a private message belongs to is its other side.
         const target = m.params[0] ?? '';
         const name = client.isChannel(target) || line.self ? target : line.nick;
-        const buffer = chat.find(name);
-        const item = row(name, line, words, () => {
-          if (!jump(buffer, line)) void showContext(name, line);
-        });
-        item.dataset.msgid = line.msgid ?? '';
-        return [item];
+        return [show(name, line)];
       });
+      const rows = [...plain, ...secret.map(({ name, kept }) => show(name, chat.keptLine(kept)))].sort((a, b) => b.time - a.time).slice(0, SEARCH_LIMIT).map(({ item }) => item);
       results.replaceChildren(...rows);
+      more.hidden = !spared;
       status.textContent = !rows.length ? t('search.none') : rows.length >= SEARCH_LIMIT ? t('search.many', { count: rows.length }) : t(rows.length === 1 ? 'search.one' : 'search.count', { count: rows.length });
     };
 
@@ -138,15 +154,16 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       input,
       h('button', { type: 'submit', class: 'primary' }, icon('search'), t('search.button')),
     );
+    more.replaceChildren(t('search.spared'), ' ', h('button', { type: 'button', class: 'link', onclick: () => void search(true) }, t('search.askServer')));
     const only = h('input', { type: 'checkbox', id: 'search-here', checked: here.peek() });
     only.addEventListener('change', () => {
       here.value = only.checked;
       if (input.value.trim()) void search();
     });
     const field = active.kind === 'server' ? null : h('div', { class: 'field inline' }, only, h('label', { for: 'search-here' }, t('search.here', { target: active.name.peek() })));
-    if (!searchAvailable(client)) return [h('p', { class: 'hint' }, icon('alert'), t('search.unavailable'))];
+    if (!searchAvailable(client) && chat.encryption.status.peek() !== 'ready') return [h('p', { class: 'hint' }, icon('alert'), t('search.unavailable'))];
     if (initial) queueMicrotask(() => void search());
-    return [form, field, h('p', { class: 'muted small', id: 'search-help' }, t('search.help')), status, results, context];
+    return [form, field, h('p', { class: 'muted small', id: 'search-help' }, t('search.help')), status, more, results, context];
   }, owner);
   input.focus();
 }
