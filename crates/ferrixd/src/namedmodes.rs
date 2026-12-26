@@ -173,8 +173,8 @@ impl<'a> Request<'a> {
 pub const MAX_ITEMS: usize = 14;
 
 /// The `PROP` line for the body of a `MODE` line, `:source MODE target …`.
-/// `None` if it is something else, or cannot be said with names: a client
-/// with the capability has to understand `MODE`, too.
+/// `None` if it is something else, or cannot be said with names in one line: a
+/// client with the capability has to understand `MODE`, too.
 #[must_use]
 pub fn from_mode(body: &str) -> Option<String> {
     let mut words = body.split(' ');
@@ -204,7 +204,8 @@ pub fn from_mode(body: &str) -> Option<String> {
             let _ = write!(out, "={}", param.trim_start_matches(':'));
         }
     }
-    (1..=MAX_ITEMS).contains(&items).then_some(out)
+    let fits = out.len() <= crate::cap::MAX_LINE - 2;
+    (fits && (1..=MAX_ITEMS).contains(&items)).then_some(out)
 }
 
 #[cfg(test)]
@@ -284,5 +285,15 @@ mod tests {
         ] {
             assert_eq!(from_mode(other), None, "{other}");
         }
+        // The names make it longer than a message can be: it stays `MODE`.
+        let bans = |len| {
+            format!(
+                ":srv MODE #x +bbbbbb{}",
+                format!(" {}", "x".repeat(len)).repeat(6)
+            )
+        };
+        assert_eq!(from_mode(&bans(77)).map(|l| l.len()), Some(510));
+        assert!(bans(78).len() < 510);
+        assert_eq!(from_mode(&bans(78)), None);
     }
 }
