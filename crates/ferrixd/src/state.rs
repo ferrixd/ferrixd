@@ -9364,7 +9364,8 @@ impl Server {
             for arg in args {
                 line = line.param(arg);
             }
-            channel.broadcast(&line.build(), None);
+            let event = crate::deliver::Event::new(line.body());
+            crate::deliver::to_channel(channel, &event, None);
         }
     }
 
@@ -11592,16 +11593,16 @@ struct ModesChanged;
 /// long for one (the frame limit less the prefix and channel name).
 const MODE_LINE_BYTES: usize = 380;
 
-/// Most arguments in one `MODE` line: a message has 15 parameters, and the
+/// Most changes in one `MODE` line: a message has 15 parameters, and the
 /// channel and the mode letters take two.
-const MODE_LINE_ARGS: usize = 13;
+const MODE_LINE_CHANGES: usize = 13;
 
 /// Split a mode change for clients into lines that fit a message. A peer can
 /// send whole ban lists at once.
 fn mode_lines<'a>(flags: &str, args: &'a [String]) -> Vec<(String, Vec<&'a String>)> {
     let mut lines = Vec::new();
     let (mut line, mut line_args) = (String::new(), Vec::new());
-    let (mut bytes, mut sign, mut written) = (0, '+', None);
+    let (mut bytes, mut changes, mut sign, mut written) = (0, 0, '+', None);
     let mut rest = args.iter();
     for letter in flags.chars() {
         if matches!(letter, '+' | '-') {
@@ -11611,13 +11612,12 @@ fn mode_lines<'a>(flags: &str, args: &'a [String]) -> Vec<(String, Vec<&'a Strin
         let takes_arg =
             matches!(letter, 'o' | 'v' | 'b' | 'e' | 'I' | 'k') || (letter == 'l' && sign == '+');
         let arg = if takes_arg { rest.next() } else { None };
-        let size = 3 + arg.map_or(0, String::len);
-        if !line.is_empty()
-            && (bytes + size > MODE_LINE_BYTES
-                || (arg.is_some() && line_args.len() == MODE_LINE_ARGS))
-        {
+        // With names (`draft/named-modes`) it is longer: ` +ban=<mask>`.
+        let name = crate::namedmodes::by_letter(true, letter).map_or(1, |m| m.name.len());
+        let size = 3 + name + arg.map_or(0, String::len);
+        if !line.is_empty() && (bytes + size > MODE_LINE_BYTES || changes == MODE_LINE_CHANGES) {
             lines.push((std::mem::take(&mut line), std::mem::take(&mut line_args)));
-            (bytes, written) = (0, None);
+            (bytes, changes, written) = (0, 0, None);
         }
         if written != Some(sign) {
             line.push(sign);
@@ -11626,6 +11626,7 @@ fn mode_lines<'a>(flags: &str, args: &'a [String]) -> Vec<(String, Vec<&'a Strin
         line.push(letter);
         line_args.extend(arg);
         bytes += size;
+        changes += 1;
     }
     if !line.is_empty() {
         lines.push((line, line_args));
@@ -11792,6 +11793,8 @@ impl ChannelModes {
 pub(crate) struct BoolMode {
     /// Mode letter (e.g. `n`).
     pub letter: char,
+    /// Its name for clients with `draft/named-modes`.
+    pub name: &'static str,
     /// Read the mode's current state.
     pub get: fn(&ChannelModes) -> bool,
     /// Set the mode's state.
@@ -11804,54 +11807,63 @@ pub(crate) struct BoolMode {
 pub(crate) const BOOL_MODES: &[BoolMode] = &[
     BoolMode {
         letter: 'C',
+        name: "noctcp",
         get: |m| m.no_ctcp,
         set: |m, v| m.no_ctcp = v,
         persist_bit: chanreg::MODE_NO_CTCP,
     },
     BoolMode {
         letter: 'a',
+        name: "ferrix.chat/anonymous",
         get: |m| m.anonymous,
         set: |m, v| m.anonymous = v,
         persist_bit: chanreg::MODE_ANONYMOUS,
     },
     BoolMode {
         letter: 'i',
+        name: "inviteonly",
         get: |m| m.invite_only,
         set: |m, v| m.invite_only = v,
         persist_bit: chanreg::MODE_INVITE_ONLY,
     },
     BoolMode {
         letter: 'm',
+        name: "moderated",
         get: |m| m.moderated,
         set: |m, v| m.moderated = v,
         persist_bit: chanreg::MODE_MODERATED,
     },
     BoolMode {
         letter: 'n',
+        name: "noextmsg",
         get: |m| m.no_external,
         set: |m, v| m.no_external = v,
         persist_bit: chanreg::MODE_NO_EXTERNAL,
     },
     BoolMode {
         letter: 'p',
+        name: "private",
         get: |m| m.private,
         set: |m, v| m.private = v,
         persist_bit: chanreg::MODE_PRIVATE,
     },
     BoolMode {
         letter: 'q',
+        name: "ferrix.chat/quiet",
         get: |m| m.quiet,
         set: |m, v| m.quiet = v,
         persist_bit: chanreg::MODE_QUIET,
     },
     BoolMode {
         letter: 's',
+        name: "secret",
         get: |m| m.secret,
         set: |m, v| m.secret = v,
         persist_bit: chanreg::MODE_SECRET,
     },
     BoolMode {
         letter: 't',
+        name: "topiclock",
         get: |m| m.topic_lock,
         set: |m, v| m.topic_lock = v,
         persist_bit: chanreg::MODE_TOPIC_LOCK,
@@ -12097,6 +12109,26 @@ mod tests {
         check("+");
         server.reconcile_channel_ts(&channel, 1);
         check("-");
+    }
+
+    /// Each line can be said as `PROP`, too, within 15 parameters.
+    #[test]
+    fn mode_lines_have_room_for_names() {
+        let masks: Vec<String> = (0..40).map(|i| format!("*!*@{i}.example")).collect();
+        let lines = mode_lines(&format!("-Caimnpqst{}", "b".repeat(40)), &masks);
+        assert!(lines.len() > 3);
+        let mut seen = 0;
+        for (flags, args) in &lines {
+            let mut body = format!(":irc.example MODE #c {flags}");
+            for arg in args {
+                body.push(' ');
+                body.push_str(arg);
+            }
+            let prop = crate::namedmodes::from_mode(&body).unwrap();
+            assert!(prop.len() < 500, "{prop}");
+            seen += prop.matches("-ban=").count();
+        }
+        assert_eq!(seen, 40);
     }
 
     #[test]

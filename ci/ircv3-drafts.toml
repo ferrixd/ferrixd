@@ -129,6 +129,16 @@ status = "draft"
 pinned = "1dca2dec12976746a5e74a30243f7c41cce0a9eb"
 
 [[spec]]
+name = "draft/named-modes"
+kind = "cap"
+path = "extensions/named-modes.md"
+# https://github.com/ircv3/ircv3-specifications/pull/484 (open), implemented
+# at e28f44f. Four numerics (962 to 965) are only "temporarily set" there;
+# InspIRCd uses 960 and 961, ObbyIRCd and its client all six.
+status = "proposed"
+pinned = ""
+
+[[spec]]
 name = "draft/webpush"
 kind = "cap"
 path = "extensions/webpush.md"

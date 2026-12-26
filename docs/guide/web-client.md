@@ -131,6 +131,8 @@ through. Mind two more things:
   `in:#rust` narrow it down.
 - **Sending** tells you when it failed, and why: the message stays below the
   conversation to be sent again, edited or discarded.
+- **Modes of other servers** that the client does not know: the channel settings show
+  them with the name the server gives them.
 - **Modern IRC**: history with infinite scroll in both directions
   (`draft/chathistory`; at most 1,000 lines are kept loaded), unread counts and read markers synced across devices
   (`draft/read-marker`), multi-line messages (`draft/multiline`; a line

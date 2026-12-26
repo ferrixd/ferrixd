@@ -11620,6 +11620,116 @@ async fn mode_parameters_stay_with_their_mode() {
 }
 
 #[tokio::test]
+async fn modes_have_names_for_clients_that_ask_for_them() {
+    let ctx = test_context_with_oper("root", pw("pw"));
+    let mut a = Conn::spawn(ctx.clone(), 13211);
+    a.register_caps("alice", "draft/named-modes").await;
+    let burst = a.sync().await;
+    let at = |what: &str| burst.find(what).unwrap_or_else(|| unreachable!("{burst}"));
+    assert!(at(" MAXMODES=6 ") < at(" 964 alice * 5:op=o 5:voice=v 1:ban=b "));
+    assert!(burst.contains(" 4:noctcp=C ") && burst.contains(" 4:ferrix.chat/quiet=q "));
+    assert!(burst.contains(" 965 alice 4:invisible=i 4:oper=o 3:snomask=s "));
+    a.send("JOIN #m").await;
+    a.expect(" 366 ").await;
+    let mut b = client(&ctx, 13212, "bob", "", &["#m"]).await;
+    b.sync().await;
+    a.sync().await;
+
+    // Everybody gets the change in the form they know.
+    reply(
+        &mut a,
+        "PROP #m +moderated -topiclock +ban=*!*@x +op=bob :+limit=5",
+    )
+    .await;
+    let seen = b.sync().await;
+    assert!(seen.contains(" MODE #m +m-t+bol *!*@x bob 5\r\n"), "{seen}");
+    let line = reply(&mut b, "MODE #m -mk+v * alice").await;
+    assert!(line.contains(" MODE #m -mk+v * alice\r\n"), "{line}");
+    let seen = a.sync().await;
+    assert!(
+        seen.contains(" PROP #m -moderated -key=* +voice=alice\r\n") && !seen.contains(" MODE "),
+        "{seen}"
+    );
+
+    // What is set, without the key itself.
+    reply(&mut a, "PROP #m +key=secret").await;
+    let seen = reply(&mut a, "PROP #m").await;
+    assert!(
+        seen.contains(" 961 alice #m noextmsg key limit=5\r\n"),
+        "{seen}"
+    );
+    assert!(seen.contains(" 960 alice #m :"), "{seen}");
+    let seen = reply(&mut a, "PROP #m ban").await;
+    assert!(seen.contains(" 963 alice #m ban *!*@x alice "), "{seen}");
+    assert!(seen.contains(" 962 alice #m ban :"), "{seen}");
+
+    // The errors of MODE.
+    for (command, answer) in [
+        ("PROP", " 461 "),
+        ("PROP #none", " 403 "),
+        (
+            "PROP #m +obsidianirc/nocolor",
+            " 472 alice obsidianirc/nocolor ",
+        ),
+        ("PROP #m +key", " 696 alice #m key "),
+        ("PROP #m secret", " 696 alice #m secret "),
+        ("PROP #m +op=nobody", " 401 "),
+        ("PROP #m +quiet", " 482 "),
+        ("PROP #m +anonymous", " 472 alice a "),
+        ("PROP bob +bot", " 502 "),
+        ("PROP alice +nonsense", " 501 alice nonsense "),
+    ] {
+        let line = reply(&mut a, command).await;
+        assert!(line.contains(answer), "{command}: {line}");
+        assert!(!line.contains(" PROP #m "), "{command}: {line}");
+    }
+    reply(&mut b, "PROP #m -op=bob").await;
+    let line = reply(&mut b, "PROP #m +moderated").await;
+    assert!(line.contains(" 482 "), "{line}");
+
+    // User modes.
+    let line = reply(&mut a, "PROP alice +invisible +bot").await;
+    assert!(line.contains(" PROP alice +invisible +bot\r\n"), "{line}");
+    let line = reply(&mut a, &format!("OPER root {}", pw("pw"))).await;
+    assert!(line.contains(" PROP alice +oper\r\n"), "{line}");
+    reply(&mut a, "PROP alice +snomask=+oper").await;
+    let line = reply(&mut a, "PROP alice").await;
+    assert!(
+        line.contains(" 961 alice alice invisible oper snomask=oper bot\r\n"),
+        "{line}"
+    );
+
+    // Asked for later, the names come then.
+    let late = reply(&mut b, "CAP REQ :draft/named-modes").await;
+    assert!(
+        late.contains(" 964 bob ") && late.contains(" 965 bob "),
+        "{late}"
+    );
+}
+
+/// Outsiders learn nothing about a secret channel, and what the history has
+/// comes with names, too.
+#[tokio::test]
+async fn names_of_modes_give_no_more_away_than_mode() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13213, "alice", "", &["#m"]).await;
+    reply(&mut a, "MODE #m +sb *!*@x").await;
+    let caps = "draft/named-modes batch draft/chathistory draft/event-playback";
+    let mut b = client(&ctx, 13214, "bob", caps, &[]).await;
+    for command in ["PROP #m", "PROP #m ban", "PROP #m -secret"] {
+        let line = reply(&mut b, command).await;
+        assert!(
+            line.contains(" 403 bob #m ") && !line.contains("*!*@x"),
+            "{line}"
+        );
+    }
+    reply(&mut b, "JOIN #m").await;
+    let old = reply(&mut b, "CHATHISTORY LATEST #m * 20").await;
+    assert!(old.contains(" PROP #m +secret +ban=*!*@x\r\n"), "{old}");
+    assert!(!old.contains(" MODE #m "), "{old}");
+}
+
+#[tokio::test]
 async fn invisible_members_are_hidden_from_outsiders() {
     let ctx = test_context_with_oper("root", pw("pw"));
     let mut a = client(&ctx, 13205, "alice", "", &["#m"]).await;

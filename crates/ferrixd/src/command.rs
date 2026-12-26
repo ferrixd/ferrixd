@@ -29,6 +29,7 @@ use crate::chanreg::{Access, AccessLevel};
 use crate::deliver::{self, Event};
 use crate::history::{History, MessageKind, PageContext, Selector, StoredMessage};
 use crate::metadata;
+use crate::namedmodes::{self, Kind, Problem, Request};
 use crate::numeric::*;
 use crate::oper::{Privilege, Watch};
 use crate::sasl::{self, ChunkResult, Mechanism, ScramPhase};
@@ -107,6 +108,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "ISON" => "ISON",
         "TOPIC" => "TOPIC",
         "MODE" => "MODE",
+        "PROP" => "PROP",
         "SETNAME" => "SETNAME",
         "KICK" => "KICK",
         "INVITE" => "INVITE",
@@ -309,6 +311,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("ISON") => session.cmd_ison(params),
         Some("TOPIC") => session.cmd_topic(params),
         Some("MODE") => session.cmd_mode(params),
+        Some("PROP") => session.cmd_prop(params),
         Some("AWAY") => session.cmd_away(params),
         Some("SETNAME") => session.cmd_setname(params),
         Some("KICK") => session.cmd_kick(params),
@@ -479,6 +482,13 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         &[
             "MODE <target> [modes] [args]",
             "Show or change user/channel modes.",
+        ],
+    ),
+    (
+        "PROP",
+        &[
+            "PROP <target> [<list> | <+|-><name>[=<value>] ...]",
+            "Show or change modes by their names, e.g. +moderated.",
         ],
     ),
     (
@@ -985,6 +995,7 @@ fn render_stored_line(
     if wrote {
         out.push(' ');
     }
+    let body = out.len();
     out.push(':');
     out.push_str(&message.source);
     out.push(' ');
@@ -1033,6 +1044,12 @@ fn render_stored_line(
             out.push_str(&message.target);
             out.push(' ');
             out.push_str(&message.text);
+            if caps.has(Cap::NamedModes)
+                && let Some(named) = crate::namedmodes::from_mode(&out[body..])
+            {
+                out.truncate(body);
+                out.push_str(&named);
+            }
         }
     }
     out.push_str("\r\n");
@@ -1130,6 +1147,17 @@ fn sanitize_username(raw: &str) -> String {
     } else {
         name
     }
+}
+
+/// The name of a channel, and one of its lists (`b`, `e`, `I`).
+fn list_entries(channel: &ChannelEntry, which: char) -> (String, Vec<state::Ban>) {
+    let d = channel.data.lock();
+    let list = match which {
+        'b' => &d.bans,
+        'e' => &d.exceptions,
+        _ => &d.invex,
+    };
+    (d.name.clone(), list.clone())
 }
 
 /// How many parameters the channel modes in `modes` need, read from a `+` or
@@ -1639,6 +1667,11 @@ impl Session {
                                 .param("ACK")
                                 .trailing(requested),
                         );
+                        // At registration, they come after the ISUPPORT list.
+                        let new = caps.has(Cap::NamedModes) && !before.has(Cap::NamedModes);
+                        if self.registered && new {
+                            self.send_mode_names();
+                        }
                     }
                     ReqParse::Unknown => self.send(
                         Line::server(self.server_name())
@@ -5673,7 +5706,7 @@ impl Session {
         }
         if !changed.is_empty() {
             let (nick, user, host) = self.identity();
-            self.send(
+            self.send_modes(
                 Line::user(&nick, &user, &host)
                     .command("MODE")
                     .param(&nick)
@@ -5690,15 +5723,7 @@ impl Session {
 
     /// Report one channel list mode (`+b`/`+e`/`+I`) and its terminator.
     fn send_list_mode(&self, channel: &Arc<ChannelEntry>, which: char) {
-        let (display, entries) = {
-            let d = channel.data.lock();
-            let list = match which {
-                'b' => &d.bans,
-                'e' => &d.exceptions,
-                _ => &d.invex,
-            };
-            (d.name.clone(), list.clone())
-        };
+        let (display, entries) = list_entries(channel, which);
         let (item, end, endmsg) = match which {
             'b' => (RPL_BANLIST, RPL_ENDOFBANLIST, "End of channel ban list"),
             'e' => (
@@ -5727,19 +5752,137 @@ impl Session {
         self.numeric(end, &[&display], Some(endmsg));
     }
 
-    fn channel_mode(&mut self, target: &str, args: &[&str]) {
-        let folded = self.server.fold(target);
-        let Some(channel) = self.server.find_channel(&folded) else {
+    /// The channel whose modes are asked for. A secret or private channel
+    /// does not exist for outsiders: no modes, no ban lists (which hold
+    /// members' hostmasks), and no "not an operator" hint either.
+    fn channel_with_modes(&self, target: &str) -> Option<Arc<ChannelEntry>> {
+        let channel = self
+            .server
+            .find_channel(&self.server.fold(target))
+            .filter(|channel| self.may_list_channel(channel));
+        if channel.is_none() {
             self.numeric(ERR_NOSUCHCHANNEL, &[target], Some("No such channel"));
+        }
+        channel
+    }
+
+    /// `PROP <target> [<list>… | <+|-><name>[=<parameter>]…]`: `MODE` with
+    /// names (`draft/named-modes`), with the same rights and errors.
+    fn cmd_prop(&mut self, params: &[&str]) {
+        let Some(&target) = params.first() else {
+            self.need_more_params("PROP");
             return;
         };
-        // A secret or private channel does not exist for outsiders: no
-        // modes, no ban lists (which hold members' hostmasks), and no
-        // "not an operator" hint either.
-        if !self.may_list_channel(&channel) {
-            self.numeric(ERR_NOSUCHCHANNEL, &[target], Some("No such channel"));
+        let on_channel = self.server.is_channel(target);
+        let channel = if on_channel {
+            let Some(channel) = self.channel_with_modes(target) else {
+                return;
+            };
+            Some(channel)
+        } else if self.server.fold(target) == self.server.fold(&self.entry.nick()) {
+            None
+        } else {
+            return self.user_mode(target, &[]); // says why not
+        };
+        if params.len() == 1 {
+            return self.send_named_modes(channel.as_ref());
+        }
+        let request = Request::read(on_channel, &params[1..]);
+        for problem in &request.problems {
+            match *problem {
+                Problem::Unknown(name) if on_channel => {
+                    self.numeric(ERR_UNKNOWNMODE, &[name], Some("is not a mode I know"));
+                }
+                Problem::Unknown(name) => {
+                    self.numeric(ERR_UMODEUNKNOWNFLAG, &[name], Some("Unknown mode"));
+                }
+                Problem::NeedsParameter(name) => self.numeric(
+                    ERR_INVALIDMODEPARAM,
+                    &[target, name, "*"],
+                    Some("This mode needs a parameter"),
+                ),
+                Problem::NeedsSign(name) => self.numeric(
+                    ERR_INVALIDMODEPARAM,
+                    &[target, name, "*"],
+                    Some("Not a list: put + or - before the name to change it"),
+                ),
+            }
+        }
+        for letter in request.lists {
+            if let Some(channel) = &channel {
+                self.send_named_list(channel, letter);
+            }
+        }
+        if request.flags.is_empty() {
             return;
         }
+        let mut args = vec![request.flags.as_str()];
+        args.extend(request.args);
+        match channel {
+            Some(channel) => self.change_channel_modes(&channel, target, &args),
+            None => self.user_mode(target, &args),
+        }
+    }
+
+    /// `RPL_PROPLIST`: the modes of a channel (but for its lists), or this
+    /// user's own.
+    fn send_named_modes(&self, channel: Option<&Arc<ChannelEntry>>) {
+        let (target, flags, mut args) = match channel {
+            Some(channel) => {
+                let d = channel.data.lock();
+                let (flags, args) = d.modes.render(false);
+                (d.name.clone(), flags, args.into_iter())
+            }
+            None => {
+                let flags = render_user_modes(&self.entry.data.lock());
+                let topics = self.entry.data.lock().topics.text();
+                (self.entry.nick(), flags, vec![topics].into_iter())
+            }
+        };
+        let mut words = vec![target.clone()];
+        for mode in flags
+            .chars()
+            .filter_map(|c| namedmodes::by_letter(channel.is_some(), c))
+        {
+            // The key is not for everybody who may look: only that there is one.
+            let param = (mode.kind != Kind::Flag).then(|| args.next()).flatten();
+            words.push(match param.filter(|p| p != "*") {
+                Some(param) => format!("{}={param}", mode.name),
+                None => mode.name.to_owned(),
+            });
+        }
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        if words.len() > 1 {
+            self.numeric(RPL_PROPLIST, &words, None);
+        }
+        self.numeric(RPL_ENDOFPROPLIST, &[&target], Some("End of mode list"));
+    }
+
+    /// `RPL_LISTPROPLIST`: the entries of a list, by its letter.
+    fn send_named_list(&self, channel: &Arc<ChannelEntry>, letter: char) {
+        let Some(mode) = namedmodes::by_letter(true, letter) else {
+            return;
+        };
+        let (display, entries) = list_entries(channel, letter);
+        for entry in &entries {
+            let at = entry.set_at.to_string();
+            self.numeric(
+                RPL_LISTPROPLIST,
+                &[&display, mode.name, &entry.mask, &entry.set_by, &at],
+                None,
+            );
+        }
+        self.numeric(
+            RPL_ENDOFLISTPROPLIST,
+            &[&display, mode.name],
+            Some("End of list"),
+        );
+    }
+
+    fn channel_mode(&mut self, target: &str, args: &[&str]) {
+        let Some(channel) = self.channel_with_modes(target) else {
+            return;
+        };
 
         // Query: report current modes.
         if args.is_empty() {
@@ -5781,6 +5924,11 @@ impl Session {
             }
         }
 
+        self.change_channel_modes(&channel, target, args);
+    }
+
+    /// Change modes as `args` say, if this user may.
+    fn change_channel_modes(&self, channel: &Arc<ChannelEntry>, target: &str, args: &[&str]) {
         // RFC 2811 §2.2: a modeless channel supports no mode changes at all.
         if casemap::is_modeless_channel(target) {
             let display = channel.data.lock().name.clone();
@@ -5829,7 +5977,7 @@ impl Session {
                 return;
             }
         }
-        self.apply_channel_modes(&channel, &display, args);
+        self.apply_channel_modes(channel, &display, args);
     }
 
     /// `+o`, `+v`, `+k` or `+l` came without its parameter.
@@ -6596,7 +6744,7 @@ impl Session {
             &format!("{hostmask} [{real_ip}] is now operator {name}"),
         );
         let nick = self.entry.nick();
-        self.send(
+        self.send_modes(
             Line::server(self.server_name())
                 .command("MODE")
                 .param(&nick)

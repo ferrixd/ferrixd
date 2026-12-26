@@ -217,4 +217,13 @@ pub const ERR_SUMMONDISABLED: u16 = 445;
 pub const ERR_USERSDISABLED: u16 = 446;
 pub const ERR_NOCHANMODES: u16 = 477;
 pub const ERR_BANLISTFULL: u16 = 478;
+
+// --- draft/named-modes ---
+pub const RPL_ENDOFPROPLIST: u16 = 960;
+pub const RPL_PROPLIST: u16 = 961;
+pub const RPL_ENDOFLISTPROPLIST: u16 = 962;
+pub const RPL_LISTPROPLIST: u16 = 963;
+pub const RPL_CHMODELIST: u16 = 964;
+pub const RPL_UMODELIST: u16 = 965;
+
 pub const RPL_WHOISSPECIAL: u16 = 320;

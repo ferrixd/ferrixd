@@ -74,6 +74,8 @@ pub enum Cap {
     OperTag,
     /// `draft/metadata-3` — metadata on users and channels.
     Metadata3,
+    /// `draft/named-modes` — modes with names, and `PROP` to change them.
+    NamedModes,
 }
 
 impl Cap {
@@ -114,6 +116,7 @@ impl Cap {
         Cap::E2ee,
         Cap::WebPush,
         Cap::OperTag,
+        Cap::NamedModes,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -161,6 +164,7 @@ impl Cap {
             Cap::E2ee => "ferrix.chat/e2ee",
             Cap::WebPush => "draft/webpush",
             Cap::OperTag => "draft/oper-tag",
+            Cap::NamedModes => "draft/named-modes",
         }
     }
 

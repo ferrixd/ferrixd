@@ -88,6 +88,68 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 | `B` | user | bot (IRCv3 bot-mode): shown in `WHOIS` (`RPL_WHOISBOT`, 335) and `WHO` flags, and tags the bot's messages with a bare `@bot` — advertised as `BOT=B` |
 | `o` | server | IRC operator — granted only by `OPER`; a user may remove it (`-o`) but never set it |
 
+## Names <Maturity since="1.17" /> {#names}
+
+A client with the capability `draft/named-modes` can use names instead of letters. This
+is an [open IRCv3 proposal](https://github.com/ircv3/ircv3-specifications/pull/484), so
+it can still change.
+
+| Channel mode | Name |
+| --- | --- |
+| `o` | `op` |
+| `v` | `voice` |
+| `b` | `ban` |
+| `e` | `banex` |
+| `I` | `invex` |
+| `k` | `key` |
+| `l` | `limit` |
+| `C` | `noctcp` |
+| `a` | `ferrix.chat/anonymous` |
+| `i` | `inviteonly` |
+| `m` | `moderated` |
+| `n` | `noextmsg` |
+| `p` | `private` |
+| `q` | `ferrix.chat/quiet` |
+| `s` | `secret` |
+| `t` | `topiclock` |
+
+| User mode | Name |
+| --- | --- |
+| `i` | `invisible` |
+| `o` | `oper` |
+| `s` | `snomask` |
+| `w` | `wallops` |
+| `B` | `bot` |
+
+The client gets both lists after `ISUPPORT`, with the letters (numerics `964` and `965`).
+
+| Command | What it does |
+| --- | --- |
+| `PROP #chan` | show the modes that are set (`961`, `960`), without the key and the lists |
+| `PROP #chan ban` | show a list (`963`, `962`) |
+| `PROP #chan +moderated -key +ban=*!*@bad.example` | change modes, up to 6 (`MAXMODES`) |
+| `PROP <your nick>`, `PROP <your nick> +invisible` | the same for your own modes |
+
+`PROP` does the same as `MODE`: you need the same rights and get the same errors. An
+unknown name gives `472`, or `501` for a user mode. Mode changes reach clients with the
+capability as `PROP`, also from the [history](/reference/chathistory). All others, and
+linked servers, get `MODE`. You may leave out `ferrix.chat/` when you type a name.
+
+### Names of other servers
+
+The Obby project has [names](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/named-modes.md)
+for the modes of its server, such as `obsidianirc/nocolor`. ferrixd uses a name only for
+a mode that does the same. `obsidianirc/noctcp` is `noctcp` here, the name from the
+proposal. ferrixd does not have the others:
+
+| Mode | In ferrixd |
+| --- | --- |
+| `regonlyspeak`, `nocolor`, `regonlymsg`, `timedban` | planned: [#319](https://github.com/ferrixd/ferrixd/issues/319), [#320](https://github.com/ferrixd/ferrixd/issues/320), [#321](https://github.com/ferrixd/ferrixd/issues/321), [#322](https://github.com/ferrixd/ferrixd/issues/322) |
+| `isregistered` | no mode; the channel's registration is shown by `CHANNEL` |
+| `history` | set for the whole server, in [`[persistence]`](/reference/config#persistence-optional) |
+| `floodprot`, `floodprot-profile`, `censor`, `stripcolor` | not planned; a [plugin](/guide/plugins) can do this |
+| `nonotice`, `noinvite`, `noknock`, `nokick`, `nonickchange`, `operonly`, `delayjoin`, `delayjoin-rejoinhide`, `link`, `issecure`, `secureonlymsg`, `privdeaf` | not planned; open an issue if you need one |
+
 ## ISUPPORT (005) tokens
 
 What ferrixd advertises at registration, and what each token promises:
@@ -100,6 +162,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `CHANMODES` | `beI,k,l,Caimnpqst` | mode classes as above |
 | `PREFIX` | `(ov)@+` | member modes and their prefixes |
 | `MODES` | `6` | max mode changes per `MODE` |
+| `MAXMODES` | `6` | the same for `PROP` ([names](#names)) |
 | `EXCEPTS` | `e` | ban exceptions supported |
 | `INVEX` | `I` | invite exceptions supported |
 | `ACCOUNTEXTBAN` | `a` | which extban matches accounts (IRCv3 account-extban) |

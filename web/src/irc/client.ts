@@ -86,7 +86,14 @@ export const WANTED_CAPS = [
   'draft/metadata-3',
   'draft/metadata-2',
   'draft/webpush',
+  'draft/named-modes',
 ];
+
+/** A mode of channels: its type (4 is a switch) and, if it has one, its letter in `MODE`. */
+export interface NamedMode {
+  type: number;
+  letter: string | undefined;
+}
 
 /** Batch types whose lines are processed individually when the batch ends. */
 const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport']);
@@ -189,6 +196,8 @@ export class IrcClient {
   readonly available = new Map<string, string>();
   /** RPL_ISUPPORT tokens. */
   readonly isupport = new Map<string, string>();
+  /** The channel modes with their names (`draft/named-modes`). */
+  readonly modeNames = new Map<string, NamedMode>();
   /** My username and host as the server shows them (welcome, CHGHOST,
    * my own echoes), once known: they size the prefix of what I send. */
   user: string | null = null;
@@ -632,6 +641,7 @@ export class IrcClient {
     this.caps.clear();
     this.available.clear();
     this.isupport.clear();
+    this.modeNames.clear();
     this.user = null;
     this.host = null;
     this.openBatches.clear();
@@ -874,6 +884,9 @@ export class IrcClient {
       case '005':
         for (const token of msg.params.slice(1, -1)) this.learnIsupport(token);
         break;
+      case '964':
+        this.learnModes(msg.params.slice(1));
+        break;
       case 'NICK':
         if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {
           this.nick.value = msg.params[0] ?? this.nick.value;
@@ -936,6 +949,14 @@ export class IrcClient {
     // Renew well before the 12-hour expiry.
     clearTimeout(this.tokenTimer);
     this.tokenTimer = setTimeout(() => this.fetchUploadToken(), 6 * 60 * 60 * 1000);
+  }
+
+  /** `[*] <type>:<name>[=<letter>]…`: types we do not know are left out. */
+  private learnModes(params: string[]): void {
+    for (const item of params.flatMap((p) => p.split(' '))) {
+      const [, type, name, letter] = /^([1-5]):([^=]+)(?:=(.))?$/.exec(item) ?? [];
+      if (type && name) this.modeNames.set(name, { type: Number(type), letter });
+    }
   }
 
   private learnIsupport(token: string): void {

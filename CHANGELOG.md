@@ -13,6 +13,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draft/chathistory-context`, also when they are newer than the page. They do not
   count towards the limit. For clients with `message-tags`; `draft/event-playback`
   is no longer needed for reactions. The web client uses them.
+- **Modes with names** (#309, `draft/named-modes`). `PROP #chan +moderated` does what
+  `MODE #chan +m` does. Clients with the capability get a list of all names, and mode
+  changes with them; others and linked servers see `MODE` as before.
 
 ### Changed
 
