@@ -20,12 +20,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pieces (`DATA`), and reports changed devices (`CHANGED`). Linked servers pass
   handshakes on with `SKMAIL`, `SKDATA` and `SKACK`, and with `SKEPT` encrypted direct
   messages for an account that is away; older ones ignore them.
+- **Reactions come with their message in the history** (#260). `CHATHISTORY`
+  sends the reactions to a message right after it, tagged
+  `draft/chathistory-context`, also when they are newer than the page. They do not
+  count towards the limit. For clients with `message-tags`; `draft/event-playback`
+  is no longer needed for reactions. The web client uses them.
 
 ### Changed
 
 - **`[e2ee] fetches_per_minute`** is 120 by default instead of 30, and also counts
   handshakes sent.
-  
+- With `draft/event-playback`, a reaction whose message is in the same answer moves
+  to that message. Other reactions keep their place.
+- A client with `draft/event-playback` but without `message-tags` no longer gets
+  `TAGMSG` lines without their tags in the history.
+
 ### Fixed
 
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,

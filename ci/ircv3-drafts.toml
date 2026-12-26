@@ -166,6 +166,13 @@ status = "draft"
 pinned = "9f65105eda718666dbc6cf4409d2c68f2dd9c73f"
 
 [[spec]]
+name = "draft/chathistory-context"
+kind = "tag"
+path = "extensions/chathistory.md"
+status = "draft"
+pinned = "9f65105eda718666dbc6cf4409d2c68f2dd9c73f"
+
+[[spec]]
 name = "draft/ACCOUNTREQUIRED"
 kind = "isupport"
 path = "extensions/account-registration.md"

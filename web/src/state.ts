@@ -11,7 +11,7 @@ import type { Kept } from './e2ee/engine';
 import { type Content, FALLBACK_TEXT, MESSAGE_TAG, cutText } from './e2ee/wire';
 import { type Crypt, Encryption } from './encryption';
 import { plainError } from './errors';
-import { type Cursor, type Gap, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
+import { type Cursor, type Gap, HISTORY_CONTEXT, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
 import { t } from './i18n';
 import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
@@ -120,6 +120,8 @@ const TYPING_MS = 6000;
 const SEND_TIMEOUT_MS = 30_000;
 /** How long a history request may take. */
 const HISTORY_TIMEOUT_MS = 20_000;
+/** What is kept for an answer, which may never come. */
+const MAX_MEANWHILE = 2000;
 /** Pages fetched at most to close a gap after a reconnect. */
 const GAP_PAGES = 10;
 /** New messages kept while the window is not at the newest one. */
@@ -173,6 +175,12 @@ export class Buffer {
   gap: Gap | null = null;
   /** The history request that is out or failed. */
   request: HistoryRequest | null = null;
+  /** The reactions set and taken back since that request: newer than those
+   * in its answer, which can come after them (it is sent as it is read). */
+  meanwhile: Reaction[] = [];
+  /** Who took another nick since that request: the reactions in its answer
+   * may still have the old one. */
+  renames: { from: string; to: string; time: number }[] = [];
   /** The ends of the window where they are not a line (a page can start with
    * a reaction, say). */
   start: Cursor | null = null;
@@ -1109,7 +1117,7 @@ export class Chat {
         });
         buffer.add([this.line(msg, 'nick', to)], false);
       }
-      this.renameReactions(buffer, member, from, to);
+      this.renameReactions(buffer, member, from, to, parseTime(msg.tags.time));
     }
     const query = this.byKey.get(folded);
     if (query && query.kind === 'query') {
@@ -1192,7 +1200,7 @@ export class Chat {
   }
 
   /** The reactions of a renamed user in one conversation follow the nick. */
-  private renameReactions(buffer: Buffer, member: Member | undefined, from: string, to: string): void {
+  private renameReactions(buffer: Buffer, member: Member | undefined, from: string, to: string, time: number): void {
     const folded = this.client.fold(from);
     // (The client may have taken the new nick already.)
     const me = this.client.fold(this.client.nick.peek());
@@ -1223,6 +1231,11 @@ export class Chat {
       joined === undefined || (msgid !== undefined && (this.reactSeen.get(`${bufferKey}\0${msgid}\0${emoji}\0${folded}`) ?? -1) > joined);
     const reactedBy = (l: Line) =>
       Object.entries(l.reactions).some(([emoji, nicks]) => ofThisMembership(l.msgid, emoji) && nicks.some((n) => this.client.fold(n) === folded));
+    if (theirs && buffer.request) {
+      // (Those of `meanwhile` were all seen, those of the page were not.)
+      buffer.meanwhile = buffer.meanwhile.map((r) => (this.client.fold(r.nick) === folded ? { ...r, nick: to } : r));
+      if (joined === undefined && buffer.renames.push({ from: folded, to, time }) > MAX_MEANWHILE) buffer.renames.shift();
+    }
     const lines = buffer.lines.peek();
     if (theirs && lines.some(reactedBy)) {
       buffer.lines.value = lines.map((l) => {
@@ -1263,7 +1276,10 @@ export class Chat {
       else this.ownReacts.delete(ownKey);
     }
     if (react) this.noteReaction(bufferKey, target, react, nick);
-    if (buffer.loose.first(msg.tags.msgid)) this.reacted(buffer, { target, emoji, nick, on: Boolean(react) });
+    if (!buffer.loose.first(msg.tags.msgid)) return;
+    const reaction = { target, emoji, nick, on: Boolean(react) };
+    if (buffer.request && buffer.meanwhile.push(reaction) > MAX_MEANWHILE) buffer.meanwhile.shift();
+    this.reacted(buffer, reaction);
   }
 
   /** Show a reaction with its message, or keep it until that is loaded. */
@@ -1399,7 +1415,10 @@ export class Chat {
       const line = this.storedLine(m);
       if (line) lines.push(line);
       const reaction = m.command === 'TAGMSG' ? reactionOf(m) : null;
-      if (reaction && buffer.loose.first(m.tags.msgid)) reactions.push(reaction);
+      if (!reaction || !buffer.loose.first(m.tags.msgid)) continue;
+      const time = parseTime(m.tags.time);
+      for (const r of buffer.renames) if (r.time >= time && r.from === this.client.fold(reaction.nick)) reaction.nick = r.to;
+      reactions.push(reaction);
     }
     const loaded = new Map(lines.flatMap((l, i) => (l.msgid && (restart || !buffer.holds(l.msgid)) ? [[l.msgid, i] as const] : [])));
     const change = (at: number, reaction: Reaction) => (lines[at] = this.withChange(lines[at]!, reaction));
@@ -1410,12 +1429,18 @@ export class Chat {
       if (loose) lines[at] = { ...lines[at]!, reactions: loose.reactions };
       return loose ? [[at, loose.later] as const] : [];
     });
-    for (const reaction of reactions) {
+    const apply = (reaction: Reaction) => {
       const at = loaded.get(reaction.target);
       if (at === undefined) this.reacted(buffer, reaction);
       else change(at, reaction);
-    }
+    };
+    reactions.forEach(apply);
     for (const [at, later] of known) for (const reaction of later) change(at, reaction);
+    buffer.renames = [];
+    // (Only what the page changed: the rest is there already.)
+    const id = (r: Reaction) => JSON.stringify([r.target, r.emoji, this.client.fold(r.nick)]);
+    const touched = new Set(reactions.map(id));
+    for (const reaction of buffer.meanwhile.splice(0)) if (touched.has(id(reaction))) apply(reaction);
     return lines;
   }
 
@@ -1455,7 +1480,7 @@ export class Chat {
     }
     const target = b.params[0] ?? '';
     const buffer = this.find(target) ?? (this.client.isChannel(target) ? this.buffer(target, 'channel') : this.buffer(target, 'query'));
-    const page = b.messages.map(cursorOf);
+    const page = b.messages.filter((m) => !(HISTORY_CONTEXT in m.tags)).map(cursorOf);
     const ended = HISTORY_END in b.tags;
     const { gap } = buffer;
     const { kind, from } = buffer.request ?? { kind: 'before' as const, from: null };
@@ -1593,6 +1618,8 @@ export class Chat {
     const { kind, from, gap } = request;
     buffer.gap = gap;
     buffer.request = request;
+    buffer.meanwhile = [];
+    buffer.renames = [];
     buffer.setLoading(true);
     const [sub, at] = kind === 'before' || kind === 'after' ? [kind.toUpperCase(), from ? selector(from) : '*'] : ['LATEST', '*'];
     // Not sent: there will be no answer to wait for.
