@@ -4475,6 +4475,220 @@ async fn rejoin_restores_an_accounts_channels() {
     }
 }
 
+/// The user `nick` has left: a moment after its connection ended, when its
+/// channels are noted for the next login.
+async fn gone(ctx: &ConnContext, nick: &str) {
+    let server = ctx.server.clone();
+    wait_for("the user to be gone", || server.find_client(nick).is_none()).await;
+}
+
+/// The channels the server puts `account` into when it logs in.
+async fn rejoined(ctx: &ConnContext, account: &str) -> Vec<String> {
+    let mut c = Conn::spawn(ctx.clone(), 9988);
+    sasl_register(&mut c, account, pw("pw"), account).await;
+    c.send("PING :in").await;
+    let got = c.expect("PONG").await;
+    // Out of them again, so that nothing is remembered.
+    c.send("JOIN 0").await;
+    c.send("QUIT").await;
+    c.expect("ERROR").await;
+    gone(ctx, account).await;
+    let mut channels: Vec<String> = got
+        .lines()
+        .filter_map(|l| l.trim_end().split_once(" JOIN "))
+        .map(|(_, rest)| rest.split(' ').next().unwrap().to_owned())
+        .collect();
+    channels.sort();
+    channels
+}
+
+/// `account` was in `channel` (a secret one) when it left.
+async fn leave_from(ctx: &ConnContext, account: &str, channel: &str) {
+    let mut c = Conn::spawn(ctx.clone(), 9989);
+    sasl_register(&mut c, account, pw("pw"), account).await;
+    c.send(&format!("JOIN {channel}")).await;
+    c.expect("366").await;
+    c.send(&format!("MODE {channel} +s")).await;
+    c.expect("MODE").await;
+    c.send("QUIT").await;
+    c.expect("ERROR").await;
+    gone(ctx, account).await;
+}
+
+fn rejoin_context(db: &std::path::Path) -> ConnContext {
+    let ctx = persistent_context(db);
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            rejoin: true,
+            ..Default::default()
+        });
+    ctx
+}
+
+fn new_account(ctx: &ConnContext, name: &str) {
+    ctx.server
+        .accounts
+        .register(name, pw("pw"), None, None)
+        .unwrap();
+    assert!(ctx.server.persist_account(name));
+}
+
+/// The channels are those of an account, not of whoever has its name next.
+#[tokio::test]
+async fn rejoin_does_not_hand_the_channels_of_a_deleted_account_to_its_successor() {
+    let dir = empty_dir("rejoin-deleted");
+    let db = dir.path().join("ferrixd.db");
+    let mut ctx = rejoin_context(&db);
+    let none: [&str; 0] = [];
+    // (Two accounts of one name are told apart by the time they were made.)
+    let later = || std::thread::sleep(Duration::from_millis(3));
+    for restart in [false, true] {
+        new_account(&ctx, "bob");
+        leave_from(&ctx, "bob", "#secret").await;
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, ["#secret"], "{restart}");
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: only once");
+
+        leave_from(&ctx, "bob", "#secret").await;
+        assert!(ctx.server.drop_account("bob", None, true));
+        later();
+        new_account(&ctx, "bob");
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: another one");
+
+        // Not dropped, but replaced: another server had it first.
+        leave_from(&ctx, "bob", "#secret").await;
+        let mut other = ctx.server.accounts.record("bob").unwrap();
+        other.created_ms += 1_000;
+        other.updated_ms += 1_000;
+        let fields = other.encode_fields();
+        let server = &ctx.server;
+        assert!(server.apply_remote_account("bob", other.updated_ms, &fields));
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: replaced");
+        assert!(ctx.server.drop_account("bob", None, true));
+        later();
+    }
+}
+
+/// Who is still connected when the account is deleted leaves with its
+/// channels, but not for the account that has the name by then.
+#[tokio::test]
+async fn a_user_of_a_deleted_account_leaves_no_channels_to_its_successor() {
+    let dir = empty_dir("rejoin-late");
+    let db = dir.path().join("ferrixd.db");
+    let mut ctx = rejoin_context(&db);
+    let none: [&str; 0] = [];
+    new_account(&ctx, "bob");
+    let channels = |name: &str| vec![name.to_owned()];
+    let made = |ctx: &ConnContext| ctx.server.accounts.info("bob").unwrap().created_ms;
+    let old = made(&ctx);
+    // What it left before goes with the account.
+    ctx.server
+        .remember_account_channels("bob", old, channels("#before"));
+    assert!(ctx.server.drop_account("bob", None, true));
+    assert_eq!(ctx.server.take_account_channels("bob", old), none);
+    // It leaves while nobody has the name, ...
+    ctx.server
+        .remember_account_channels("bob", old, channels("#secret"));
+    std::thread::sleep(Duration::from_millis(3));
+    new_account(&ctx, "bob");
+    assert_eq!(rejoined(&ctx, "bob").await, none);
+    // ... or once somebody else has: that one's channels stay, too.
+    let new = made(&ctx);
+    assert_ne!(old, new);
+    let server = &ctx.server;
+    server.remember_account_channels("bob", new, channels("#mine"));
+    server.remember_account_channels("bob", old, channels("#secret"));
+    server.remember_account_channels("bob", old, Vec::new());
+    assert_eq!(server.take_account_channels("bob", old), none);
+    ctx = rejoin_context(&db);
+    assert_eq!(rejoined(&ctx, "bob").await, ["#mine"]);
+}
+
+/// What an earlier version stored does not say which account it is of. It
+/// still counts, unless there is no account of that name.
+#[tokio::test]
+async fn rejoin_goes_on_with_what_an_earlier_version_stored() {
+    let dir = empty_dir("rejoin-earlier");
+    let db = dir.path().join("ferrixd.db");
+    let ctx = rejoin_context(&db);
+    new_account(&ctx, "bob");
+    drop(ctx);
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    // As version 1.16 made the table, and wrote to it.
+    raw.execute_batch(
+        "DROP TABLE account_channels;
+         CREATE TABLE account_channels (folded TEXT PRIMARY KEY, channels TEXT NOT NULL);",
+    )
+    .unwrap();
+    let write = |account: &str| {
+        raw.execute(
+            "INSERT OR REPLACE INTO account_channels (folded, channels) VALUES (?1, ?2)",
+            [account, "#one,#two"],
+        )
+        .unwrap();
+    };
+    let stored = || -> Vec<String> {
+        let mut rows = raw
+            .prepare("SELECT folded FROM account_channels ORDER BY folded")
+            .unwrap();
+        let names = rows.query_map([], |r| r.get(0)).unwrap();
+        names.map(Result::unwrap).collect()
+    };
+    // Also after that version ran once more, on the table with the new column.
+    for _ in 0..2 {
+        write("bob");
+        write("gone");
+        let ctx = rejoin_context(&db);
+        assert_eq!(stored(), ["bob"], "nobody is called gone");
+        assert_eq!(rejoined(&ctx, "bob").await, ["#one", "#two"]);
+        assert!(stored().is_empty());
+        new_account(&ctx, "gone");
+        assert!(rejoined(&ctx, "gone").await.is_empty());
+        assert!(ctx.server.drop_account("gone", None, true));
+    }
+}
+
+/// An account that was taken out of the configuration takes its channels
+/// along, also if one of its name is added later.
+#[tokio::test]
+async fn rejoin_forgets_accounts_taken_out_of_the_configuration() {
+    for persistent in [false, true] {
+        let dir = empty_dir("rejoin-config");
+        let ctx = if persistent {
+            persistent_context(&dir.path().join("ferrixd.db"))
+        } else {
+            test_context()
+        };
+        let set = |names: &[&str]| {
+            let mut text = "[multiclient]\nenabled = true\nrejoin = true\n".to_owned();
+            for name in names {
+                let secret = pw("pw");
+                text += &format!("[[accounts]]\nname = \"{name}\"\npassword = \"{secret}\"\n");
+            }
+            let config = parse_config(&text).unwrap();
+            ctx.server.apply_config(&config).unwrap();
+        };
+        set(&["bob"]);
+        leave_from(&ctx, "bob", "#secret").await;
+        // Reading the configuration again changes nothing.
+        set(&["bob", "eve"]);
+        assert_eq!(rejoined(&ctx, "bob").await, ["#secret"], "{persistent}");
+        leave_from(&ctx, "bob", "#secret").await;
+        set(&["eve"]);
+        set(&["bob", "eve"]);
+        assert!(rejoined(&ctx, "bob").await.is_empty(), "{persistent}");
+    }
+}
+
 #[tokio::test]
 async fn a_batch_reaches_the_sender_s_other_devices_as_each_negotiated() {
     // One device of alice sends multiline batches; another reads batches,

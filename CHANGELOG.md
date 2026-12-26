@@ -35,6 +35,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "Loading messages…" with several `You have not registered` errors, or looked empty.
   Its history and read marker are now requested once connected, also after a lost
   connection, and only registration commands go out before that.
+- **A new account no longer joins the channels of a deleted one.** With `[multiclient]
+  rejoin = true`, whoever registered the name of a deleted account was put into the
+  channels that one had been in, secret ones included. The channels are now deleted
+  with the account, and noted for that one account instead of for its name. The
+  database gets a new column by itself, and an older server can go on with it. What an
+  older version stored counts once more, as it does not say which account it is of.
 
 ## [1.16.1] — 2026-12-24
 

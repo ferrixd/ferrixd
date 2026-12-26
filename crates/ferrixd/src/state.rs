@@ -1437,7 +1437,7 @@ pub struct Server {
         std::sync::atomic::AtomicUsize,
     ),
     /// `[multiclient] rejoin`: folded account → channels it was in.
-    account_channels: DashMap<String, Vec<String>>,
+    account_channels: DashMap<String, crate::chanreg::AccountChannels>,
     /// Nick holds and account nick reservation (`[nicks]`).
     pub nicks: crate::nickhold::NickGuard,
     /// RFC 2812 services: authorised definitions and registered services.
@@ -1869,16 +1869,20 @@ impl Server {
         self.calls.forget_client(user.id);
         self.keys.forget_client(user.id);
         if self.multiclient.read().rejoin {
-            let (account, channels) = {
+            let (account, created_ms, channels) = {
                 let d = user.data.lock();
-                (d.account.clone(), d.channels.clone())
+                (
+                    d.account.clone(),
+                    d.account_created_ms.unwrap_or(0),
+                    d.channels.clone(),
+                )
             };
             if let Some(account) = account {
                 let names: Vec<String> = channels
                     .iter()
                     .filter_map(|f| self.find_channel(f).map(|c| c.data.lock().name.clone()))
                     .collect();
-                self.remember_account_channels(&account, names);
+                self.remember_account_channels(&account, created_ms, names);
             }
         }
         if user.data.lock().registered {
@@ -2526,26 +2530,86 @@ impl Server {
         true
     }
 
-    /// `[multiclient] rejoin`: remember the channels an account was in.
-    pub fn remember_account_channels(&self, account: &str, channels: Vec<String>) {
-        let folded = self.fold(account);
-        if let Some(store) = self.chanreg.get() {
-            store.save_account_channels(&folded, &channels);
+    /// `[multiclient] rejoin`: remember the channels that the account
+    /// created at `created_ms` was in. Not if the name belongs to another
+    /// one by now: a user of a deleted account may leave long after that.
+    pub fn remember_account_channels(&self, account: &str, created_ms: u64, channels: Vec<String>) {
+        use dashmap::mapref::entry::Entry;
+        if channels.is_empty() {
+            let _ = self.take_account_channels(account, created_ms);
+            return;
         }
-        self.account_channels.insert(folded, channels);
+        let folded = self.fold(account);
+        // (The entry is locked until it is stored, too.)
+        let entry = self.account_channels.entry(folded.clone());
+        if self
+            .accounts
+            .info(account)
+            .is_some_and(|i| i.created_ms != created_ms)
+        {
+            return;
+        }
+        let left = crate::chanreg::AccountChannels {
+            created_ms: Some(created_ms),
+            channels,
+        };
+        if let Some(store) = self.chanreg.get() {
+            store.save_account_channels(&folded, Some(&left));
+        }
+        match entry {
+            Entry::Occupied(mut known) => {
+                known.insert(left);
+            }
+            Entry::Vacant(free) => {
+                free.insert(left);
+            }
+        }
     }
 
-    /// The channels an account was last in (and forget them).
+    /// The channels that the account created at `created_ms` was last in
+    /// (and forget them). Never those of another account of that name.
     #[must_use]
-    pub fn take_account_channels(&self, account: &str) -> Vec<String> {
-        let folded = self.fold(account);
-        if let Some(store) = self.chanreg.get() {
-            store.save_account_channels(&folded, &[]);
+    pub fn take_account_channels(&self, account: &str, created_ms: u64) -> Vec<String> {
+        self.forget_account_channels(&self.fold(account), |left| {
+            left.created_ms.is_none_or(|t| t == created_ms)
+        })
+    }
+
+    /// Forget the channels remembered for the account name `folded` if they
+    /// are `those`, and return them.
+    fn forget_account_channels(
+        &self,
+        folded: &str,
+        those: impl FnOnce(&crate::chanreg::AccountChannels) -> bool,
+    ) -> Vec<String> {
+        use dashmap::mapref::entry::Entry;
+        let Entry::Occupied(known) = self.account_channels.entry(folded.to_owned()) else {
+            return Vec::new();
+        };
+        if !those(known.get()) {
+            return Vec::new();
         }
-        self.account_channels
-            .remove(&folded)
-            .map(|(_, v)| v)
-            .unwrap_or_default()
+        if let Some(store) = self.chanreg.get() {
+            store.save_account_channels(folded, None);
+        }
+        known.remove().channels
+    }
+
+    /// Forget the channels remembered for accounts that are gone, or that
+    /// have another one of their name now. (The accounts are all loaded.)
+    pub(crate) fn forget_channels_of_gone_accounts(&self) {
+        let names: Vec<String> = self
+            .account_channels
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for folded in names {
+            let _ = self.forget_account_channels(&folded, |left| {
+                self.accounts
+                    .info(&folded)
+                    .is_none_or(|now| left.created_ms.is_some_and(|t| t != now.created_ms))
+            });
+        }
     }
 
     /// Whether `ip` is the address of a trusted WEBIRC gateway (its users are
@@ -6695,6 +6759,7 @@ impl Server {
         // Self-registered accounts survive a REHASH: re-apply the persisted set
         // on top of the config seed (config-defined names win on collision).
         self.restore_persisted_accounts();
+        self.forget_channels_of_gone_accounts();
         Ok(())
     }
 
@@ -7041,6 +7106,7 @@ impl Server {
         propagate: bool,
     ) -> AccountDrop {
         let mut outcome = AccountDrop::Dropped;
+        let created_ms;
         let folded = self.fold(name);
         let updated_ms = self
             .accounts
@@ -7056,6 +7122,7 @@ impl Server {
             let Some(record) = self.accounts.take_managed_if(name, older_than, checked) else {
                 return AccountDrop::Refused;
             };
+            created_ms = record.created_ms;
             // Only a deletion that is stored counts: otherwise the account
             // (with its login tokens) would come back at the next start.
             // It stays, and the drop can be retried.
@@ -7102,6 +7169,10 @@ impl Server {
             });
         }
         self.read_markers.remove(&format!("a\0{folded}"));
+        // (Not those of one registered since.)
+        let _ = self.forget_account_channels(&folded, |left| {
+            left.created_ms.is_none_or(|t| t <= created_ms)
+        });
         self.history.erase_account_dms(name);
         if let Some(host) = self.filehost.get().cloned() {
             let account = folded.clone();

@@ -128,6 +128,15 @@ impl AccessLevel {
 
 pub use crate::account::AccountRecord;
 
+/// The channels an account was in when it left (`[multiclient] rejoin`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountChannels {
+    /// When the account was created: which one of its name it is. `None`:
+    /// stored by a version that did not note it (before 1.17).
+    pub created_ms: Option<u64>,
+    pub channels: Vec<String>,
+}
+
 /// A synchronous SQLite store for channel registrations.
 #[derive(Debug)]
 pub struct ChanRegStore {
@@ -186,6 +195,8 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising the account channel table")?;
+        Self::add_column(&connection, "account_channels", "created_ms", "INTEGER")
+            .context("migrating the account channel table")?;
         connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS e2ee_devices (
@@ -582,20 +593,24 @@ impl ChanRegStore {
         }
     }
 
-    /// Store (or with an empty list, clear) the channels an account was in,
-    /// for `[multiclient] rejoin` (best-effort; logs on failure).
-    pub fn save_account_channels(&self, folded: &str, channels: &[String]) {
+    /// Store (or with `None`, clear) the channels an account was in, for
+    /// `[multiclient] rejoin` (best-effort; logs on failure).
+    pub fn save_account_channels(&self, folded: &str, left: Option<&AccountChannels>) {
         let connection = self.connection.lock();
-        let result = if channels.is_empty() {
-            connection.execute(
+        let result = match left {
+            None => connection.execute(
                 "DELETE FROM account_channels WHERE folded = ?1",
                 params![folded],
-            )
-        } else {
-            connection.execute(
-                "INSERT OR REPLACE INTO account_channels (folded, channels) VALUES (?1, ?2)",
-                params![folded, channels.join(",")],
-            )
+            ),
+            Some(left) => connection.execute(
+                "INSERT OR REPLACE INTO account_channels (folded, channels, created_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    folded,
+                    left.channels.join(","),
+                    left.created_ms.map(|t| t as i64)
+                ],
+            ),
         };
         if let Err(err) = result {
             warn!(%err, account = %folded, "saving the account's channels failed");
@@ -817,21 +832,22 @@ impl ChanRegStore {
 
     /// Every account's remembered channels.
     #[must_use]
-    pub fn load_account_channels(&self) -> Vec<(String, Vec<String>)> {
+    pub fn load_account_channels(&self) -> Vec<(String, AccountChannels)> {
         let connection = self.connection.lock();
-        let Ok(mut stmt) = connection.prepare("SELECT folded, channels FROM account_channels")
+        let Ok(mut stmt) =
+            connection.prepare("SELECT folded, channels, created_ms FROM account_channels")
         else {
             return Vec::new();
         };
         let rows = stmt.query_map([], |row| {
             let channels: String = row.get(1)?;
+            let channels = channels.split(',').filter(|c| !c.is_empty());
             Ok((
                 row.get::<_, String>(0)?,
-                channels
-                    .split(',')
-                    .filter(|c| !c.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
+                AccountChannels {
+                    created_ms: row.get::<_, Option<i64>>(2)?.map(|t| t as u64),
+                    channels: channels.map(str::to_owned).collect(),
+                },
             ))
         });
         match rows {

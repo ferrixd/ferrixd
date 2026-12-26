@@ -1455,7 +1455,8 @@ impl Session {
         if let Some(account) = &account
             && self.server.multiclient_policy().rejoin
         {
-            for channel in self.server.take_account_channels(account) {
+            let login = self.account_created_ms.unwrap_or(0);
+            for channel in self.server.take_account_channels(account, login) {
                 self.join_one(&channel, None);
             }
         }
