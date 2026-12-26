@@ -60,7 +60,8 @@ Test references are `<file>::<test>`:
 | 23 | Host names of clients | Bans, operator hosts | Cloaking | P2 | covered | `integration::bans_and_operator_hosts_may_name_a_host`, `integration::a_cloak_hides_the_host_name` |
 | 24 | `SILENCE` | `TAGMSG`, `INVITE`, multiline | Message history, search | P1 | covered | `integration::silence_covers_tagmsg_invite_and_the_history` |
 | 25 | WASM plugins | Bots | `KILL` and bans | P2 | covered | `integration::a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban` |
-| 26 | Reactions (`TAGMSG`) | `CHATHISTORY` pages and their limit | `draft/event-playback`, `SILENCE` | P1 | covered | `integration::reactions_come_with_their_message_in_the_history`, `integration::a_reaction_in_a_direct_message_follows_its_account_and_ends_with_a_redaction`, `integration::a_silenced_reaction_does_not_come_with_its_message` |
+| 26 | Bot mode | Multiline, message history | Federation, anonymous channels | P2 | covered | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
+| 28 | Reactions (`TAGMSG`) | `CHATHISTORY` pages and their limit | `draft/event-playback`, `SILENCE` | P1 | covered | `integration::reactions_come_with_their_message_in_the_history`, `integration::a_reaction_in_a_direct_message_follows_its_account_and_ends_with_a_redaction`, `integration::a_silenced_reaction_does_not_come_with_its_message` |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover
@@ -91,6 +92,7 @@ it came back.
 | 1.16.0 | The first to join an empty registered channel became its operator, also from a linked server | `integration::an_empty_registered_channel_gives_nobody_operator_status`, `federation::joining_an_empty_registered_channel_elsewhere_makes_no_operator` |
 | 1.16.0 | `NAMES` and `WHO` showed `+i` users of linked servers | `federation::remote_users_are_as_visible_as_local_ones` |
 | 1.16.1 | A client that requested both versions of `draft/metadata` was refused all its capabilities | `integration::both_metadata_versions_at_once_mean_version_3` |
+| 1.17.0 | The start of a bot's multiline batch, and its messages in history, had no `bot` tag | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
 
 ## Keeping it current
 

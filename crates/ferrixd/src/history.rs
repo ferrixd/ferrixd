@@ -231,6 +231,8 @@ pub struct StoredMessage {
     /// delivered to, because it had silenced the sender: it stays out of that
     /// user's history, and in the sender's.
     pub withheld_from: Option<String>,
+    /// Whether the sender was a bot (`+B`) at send time, for the `bot` tag.
+    pub bot: bool,
 }
 
 impl StoredMessage {
@@ -1085,6 +1087,7 @@ mod tests {
     fn msg(id: u64, t: u64) -> Arc<StoredMessage> {
         Arc::new(StoredMessage {
             withheld_from: None,
+            bot: false,
             msgid: format!("{id:016x}"),
             time_ms: t,
             source: "n!u@h".to_owned(),
