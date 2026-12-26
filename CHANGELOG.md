@@ -15,6 +15,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   messages with it, as they were delivered. Messages stored before this version
   stay without it. The database gets a new column by itself, and an older server
   can go on with it.
+- **Web client: a conversation opened while still connecting is loaded.** The chat
+  shows before the login is done. A conversation opened that early stayed at
+  "Loading messages…" with several `You have not registered` errors, or looked empty.
+  Its history and read marker are now requested once connected, also after a lost
+  connection, and only registration commands go out before that.
 
 ## [1.16.1] — 2026-12-24
 
