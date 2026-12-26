@@ -78,6 +78,22 @@ export async function open(page: Page, name: string): Promise<void> {
   await expect(composer(page, name)).toBeVisible();
 }
 
+/** Until a browser of `account` has published its encryption keys. What is
+ * written before that is not for it. */
+export async function keysPublished(server: Ferrixd, account: string): Promise<void> {
+  const user = await IrcUser.connect(server.ircPort, unique('keys'));
+  try {
+    await expect
+      .poll(() => {
+        user.send(`KEYS DEVICES ${account}`);
+        return user.lines.some((l) => l.includes('KEYS DEVICE '));
+      })
+      .toBe(true);
+  } finally {
+    user.close();
+  }
+}
+
 export const composer = (page: Page, name: string) => page.getByRole('textbox', { name: `Message ${name}` });
 
 export async function say(page: Page, name: string, text: string): Promise<void> {

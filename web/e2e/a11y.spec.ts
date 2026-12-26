@@ -1,7 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 
-import { composer, connect, expect, line, open, register, say, test, unique } from './fixtures.ts';
+import { composer, connect, expect, keysPublished, line, open, register, say, test, unique } from './fixtures.ts';
 import { Ferrixd } from './server.ts';
 
 /** WCAG 2.0, 2.1 and 2.2, levels A and AA, as far as a machine can tell. */
@@ -160,6 +160,7 @@ for (const scheme of ['light', 'dark'] as const) {
         const page = await (await browser.newContext({ colorScheme: scheme })).newPage();
         await register(page, server, account, 'correct horse battery');
         await expect(page.getByText('Account registered and logged in')).toBeVisible();
+        await keysPublished(server, account);
         pages.push(page);
       }
       const [alice, bob] = pages as [Page, Page];

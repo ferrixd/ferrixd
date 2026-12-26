@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import type { Browser, Page } from '@playwright/test';
 
-import { composer, expect, line, open, register, say, test as base, unique } from './fixtures.ts';
+import { composer, expect, keysPublished, line, open, register, say, test as base, unique } from './fixtures.ts';
 import { Ferrixd } from './server.ts';
 
 const test = base.extend<object, { server: Ferrixd }>({
@@ -29,6 +29,7 @@ async function person(browser: Browser, server: Ferrixd, account: string): Promi
   await register(page, server, account, PASSWORD);
   // (The server takes its time to hash the password.)
   await expect(page.getByText('Account registered and logged in')).toBeVisible();
+  await keysPublished(server, account);
   return page;
 }
 
