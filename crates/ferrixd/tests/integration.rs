@@ -4295,6 +4295,251 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
     );
 }
 
+/// The capabilities a client needs for the commands of bots.
+const BOT_CMDS: &str = "message-tags batch echo-message labeled-response draft/bot-cmds";
+
+fn b64(json: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(json)
+}
+
+/// A server whose bot `helper` in #help knows the command `weather`. The
+/// plugin sends alice what it is called with, and answers "sunny".
+async fn weather_bot() -> ConnContext {
+    use std::collections::HashMap;
+    let list = r#"{"commands":[{"name":"weather","description":"Look it up","contexts":["public","private"],"options":[{"name":"city","type":"string","required":true}]},{"name":"purge","description":"Clean up","contexts":["private"],"requires":{"min-channel-rank":"op"}}]}"#;
+    let say = r##"{"target":"alice","text":"sunny","reply_to":"m1","notice":true,"channel_context":"#help"}"##;
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let wat = format!(
+        r##"(module
+          (import "ferrix" "bot_commands" (func $describe (param i32 i32) (result i32)))
+          (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+          (import "ferrix" "send_notice" (func $tell (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (data (i32.const 1024) "{}")
+          (data (i32.const 2048) "alice")
+          (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+          (func (export "ferrix_on_bot_status") (param i32 i32) (result i32)
+            (drop (call $describe (i32.const 0) (i32.const {})))
+            (i32.const 0))
+          (func (export "ferrix_on_bot_command") (param $p i32) (param $n i32) (result i32)
+            (drop (call $tell (i32.const 2048) (i32.const 5) (local.get $p) (local.get $n)))
+            (drop (call $say (i32.const 1024) (i32.const {})))
+            (i32.const 0)))"##,
+        esc(list),
+        esc(say),
+        list.len(),
+        say.len()
+    );
+    let ctx = test_context();
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&HashMap::from([(
+        "weather".to_owned(),
+        vec!["bot".to_owned(), "send_notice".to_owned()],
+    )]));
+    host.load_bytes("weather", &wat::parse_str(&wat).unwrap())
+        .unwrap();
+    ctx.server.attach_plugins(host);
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "weather",
+        &ferrixd::config::BotConfig {
+            nick: "helper".to_owned(),
+            realname: "Help bot".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: true,
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ctx
+}
+
+#[tokio::test]
+async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
+    let ctx = weather_bot().await;
+    let mut alice = client(&ctx, 9972, "alice", BOT_CMDS, &["#help"]).await;
+    alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
+    let list = alice.expect("+draft/bot-cmds=").await;
+    assert!(list.contains(":helper!"), "{list}");
+    let value = list
+        .rsplit("+draft/bot-cmds=")
+        .next()
+        .and_then(|v| v.split([';', ' ']).next())
+        .unwrap();
+    let json = {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(value);
+        serde_json::from_slice::<serde_json::Value>(&bytes.unwrap()).unwrap()
+    };
+    assert_eq!(json["commands"][0]["name"], "weather");
+
+    // A call that fits reaches the plugin, with what the server knows.
+    let call = b64(r#"{"name":"weather","options":{"city":"Berlin"}}"#);
+    alice
+        .send(&format!("@+draft/bot-cmd={call} TAGMSG #help"))
+        .await;
+    let event = alice.expect(r#""command":"weather""#).await;
+    for part in [
+        r#""source":"alice""#,
+        r#""context":"public""#,
+        r##""channel":"#help""##,
+        r#""options":{"city":"Berlin"}"#,
+        r#""msgid":"#,
+    ] {
+        assert!(event.contains(part), "{part}: {event}");
+    }
+    let answer = alice.expect("sunny").await;
+    assert!(
+        answer.contains("+reply=m1") && answer.contains("+draft/channel-context=#help"),
+        "{answer}"
+    );
+
+    // The others get an error and never reach it.
+    for (json, target, code) in [
+        (r#"{"name":"weather"}"#, "#help", "INVALID_OPTIONS"),
+        (r#"{"name":"nope"}"#, "helper", "INVALID_COMMAND"),
+        (
+            r#"{"name":"weather","options":{"city":"x"}}"#,
+            "helper",
+            "BAD_CONTEXT",
+        ),
+        (
+            r##"{"name":"purge","channel":"#help"}"##,
+            "helper",
+            "NOT_PERMITTED",
+        ),
+        (
+            r##"{"name":"purge","channel":"#other"}"##,
+            "helper",
+            "BAD_CONTEXT",
+        ),
+    ] {
+        alice
+            .send(&format!("@+draft/bot-cmd={} TAGMSG {target}", b64(json)))
+            .await;
+        let got = alice.expect(" NOTICE alice ").await;
+        assert!(
+            got.contains(&format!("+draft/bot-cmd-error={code};+reply=")),
+            "{json}: {got}"
+        );
+        assert!(!got.contains(r#""command""#), "{got}");
+    }
+
+    // In a channel, a name the bot does not know may be another bot's.
+    let other = b64(r#"{"name":"nope"}"#);
+    alice
+        .send(&format!("@+draft/bot-cmd={other} TAGMSG #help"))
+        .await;
+    alice.send("PING quiet").await;
+    let got = alice.expect("PONG").await;
+    assert!(!got.contains("bot-cmd-error"), "{got}");
+}
+
+/// Send `pieces` to `target` in a batch of `draft/bot-cmds`.
+async fn send_commands(bot: &mut Conn, target: &str, pieces: &[&str]) {
+    bot.send(&format!("BATCH +l draft/bot-cmds {target}")).await;
+    for piece in pieces {
+        bot.send(&format!("@batch=l;+draft/bot-cmds={piece} TAGMSG {target}"))
+            .await;
+    }
+    bot.send("BATCH -l").await;
+}
+
+/// What a client gets of the pieces "aaaa" and "bbbb": them, in one batch.
+fn assert_in_one_batch(got: &str) {
+    let lines: Vec<&str> = got.lines().filter(|l| l.contains("abot!")).collect();
+    let [start, first, second, end] = lines[..] else {
+        panic!("{got}");
+    };
+    let reference = start.split("BATCH +").nth(1).unwrap();
+    let reference = reference.strip_suffix(" draft/bot-cmds").unwrap();
+    for (line, piece) in [(first, "aaaa"), (second, "bbbb")] {
+        assert!(line.contains(&format!("batch={reference};")), "{got}");
+        assert!(line.contains(&format!("+draft/bot-cmds={piece}")), "{got}");
+        assert!(!line.contains("ferrix.chat/batch"), "{got}");
+    }
+    assert!(end.ends_with(&format!("BATCH -{reference}")), "{got}");
+}
+
+#[tokio::test]
+async fn a_long_list_of_commands_arrives_in_one_batch() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botcmds").await;
+    let mut abot = client(&hub_ctx, 13420, "abot", BOT_CMDS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13421, "here", BOT_CMDS, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13422, "there", BOT_CMDS, &["#t"]).await;
+    // Has the tags, but cannot read a batch: a piece alone is of no use.
+    let mut plain = client(&leaf_ctx, 13423, "plain", "message-tags", &["#t"]).await;
+    abot.expect("plain!").await;
+    for (nick, conn) in [("here", &mut here), ("there", &mut there)] {
+        conn.sync().await;
+        send_commands(&mut abot, nick, &["aaaa", "bbbb"]).await;
+        assert_in_one_batch(&conn.expect("BATCH -").await);
+        // The echo.
+        assert_in_one_batch(&abot.expect("BATCH -").await);
+    }
+    send_commands(&mut abot, "plain", &["aaaa", "bbbb"]).await;
+    abot.send("PRIVMSG plain :done").await;
+    let got = plain.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+}
+
+#[tokio::test]
+async fn a_batch_of_commands_is_checked() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9973, "abot", BOT_CMDS, &["#t"]).await;
+    let mut bob = client(&ctx, 9974, "bob", BOT_CMDS, &["#t"]).await;
+    abot.expect("bob!").await;
+    abot.send("BATCH +c draft/bot-cmds #t").await;
+    abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+    abot.send("BATCH -c").await;
+    let long = "a".repeat(3000);
+    let too_much: Vec<&str> = std::iter::repeat_n(long.as_str(), 11).collect();
+    for pieces in [&[][..], &["not*base64"], &too_much] {
+        send_commands(&mut abot, "bob", pieces).await;
+        abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+    }
+    for line in [
+        "@batch=l PRIVMSG bob :x",
+        "@batch=l;+draft/bot-cmds=aaaa TAGMSG abot",
+        "@batch=l;+typing=active TAGMSG bob",
+    ] {
+        abot.send("BATCH +l draft/bot-cmds bob").await;
+        abot.send(line).await;
+        abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+        abot.send("BATCH -l").await;
+    }
+    abot.send("PRIVMSG bob :done").await;
+    let got = bob.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+    // Without the capability, the type is unknown.
+    let mut old = client(&ctx, 9975, "old", "message-tags batch", &[]).await;
+    old.send("BATCH +l draft/bot-cmds bob").await;
+    old.expect("FAIL BATCH UNKNOWN_TYPE l draft/bot-cmds").await;
+}
+
+/// Questions for commands and their answers are of the moment, even with a
+/// tag that keeps others in the history.
+#[tokio::test]
+async fn questions_for_commands_are_not_kept() {
+    let ctx = test_context();
+    let caps = "message-tags batch server-time draft/chathistory draft/event-playback";
+    let mut alice = client(&ctx, 9976, "alice", caps, &["#t"]).await;
+    for tag in [
+        "+draft/bot-cmds-query",
+        "+draft/bot-cmds=aaaa",
+        "+draft/bot-cmds-changed",
+    ] {
+        alice
+            .send(&format!("@+draft/persist;{tag} TAGMSG #t"))
+            .await;
+    }
+    alice.send("@+draft/persist;+x=kept TAGMSG #t").await;
+    let replay = reply(&mut alice, "CHATHISTORY LATEST #t * 10").await;
+    assert!(replay.contains("+x=kept"), "{replay}");
+    assert!(!replay.contains("bot-cmds"), "{replay}");
+}
+
 #[tokio::test]
 async fn plugin_network_actions_are_audited_to_operators() {
     let ctx = test_context_with_oper("root", pw("pw"));

@@ -7,7 +7,12 @@
 //! instead. From that mailbox the bot reports mentions and private messages
 //! to its plugin (`ferrix_on_bot_message`), which answers with `bot_say`.
 //! `ferrix_on_bot_status` tells the plugin when its bot comes and goes.
+//!
+//! A plugin can describe commands (`bot_commands`, `draft/bot-cmds`). The bot
+//! then answers clients that ask for them, refuses calls that do not fit the
+//! description, and hands the others to `ferrix_on_bot_command`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +23,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::botcmds::{self, Call, Context, List, Rank, Refusal};
 use crate::config::BotConfig;
 use crate::session::Session;
 use crate::state::{ClientEntry, Outbound, Server};
@@ -26,6 +32,11 @@ use crate::state::{ClientEntry, Outbound, Server};
 const MAX_SAY_LINES: usize = 8;
 /// Longest single line a bot sends (bytes, split on char boundaries).
 const MAX_LINE_BYTES: usize = 400;
+/// Somebody who asks for the commands again within this time gets no answer:
+/// a list is much longer than the question.
+const ASK_AGAIN: Duration = Duration::from_secs(3);
+/// Most users remembered for [`ASK_AGAIN`].
+const MAX_ASKED: usize = 256;
 
 /// A command from a plugin to its bot.
 #[derive(Debug, Clone)]
@@ -44,13 +55,19 @@ pub enum BotCommand {
         reply_to: Option<String>,
         /// NOTICE instead of PRIVMSG.
         notice: bool,
+        /// The channel a private message is about (`+draft/channel-context`).
+        context: Option<String>,
     },
+    /// The description of its commands is a new one.
+    CommandsChanged,
 }
 
 /// The running bots, by owning plugin.
 #[derive(Debug, Default)]
 pub struct Bots {
     handles: DashMap<String, mpsc::Sender<BotCommand>>,
+    /// The commands each plugin described. They outlast the bot's connection.
+    lists: DashMap<String, Arc<List>>,
 }
 
 impl Bots {
@@ -60,6 +77,15 @@ impl Bots {
         self.handles
             .get(plugin)
             .is_some_and(|tx| tx.try_send(command).is_ok())
+    }
+
+    /// `plugin` describes its bot's commands. Its channels hear of it if they
+    /// are other ones than before.
+    pub fn describe(&self, plugin: &str, list: List) {
+        let list = Arc::new(list);
+        if self.lists.insert(plugin.to_owned(), list.clone()) != Some(list) {
+            self.send(plugin, BotCommand::CommandsChanged);
+        }
     }
 
     /// Whether `plugin`'s bot is there.
@@ -166,7 +192,10 @@ async fn bot_task(
     }
     let peer: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 0));
     let mut session = Session::new(server.clone(), entry.clone(), peer, None);
-    run(&mut session, "CAP REQ :message-tags server-time");
+    run(
+        &mut session,
+        "CAP REQ :message-tags server-time batch draft/bot-cmds",
+    );
     let mut nick = config.nick.clone();
     for _ in 0..4 {
         run(&mut session, &format!("NICK {nick}"));
@@ -198,6 +227,7 @@ async fn bot_task(
     }
     info!(event = "plugin.bot_up", %plugin, %nick, "plugin bot connected");
     tell(server, plugin, &nick, None);
+    let mut asked = HashMap::new();
 
     let reason = loop {
         tokio::select! {
@@ -213,6 +243,12 @@ async fn bot_task(
                 let bytes = match line {
                     Outbound::Line(bytes) | Outbound::Close(bytes) => bytes,
                 };
+                for payload in calls(&mut session, plugin, &bytes, &mut asked) {
+                    if let Some(plugins) = server.plugins() {
+                        let outcome = plugins.on_bot_command(plugin, &payload);
+                        server.apply_plugin_actions(outcome.actions);
+                    }
+                }
                 for payload in addressed_payloads(&bytes, &entry.nick()) {
                     if let Some(plugins) = server.plugins() {
                         let outcome = plugins.on_bot_message(plugin, &payload);
@@ -249,15 +285,224 @@ fn execute(session: &mut Session, command: BotCommand) {
             text,
             reply_to,
             notice,
+            context,
         } => {
             let verb = if notice { "NOTICE" } else { "PRIVMSG" };
-            let tag = reply_to
-                .map(|id| format!("@+reply={id};+draft/reply={id} "))
-                .unwrap_or_default();
+            let tag = answer_tags(reply_to.as_deref(), context.as_deref());
             for line in split_lines(&text) {
                 run(session, &format!("{tag}{verb} {target} :{line}"));
             }
         }
+        BotCommand::CommandsChanged => {
+            let channels = session.entry.data.lock().channels.clone();
+            for folded in &channels {
+                if let Some(channel) = session.server.find_channel(folded) {
+                    let name = channel.data.lock().name.clone();
+                    run(session, &format!("@{} TAGMSG {name}", botcmds::CHANGED_TAG));
+                }
+            }
+        }
+    }
+}
+
+/// The tags of an answer to the message `reply_to` about the channel
+/// `context`, under the ratified and the draft names.
+fn answer_tags(reply_to: Option<&str>, context: Option<&str>) -> String {
+    let mut tags = Vec::new();
+    if let Some(id) = reply_to {
+        tags.push(format!("+reply={id};+draft/reply={id}"));
+    }
+    if let Some(channel) = context {
+        let channel = ferrix_protocol::tags::escape_value(channel);
+        tags.push(format!(
+            "+channel-context={channel};+draft/channel-context={channel}"
+        ));
+    }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!("@{} ", tags.join(";"))
+    }
+}
+
+/// Look for `draft/bot-cmds` tags in a queue entry: answer who asks for the
+/// commands and who calls one wrongly, and return the other calls as events
+/// for the plugin.
+fn calls(
+    session: &mut Session,
+    plugin: &str,
+    bytes: &[u8],
+    asked: &mut HashMap<String, Instant>,
+) -> Vec<String> {
+    let server = session.server.clone();
+    let Some(list) = server.bots.lists.get(plugin).map(|l| l.value().clone()) else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r\n").unwrap_or(line);
+        // Every message in the bot's channels comes by here.
+        if !line.starts_with(b"@") {
+            continue;
+        }
+        let Ok(message) = Message::parse(line) else {
+            continue;
+        };
+        let Command::Named(verb) = message.command else {
+            continue;
+        };
+        let (Some(source), Some(target)) = (message.source.as_ref(), message.params.first()) else {
+            continue;
+        };
+        let nick = session.entry.nick();
+        if !verb.eq_ignore_ascii_case("TAGMSG") || server.fold(source.name) == server.fold(&nick) {
+            continue;
+        }
+        if message.tag(botcmds::QUERY_TAG).is_some() {
+            if may_ask(asked, server.fold(source.name)) {
+                send_list(session, &list, source.name);
+            }
+            continue;
+        }
+        let Some(call) = message
+            .tag(botcmds::CALL_TAG)
+            .flatten()
+            .and_then(|value| Call::decode(value))
+        else {
+            continue;
+        };
+        let (_, place) = crate::command::split_status(&server, target);
+        let (context, channel) = if server.is_channel(place) {
+            // Everybody sees it: it is for this bot if it names it, or a
+            // command only this bot may have.
+            let named = call
+                .bot
+                .as_ref()
+                .map(|b| server.fold(b) == server.fold(&nick));
+            if named == Some(false) || (named.is_none() && !list.has(&call.name)) {
+                continue;
+            }
+            (Context::Public, Some(place))
+        } else {
+            match call.channel.as_deref() {
+                Some(channel) => (Context::Private, Some(channel)),
+                None => (Context::Pm, None),
+            }
+        };
+        let caller = Caller::find(&server, source.name, channel, session.entry.id);
+        let checked = if channel.is_some() && caller.channel.is_none() {
+            Err(Refusal {
+                code: "BAD_CONTEXT",
+                text: "You and the bot have to be in that channel".to_owned(),
+            })
+        } else {
+            list.check(&call, context, caller.rank, caller.account.is_some())
+        };
+        let msgid = message.tag("msgid").flatten().map(|v| v.to_string());
+        match checked {
+            Ok(options) => events.push(
+                json!({
+                    "source": source.name,
+                    "account": caller.account,
+                    "context": context.name(),
+                    "channel": caller.channel,
+                    "command": call.name.to_ascii_lowercase(),
+                    "options": options,
+                    "msgid": msgid,
+                })
+                .to_string(),
+            ),
+            Err(refusal) => {
+                let tags = answer_tags(msgid.as_deref(), caller.channel.as_deref());
+                let tags = tags.trim_start_matches('@').trim_end();
+                run(
+                    session,
+                    &format!(
+                        "@{}={};{tags} NOTICE {} :{}",
+                        botcmds::ERROR_TAG,
+                        refusal.code,
+                        source.name,
+                        refusal.text
+                    ),
+                );
+            }
+        }
+    }
+    events
+}
+
+/// Whether `who` gets an answer now (see [`ASK_AGAIN`]).
+fn may_ask(asked: &mut HashMap<String, Instant>, who: String) -> bool {
+    let now = Instant::now();
+    asked.retain(|_, at| now.duration_since(*at) < ASK_AGAIN);
+    if asked.len() >= MAX_ASKED || asked.contains_key(&who) {
+        return false;
+    }
+    asked.insert(who, now);
+    true
+}
+
+/// Send `list` to `nick`, in a batch if it does not fit into one message.
+fn send_list(session: &mut Session, list: &List, nick: &str) {
+    let pieces = list.pieces();
+    let tag = botcmds::LIST_TAG;
+    if let [piece] = pieces.as_slice() {
+        run(session, &format!("@{tag}={piece} TAGMSG {nick}"));
+        return;
+    }
+    let kind = botcmds::BATCH_TYPE;
+    run(session, &format!("BATCH +list {kind} {nick}"));
+    for piece in &pieces {
+        let line = format!("@batch=list;{tag}={piece} TAGMSG {nick}");
+        if let Ok(message) = Message::parse(line.as_bytes()) {
+            session.try_multiline_accumulate(&message);
+        }
+    }
+    run(session, "BATCH -list");
+}
+
+/// Who calls a command. The server knows, so nothing is taken from tags.
+#[derive(Debug, Default)]
+struct Caller {
+    account: Option<String>,
+    /// The channel's name, if both the caller and the bot are in it.
+    channel: Option<String>,
+    rank: Option<Rank>,
+}
+
+impl Caller {
+    fn find(server: &Server, nick: &str, channel: Option<&str>, bot: u64) -> Self {
+        let folded = server.fold(nick);
+        let local = server.find_client(&folded);
+        let account = match &local {
+            Some(client) => client.data.lock().account.clone(),
+            None => server.find_remote_user(&folded).and_then(|u| u.account),
+        };
+        let mut caller = Caller {
+            account,
+            ..Caller::default()
+        };
+        let Some(channel) = channel.and_then(|name| server.find_channel(&server.fold(name))) else {
+            return caller;
+        };
+        let data = channel.data.lock();
+        let prefix = match &local {
+            Some(client) => data.members.get(&client.id).map(|m| m.prefix),
+            None => data
+                .remote_members
+                .values()
+                .find(|m| server.fold(&m.nick) == folded)
+                .map(|m| m.prefix),
+        };
+        if let Some(prefix) = prefix.filter(|_| data.members.contains_key(&bot)) {
+            caller.channel = Some(data.name.clone());
+            caller.rank = if prefix.op {
+                Some(Rank::Op)
+            } else {
+                prefix.voice.then_some(Rank::Voice)
+            };
+        }
+        caller
     }
 }
 

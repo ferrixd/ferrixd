@@ -75,7 +75,7 @@ increase(ferrixd_plugin_traps_total[15m]) > 0
 
 `ferrixd_plugin_actions_total{plugin,action}` counts every action the
 server applied for a plugin (`kline`, `gline`, `connect`, `squit`, `http`,
-`bot_join`, `bot_part`, `bot_say`, …).
+`bot_join`, `bot_part`, `bot_say`, `bot_commands`, …).
 
 Label cardinality is bounded by the number of `.wasm` files in `[plugins].dir`.
 

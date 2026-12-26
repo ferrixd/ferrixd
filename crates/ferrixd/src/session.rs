@@ -172,6 +172,9 @@ pub struct MultilineBatch {
     /// and never to another that took the name meanwhile (see
     /// [`BoundTarget`]). `None` for a channel that did not exist then.
     pub bound: Option<BoundTarget>,
+    /// The pieces of a list of commands, if this is a batch of
+    /// `draft/bot-cmds` and not of `draft/multiline`.
+    pub bot_cmds: Option<Vec<String>>,
 }
 
 /// The channel or user a multiline batch was opened for.
@@ -618,6 +621,10 @@ impl Session {
         let Command::Named(name) = msg.command else {
             return false;
         };
+        if multiline.bot_cmds.is_some() {
+            self.accumulate_bot_cmds(name, msg);
+            return true;
+        }
         let is_notice = name.eq_ignore_ascii_case("NOTICE");
         if !is_notice && !name.eq_ignore_ascii_case("PRIVMSG") {
             if multiline.failed {
@@ -691,6 +698,48 @@ impl Session {
         multiline.bytes += usize::from(!multiline.lines.is_empty() && !concat) + text.len();
         multiline.lines.push(((*text).to_owned(), concat));
         true
+    }
+
+    /// A message in the open batch of `draft/bot-cmds`: a `TAGMSG` to the
+    /// batch's target with a piece of the list. Other tags on it are ignored.
+    fn accumulate_bot_cmds(&mut self, command: &str, msg: &Message<'_>) {
+        let casemapping = self.server.info.casemapping;
+        let Some(batch) = self.multiline.as_mut().filter(|b| !b.failed) else {
+            return;
+        };
+        let target = msg.params.first().copied().unwrap_or_default();
+        let piece = msg.tag(crate::botcmds::LIST_TAG).flatten();
+        let problem = match (&mut batch.bot_cmds, piece) {
+            _ if !command.eq_ignore_ascii_case("TAGMSG") => "The batch may only contain TAGMSG",
+            _ if casemapping.fold(target) != casemapping.fold(&batch.target) => {
+                "Every message goes to the target of the batch"
+            }
+            (Some(pieces), Some(piece)) => {
+                // base64: it stands in a tag as it is.
+                if piece.is_empty()
+                    || !piece
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                {
+                    "The list must be base64"
+                } else if pieces.len() >= crate::botcmds::MAX_PARTS
+                    || batch.bytes + piece.len() > crate::botcmds::MAX_BATCH_BYTES
+                {
+                    "The list is too long"
+                } else {
+                    batch.bytes += piece.len();
+                    pieces.push(piece.to_string());
+                    return;
+                }
+            }
+            _ => "A message has no +draft/bot-cmds tag",
+        };
+        batch.failed = true;
+        batch.bot_cmds = Some(Vec::new());
+        let label = batch.label.take();
+        self.under_label(label, |this| {
+            this.fail("BATCH", "BOT_CMDS_INVALID", &[], problem);
+        });
     }
 
     /// Take the active label away from the current command (its response is
@@ -1931,6 +1980,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
+            bot_cmds: None,
         }
     }
 

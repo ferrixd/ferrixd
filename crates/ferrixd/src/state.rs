@@ -3170,6 +3170,7 @@ impl Server {
                     text,
                     reply_to,
                     notice,
+                    context,
                 } => {
                     self.audit_plugin_action(&plugin, "bot_say", &target, "queued", false);
                     self.bots.send(
@@ -3179,8 +3180,13 @@ impl Server {
                             text,
                             reply_to,
                             notice,
+                            context,
                         },
                     );
+                }
+                Action::BotCommands { plugin, list } => {
+                    self.audit_plugin_action(&plugin, "bot_commands", "", "queued", false);
+                    self.bots.describe(&plugin, list);
                 }
             }
         }
@@ -6266,6 +6272,8 @@ impl Server {
         origin: Option<(String, u64)>,
     ) {
         let (account, bot, oper) = self.remote_source_meta(source);
+        let marked = tags;
+        let (part, tags) = crate::botcmds::Part::unmark(tags);
         // Call signalling only ever goes to a user, and only to connections
         // that negotiated `ferrix.chat/calls` (never as chat to others).
         let call_frame = tags
@@ -6332,12 +6340,7 @@ impl Server {
             // Kept like on the sender's server: reactions, their withdrawal
             // and `+draft/persist` replay to event-playback clients here too
             // (typing and other ephemeral tags do not).
-            let persist = tags.split(';').any(|t| {
-                matches!(
-                    t.split('=').next(),
-                    Some("+draft/persist" | "+draft/react" | "+draft/unreact")
-                )
-            });
+            let persist = crate::history::tags_are_kept(tags);
             if persist && !hides_members && status.is_none() {
                 self.record_channel_history(
                     &folded,
@@ -6375,12 +6378,7 @@ impl Server {
                 .unwrap_or_else(|| (self.history.next_msgid(), now_millis()));
             // Kept like a local DM's: reactions, their withdrawal and
             // `+draft/persist` replay here too (typing does not).
-            let persist = tags.split(';').any(|t| {
-                matches!(
-                    t.split('=').next(),
-                    Some("+draft/persist" | "+draft/react" | "+draft/unreact")
-                )
-            });
+            let persist = crate::history::tags_are_kept(tags);
             if persist {
                 let source_nick = source.split('!').next().unwrap_or(source);
                 self.history.record(
@@ -6407,14 +6405,17 @@ impl Server {
                         .with_account(account)
                         .with_bot(bot)
                         .with_oper(oper);
-                crate::deliver::to_client(&client, &event);
+                match &part {
+                    Some(part) => crate::deliver::to_client_in_batch(&client, &event, part),
+                    None => crate::deliver::to_client(&client, &event),
+                }
             }
         } else if let Some(remote) = self.find_remote_user(&self.fold(target)) {
             // Multi-hop: pass it along towards the target's server.
             let msg = crate::s2s::LinkMessage::TagMessage {
                 source: source.to_owned(),
                 target: remote.nick.clone(),
-                tags: tags.to_owned(),
+                tags: marked.to_owned(),
                 origin: origin.clone(),
             };
             self.send_towards(&remote.server_sid, msg.to_line());
@@ -14022,6 +14023,7 @@ mod tests {
             opened,
             closed_at: None,
             bound: None,
+            bot_cmds: None,
         };
         session.multiline = Some(batch(opened));
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
@@ -14079,6 +14081,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
+            bot_cmds: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let grown = vec!["é".repeat(crate::plugin::MAX_TEXT_BYTES / 2); lines].join("\n");
@@ -14125,6 +14128,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
+            bot_cmds: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let (links, room) = session.multiline_end_room(&end).expect("goes to irc.b");

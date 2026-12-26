@@ -60,6 +60,7 @@ collected in [Known Limitations](/guide/known-limitations).
 | MONITOR entries | 100 | fixed | `ERR_MONLISTFULL` beyond |
 | SILENCE entries | 32 | fixed | `SILENCE=32`; `ERR_SILELISTFULL` beyond |
 | Metadata subscriptions | 20 keys | fixed | `FAIL METADATA TOO_MANY_SUBS` beyond |
+| Commands of a bot | 64, with 16 options each and 24 KiB in total for a plugin's bot; 32 messages and 32 KiB for a batch from any other | fixed | the list is refused (`FAIL BATCH BOT_CMDS_INVALID`) |
 | Multiline batch | 100 lines / 4096 bytes | fixed | advertised as the `draft/multiline` cap value; exceeding either kills the batch with `FAIL BATCH MULTILINE_MAX_LINES`/`MULTILINE_MAX_BYTES` |
 
 ## Metadata (`draft/metadata-3`)

@@ -90,7 +90,7 @@ Export a hook and the server calls it; leave it out and nothing happens.
 | Tag messages | `ferrix_on_tagmsg` | block. Reactions and the like; typing notices only if the operator allows it (ABI 5) |
 | Moderation | `ferrix_on_join`, `_nick`, `_topic`, `_part`, `_kick`, `_mode`, `_invite` | block |
 | Observation | `ferrix_on_connect`, `_quit`, `_away`, `_account` | the answer is ignored |
-| Own events | `ferrix_on_load`, `_timer`, `_http_response`, `_bot_message`, `_bot_status` (ABI 5) | the answer is ignored |
+| Own events | `ferrix_on_load`, `_timer`, `_http_response`, `_bot_message`, `_bot_status` (ABI 5), `_bot_command` (ABI 6) | the answer is ignored |
 
 [The reference](/reference/plugin-abi#hook-exports-all-optional) lists what
 each one receives. Things that surprise people:
@@ -150,7 +150,7 @@ such as a misspelled hook:
 ```text
   hooks      ferrix_on_mesage
   uses       plugin ABI 3 (server provides 5)
-  note       ferrix_on_mesage is not a hook of plugin ABI 5 and is never called
+  note       ferrix_on_mesage is not a hook of plugin ABI 6 and is never called
 ```
 
 ## Testing
@@ -244,7 +244,7 @@ So:
 `0` debug, `1` info, `2` warn, `3` error. The lines carry the plugin's name:
 
 ```text
-INFO plugin log: my-plugin loaded, server ABI 5 plugin=my-plugin
+INFO plugin log: my-plugin loaded, server ABI 6 plugin=my-plugin
 ```
 
 Debug lines appear with `ferrixd --log debug`. Log what an operator needs to

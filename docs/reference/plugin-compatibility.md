@@ -121,6 +121,12 @@ CI checks this for every change to ferrixd:
 Nothing in 1.x requires a migration. These are the steps that are worth
 taking, and the form a required one would have.
 
+### To ABI 6 from ABI 5
+
+Nothing has to change. The hook `ferrix_on_bot_command` and the field
+`channel_context` do nothing on older servers, but a module that imports
+`bot_commands` does not load there. State `abi = 6` and ferrixd 1.17.0 then.
+
 ### To ABI 5 from ABI 4
 
 Nothing has to change. Both additions are hooks, which older servers do not

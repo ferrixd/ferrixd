@@ -240,6 +240,24 @@ impl Event {
         self
     }
 
+    /// This event as `part` of a batch of `draft/bot-cmds`, with the start
+    /// and the end of the batch around the first and the last one. For
+    /// connections with [`Cap::BotCmds`] only.
+    #[must_use]
+    pub fn in_batch(self, part: &crate::botcmds::Part) -> Vec<Event> {
+        let source = self.body.split(' ').next().unwrap_or_default();
+        let reference = &part.reference;
+        let start = (part.index == 0).then(|| Event {
+            body: format!("{source} BATCH +{reference} {}", crate::botcmds::BATCH_TYPE),
+            client_tags: None,
+            ..self.clone()
+        });
+        let end = (part.index + 1 == part.count)
+            .then(|| Event::new(format!("{source} BATCH -{reference}")));
+        let line = self.with_batch(Cap::BotCmds, reference.clone());
+        start.into_iter().chain([line]).chain(end).collect()
+    }
+
     /// With a batch: the client tags recipients outside the batch see.
     #[must_use]
     pub fn with_fallback_tags(mut self, tags: Option<String>) -> Self {
@@ -400,6 +418,14 @@ pub fn to_client(entry: &ClientEntry, event: &Event) {
         to_connections(entry, event, None);
     } else {
         entry.send(event.render_for(entry.caps()));
+    }
+}
+
+/// [`to_client`] for a `part` of a batch of `draft/bot-cmds`: only to the
+/// connections that can read it.
+pub fn to_client_in_batch(entry: &ClientEntry, event: &Event, part: &crate::botcmds::Part) {
+    for event in event.clone().in_batch(part) {
+        to_client_capped(entry, &event, Cap::BotCmds);
     }
 }
 
