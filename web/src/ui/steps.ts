@@ -32,6 +32,7 @@ function workflow(scope: Scope, chat: Chat, buffer: Buffer, line: Line, flow: Si
     if (!sent) chat.toast(t('chat.notSent'), 'error');
     return sent;
   };
+  const name = h('strong', {}, nick);
   const about = h('span', { class: 'steps-about' });
   const list = h('ol', { class: 'steps' });
   const stop = h('button', { type: 'button', class: 'small', onclick: () => tell('cancel', id) }, icon('stop'), t('steps.cancel'));
@@ -46,7 +47,7 @@ function workflow(scope: Scope, chat: Chat, buffer: Buffer, line: Line, flow: Si
   const details = h(
     'details',
     { class: 'workflow' },
-    h('summary', {}, icon('gear'), h('strong', {}, nick), ' ', about),
+    h('summary', {}, icon('gear'), name, ' ', about),
     marked ? null : h('p', { class: 'muted small' }, t('steps.unmarked', { nick })),
     list,
     h('div', { class: 'steps-controls' }, stop, input),
@@ -65,6 +66,7 @@ function workflow(scope: Scope, chat: Chat, buffer: Buffer, line: Line, flow: Si
   scope.effect(() => {
     const w = flow.value;
     const over = isOver(w.state);
+    name.textContent = w.nick;
     // (What a bot does by default: it obeys who asked, and operators.)
     const asker = buffer.kind === 'query' || (line.self && !line.work);
     const mayTell = !over && (asker || chat.operates(buffer));

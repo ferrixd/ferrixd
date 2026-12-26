@@ -144,6 +144,86 @@ describe('the steps of a bot', () => {
     expect(chat.find('helper2')).toBeUndefined();
   });
 
+  it('stay apart in two conversations, with the same ID', () => {
+    const { says, show, feed, chat } = setup();
+    says(start);
+    feed('@msgid=m1 :me!u@h PRIVMSG helper :do it');
+    says(start, 'helper', 'me');
+    says({ ...step, state: 'running' }, 'helper', 'me');
+    says({ msg: 'workflow', id: 'w1', state: 'complete' }, 'helper', 'me');
+    expect(show().querySelector('summary')!.textContent).toBe('helper Research · working');
+    const [other] = chat.work.of('helper', ['m1']);
+    expect(other!.peek()).toMatchObject({ state: 'complete', steps: [{ id: 's1' }] });
+  });
+
+  it('go with the bot, not with its nick', () => {
+    const { says, show, button, sent, feed } = setup();
+    says(start);
+    says(step);
+    const el = show();
+    feed(':helper!b@h NICK wetter', ':other!x@y NICK helper');
+    expect(el.querySelector('summary')!.textContent).toContain('wetter');
+    button(el, 'Allow')!.click();
+    expect(told(sent).target).toBe('wetter');
+    // Whoever has the old nick has no part in it.
+    says({ msg: 'workflow', id: 'w1', state: 'complete' });
+    expect(button(el, 'Allow')).toBeDefined();
+    says({ msg: 'workflow', id: 'w1', state: 'complete' }, 'wetter');
+    expect(el.textContent).toContain('done');
+  });
+
+  it.each([
+    ['quit', ':helper!b@h QUIT :bye'],
+    ['left', ':helper!b@h PART #c'],
+    ['was removed', ':other!o@h KICK #c helper :bye'],
+  ])('cannot be told anything once the bot %s', (_, line) => {
+    const { says, show, button, sent, feed, chat } = setup();
+    says(start);
+    says(step);
+    const el = show();
+    const [flow] = chat.work.of('#c', ['m1']);
+    feed(line, ':helper!x@y JOIN #c');
+    // Somebody else with the nick cannot go on with it.
+    says({ ...step, state: 'pending-approval' });
+    expect(button(el, 'Allow')).toBeUndefined();
+    expect(button(el, 'Stop')).toBeUndefined();
+    expect(chat.work.tell(flow!.peek(), 'approve', 's1')).toBe(false);
+    expect(sent.some((l) => l.includes('bot-tools'))).toBe(false);
+    expect(el.textContent).toContain('no longer heard of');
+  });
+
+  it('are not of who takes the nick of a bot that went unseen', () => {
+    const { says, chat, feed } = setup();
+    says(start);
+    feed(':other!x@y NICK helper');
+    says({ msg: 'workflow', id: 'w1', state: 'running' });
+    expect(chat.work.of('#c', ['m1'])[0]!.peek().state).toBe('silent');
+  });
+
+  it('wait after the connection was lost until the bot goes on', () => {
+    const { says, show, button, chat } = setup();
+    says(start);
+    const el = show();
+    expect(button(el, 'Stop')).toBeDefined();
+    chat.client.state.value = 'connecting';
+    expect(button(el, 'Stop')).toBeUndefined();
+    chat.client.state.value = 'connected';
+    says({ ...step, state: 'running' });
+    expect(button(el, 'Stop')).toBeDefined();
+  });
+
+  it('move with their conversation', () => {
+    const { says, chat, feed } = setup();
+    says(start);
+    feed('@msgid=m1 :me!u@h PRIVMSG helper :do it');
+    says({ ...start, id: 'w2' }, 'helper', 'me');
+    feed(':s RENAME #c #d :new', ':helper!b@h NICK wetter');
+    says({ msg: 'workflow', id: 'w1', state: 'complete' }, 'wetter', '#d');
+    says({ msg: 'workflow', id: 'w2', state: 'failed' }, 'wetter', 'me');
+    expect(chat.work.of('#d', ['m1'])[0]!.peek().state).toBe('complete');
+    expect(chat.work.of('wetter', ['m1'])[0]!.peek().state).toBe('failed');
+  });
+
   it('are read with care and limited', () => {
     const { says, show, feed } = setup();
     says(start);

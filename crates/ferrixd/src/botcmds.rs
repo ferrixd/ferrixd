@@ -53,14 +53,15 @@ const MAX_VALUE_BYTES: usize = 1000;
 /// The tag that marks a piece of a batch between servers.
 const PART_TAG: &str = "ferrix.chat/batch";
 
-/// Whether client tags ask for or answer with a list. They are of use for the
-/// moment only and never stored, whatever else they come with.
+/// Whether client tags ask for or answer with a list, or call a command. They
+/// are of use for the moment only and never stored, whatever else they come
+/// with.
 #[must_use]
-pub fn is_discovery(tags: &str) -> bool {
+pub fn is_momentary(tags: &str) -> bool {
     tags.split(';').any(|tag| {
         matches!(
             tag.split('=').next(),
-            Some(QUERY_TAG | LIST_TAG | CHANGED_TAG)
+            Some(QUERY_TAG | LIST_TAG | CHANGED_TAG | CALL_TAG)
         )
     })
 }
@@ -81,14 +82,17 @@ impl BatchKind {
     /// it is not of this family, `Some(Err)` if its IDs are no good.
     #[must_use]
     pub fn parse(name: &str, params: &[&str]) -> Option<Result<Self, ()>> {
-        let id = |at: usize| {
-            let id = params.get(at).copied().filter(|id| bottools::is_id(id));
-            id.map(str::to_owned).ok_or(())
-        };
+        let id = |id: &str| bottools::is_id(id).then(|| id.to_owned()).ok_or(());
         Some(match name {
             BATCH_TYPE => Ok(Self::Commands),
-            bottools::WORKFLOW_BATCH => id(0).map(Self::Workflow),
-            bottools::STREAM_BATCH => id(0).and_then(|wid| id(1).map(|sid| Self::Stream(wid, sid))),
+            bottools::WORKFLOW_BATCH => match params {
+                [wid] => id(wid).map(Self::Workflow),
+                _ => Err(()),
+            },
+            bottools::STREAM_BATCH => match params {
+                [wid, sid] => id(wid).and_then(|wid| id(sid).map(|sid| Self::Stream(wid, sid))),
+                _ => Err(()),
+            },
             _ => return None,
         })
     }

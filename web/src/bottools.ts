@@ -74,10 +74,18 @@ function text(content: unknown): string {
   return all.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]+/g, ' ');
 }
 
+interface Entry {
+  flow: Signal<Workflow>;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  /** Its bot is out of sight: whoever has the nick now is somebody else. */
+  lost: boolean;
+}
+
 export class Workflows {
-  /** By the folded nick and the ID. */
-  private readonly all = new Map<string, { flow: Signal<Workflow>; timer: ReturnType<typeof setTimeout> }>();
-  /** Changes when a workflow comes or goes. */
+  /** By `Workflow.key`. */
+  private readonly all = new Map<string, Entry>();
+  private made = 0;
+  /** Changes when a workflow comes, goes or moves. */
   private readonly count = signal(0);
 
   constructor(private readonly client: IrcClient) {}
@@ -88,6 +96,17 @@ export class Workflows {
     return [...this.all.values()].map((w) => w.flow).filter((f) => f.peek().place === place && ids.includes(f.peek().trigger));
   }
 
+  /** The workflow `wid` of the bot that is `nick` now, in `place`: another bot,
+   * or the same in another conversation, can use the same ID. */
+  private find(nick: string, place: string, wid: string): Entry | undefined {
+    return this.by(nick).find(({ flow }) => flow.peek().place === place && flow.peek().id === wid);
+  }
+
+  private by(nick: string): Entry[] {
+    const key = this.client.fold(nick);
+    return [...this.all.values()].filter(({ flow, lost }) => !lost && this.client.fold(flow.peek().nick) === key);
+  }
+
   /** Take what a message says about a workflow in `place`. A new one for which
    * `stand` finds no message to stand under stands under the ID it returns.
    * Says whether the message had anything of the kind. */
@@ -96,17 +115,15 @@ export class Workflows {
     const nick = msg.source?.name;
     const raw = decode(msg.tags[TAG]);
     if (!nick || !raw) return true;
-    const of = `${this.client.fold(nick)}\0`;
     if (raw.msg === 'workflow' && id(raw.id)) {
-      const key = of + id(raw.id);
       const state = oneOf(STATES, raw.state);
-      const known = this.all.get(key);
+      const known = this.find(nick, place, id(raw.id));
       if (!state) return true;
-      if (known) this.change(key, (w) => ({ ...w, state, name: plain(raw.name) || w.name, by: plain(raw['cancelled-by']) || w.by }));
+      if (known) this.change(known, (w) => ({ ...w, state, name: plain(raw.name) || w.name, by: plain(raw['cancelled-by']) || w.by }));
       // (The end of one that was never seen is no news.)
       else if (!isOver(state)) {
         const flow: Workflow = {
-          key,
+          key: String(++this.made),
           id: id(raw.id),
           nick,
           marked: 'bot' in msg.tags,
@@ -118,32 +135,64 @@ export class Workflows {
           steps: [],
           by: '',
         };
-        this.all.set(key, { flow: signal(flow), timer: this.silence(key) });
+        const entry: Entry = { flow: signal(flow), timer: undefined, lost: false };
+        entry.timer = this.silence(entry);
+        this.all.set(flow.key, entry);
         const [oldest] = this.all.keys();
         if (this.all.size > MAX_WORKFLOWS && oldest !== undefined) this.drop(oldest);
         this.count.value++;
       }
     } else if (raw.msg === 'step' && id(raw.wid) && id(raw.sid)) {
-      this.change(of + id(raw.wid), (w) => withStep(w, raw));
+      const known = this.find(nick, place, id(raw.wid));
+      if (known) this.change(known, (w) => withStep(w, raw));
     }
     return true;
   }
 
-  private change(key: string, change: (w: Workflow) => Workflow): void {
-    const known = this.all.get(key);
-    // What is over stays so, but for one that was only silent.
-    if (!known || (isOver(known.flow.peek().state) && known.flow.peek().state !== 'silent')) return;
-    clearTimeout(known.timer);
-    const next = change(known.flow.peek());
-    known.flow.value = next.state === 'silent' ? { ...next, state: 'running' } : next;
-    if (!isOver(known.flow.peek().state)) known.timer = this.silence(key);
+  /** The bot `from` is `to` now. */
+  renamed(from: string, to: string): void {
+    const own = this.by(from);
+    // (Who had that nick before went unseen.)
+    if (this.client.fold(from) !== this.client.fold(to)) this.gone(to);
+    for (const { flow } of own) flow.value = { ...flow.peek(), nick: to };
   }
 
-  private silence(key: string): ReturnType<typeof setTimeout> {
-    return setTimeout(() => {
-      const known = this.all.get(key);
-      if (known) known.flow.value = { ...known.flow.peek(), state: 'silent' };
-    }, SILENT_MS);
+  /** The bot `nick` is out of sight. */
+  gone(nick: string): void {
+    for (const entry of this.by(nick)) {
+      this.hush(entry);
+      entry.lost = true;
+    }
+  }
+
+  /** The connection is gone: nothing can be told until a bot goes on. */
+  reset(): void {
+    for (const entry of this.all.values()) this.hush(entry);
+  }
+
+  /** The conversation `from` is called `to` now (both as buffer keys). */
+  moved(from: string, to: string): void {
+    for (const { flow } of this.all.values()) if (flow.peek().place === from) flow.value = { ...flow.peek(), place: to };
+    this.count.value++;
+  }
+
+  private change(known: Entry, change: (w: Workflow) => Workflow): void {
+    const { flow } = known;
+    // What is over stays so, but for one that was only silent.
+    if (isOver(flow.peek().state) && flow.peek().state !== 'silent') return;
+    clearTimeout(known.timer);
+    const next = change(flow.peek());
+    flow.value = next.state === 'silent' ? { ...next, state: 'running' } : next;
+    if (!isOver(flow.peek().state)) known.timer = this.silence(known);
+  }
+
+  private hush({ flow, timer }: Entry): void {
+    clearTimeout(timer);
+    if (!isOver(flow.peek().state)) flow.value = { ...flow.peek(), state: 'silent' };
+  }
+
+  private silence(entry: Entry): ReturnType<typeof setTimeout> {
+    return setTimeout(() => this.hush(entry), SILENT_MS);
   }
 
   private drop(key: string): void {
@@ -153,6 +202,7 @@ export class Workflows {
 
   /** Tell the bot what to do with its workflow, or with a step of it. */
   tell(flow: Workflow, action: Action, target: string, content?: string): boolean {
+    if (isOver(flow.state)) return false;
     const value = toBase64(JSON.stringify({ msg: 'action', action, target, ...(content === undefined ? {} : { content }) }));
     return this.client.send('TAGMSG', [flow.nick], { [TAG]: value });
   }

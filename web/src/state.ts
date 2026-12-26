@@ -458,6 +458,7 @@ export class Chat {
   private connectionGone(): void {
     this.presence.reset();
     this.bots.reset();
+    this.work.reset();
     this.joining.clear();
     this.caughtUp = false;
     for (const { buffer, id } of this.sending.values()) this.outgoingUnconfirmed(buffer, id);
@@ -1056,6 +1057,7 @@ export class Chat {
       }
     }
     this.bots.forget(nick);
+    this.work.gone(nick);
   }
 
   /** Somebody changed their nick. */
@@ -1066,6 +1068,7 @@ export class Chat {
     const folded = this.client.fold(from);
     this.ignored.renamed(from, to, msg.tags.account);
     this.bots.renamed(from, to);
+    this.work.renamed(from, to);
     for (const buffer of this.buffers.peek()) {
       const member = buffer.members.peek().get(folded);
       if (member) {
@@ -1082,6 +1085,7 @@ export class Chat {
       this.byKey.delete(folded);
       this.byKey.set(this.client.fold(to), query);
       query.name.value = to;
+      this.work.moved(folded, this.client.fold(to));
       this.saveQueries();
       if (this.active.peek() === folded) this.active.value = this.client.fold(to);
     }
@@ -1123,6 +1127,7 @@ export class Chat {
       this.byKey.delete(oldKey);
       this.byKey.set(this.key(p[1] ?? ''), buffer);
       buffer.name.value = p[1] ?? '';
+      this.work.moved(oldKey, this.key(p[1] ?? ''));
       const key = this.keys.get(oldKey);
       if (key) {
         this.keys.delete(oldKey);
@@ -1142,6 +1147,7 @@ export class Chat {
     if (!buffer) return;
     const gone = msg.command === 'KICK' ? (p[1] ?? '') : (msg.source?.name ?? '');
     const reason = (msg.command === 'KICK' ? p[2] : p[1]) ?? '';
+    const away = this.me(gone) ? [...buffer.members.peek().keys()] : [this.client.fold(gone)];
     if (this.me(gone)) {
       buffer.joined.value = false;
       buffer.setMembers((m) => m.clear());
@@ -1154,7 +1160,9 @@ export class Chat {
     if (msg.command === 'KICK') line.text = kickText(gone, reason);
     buffer.add([line], false);
     // Whoever is out of sight can hand on the nick without us knowing.
-    this.bots.keep((nick) => this.buffers.peek().some((b) => b.members.peek().has(nick)));
+    const here = (nick: string): boolean => this.buffers.peek().some((b) => b.members.peek().has(nick));
+    this.bots.keep(here);
+    for (const nick of away) if (!here(nick)) this.work.gone(nick);
   }
 
   /** The reactions of a renamed user in one conversation follow the nick. */

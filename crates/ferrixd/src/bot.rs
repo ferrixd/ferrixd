@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::botcmds::{self, Call, Context, List, Rank, Refusal};
-use crate::bottools::{self, Out, Person, Report, Signal, Workflows};
+use crate::bottools::{self, Answer, Out, People, Person, Report, Signal, Workflows};
 use crate::cap::Cap;
 use crate::config::BotConfig;
 use crate::deliver::SENDER_TAG;
@@ -268,7 +268,7 @@ async fn bot_task(
                 execute(&mut session, plugin, &mut workflows, command);
             }
             _ = tidy.tick() => {
-                for (target, value) in workflows.expire(Instant::now()) {
+                for (target, value) in workflows.expire(Instant::now(), &**server) {
                     run(&mut session, &format!("@{}={value} TAGMSG {target}", bottools::TAG));
                 }
             }
@@ -333,8 +333,18 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
             let lines = split_lines(&text);
             let ends = workflow
                 .filter(|_| !lines.is_empty())
-                .and_then(|(id, failed)| workflows.answered(&id, &target, failed));
-            let (mut first, mut lost) = ends.unzip();
+                .and_then(|(id, failed)| {
+                    workflows.answered(&id, &target, failed, &*session.server)
+                });
+            let (target, mut first, mut lost) = match ends {
+                None => (target, None, None),
+                Some(Answer::Ends {
+                    target,
+                    value,
+                    lost,
+                }) => (target, Some(value), Some(lost)),
+                Some(Answer::Gone) => return,
+            };
             for line in lines {
                 let tag = match &first {
                     None => tag.clone(),
@@ -362,7 +372,7 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
         }
         BotCommand::Workflow(report) => {
             let server = session.server.clone();
-            match workflows.report(&report, || server.history.next_msgid()) {
+            match workflows.report(&report, &*server, || server.history.next_msgid()) {
                 Ok((target, out)) => {
                     for out in out {
                         send_step(session, &target, out);
@@ -437,16 +447,17 @@ fn calls(
         if !verb.eq_ignore_ascii_case("TAGMSG") || server.fold(source.name) == server.fold(&nick) {
             continue;
         }
-        // Whoever it was may have another nick by now. (Nobody can be told
-        // anything in an anonymous channel.)
+        // Whoever it was may have another nick by now, or be gone. (Nobody
+        // can be told anything in an anonymous channel.)
         let Some(person) = sender(&message) else {
             continue;
         };
+        let Some(from) = server.nick_of_uid(&person.uid) else {
+            continue;
+        };
         if message.tag(botcmds::QUERY_TAG).is_some() {
-            if let Some(nick) = server.nick_of_uid(&person.uid)
-                && may_ask(asked, person.uid)
-            {
-                send_list(session, &list, &nick);
+            if may_ask(asked, person.uid) {
+                send_list(session, &list, &from);
             }
             continue;
         }
@@ -489,7 +500,7 @@ fn calls(
             Ok(options) => {
                 events.push(
                     json!({
-                        "source": source.name,
+                        "source": from,
                         "account": person.account,
                         "context": context.name(),
                         "channel": caller.channel,
@@ -500,13 +511,10 @@ fn calls(
                     .to_string(),
                 );
                 if let Some(msgid) = msgid {
-                    workflows.asked(&msgid, person);
+                    workflows.asked(&msgid, &from, person);
                 }
             }
             Err(refusal) => {
-                let Some(nick) = server.nick_of_uid(&person.uid) else {
-                    continue;
-                };
                 let tags = answer_tags(msgid.as_deref(), caller.channel.as_deref());
                 let tags = tags.trim_start_matches('@').trim_end();
                 run(
@@ -515,7 +523,7 @@ fn calls(
                         "@{}={};{tags} NOTICE {} :{}",
                         botcmds::ERROR_TAG,
                         refusal.code,
-                        nick,
+                        from,
                         refusal.text
                     ),
                 );
@@ -523,6 +531,24 @@ fn calls(
         }
     }
     events
+}
+
+impl People for Server {
+    fn id_of(&self, target: &str) -> Result<Option<String>, &'static str> {
+        if self.is_channel(crate::command::split_status(self, target).1) {
+            return Ok(None);
+        }
+        let folded = self.fold(target);
+        if let Some(client) = self.find_client(&folded) {
+            return Ok(Some(self.local_uid(client.id)));
+        }
+        let remote = self.find_remote_user(&folded);
+        Ok(Some(remote.ok_or("nobody has the nick in target")?.uid))
+    }
+
+    fn nick_of(&self, uid: &str) -> Option<String> {
+        self.nick_of_uid(uid)
+    }
 }
 
 /// Send a report about a workflow to `target`.
@@ -576,8 +602,7 @@ fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<St
         let Ok(message) = Message::parse(line) else {
             continue;
         };
-        let (Command::Named("TAGMSG"), Some(source), Some(target)) =
-            (message.command, &message.source, message.params.first())
+        let (Command::Named("TAGMSG"), Some(target)) = (message.command, message.params.first())
         else {
             continue;
         };
@@ -600,7 +625,11 @@ fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<St
         };
         let caller = Caller::find(server, &person, Some(&place), session.entry.id);
         let operator = caller.rank == Some(Rank::Op);
-        if let Some(event) = workflows.signal(&signal, source.name, &person, operator) {
+        // The nick this user has now.
+        let Some(from) = server.nick_of_uid(&person.uid) else {
+            continue;
+        };
+        if let Some(event) = workflows.signal(&signal, &from, &person, operator) {
             events.push(event.to_string());
         }
     }
@@ -703,9 +732,10 @@ fn addressed_payloads(bytes: &[u8], nick: &str, workflows: &mut Workflows) -> Ve
         let line = line.strip_suffix(b"\r\n").unwrap_or(line);
         if let Ok(message) = Message::parse(line)
             && let Some(msgid) = message.tag("msgid").flatten()
+            && let Some(source) = &message.source
             && let Some(person) = sender(&message)
         {
-            workflows.asked(msgid.as_ref(), person);
+            workflows.asked(msgid.as_ref(), source.name, person);
         }
     }
     payloads
@@ -799,6 +829,19 @@ mod tests {
         assert!(addressed_to_bot(b":irc.test NOTICE helper :hi", "helper").is_none());
     }
 
+    /// Nobody is asked for a nick here.
+    struct Channels;
+
+    impl People for Channels {
+        fn id_of(&self, _: &str) -> Result<Option<String>, &'static str> {
+            Ok(None)
+        }
+
+        fn nick_of(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
     /// Eve may have the nick by the time the bot reads the message.
     #[test]
     fn a_workflow_is_of_who_sent_the_message_not_of_who_has_the_nick() {
@@ -810,7 +853,7 @@ mod tests {
         for (id, trigger) in [("w1", "m1"), ("w2", "m2")] {
             let start = json!({"workflow":id,"state":"start","target":"#c","trigger":trigger,"features":["interactive"]});
             let start = Report::parse(&start.to_string()).unwrap();
-            all.report(&start, || id.to_owned()).unwrap();
+            all.report(&start, &Channels, || id.to_owned()).unwrap();
         }
         let person = |uid: &str, account: Option<&str>| Person {
             uid: uid.to_owned(),
