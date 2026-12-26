@@ -27,7 +27,7 @@ use crate::cap::{self, Cap, CapSet, ReqParse};
 use crate::casemap;
 use crate::chanreg::{Access, AccessLevel};
 use crate::deliver::{self, Event};
-use crate::history::{History, MessageKind, Selector, StoredMessage};
+use crate::history::{History, MessageKind, PageContext, Selector, StoredMessage};
 use crate::metadata;
 use crate::numeric::*;
 use crate::oper::{Privilege, Watch};
@@ -6989,9 +6989,13 @@ impl Session {
         let events = self.caps().has(Cap::EventPlayback);
         // One snapshot for resolving the cursor and selecting the page: a
         // message appended between the two must not evict the cursor.
-        let mut view = self.server.history.view(&folded, events);
+        let mut everything = self.server.history.view(&folded, true);
         let me = self.server.dm_identity(&self.entry.nick());
-        view.retain(|m| m.visible_to(&me));
+        // (A TAGMSG says nothing without its tags.)
+        let tags = self.caps().has(Cap::MessageTags);
+        everything.retain(|m| m.visible_to(&me) && (tags || m.kind != MessageKind::Tagmsg));
+        let mut view = everything.clone();
+        view.retain(|m| events || m.kind.is_message());
         // A cursor the history cannot find gives an empty answer, which is
         // not the end of the history.
         let resolves = |sel: &Selector| History::resolves_in(&view, sel);
@@ -7026,7 +7030,17 @@ impl Session {
         // (`draft/chathistory-end`). AROUND takes half the limit from each
         // side, so a short answer there says nothing about the ends.
         let end = resolved && sub != "AROUND" && messages.len() < limit;
-        self.send_history_batch(target, &messages, end);
+        // draft/chathistory-context: the reactions to a message come right
+        // after it, however much later they were made. TAGMSG is part of
+        // `message-tags`, so this needs no `draft/event-playback`.
+        let context = crate::history::page_context(&everything, &messages);
+        self.send_stored_batch(
+            "chathistory",
+            Some(target),
+            end,
+            messages.iter().map(AsRef::as_ref),
+            &context,
+        );
     }
 
     /// Whether the limit of a `CHATHISTORY` command is a positive number (or
@@ -7168,7 +7182,7 @@ impl Session {
     }
 
     /// Send stored messages in a `kind` batch (`target` its parameter) if
-    /// the client has `batch`. A page of multiline messages can expand to
+    /// the client has `batch`, each followed by what `context` has for it. A page of multiline messages can expand to
     /// more lines than the SendQ holds: such a reply is streamed as the
     /// client reads it instead of overflowing the queue.
     pub(crate) fn send_stored_batch<'m>(
@@ -7177,6 +7191,7 @@ impl Session {
         target: Option<&str>,
         end: bool,
         messages: impl IntoIterator<Item = &'m StoredMessage>,
+        context: &PageContext<'_>,
     ) {
         let caps = self.caps();
         let use_batch = caps.has(Cap::Batch);
@@ -7185,6 +7200,12 @@ impl Session {
         let mut frames = Vec::new();
         for message in messages {
             self.stored_frames(message, caps, parent, &mut frames);
+            for related in context.get(message.msgid.as_str()).into_iter().flatten() {
+                frames.push(crate::session::prepend_tag(
+                    &render_stored(related, caps, parent),
+                    "draft/chathistory-context",
+                ));
+            }
         }
         let close = use_batch.then(|| {
             Line::server(self.server_name())
@@ -7206,17 +7227,6 @@ impl Session {
         if let Some(close) = close {
             self.send_bytes(close);
         }
-    }
-
-    /// Send history messages wrapped in a `chathistory` batch (if the client has
-    /// `batch`), each tagged per its capabilities.
-    fn send_history_batch(&self, target: &str, messages: &[Arc<StoredMessage>], end: bool) {
-        self.send_stored_batch(
-            "chathistory",
-            Some(target),
-            end,
-            messages.iter().map(AsRef::as_ref),
-        );
     }
 
     fn chathistory_targets(&self, args: &[&str]) {

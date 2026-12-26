@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Reactions come with their message in the history** (#260). `CHATHISTORY`
+  sends the reactions to a message right after it, tagged
+  `draft/chathistory-context`, also when they are newer than the page. They do not
+  count towards the limit. For clients with `message-tags`; `draft/event-playback`
+  is no longer needed for reactions. The web client uses them.
+
+### Changed
+
+- With `draft/event-playback`, a reaction whose message is in the same answer moves
+  to that message. Other reactions keep their place.
+- A client with `draft/event-playback` but without `message-tags` no longer gets
+  `TAGMSG` lines without their tags in the history.
+
 ### Fixed
 
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,

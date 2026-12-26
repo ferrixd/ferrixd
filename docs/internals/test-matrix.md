@@ -61,6 +61,7 @@ Test references are `<file>::<test>`:
 | 24 | `SILENCE` | `TAGMSG`, `INVITE`, multiline | Message history, search | P1 | covered | `integration::silence_covers_tagmsg_invite_and_the_history` |
 | 25 | WASM plugins | Bots | `KILL` and bans | P2 | covered | `integration::a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban` |
 | 26 | Bot mode | Multiline, message history | Federation, anonymous channels | P2 | covered | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
+| 28 | Reactions (`TAGMSG`) | `CHATHISTORY` pages and their limit | `draft/event-playback`, `SILENCE` | P1 | covered | `integration::reactions_come_with_their_message_in_the_history`, `integration::a_reaction_in_a_direct_message_follows_its_account_and_ends_with_a_redaction`, `integration::a_silenced_reaction_does_not_come_with_its_message`, `integration::a_search_finds_messages_without_their_reactions`. A reaction taken back meanwhile, also after a nick change: `web/test/history.test.ts` |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover
