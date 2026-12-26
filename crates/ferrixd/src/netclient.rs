@@ -234,27 +234,69 @@ pub async fn request_public(
     limits: Limits,
 ) -> std::io::Result<Response> {
     let parsed = Url::parse(url)?;
-    let refused =
-        |what: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, what.to_owned());
-    if !parsed.tls {
-        return Err(refused("only https:// URLs are allowed"));
-    }
-    tokio::time::timeout(limits.timeout, async {
-        let addrs: Vec<std::net::SocketAddr> =
-            tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
-                .await?
-                .collect();
-        if addrs.is_empty() || !addrs.iter().all(|a| crate::dnsbl::is_public(a.ip())) {
-            return Err(refused(
-                "the host does not resolve to public addresses only",
-            ));
-        }
-        let tcp = tokio::net::TcpStream::connect(addrs.as_slice()).await?;
+    within(limits.timeout, async {
+        let tcp = connect_public(&parsed).await?;
         let tls = connect_tls(&parsed.host, tcp).await?;
         exchange(tls, method, &parsed, headers, body, limits.max_body).await
     })
     .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP request timed out"))?
+}
+
+/// `GET` a page or picture a user linked to: like [`request_public`], also
+/// not from this machine itself, and with a body longer than
+/// `limits.max_body` cut off there.
+///
+/// # Errors
+///
+/// Fails like [`request_public`].
+pub async fn fetch_public(
+    url: &str,
+    headers: &[(&str, &str)],
+    limits: Limits,
+) -> std::io::Result<Response> {
+    let parsed = Url::parse(url)?;
+    within(limits.timeout, async {
+        let tcp = connect_public(&parsed).await?;
+        // A public address of our own reaches services meant for this
+        // machine only.
+        if tcp.local_addr()?.ip() == tcp.peer_addr()?.ip() {
+            return Err(refused("the host is this machine"));
+        }
+        let mut tls = connect_tls(&parsed.host, tcp).await?;
+        send_request(&mut tls, "GET", &parsed, headers, None).await?;
+        read_response(tls, "GET", limits.max_body, true).await
+    })
+    .await
+}
+
+fn refused(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, what.to_owned())
+}
+
+async fn within<T>(
+    limit: std::time::Duration,
+    work: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP request timed out"))?
+}
+
+/// Connect to the host of an `https://` URL if all its addresses are public:
+/// to an address that was checked.
+async fn connect_public(url: &Url) -> std::io::Result<tokio::net::TcpStream> {
+    if !url.tls {
+        return Err(refused("only https:// URLs are allowed"));
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((url.host.as_str(), url.port))
+        .await?
+        .collect();
+    if addrs.is_empty() || !addrs.iter().all(|a| crate::dnsbl::is_public(a.ip())) {
+        return Err(refused(
+            "the host does not resolve to public addresses only",
+        ));
+    }
+    tokio::net::TcpStream::connect(addrs.as_slice()).await
 }
 
 /// Run one request over an established stream (also the test entry point).
@@ -273,9 +315,25 @@ pub async fn exchange<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let invalid =
-        |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
+    send_request(&mut stream, method, url, headers, body).await?;
+    read_response(stream, method, max_body, false).await
+}
+
+fn invalid(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned())
+}
+
+async fn send_request<S>(
+    stream: &mut S,
+    method: &str,
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         url.path,
@@ -306,18 +364,39 @@ where
     if let Some(body) = body {
         stream.write_all(body).await?;
     }
-    stream.flush().await?;
+    stream.flush().await
+}
 
+/// Read a response. One longer than `max_body` is an error, or with `cut`,
+/// is cut off there.
+async fn read_response<S>(
+    mut stream: S,
+    method: &str,
+    max_body: usize,
+    cut: bool,
+) -> std::io::Result<Response>
+where
+    S: AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     // Read everything (the server closes); bound the total size.
     loop {
-        let n = stream.read(&mut buf).await?;
+        let n = match stream.read(&mut buf).await {
+            Ok(n) => n,
+            // Many sites end TLS without saying so.
+            Err(_) if cut && !raw.is_empty() => 0,
+            Err(err) => return Err(err),
+        };
         if n == 0 {
             break;
         }
         raw.extend_from_slice(&buf[..n]);
         if raw.len() > max_body + 64 * 1024 {
+            if cut {
+                break;
+            }
             return Err(invalid("HTTP response too large"));
         }
     }
@@ -342,7 +421,7 @@ where
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
     if chunked {
-        body = dechunk(&body).ok_or_else(|| invalid("malformed chunked body"))?;
+        body = dechunk(&body, cut).ok_or_else(|| invalid("malformed chunked body"))?;
     } else if let Some(len) = headers
         .iter()
         .find(|(k, _)| k == "content-length")
@@ -352,12 +431,14 @@ where
         // object-store download would otherwise be served truncated).
         let bodiless =
             method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304);
-        if body.len() < len && !bodiless {
+        if body.len() < len && !bodiless && !cut {
             return Err(invalid("truncated HTTP response body"));
         }
         body.truncate(len);
     }
-    if body.len() > max_body {
+    if cut {
+        body.truncate(max_body);
+    } else if body.len() > max_body {
         return Err(invalid("HTTP response too large"));
     }
     Ok(Response {
@@ -367,19 +448,30 @@ where
     })
 }
 
-/// Decode a `Transfer-Encoding: chunked` body.
-fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
+/// Decode a `Transfer-Encoding: chunked` body; with `cut`, as much as is
+/// there of one that was cut off.
+fn dechunk(mut data: &[u8], cut: bool) -> Option<Vec<u8>> {
     let mut out = Vec::new();
+    let cut_off = |out: Vec<u8>| cut.then_some(out);
     loop {
-        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+        let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else {
+            return cut_off(out);
+        };
         let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
         let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
         data = &data[line_end + 2..];
         if size == 0 {
             return Some(out);
         }
-        out.extend_from_slice(data.get(..size)?);
-        data = data.get(size + 2..)?;
+        let Some(chunk) = data.get(..size) else {
+            out.extend_from_slice(data);
+            return cut_off(out);
+        };
+        out.extend_from_slice(chunk);
+        match data.get(size.checked_add(2)?..) {
+            Some(rest) => data = rest,
+            None => return cut_off(out),
+        }
     }
 }
 
@@ -405,6 +497,12 @@ mod tests {
             let err = request_public("POST", url, &[], None, limits)
                 .await
                 .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{url}: {err}"
+            );
+            let err = fetch_public(url, &[], limits).await.unwrap_err();
             assert_eq!(
                 err.kind(),
                 std::io::ErrorKind::PermissionDenied,
@@ -481,6 +579,21 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn a_page_is_cut_off_at_the_limit() {
+        let page = "x".repeat(200_000);
+        let sized = format!("HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n{page}");
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n30d40\r\n{page}\r\n0\r\n\r\n"
+        );
+        for answer in [sized, chunked] {
+            let read = read_response(answer.as_bytes(), "GET", 1000, true).await;
+            assert_eq!(read.unwrap().body.len(), 1000);
+            let read = read_response(answer.as_bytes(), "GET", 1000, false).await;
+            assert!(read.is_err(), "too large where nothing may be left out");
+        }
     }
 
     #[test]

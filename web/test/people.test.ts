@@ -20,7 +20,7 @@ function inChannel(prefix = '@', answer: (msg: Message) => string[] | undefined 
   serve(fake, (msg) => answer(msg) ?? (msg.command === 'USERHOST' ? [`:srv 302 me :${msg.params[0]}=+user@host.example`] : undefined));
   const { client } = fake.chat;
   client.isupport.set('EXTBAN', '~,am');
-  client.isupport.set('CHANMODES', 'beI,k,l,Caimnpqst');
+  client.isupport.set('CHANMODES', 'beI,k,l,CWaimnpqst');
   client.isupport.set('MODES', '6');
   client.isupport.set('SILENCE', '32');
   client.state.value = 'connected';

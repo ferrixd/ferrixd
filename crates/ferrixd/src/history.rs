@@ -242,8 +242,8 @@ impl StoredMessage {
         self.withheld_from.as_deref() != Some(identity)
     }
 
-    /// For a stored reaction, or its withdrawal: the msgid of the message it
-    /// belongs to, and the reaction.
+    /// For a stored reaction, its withdrawal, or a link preview: the msgid of
+    /// the message it belongs to, and the reaction or the title.
     #[must_use]
     pub fn reaction(&self) -> Option<(&str, &str)> {
         if self.kind != MessageKind::Tagmsg {
@@ -259,7 +259,8 @@ impl StoredMessage {
         };
         Some((
             tag(["+reply", "+draft/reply"])?,
-            tag(["+draft/react", "+draft/unreact"])?,
+            tag(["+draft/react", "+draft/unreact"])
+                .or_else(|| tag([crate::preview::TITLE_TAG; 2]))?,
         ))
     }
 }

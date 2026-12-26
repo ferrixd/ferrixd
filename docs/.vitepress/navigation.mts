@@ -50,6 +50,7 @@ export const sidebar: DefaultTheme.SidebarItem[] = [
     items: [
       { text: 'Web Client & Admin', link: '/guide/web-client' },
       { text: 'File Uploads', link: '/guide/uploads' },
+      { text: 'Link Previews', link: '/guide/link-previews' },
       { text: 'Web Push', link: '/guide/web-push' },
       { text: 'Calls & E2EE', link: '/guide/calls-e2ee' },
       { text: 'Encryption & Trust Model', link: '/guide/encryption' },

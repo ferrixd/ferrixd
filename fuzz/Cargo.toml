@@ -40,6 +40,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "link_preview"
+path = "fuzz_targets/link_preview.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "http_request"
 path = "fuzz_targets/http_request.rs"
 test = false

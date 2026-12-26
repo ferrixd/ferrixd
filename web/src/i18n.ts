@@ -366,6 +366,8 @@ const en = {
   settings: {
     sendTyping: "Show others when I am typing",
     sendTypingHelp: "Commands are never announced.",
+    linkPreviews: "Show previews of links",
+    linkPreviewsHelp: "The server reads the page, so the site does not learn who you are.",
     privacy: "Privacy",
     search: "Search settings",
     searchNone: "No setting found",
@@ -695,6 +697,7 @@ const en = {
     mode_s: "Secret: not in the channel list",
     mode_p: "Private: the topic is hidden from others",
     mode_C: "No CTCP requests",
+    mode_W: "No link previews",
     key: "Key",
     keyHelp: "Whoever wants to join has to know it. No spaces or commas.",
     limit: "Most members (empty: no limit)",
@@ -1124,6 +1127,8 @@ const de: typeof en = {
   settings: {
     sendTyping: "Anderen zeigen, wenn ich tippe",
     sendTypingHelp: "Befehle werden nie angekündigt.",
+    linkPreviews: "Vorschau von Links zeigen",
+    linkPreviewsHelp: "Der Server liest die Seite. So erfährt sie nicht, wer du bist.",
     privacy: "Privatsphäre",
     search: "Einstellungen durchsuchen",
     searchNone: "Keine Einstellung gefunden",
@@ -1453,6 +1458,7 @@ const de: typeof en = {
     mode_s: "Geheim: nicht in der Channel-Liste",
     mode_p: "Privat: das Thema ist für andere verborgen",
     mode_C: "Keine CTCP-Anfragen",
+    mode_W: "Keine Vorschau von Links",
     key: "Schlüssel",
     keyHelp: "Wer beitreten will, muss ihn kennen. Ohne Leerzeichen und Kommas.",
     limit: "Höchstzahl der Mitglieder (leer: keine Grenze)",

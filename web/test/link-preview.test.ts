@@ -1,0 +1,74 @@
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { showPreviews } from '../src/preview';
+import { setTrustedOrigins } from '../src/trust';
+import { Scope } from '../src/ui/dom';
+import { messagePane } from '../src/ui/messages';
+import { fakeChat } from './helpers';
+
+const TAGS = String.raw`obsidianirc/link-preview-title=An\sArticle;obsidianirc/link-preview-snippet=What\sit\ssays`;
+const picture = `${location.origin}/previews/1.jpg`;
+
+function channel() {
+  const fake = fakeChat();
+  setTrustedOrigins();
+  fake.feed(':srv 001 me :Welcome', ':me!u@h JOIN #c');
+  fake.chat.select('#c');
+  const buffer = fake.chat.find('#c')!;
+  const scope = new Scope();
+  const pane = messagePane(scope, { chat: fake.chat, showEvents: () => true, markdown: () => true, canUpload: () => false } as unknown as Parameters<typeof messagePane>[1], buffer);
+  document.body.append(pane);
+  const drawn = () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+  return { ...fake, buffer, pane, drawn };
+}
+
+afterEach(() => {
+  document.body.replaceChildren();
+  showPreviews.value = true;
+});
+
+describe('link previews', () => {
+  it('stand below their message, and can be hidden', async () => {
+    const { feed, pane, drawn } = channel();
+    feed('@msgid=m1 :bob!b@h PRIVMSG #c :look: https://site.test/a.', `@msgid=p1;+reply=m1;${TAGS};obsidianirc/link-preview-meta=${picture} :srv TAGMSG #c`);
+    await drawn();
+    const card = pane.querySelector('.link-preview')!;
+    expect(card.querySelector('a')?.getAttribute('href')).toBe('https://site.test/a');
+    expect(card.textContent).toBe('An ArticleWhat it says');
+    expect(card.querySelector('img')?.getAttribute('src')).toBe(picture);
+    showPreviews.value = false;
+    await drawn();
+    expect(pane.querySelector('.link-preview')).toBeNull();
+  });
+
+  it('load no picture from another host', async () => {
+    const { feed, pane, drawn } = channel();
+    feed('@msgid=m1 :bob!b@h PRIVMSG #c :https://site.test/', `@+reply=m1;${TAGS};obsidianirc/link-preview-meta=https://other.test/1.jpg :srv TAGMSG #c`);
+    await drawn();
+    expect(pane.querySelector('.link-preview')).not.toBeNull();
+    expect(pane.querySelector('.link-preview img')).toBeNull();
+  });
+
+  it('are not taken from users', () => {
+    const { feed, buffer } = channel();
+    feed('@msgid=m1 :bob!b@h PRIVMSG #c :https://site.test/', `@+reply=m1;${TAGS} :eve!e@h TAGMSG #c`);
+    expect(buffer.lines.value.some((l) => l.preview)).toBe(false);
+  });
+
+  it('come with their message in the history', () => {
+    const { feed, buffer } = channel();
+    // The preview of a message that is not loaded waits for it.
+    feed(`@+reply=m0;${TAGS} :srv TAGMSG #c`);
+    feed(
+      ':srv BATCH +h chathistory #c',
+      '@batch=h;msgid=m0;time=2026-01-01T00:00:00.000Z :bob!b@h PRIVMSG #c :https://site.test/0',
+      '@batch=h;msgid=m1;time=2026-01-01T00:00:01.000Z :bob!b@h PRIVMSG #c :https://site.test/1',
+      `@batch=h;msgid=p1;draft/chathistory-context;time=2026-01-01T00:00:02.000Z;+reply=m1;${TAGS} :srv TAGMSG #c`,
+      ':srv BATCH -h',
+    );
+    expect(buffer.lines.value.flatMap((l) => (l.msgid ? [[l.msgid, l.preview?.title]] : []))).toEqual([
+      ['m0', 'An Article'],
+      ['m1', 'An Article'],
+    ]);
+  });
+});

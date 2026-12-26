@@ -873,7 +873,7 @@ impl LinkMessage {
             _ => Some((
                 star(p.get(3)?),
                 p.get(4)?.parse().ok(),
-                star(p.get(5)?),
+                star(p.get(5)?).and_then(|tags| message_tags(&tags)),
                 (*p.get(6)?).to_owned(),
             )),
         }
@@ -1130,7 +1130,10 @@ impl LinkMessage {
                         target: s(2)?,
                         notice: p.get(3).is_some_and(|f| f.eq_ignore_ascii_case("N")),
                         time_ms: p.get(4)?.parse().ok()?,
-                        tags: p.get(5).filter(|t| **t != "*").map(|t| (*t).to_owned()),
+                        tags: p
+                            .get(5)
+                            .filter(|t| **t != "*")
+                            .and_then(|t| message_tags(t)),
                     })
                 } else {
                     Some(LinkMessage::MultilineEnd {
@@ -1164,6 +1167,12 @@ impl LinkMessage {
             _ => None,
         }
     }
+}
+
+/// The tags of a relayed message. A link preview is not among them: a user
+/// cannot make one, whatever their server lets through.
+fn message_tags(tags: &str) -> Option<String> {
+    Some(crate::preview::without_preview(tags)).filter(|tags| !tags.is_empty())
 }
 
 /// The result of a successful handshake: the peer's identity.
