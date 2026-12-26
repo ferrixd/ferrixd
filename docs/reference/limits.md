@@ -108,13 +108,15 @@ refuse control characters (`FAIL METADATA INVALID_VALUE`); see
 
 ## Outbound requests of the server itself
 
-Neither is made unless configured; see [Updates](/guide/updates) and
-[Reporting](/guide/reporting).
+None is made unless configured; see [Updates](/guide/updates),
+[Reporting](/guide/reporting) and [Link Previews](/guide/link-previews).
 
 | Limit | Value | Adjustable |
 | --- | --- | --- |
 | Update check | every 24 h; 10 s timeout, 256 KiB answer | `[updates] interval_hours` (1–720) |
 | Reports | every 6 h; 10 s timeout, 16 KiB answer | `[reporting] interval_hours` (1–168) |
+| Link previews | 1 MiB of a page, 5 MiB of a picture; 8 s per request, 25 s in all; 3 redirects; 4 at once, 64 waiting; 1,000 kept | fixed |
+| Link previews per user | 6 a minute | `[link_previews] per_minute` |
 | Retry after a failure | from 1 h (update check) or 1 min (reports), doubling up to the interval | fixed |
 
 ## Plugins & links

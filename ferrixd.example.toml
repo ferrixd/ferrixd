@@ -305,6 +305,16 @@ nick_change_window_secs = 20
 # # access_key_env = "FERRIXD_S3_ACCESS_KEY", secret_key_env = "FERRIXD_S3_SECRET_KEY"
 # # (S3 also needs [filehost] index = "/var/lib/ferrixd/uploads.db")
 
+# Title, description and picture of links in channels. The sites see this
+# server's address.
+# [link_previews]
+# enabled = true
+# per_minute = 6                  # previews one user may cause
+# cache_minutes = 60
+# image_dir = "/var/lib/ferrixd/previews"  # pictures; needs [web]
+# image_quota_bytes = 268435456
+# image_days = 30
+
 # --- voice/video calls, ferrix.chat/calls (optional) ---
 # [calls]
 # enabled = true

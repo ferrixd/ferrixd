@@ -83,6 +83,9 @@ pub struct Config {
     /// End-to-end encryption key directory (`ferrix.chat/e2ee`).
     #[serde(default)]
     pub e2ee: E2eeConfig,
+    /// Previews of the links in channel messages.
+    #[serde(default)]
+    pub link_previews: LinkPreviewConfig,
     /// Web Push notifications (`draft/webpush`, `soju.im/webpush`).
     #[serde(default)]
     pub webpush: WebPushConfig,
@@ -1295,6 +1298,58 @@ fn default_moderate_level() -> ChannelLevel {
 }
 fn default_sfu_token_ttl() -> u64 {
     600
+}
+
+/// Previews of links (`[link_previews]`), see [`crate::preview`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPreviewConfig {
+    /// Read the pages that channel messages link to. The sites see this
+    /// server's address.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Previews one user may cause per minute.
+    #[serde(default = "default_previews_per_minute")]
+    pub per_minute: u32,
+    /// How long a preview is used again for the same link.
+    #[serde(default = "default_preview_cache_minutes")]
+    pub cache_minutes: u64,
+    /// Where copies of the pictures are kept; without it, previews have
+    /// none. Needs `[web]`, which serves them.
+    #[serde(default)]
+    pub image_dir: Option<PathBuf>,
+    /// The most bytes of pictures kept; the oldest go first.
+    #[serde(default = "default_preview_image_quota")]
+    pub image_quota_bytes: u64,
+    /// Delete pictures after this many days (0 = only at the quota).
+    #[serde(default = "default_preview_image_days")]
+    pub image_days: u64,
+}
+
+impl Default for LinkPreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            per_minute: default_previews_per_minute(),
+            cache_minutes: default_preview_cache_minutes(),
+            image_dir: None,
+            image_quota_bytes: default_preview_image_quota(),
+            image_days: default_preview_image_days(),
+        }
+    }
+}
+
+fn default_previews_per_minute() -> u32 {
+    6
+}
+fn default_preview_cache_minutes() -> u64 {
+    60
+}
+fn default_preview_image_quota() -> u64 {
+    256 * 1024 * 1024
+}
+fn default_preview_image_days() -> u64 {
+    30
 }
 
 /// Web Push notifications (`[webpush]`), see [`crate::webpush`].
@@ -2914,6 +2969,11 @@ impl Config {
         {
             return Err(ConfigError::Invalid(
                 "[webpush] subject must be a mailto: or https:// URL".to_owned(),
+            ));
+        }
+        if self.link_previews.image_dir.is_some() && self.web.is_none() {
+            return Err(ConfigError::Invalid(
+                "[link_previews] image_dir needs a [web] listener".to_owned(),
             ));
         }
         if self.filehost.enabled {

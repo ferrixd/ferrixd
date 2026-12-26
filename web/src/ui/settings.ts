@@ -10,6 +10,7 @@ import { LOCALES, type Locale, i18n, setLocale, t } from '../i18n';
 import { install, installWay } from '../install';
 import { type PasskeyInfo, cancelled, defaultPasskeyName, listPasskeys, passkeySupported, registerPasskey, removePasskey, renamePasskey } from '../passkey';
 import { minPasswordLength } from '../account';
+import { showPreviews } from '../preview';
 import { type Chat, sendTyping } from '../state';
 import type { UploadTarget } from '../upload';
 import type { CallManager } from '../calls/manager';
@@ -67,6 +68,7 @@ const INDEX: { tab: SettingsTab; id: string; text: string; also?: string[] }[] =
   { tab: 'appearance', id: 'set-events', text: 'settings.showEvents' },
   { tab: 'appearance', id: 'set-markdown', text: 'settings.markdown' },
   { tab: 'appearance', id: 'set-typing', text: 'settings.sendTyping', also: ['settings.privacy'] },
+  { tab: 'appearance', id: 'set-link-previews', text: 'settings.linkPreviews' },
   { tab: 'appearance', id: 'set-external-media', text: 'settings.externalMedia', also: ['settings.externalMediaHelp'] },
   { tab: 'appearance', id: 'install-heading', text: 'install.heading' },
   { tab: 'notifications', id: 'settings-panel', text: 'settings.notifications' },
@@ -412,6 +414,8 @@ function appearanceSection(scope: Scope, options: SettingsOptions): HTMLElement 
   markdown.addEventListener('change', () => (options.markdown.value = markdown.checked));
   const typing = h('input', { id: 'set-typing', type: 'checkbox', role: 'switch', checked: sendTyping.peek(), 'aria-describedby': 'set-typing-help' });
   typing.addEventListener('change', () => (sendTyping.value = typing.checked));
+  const previews = h('input', { id: 'set-link-previews', type: 'checkbox', role: 'switch', checked: showPreviews.peek(), 'aria-describedby': 'set-link-previews-help' });
+  previews.addEventListener('change', () => (showPreviews.value = previews.checked));
   const external = h('input', { id: 'set-external-media', type: 'checkbox', role: 'switch', checked: externalMedia.peek(), 'aria-describedby': 'set-external-media-help' });
   external.addEventListener('change', () => (externalMedia.value = external.checked));
   return h(
@@ -443,6 +447,8 @@ function appearanceSection(scope: Scope, options: SettingsOptions): HTMLElement 
     h('p', { class: 'muted small', id: 'set-markdown-help' }, t('settings.markdownHelp')),
     h('div', { class: 'field switch' }, typing, h('label', { for: 'set-typing' }, t('settings.sendTyping'))),
     h('p', { class: 'muted small', id: 'set-typing-help' }, t('settings.sendTypingHelp')),
+    h('div', { class: 'field switch' }, previews, h('label', { for: 'set-link-previews' }, t('settings.linkPreviews'))),
+    h('p', { class: 'muted small', id: 'set-link-previews-help' }, t('settings.linkPreviewsHelp')),
     h('div', { class: 'field switch' }, external, h('label', { for: 'set-external-media' }, t('settings.externalMedia'))),
     h('p', { class: 'muted small', id: 'set-external-media-help' }, t('settings.externalMediaHelp')),
     installField(scope),

@@ -473,6 +473,10 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 .line .media { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .line .preview img, .line video.preview { max-width: min(380px, 100%); max-height: 300px; border-radius: var(--radius); display: block; box-shadow: var(--shadow-1); }
 .line .preview { border-radius: var(--radius); }
+.link-preview { display: flex; justify-content: space-between; gap: var(--sp-3); max-width: 520px; margin-top: 6px; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; }
+.link-preview-text { min-width: 0; overflow-wrap: anywhere; }
+.link-preview-text p { margin: 2px 0 0; color: var(--text-2); font-size: var(--fs-sm); display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.link-preview img { width: 96px; height: 72px; object-fit: cover; border-radius: 6px; flex: none; }
 .reactions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
 .reaction { min-height: 26px; padding: 1px 8px; border-radius: var(--radius-pill); font-size: var(--fs-sm); background: var(--surface-2); gap: 5px; font-weight: 600; }
 .reaction.mine { background: var(--accent-soft); border-color: var(--accent); }

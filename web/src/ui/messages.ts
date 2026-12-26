@@ -12,6 +12,7 @@ import { t } from '../i18n';
 import type { Buffer, Chat, Line, Outgoing } from '../state';
 import { isMessage } from '../state';
 import { ban, kick, setStatus, unban } from '../moderation';
+import { type LinkPreview, previewedLink, showPreviews } from '../preview';
 import { externalMedia } from '../trust';
 import type { UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
@@ -104,6 +105,31 @@ export interface MessageContext {
   /** Open the message search (`/search`) or the list of shortcuts (`/help`). */
   search?: (text: string) => void;
   help?: () => void;
+}
+
+/** What the server says about the link in `text`. */
+function previewCard(preview: LinkPreview, text: string, scope: Scope): HTMLElement {
+  const holder = h('div', { class: 'link-preview-holder' });
+  scope.effect(() => {
+    holder.replaceChildren();
+    if (!showPreviews.value) return;
+    const url = previewedLink(text);
+    const words = h(
+      'div',
+      { class: 'link-preview-text' },
+      url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, preview.title) : h('strong', {}, preview.title),
+      preview.snippet ? h('p', {}, preview.snippet) : null,
+    );
+    const card = h('div', { class: 'link-preview' }, words);
+    if (preview.image) {
+      const image = h('img', { src: preview.image, alt: '', loading: 'lazy' });
+      // (It is deleted after some time.)
+      image.addEventListener('error', () => image.remove());
+      card.append(image);
+    }
+    holder.append(card);
+  });
+  return holder;
 }
 
 function eventText(line: Line): string {
@@ -387,6 +413,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       gutter.append(h('time', { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)));
     }
     content.append(...bodyOf(line, markdown, rowScope));
+    if (line.preview && !line.redacted) content.append(previewCard(line.preview, line.text, rowScope));
     const reactions = Object.entries(line.reactions);
     if (reactions.length) content.append(h('div', { class: 'reactions' }, ...reactions.map(([emoji, who]) => reactionButton(line, emoji, who))));
     if (line.msgid && !line.redacted && buffer.kind !== 'server') li.append(actionsOf(line, line.msgid, moderating));

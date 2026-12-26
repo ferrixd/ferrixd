@@ -12385,3 +12385,280 @@ async fn a_multiline_batch_of_a_bot_is_tagged_on_linked_servers() {
         }
     }
 }
+
+/// A site for link previews: its answers by URL, and what was asked of it.
+type Asked = Arc<std::sync::Mutex<Vec<String>>>;
+
+fn serve_site(ctx: &ConnContext, delay_ms: u64) -> Asked {
+    let asked = Asked::default();
+    let seen = asked.clone();
+    let fetcher: ferrixd::preview::Fetcher = Arc::new(move |url: String, _, _| {
+        seen.lock().unwrap().push(url.clone());
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let page = |head: &str| (200, "text/html; charset=utf-8", head.as_bytes().to_vec());
+            let (status, kind, body) = match url.as_str() {
+                "https://site.test/article" => page(
+                    "<title>x</title><meta property=og:title content='An Article; really'>\
+                     <meta name=description content='What it says'>\
+                     <meta property=og:image content=/a.png>",
+                ),
+                "https://site.test/plain" => page("<title>Plain</title>"),
+                "https://site.test/a.png" => (200, "image/png", red_picture()),
+                "https://site.test/moved" => (302, "https://site.test/plain", vec![]),
+                "https://site.test/inward" => (302, "http://127.0.0.1/", vec![]),
+                "https://site.test/loop" => (302, "/loop", vec![]),
+                "https://site.test/file" => (200, "application/pdf", b"<title>x</title>".to_vec()),
+                _ => (404, "text/html", vec![]),
+            };
+            let header = if status == 302 {
+                "location"
+            } else {
+                "content-type"
+            };
+            Ok(ferrixd::netclient::Response {
+                status,
+                headers: vec![(header.to_owned(), kind.to_owned())],
+                body,
+            })
+        })
+    });
+    ctx.server
+        .previews
+        .replace_backends(fetcher, env!("CARGO_BIN_EXE_ferrixd").into());
+    asked
+}
+
+fn red_picture() -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(1000, 500, image::Rgb([255, 0, 0]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn preview_context(more: &str) -> ConnContext {
+    context_with_config(&format!("[link_previews]\nenabled = true\n{more}"))
+}
+
+const TAGGED: &str = "message-tags echo-message batch draft/chathistory draft/multiline";
+
+#[tokio::test]
+async fn a_link_gets_its_preview_after_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let images = dir.path().join("previews");
+    let ctx = preview_context(&format!(
+        "image_dir = \"{}\"\n[web]\nbind = \"127.0.0.1:0\"\npublic_url = \"https://chat.test\"\n",
+        images.display()
+    ));
+    let asked = serve_site(&ctx, 100);
+    let mut alice = client(&ctx, 13701, "alice", TAGGED, &["#c"]).await;
+    let mut old = client(&ctx, 13702, "old", "", &["#c"]).await;
+    alice
+        .send("PRIVMSG #c :look: https://site.test/article#part.")
+        .await;
+    let msgid = msgid_of(&alice.expect("look: https").await, "look: https");
+    let preview = alice.expect("link-preview-title").await;
+    let line = preview.lines().last().unwrap();
+    assert!(!preview.contains("PRIVMSG"), "the message came first");
+    assert!(line.contains(" :irc.test TAGMSG #c"), "{line}");
+    assert!(line.contains(&format!("+reply={msgid};")), "{line}");
+    assert!(
+        line.contains(r"obsidianirc/link-preview-title=An\sArticle\:\sreally;"),
+        "{line}"
+    );
+    assert!(
+        line.contains(r"obsidianirc/link-preview-snippet=What\sit\ssays;"),
+        "{line}"
+    );
+    let (_, picture) = line
+        .split_once("link-preview-meta=https://chat.test/previews/")
+        .unwrap_or_else(|| panic!("{line}"));
+    let picture = picture.split([';', ' ']).next().unwrap();
+    // The stored picture is a small JPEG, whatever the site had.
+    let stored = ctx.server.previews.picture(picture).await.unwrap();
+    assert!(stored.starts_with(&[0xff, 0xd8, 0xff]) && stored.len() < 20_000);
+    assert!(ctx.server.previews.picture("../Cargo.toml").await.is_none());
+
+    // The history has it with its message, also without event-playback.
+    let history = reply(&mut alice, "CHATHISTORY LATEST #c * 1").await;
+    assert!(
+        history.contains("look: https") && history.contains("link-preview-title=An"),
+        "{history}"
+    );
+    // Who cannot read tags gets the message only.
+    let plain = old.sync().await;
+    assert!(
+        plain.contains("look: https") && !plain.contains("TAGMSG"),
+        "{plain}"
+    );
+
+    // The same link again, in the last line of a batch: not read again.
+    for line in [
+        "BATCH +m draft/multiline #c",
+        "@batch=m PRIVMSG #c :first",
+        "@batch=m PRIVMSG #c :https://site.test/article",
+        "BATCH -m",
+    ] {
+        alice.send(line).await;
+    }
+    let again = alice.expect("link-preview-title").await;
+    let batch = again.lines().find(|l| l.contains("BATCH +")).unwrap();
+    let (_, id) = batch.split_once("msgid=").unwrap();
+    let id = id.split([';', ' ']).next().unwrap();
+    assert!(again.contains(&format!("+reply={id};")), "{again}");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["https://site.test/article", "https://site.test/a.png"]
+    );
+}
+
+#[tokio::test]
+async fn previews_are_only_made_where_they_are_wanted() {
+    let ctx = preview_context("per_minute = 100\n");
+    let asked = serve_site(&ctx, 0);
+    let mut alice = client(&ctx, 13711, "alice", TAGGED, &["#c"]).await;
+    let mut bob = client(&ctx, 13712, "bob", TAGGED, &["#c"]).await;
+    let link = "https://site.test/plain";
+    for line in [
+        format!("PRIVMSG bob :{link}"),
+        format!("NOTICE #c :{link}"),
+        format!("PRIVMSG @#c :{link}"),
+        format!("@+obby.world/e2ee=x PRIVMSG #c :{link}"),
+        "PRIVMSG #c :http://site.test/plain https://site.test:8080/".to_owned(),
+    ] {
+        reply(&mut alice, &line).await;
+    }
+    // An operator of the channel switches them off.
+    reply(&mut bob, "MODE #c +W").await;
+    assert!(reply(&mut alice, "MODE #c +W").await.contains("MODE #c +W"));
+    reply(&mut alice, &format!("PRIVMSG #c :{link}")).await;
+    assert!(reply(&mut alice, "MODE #c -W").await.contains("MODE #c -W"));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+
+    // Redirects are followed, but not to other addresses, nor for ever.
+    for path in ["inward", "loop", "file", "gone", "moved"] {
+        alice
+            .send(&format!("PRIVMSG #c :https://site.test/{path}"))
+            .await;
+    }
+    let seen = alice.expect("link-preview-title").await;
+    assert!(seen.contains("link-preview-title=Plain;"), "{seen}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let rest = alice.sync().await;
+    assert!(!rest.contains("link-preview"), "{rest}");
+    let asked = asked.lock().unwrap();
+    let count = |path: &str| asked.iter().filter(|url| url.ends_with(path)).count();
+    assert_eq!(
+        ["/inward", "/loop", "/file", "/plain"].map(count),
+        [1, 4, 1, 1]
+    );
+    assert!(
+        !asked.iter().any(|url| url.contains("127.0.0.1")),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_message_gets_no_preview() {
+    let ctx = preview_context("");
+    let asked = serve_site(&ctx, 400);
+    let mut alice = client(
+        &ctx,
+        13721,
+        "alice",
+        &format!("{TAGGED} draft/message-redaction"),
+        &["#c"],
+    )
+    .await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    let msgid = msgid_of(&alice.expect("site.test/plain").await, "site.test/plain");
+    assert!(
+        reply(&mut alice, &format!("REDACT #c {msgid}"))
+            .await
+            .contains("REDACT")
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+    assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
+}
+
+/// Previews were turned off (`REHASH`) while the page was being read.
+#[tokio::test]
+async fn no_preview_comes_after_they_were_turned_off() {
+    let ctx = preview_context("");
+    let asked = serve_site(&ctx, 400);
+    let mut alice = client(&ctx, 13722, "alice", TAGGED, &["#c"]).await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    alice.expect("site.test/plain").await;
+    ctx.server.previews.set_config(Default::default(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+    assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
+}
+
+#[tokio::test]
+async fn clients_cannot_make_previews() {
+    let ctx = preview_context("");
+    let mut alice = client(&ctx, 13731, "alice", TAGGED, &["#c"]).await;
+    let mut bob = client(&ctx, 13732, "bob", TAGGED, &["#c"]).await;
+    let fake = "obsidianirc/link-preview-title=Fake;obsidianirc/link-preview-snippet=x;obsidianirc/link-preview-meta=https://evil.test/";
+    alice.send(&format!("@+reply=x;{fake} TAGMSG #c")).await;
+    alice.send(&format!("@{fake} PRIVMSG #c :hello")).await;
+    alice.send(&format!("@+reply=x;{fake} TAGMSG bob")).await;
+    alice.sync().await;
+    let seen = bob.sync().await;
+    assert!(
+        seen.contains("hello") && seen.contains("+reply=x"),
+        "{seen}"
+    );
+    assert!(!seen.contains("link-preview"), "{seen}");
+}
+
+#[tokio::test]
+async fn one_server_of_a_network_makes_the_preview() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("previews").await;
+    let on = ferrixd::config::LinkPreviewConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    hub.server.previews.set_config(on.clone(), None);
+    leaf.server.previews.set_config(on, None);
+    let (here, there) = (serve_site(&hub_ctx, 0), serve_site(&leaf_ctx, 0));
+    let mut alice = client(&hub_ctx, 13741, "alice", TAGGED, &["#c"]).await;
+    let mut dora = client(&leaf_ctx, 13742, "dora", TAGGED, &["#c"]).await;
+    alice.expect(":dora!").await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    let msgid = msgid_of(&dora.expect("site.test/plain").await, "site.test/plain");
+    let seen = dora.expect("link-preview-title=Plain").await;
+    let line = seen.lines().last().unwrap();
+    assert!(line.contains(" :hub.test TAGMSG #c"), "{line}");
+    assert!(line.contains(&format!("+reply={msgid};")), "{line}");
+    assert_eq!(here.lock().unwrap().len(), 1);
+    assert!(there.lock().unwrap().is_empty());
+    let history = reply(&mut dora, "CHATHISTORY LATEST #c * 1").await;
+    assert!(history.contains("link-preview-title=Plain"), "{history}");
+
+    // The tags of a user on a server that lets them through are taken off.
+    let mask = hub.server.find_client("alice").unwrap().hostmask();
+    let fake = "obsidianirc/link-preview-title=Fake";
+    for tags in [fake.to_owned(), format!("+reply=x;{fake}")] {
+        let source = mask.as_str();
+        hub.server.relay_tagmsg(source, "#c", &tags, None, None);
+        hub.server.relay_channel_message(
+            source,
+            "#c",
+            false,
+            None,
+            None,
+            Some(tags),
+            "forged",
+            None,
+        );
+    }
+    dora.expect("forged").await;
+    let seen = dora.expect("forged").await;
+    assert!(seen.contains("+reply=x"), "{seen}");
+    assert!(!seen.contains("Fake"), "{seen}");
+}

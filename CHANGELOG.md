@@ -13,6 +13,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draft/chathistory-context`, also when they are newer than the page. They do not
   count towards the limit. For clients with `message-tags`; `draft/event-playback`
   is no longer needed for reactions. The web client uses them.
+- **Previews of links** (#306), off by default. With `[link_previews]`, the server
+  reads the page a channel message links to and sends title, description and a small
+  copy of the picture. Readers' clients do not have to ask the site. The channel mode
+  `+W` switches previews off, and each user can hide them in the web client.
 
 ### Changed
 

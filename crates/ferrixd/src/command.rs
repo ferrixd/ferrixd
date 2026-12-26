@@ -2502,6 +2502,7 @@ impl Session {
         };
         server.note_commit_waiting(false);
         self.resolve_dm_relay();
+        let mut link_text = None;
         if let Some(mut pending) = self.multiline_history.take() {
             // A channel's record names the channel as it is now, as the
             // relay does: the line msgids a REDACT names after a restart
@@ -2510,11 +2511,18 @@ impl Session {
                 pending.folded = server.fold(&target);
                 pending.message.target.clone_from(&target);
             }
+            if !batch.is_notice {
+                link_text = Some(pending.message.text.clone());
+            }
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
         self.multiline_frame(&target, &send, false);
         self.relay_batch(&target, &send, batch.is_notice);
         drop(order);
+        // (Neither for a STATUSMSG, which is not recorded.)
+        if let (Some(channel), Some(text)) = (&batch_channel, link_text) {
+            self.preview_link(channel, &send.msgid, &text, send.client_tags.as_deref());
+        }
         // Web Push for a channel batch: once, on the whole text.
         if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
             && let Some(channel) = self.server.find_channel(&push.channel)
@@ -2531,6 +2539,32 @@ impl Session {
         if batch.label.is_some() {
             self.end_label();
         }
+    }
+
+    /// Have the first link in a message to `channel` previewed. Nothing of
+    /// an encrypted message is requested.
+    fn preview_link(
+        &self,
+        channel: &Arc<ChannelEntry>,
+        msgid: &str,
+        text: &str,
+        tags: Option<&str>,
+    ) {
+        let encrypted = tags.is_some_and(|tags| {
+            tags.split(';').any(|tag| {
+                tag.split('=')
+                    .next()
+                    .is_some_and(|key| key.contains("e2ee"))
+            })
+        });
+        if encrypted {
+            return;
+        }
+        // Per account, or address: a new nick is no new allowance.
+        let user = self
+            .account()
+            .unwrap_or_else(|| self.conn.data.lock().real_ip.clone());
+        self.server.preview_link(channel, msgid, text, &user);
     }
 
     /// Who the nick `target` names now (see [`crate::session::DmRecipient`]).
@@ -4468,6 +4502,10 @@ impl Session {
                     text,
                     None,
                 );
+            }
+            // A batch gets its preview when it is complete.
+            if status.is_none() && !is_notice && batch_ref.is_none() {
+                self.preview_link(&channel, &msgid, text, client_tags.as_deref());
             }
         } else {
             // Private messages reach plugins only when the operator opted in

@@ -110,6 +110,7 @@ rather than `CAP`, so clients never `REQ` them:
 | Feature | Advertised as | Notes |
 | --- | --- | --- |
 | File uploads | `ISUPPORT soju.im/FILEHOST=<url>` | the HTTPS upload endpoint when `[filehost]` is enabled — [guide](/guide/uploads) |
+| Link previews | tags `obsidianirc/link-preview-*` on a `TAGMSG` | vendor extension of the [Obby project](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/link-preview.md), for clients with `message-tags`, when `[link_previews]` is enabled — [guide](/guide/link-previews) |
 | Encrypted uploads | `ISUPPORT ferrix.chat/FILEHOST-E2EE=required\|optional` | whether uploads must be end-to-end encrypted client-side (`application/vnd.ferrix.encrypted`) — [guide](/guide/uploads#end-to-end-encryption) |
 | Multiline flood cost | `ISUPPORT ferrix.chat/MULTILINE-COST=0.1` | what one line of an open `draft/multiline` batch (within its `max-lines`/`max-bytes`) costs in the inbound flood limit, where a command costs 1; clients may pace batch lines by it |
 | Web Push key | `ISUPPORT VAPID=<base64url>` | the server's VAPID public key (P-256), for `PushManager.subscribe`; present while Web Push is offered — [guide](/guide/web-push) |
