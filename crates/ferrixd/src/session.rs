@@ -109,6 +109,9 @@ pub struct Session {
     /// [`MAX_IGNORED_BATCHES`]: when full, no new batch is opened until a
     /// close frees room (none is forgotten early).
     pub ignored_batches: std::collections::VecDeque<String>,
+    /// How many `PRIVMSG` and `NOTICE` lines of this session went out, and
+    /// were not refused or blocked.
+    pub messages_accepted: u64,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
     /// The history record of the multiline batch being delivered: its lines
@@ -172,9 +175,17 @@ pub struct MultilineBatch {
     /// and never to another that took the name meanwhile (see
     /// [`BoundTarget`]). `None` for a channel that did not exist then.
     pub bound: Option<BoundTarget>,
-    /// The pieces of a list of commands, if this is a batch of
-    /// `draft/bot-cmds` and not of `draft/multiline`.
-    pub bot_cmds: Option<Vec<String>>,
+    /// What a bot sends in it, if it is not of `draft/multiline`.
+    pub bot: Option<BotBatch>,
+}
+
+/// An inbound batch of `TAGMSG`s of a bot.
+#[derive(Debug)]
+pub struct BotBatch {
+    /// Which batch.
+    pub kind: crate::botcmds::BatchKind,
+    /// The client tags of each message.
+    pub messages: Vec<String>,
 }
 
 /// The channel or user a multiline batch was opened for.
@@ -403,6 +414,7 @@ impl Session {
             first_command_received: false,
             multiline: None,
             ignored_batches: std::collections::VecDeque::new(),
+            messages_accepted: 0,
             multiline_send: None,
             multiline_history: None,
             label: RefCell::new(None),
@@ -517,11 +529,13 @@ impl Session {
             .server
             .plugins()
             .map_or(0, |_| crate::plugin::MAX_TEXT_BYTES);
-        let lines = 2 + batch
-            .lines
-            .iter()
-            .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
-            .sum::<usize>();
+        let lines = 2
+            + batch
+                .lines
+                .iter()
+                .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
+                .sum::<usize>()
+            + batch.bot.as_ref().map_or(0, |bot| bot.messages.len());
         let links = self.multiline_links();
         (!links.is_empty()).then_some((links, lines))
     }
@@ -621,8 +635,8 @@ impl Session {
         let Command::Named(name) = msg.command else {
             return false;
         };
-        if multiline.bot_cmds.is_some() {
-            self.accumulate_bot_cmds(name, msg);
+        if multiline.bot.is_some() {
+            self.accumulate_bot(name, msg);
             return true;
         }
         let is_notice = name.eq_ignore_ascii_case("NOTICE");
@@ -700,45 +714,59 @@ impl Session {
         true
     }
 
-    /// A message in the open batch of `draft/bot-cmds`: a `TAGMSG` to the
-    /// batch's target with a piece of the list. Other tags on it are ignored.
-    fn accumulate_bot_cmds(&mut self, command: &str, msg: &Message<'_>) {
+    /// A message in the open batch of a bot: a `TAGMSG` to the batch's target
+    /// (for steps the target of the first one) with the tag it is about. Other
+    /// tags are ignored.
+    fn accumulate_bot(&mut self, command: &str, msg: &Message<'_>) {
         let casemapping = self.server.info.casemapping;
+        let target = msg.params.first().copied().unwrap_or_default();
+        let bound = match &self.multiline {
+            Some(batch) if batch.target.is_empty() => self.bind_batch_target(target),
+            _ => None,
+        };
         let Some(batch) = self.multiline.as_mut().filter(|b| !b.failed) else {
             return;
         };
-        let target = msg.params.first().copied().unwrap_or_default();
-        let piece = msg.tag(crate::botcmds::LIST_TAG).flatten();
-        let problem = match (&mut batch.bot_cmds, piece) {
+        let Some(bot) = &mut batch.bot else {
+            return;
+        };
+        if batch.target.is_empty() {
+            target.clone_into(&mut batch.target);
+            batch.bound = bound;
+        }
+        let value = msg.tag(bot.kind.tag()).flatten();
+        let problem = match value {
             _ if !command.eq_ignore_ascii_case("TAGMSG") => "The batch may only contain TAGMSG",
+            _ if target.is_empty() => "A message has no target",
             _ if casemapping.fold(target) != casemapping.fold(&batch.target) => {
                 "Every message goes to the target of the batch"
             }
-            (Some(pieces), Some(piece)) => {
+            Some(value) => {
                 // base64: it stands in a tag as it is.
-                if piece.is_empty()
-                    || !piece
+                if value.is_empty()
+                    || !value
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
                 {
-                    "The list must be base64"
-                } else if pieces.len() >= crate::botcmds::MAX_PARTS
-                    || batch.bytes + piece.len() > crate::botcmds::MAX_BATCH_BYTES
+                    "The value must be base64"
+                } else if bot.messages.len() >= crate::botcmds::MAX_PARTS
+                    || batch.bytes + value.len() > crate::botcmds::MAX_BATCH_BYTES
                 {
-                    "The list is too long"
+                    "The batch is too long"
                 } else {
-                    batch.bytes += piece.len();
-                    pieces.push(piece.to_string());
+                    batch.bytes += value.len();
+                    bot.messages.push(format!("{}={value}", bot.kind.tag()));
                     return;
                 }
             }
-            _ => "A message has no +draft/bot-cmds tag",
+            None => "A message has not the tag of this batch",
         };
         batch.failed = true;
-        batch.bot_cmds = Some(Vec::new());
+        bot.messages = Vec::new();
+        let code = bot.kind.error();
         let label = batch.label.take();
         self.under_label(label, |this| {
-            this.fail("BATCH", "BOT_CMDS_INVALID", &[], problem);
+            this.fail("BATCH", code, &[], problem);
         });
     }
 
@@ -911,7 +939,9 @@ impl Session {
     /// A multiclient user's other connections see it too (it is the user's
     /// own action, done from another device).
     pub fn deliver_self(&self, event: &crate::deliver::Event) {
-        self.emit(event.render_for(self.caps()));
+        if event.reaches(self.caps()) {
+            self.emit(event.render_for(self.caps()));
+        }
         self.deliver_siblings(event);
     }
 
@@ -923,7 +953,7 @@ impl Session {
             return;
         }
         for conn in self.entry.connections() {
-            if conn.id != self.conn.id {
+            if conn.id != self.conn.id && event.reaches(conn.own_caps()) {
                 conn.send_direct(event.render_for(conn.own_caps()));
             }
         }
@@ -1980,7 +2010,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
-            bot_cmds: None,
+            bot: None,
         }
     }
 

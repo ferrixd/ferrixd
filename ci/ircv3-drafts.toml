@@ -182,6 +182,14 @@ status = "vendor"
 pinned = "3881001943935b961d40026ee5304b1edf1e443b"
 
 [[spec]]
+name = "draft/bot-tools"
+kind = "cap"
+repo = "obbyworld/extensions"
+path = "bot-tools-and-workflow.md"
+status = "vendor"
+pinned = "3881001943935b961d40026ee5304b1edf1e443b"
+
+[[spec]]
 name = "draft/ACCOUNTREQUIRED"
 kind = "isupport"
 path = "extensions/account-registration.md"

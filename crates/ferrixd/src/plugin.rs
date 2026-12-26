@@ -261,6 +261,15 @@ pub enum Action {
         notice: bool,
         /// The channel a private message is about, if any.
         context: Option<String>,
+        /// The workflow this answer ends, and whether it failed.
+        workflow: Option<(String, bool)>,
+    },
+    /// Report the progress of the plugin's bot. Requires `bot`.
+    BotWorkflow {
+        /// The plugin owning the bot.
+        plugin: String,
+        /// The workflow or the step.
+        report: Box<crate::bottools::Report>,
     },
     /// Describe the commands of the plugin's bot. Requires `bot`.
     BotCommands {
@@ -359,7 +368,9 @@ impl Capability {
             "connect" => Capability::Connect,
             "squit" => Capability::Squit,
             "http_request" => Capability::Http,
-            "bot_join" | "bot_part" | "bot_say" | "bot_commands" => Capability::Bot,
+            "bot_join" | "bot_part" | "bot_say" | "bot_commands" | "bot_workflow" => {
+                Capability::Bot
+            }
             _ => return None,
         })
     }
@@ -435,6 +446,7 @@ enum Hook {
     Tagmsg,
     BotStatus,
     BotCommand,
+    BotAction,
 }
 
 impl Hook {
@@ -455,6 +467,7 @@ impl Hook {
                 | Hook::BotMessage
                 | Hook::BotStatus
                 | Hook::BotCommand
+                | Hook::BotAction
         )
     }
 }
@@ -483,6 +496,7 @@ const HOOK_EXPORTS: &[(Hook, &str, u32)] = &[
     (Hook::Tagmsg, "ferrix_on_tagmsg", 5),
     (Hook::BotStatus, "ferrix_on_bot_status", 5),
     (Hook::BotCommand, "ferrix_on_bot_command", 6),
+    (Hook::BotAction, "ferrix_on_bot_action", 6),
 ];
 
 /// Every host function of the `ferrix` module, with the ABI level that
@@ -516,6 +530,7 @@ const HOST_IMPORTS: &[(&str, u32)] = &[
     ("bot_part", 4),
     ("bot_say", 4),
     ("bot_commands", 6),
+    ("bot_workflow", 6),
 ];
 
 /// The ABI level that introduced the hook export `name`; `None` for a name
@@ -1128,6 +1143,11 @@ impl PluginHost {
     /// Hand a plugin a call of one of its bot's commands.
     pub fn on_bot_command(&self, plugin: &str, payload: &str) -> Outcome {
         self.deliver(plugin, Hook::BotCommand, payload, false)
+    }
+
+    /// Hand a plugin what a user wants of its bot's work.
+    pub fn on_bot_action(&self, plugin: &str, payload: &str) -> Outcome {
+        self.deliver(plugin, Hook::BotAction, payload, false)
     }
 
     /// Tell a plugin its bot connected or disconnected.
@@ -2632,8 +2652,9 @@ fn parse_http_request(raw: &str, allow: &[String]) -> Option<HttpParts> {
 
 /// ABI v4 bot pseudo-client control: `bot_join(cptr, clen)`,
 /// `bot_part(cptr, clen, rptr, rlen)` and `bot_say(ptr, len)` with JSON
-/// `{"target","text","reply_to","notice","channel_context"}`; ABI v6
-/// `bot_commands(ptr, len)`. 0 = queued, 1 = refused.
+/// `{"target","text","reply_to","notice","channel_context",
+/// "workflow","failed"}`; ABI v6 `bot_commands(ptr, len)` and
+/// `bot_workflow(ptr, len)`. 0 = queued, 1 = refused.
 fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
     linker
         .func_wrap(
@@ -2743,6 +2764,10 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                         .as_str()
                         .filter(|c| crate::casemap::is_valid_existing_channel(c))
                         .map(str::to_owned),
+                    workflow: value["workflow"].as_str().map(|id| {
+                        let failed = value["failed"].as_bool().unwrap_or(false);
+                        (id.to_owned(), failed)
+                    }),
                 });
                 0
             },
@@ -2780,6 +2805,38 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
             },
         )
         .context("host function ferrix.bot_commands")?;
+    linker
+        .func_wrap(
+            "ferrix",
+            "bot_workflow",
+            |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
+                let max = crate::bottools::MAX_REPORT_BYTES;
+                let Some(raw) = read_plugin_string(&caller, ptr, len, max + 1) else {
+                    return 1;
+                };
+                let state = caller.data_mut();
+                if !state.require_bot("bot_workflow") {
+                    return 1;
+                }
+                let report = match crate::bottools::Report::parse(&raw) {
+                    Ok(report) => Box::new(report),
+                    Err(problem) => {
+                        warn!(plugin = %state.name, "ferrix.bot_workflow: {problem}");
+                        return 1;
+                    }
+                };
+                // The target goes into a line of the bot, as with `bot_say`.
+                if report.target().is_some_and(|t| !valid_target(t)) || !state.take_action_slot() {
+                    return 1;
+                }
+                state.call.actions.push(Action::BotWorkflow {
+                    plugin: state.name.clone(),
+                    report,
+                });
+                0
+            },
+        )
+        .context("host function ferrix.bot_workflow")?;
     Ok(())
 }
 

@@ -4614,6 +4614,411 @@ async fn questions_for_commands_are_not_kept() {
     assert!(!replay.contains("bot-cmds"), "{replay}");
 }
 
+/// The capabilities a client needs for the steps of bots.
+const BOT_TOOLS: &str = "message-tags batch echo-message labeled-response draft/event-playback draft/chathistory draft/bot-tools";
+
+/// `+draft/bot-tools` is for those who asked for it, here and on a linked
+/// server; the others get what else a message says, or nothing.
+#[tokio::test]
+async fn steps_of_bots_reach_only_clients_that_want_them() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("bottools").await;
+    let plain_caps = "message-tags batch draft/event-playback draft/chathistory";
+    let mut abot = client(&hub_ctx, 13430, "abot", BOT_TOOLS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13431, "here", BOT_TOOLS, &["#t"]).await;
+    let mut old_here = client(&hub_ctx, 13432, "oldhere", plain_caps, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13433, "there", BOT_TOOLS, &["#t"]).await;
+    let mut old_there = client(&leaf_ctx, 13434, "oldthere", plain_caps, &["#t"]).await;
+    abot.expect("oldthere!").await;
+    abot.send("@+draft/bot-tools=c3RlcA== TAGMSG #t").await;
+    abot.send("@+draft/persist;+draft/bot-tools=a2VlcA== TAGMSG #t")
+        .await;
+    abot.send("@+draft/bot-tools=dHdv;+typing=active TAGMSG #t")
+        .await;
+    abot.send("@+x=1;+draft/bot-tools=ZG9uZQ==;+reply=m PRIVMSG #t :answer")
+        .await;
+    abot.send("@+draft/react=y;+reply=m;+draft/bot-tools=cmVhY3Q= TAGMSG #t")
+        .await;
+    abot.send("PRIVMSG #t :last").await;
+    for conn in [&mut here, &mut there] {
+        let got = conn.expect(":last").await;
+        for value in ["c3RlcA==", "a2VlcA==", "dHdv", "ZG9uZQ==", "cmVhY3Q="] {
+            assert!(got.contains(&format!("+draft/bot-tools={value}")), "{got}");
+        }
+    }
+    for conn in [&mut old_here, &mut old_there] {
+        let got = conn.expect(":last").await;
+        assert!(!got.contains("bot-tools"), "{got}");
+        assert_eq!(got.matches(" TAGMSG #t").count(), 2, "{got}");
+        assert!(got.contains("@+typing=active;"), "{got}");
+        assert!(got.contains("@+x=1;+reply=m;"), "{got}");
+        assert!(got.contains(" PRIVMSG #t :answer"), "{got}");
+    }
+    // The reaction is kept with all its tags, the step is not kept at all.
+    for (new, old) in [(&mut here, &mut old_here), (&mut there, &mut old_there)] {
+        let replay = reply(new, "CHATHISTORY LATEST #t * 10").await;
+        assert!(replay.contains("+draft/bot-tools=cmVhY3Q="), "{replay}");
+        assert!(!replay.contains("a2VlcA=="), "{replay}");
+        let replay = reply(old, "CHATHISTORY LATEST #t * 10").await;
+        assert!(replay.contains("+draft/react=y;+reply=m"), "{replay}");
+        assert!(!replay.contains("bot-tools"), "{replay}");
+        assert_eq!(replay.matches(" TAGMSG #t").count(), 1, "{replay}");
+    }
+    // To a user, too.
+    for (nick, conn) in [("here", &mut here), ("there", &mut there)] {
+        abot.send(&format!("@+draft/bot-tools=cG0= TAGMSG {nick}"))
+            .await;
+        conn.expect("+draft/bot-tools=cG0=").await;
+    }
+    for (nick, conn) in [("oldhere", &mut old_here), ("oldthere", &mut old_there)] {
+        abot.send(&format!("@+draft/bot-tools=cG0= TAGMSG {nick}"))
+            .await;
+        abot.send(&format!("PRIVMSG {nick} :done")).await;
+        let got = conn.expect(":done").await;
+        assert!(!got.contains("TAGMSG"), "{got}");
+    }
+}
+
+/// Send `kind` to a channel with two messages, "aaaa" and "bbbb".
+async fn send_steps(bot: &mut Conn, kind: &str) {
+    bot.send(&format!("BATCH +s {kind}")).await;
+    for value in ["aaaa", "bbbb"] {
+        bot.send(&format!("@batch=s;+draft/bot-tools={value} TAGMSG #t"))
+            .await;
+    }
+    bot.send("BATCH -s").await;
+}
+
+#[tokio::test]
+async fn batches_of_steps_stay_together() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botsteps").await;
+    let mut abot = client(&hub_ctx, 13440, "abot", BOT_TOOLS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13441, "here", BOT_TOOLS, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13442, "there", BOT_TOOLS, &["#t"]).await;
+    let single = "message-tags draft/bot-tools";
+    let mut single = client(&leaf_ctx, 13443, "single", single, &["#t"]).await;
+    let old = "message-tags batch";
+    let mut old = client(&leaf_ctx, 13444, "old", old, &["#t"]).await;
+    abot.expect("old!").await;
+    for kind in [
+        "draft/bot-tools-workflow w1",
+        "draft/bot-tools-content-stream w1 s.1",
+    ] {
+        for conn in [&mut here, &mut there] {
+            conn.sync().await;
+        }
+        send_steps(&mut abot, kind).await;
+        for conn in [&mut here, &mut there, &mut abot] {
+            let got = conn.expect("BATCH -").await;
+            let lines: Vec<&str> = got.lines().filter(|l| l.contains("abot!")).collect();
+            let [start, first, second, end] = lines[..] else {
+                panic!("{got}");
+            };
+            let reference = start.split("BATCH +").nth(1).unwrap();
+            let reference = reference.strip_suffix(&format!(" {kind}")).unwrap();
+            for (line, value) in [(first, "aaaa"), (second, "bbbb")] {
+                assert!(line.contains(&format!("batch={reference};")), "{got}");
+                assert!(
+                    line.contains(&format!("+draft/bot-tools={value} ")),
+                    "{got}"
+                );
+                assert!(!line.contains("ferrix.chat/batch"), "{got}");
+            }
+            assert!(end.ends_with(&format!("BATCH -{reference}")), "{got}");
+        }
+        // Without batches the steps come one by one.
+        let got = single.expect("+draft/bot-tools=bbbb").await;
+        assert!(got.contains("+draft/bot-tools=aaaa"), "{got}");
+        assert!(!got.to_lowercase().contains("batch"), "{got}");
+    }
+    abot.send("PRIVMSG #t :done").await;
+    let got = old.expect(":done").await;
+    assert!(!got.contains("TAGMSG") && !got.contains("BATCH"), "{got}");
+}
+
+#[tokio::test]
+async fn a_batch_of_steps_is_checked() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9980, "abot", BOT_TOOLS, &["#t", "#u"]).await;
+    let mut bob = client(&ctx, 9981, "bob", BOT_TOOLS, &["#t"]).await;
+    for start in [
+        "draft/bot-tools-workflow",
+        "draft/bot-tools-workflow a,b",
+        "draft/bot-tools-content-stream w1",
+    ] {
+        abot.send(&format!("BATCH +s {start}")).await;
+        abot.expect("FAIL BATCH BOT_TOOLS_INVALID").await;
+        abot.send("BATCH -s").await;
+    }
+    for lines in [
+        &[][..],
+        &["@batch=s PRIVMSG #t :x"],
+        &["@batch=s;+typing=active TAGMSG #t"],
+        &["@batch=s;+draft/bot-tools=a*b TAGMSG #t"],
+        &[
+            "@batch=s;+draft/bot-tools=aaaa TAGMSG #t",
+            "@batch=s;+draft/bot-tools=aaaa TAGMSG #u",
+        ],
+        &["@batch=s;+draft/bot-tools=aaaa TAGMSG #t"; 65],
+    ] {
+        abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+        for line in lines {
+            abot.send(line).await;
+        }
+        abot.send("BATCH -s").await;
+        abot.expect("FAIL BATCH BOT_TOOLS_INVALID").await;
+    }
+    // Not for the channel that took the name of the one it was for.
+    let mut eve = client(&ctx, 9986, "eve", BOT_TOOLS, &[]).await;
+    abot.send("JOIN #old").await;
+    abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+    abot.send("@batch=s;+draft/bot-tools=aaaa TAGMSG #old")
+        .await;
+    abot.send("PART #old").await;
+    abot.expect("PART #old").await;
+    eve.send("JOIN #old").await;
+    eve.expect(" 366 ").await;
+    abot.send("BATCH -s").await;
+    abot.expect(" 401 abot #old ").await;
+    // A call cannot hide in it from the rules for calls.
+    abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+    abot.send("@batch=s;+draft/bot-tools=cccc;+ferrix.chat/call=x TAGMSG bob")
+        .await;
+    abot.send("BATCH -s").await;
+    abot.send("PRIVMSG bob :done").await;
+    let got = bob.expect(":done").await;
+    assert!(got.contains("cccc") && !got.contains("aaaa"), "{got}");
+    assert!(!got.contains("ferrix.chat/call"), "{got}");
+}
+
+/// Give a server a bot `helper` in #help that works in steps. Told anything, it
+/// starts the workflow `w` for that message, with a step that needs approval.
+/// Its plugin sends alice every signal it gets; it obeys `cancel`, and answers
+/// "sunny" to `input`. If it is `strict`, the server blocks that answer.
+async fn working_bot(ctx: &ConnContext, strict: bool) {
+    use std::collections::HashMap;
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let start = r##"{"workflow":"w","state":"start","target":"#help","features":["interactive","approval"],"trigger":"##;
+    let step = r#"{"workflow":"w","step":"s1","type":"tool-call","tool":"shell","state":"pending-approval","content":{"cmd":"ls"}}"#;
+    let stop = r#"{"workflow":"w","state":"cancelled"}"#;
+    let say = r##"{"target":"#help","text":"sunny\nwarm","reply_to":"m1","workflow":"w"}"##;
+    let wat = format!(
+        r##"(module
+          (import "ferrix" "bot_workflow" (func $work (param i32 i32) (result i32)))
+          (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+          (import "ferrix" "send_notice" (func $tell (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (data (i32.const 1024) "{}")
+          (data (i32.const 2048) "{}")
+          (data (i32.const 3072) "{}")
+          (data (i32.const 4096) "alice")
+          (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+          (func (export "ferrix_on_bot_message") (param $p i32) (param $n i32) (result i32)
+            (local $to i32)
+            ;; Find `"msgid":` and copy its value behind the start.
+            (block $found (loop $next
+              (br_if $found (i64.eq (i64.load (local.get $p)) (i64.const 0x3a22646967736d22)))
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (br $next)))
+            (local.set $p (i32.add (local.get $p) (i32.const 8)))
+            (local.set $to (i32.const {}))
+            (loop $copy
+              (i32.store8 (local.get $to) (i32.load8_u (local.get $p)))
+              (local.set $to (i32.add (local.get $to) (i32.const 1)))
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (br_if $copy (i32.ne (i32.load8_u (local.get $p)) (i32.const 34))))
+            (i32.store8 (local.get $to) (i32.const 34))
+            (i32.store8 offset=1 (local.get $to) (i32.const 125))
+            (drop (call $work (i32.const 0) (i32.add (local.get $to) (i32.const 2))))
+            (drop (call $work (i32.const 1024) (i32.const {})))
+            (i32.const 0))
+          (func (export "ferrix_on_bot_action") (param $p i32) (param $n i32) (result i32)
+            (local $verb i32)
+            (drop (call $tell (i32.const 4096) (i32.const 5) (local.get $p) (local.get $n)))
+            ;; {{"account":null,"action":"…
+            (local.set $verb (i32.load8_u offset=26 (local.get $p)))
+            (if (i32.eq (local.get $verb) (i32.const 99))
+              (then (drop (call $work (i32.const 2048) (i32.const {})))))
+            (if (i32.eq (local.get $verb) (i32.const 105))
+              (then (drop (call $say (i32.const 3072) (i32.const {})))))
+            (i32.const 0))
+        )"##,
+        esc(start),
+        esc(step),
+        esc(stop),
+        esc(&say.replace('\\', "\\\\")),
+        start.len(),
+        step.len(),
+        stop.len(),
+        say.len(),
+    );
+    let mut host = ferrixd::plugin::PluginHost::new(5_000_000);
+    host.set_grants(&HashMap::from([(
+        "steps".to_owned(),
+        vec!["bot".to_owned(), "send_notice".to_owned()],
+    )]));
+    host.load_bytes("steps", &wat::parse_str(&wat).unwrap())
+        .unwrap();
+    if strict {
+        // Blocks what begins with "s" or "w".
+        let wat = r#"(module
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "ferrix_on_message") (param $p i32) (param $n i32) (result i32)
+            (i32.or
+              (i32.eq (i32.load8_u (local.get $p)) (i32.const 115))
+              (i32.eq (i32.load8_u (local.get $p)) (i32.const 119)))))"#;
+        host.load_bytes("strict", &wat::parse_str(wat).unwrap())
+            .unwrap();
+    }
+    ctx.server.attach_plugins(host);
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "steps",
+        &ferrixd::config::BotConfig {
+            nick: "helper".to_owned(),
+            realname: "Help bot".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: true,
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// The last value of `+draft/bot-tools` in `got`.
+fn last_step(got: &str) -> serde_json::Value {
+    use base64::Engine;
+    let value = got.rsplit("+draft/bot-tools=").next().unwrap();
+    let value = value.split([';', ' ']).next().unwrap();
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .unwrap();
+    serde_json::from_slice(&json).unwrap()
+}
+
+#[tokio::test]
+async fn a_plugin_s_bot_shows_its_steps_and_obeys_those_who_may() {
+    let ctx = test_context();
+    working_bot(&ctx, false).await;
+    let mut op = client(&ctx, 9982, "op", BOT_TOOLS, &[]).await;
+    // (The bot was in the channel first and is its operator.)
+    let channel = ctx.server.find_channel("#help").unwrap();
+    op.send("JOIN #help").await;
+    op.expect(" 366 ").await;
+    let id = ctx.server.find_client("op").unwrap().id;
+    channel.data.lock().members.get_mut(&id).unwrap().prefix.op = true;
+    let mut alice = client(&ctx, 9983, "alice", BOT_TOOLS, &["#help"]).await;
+    let mut bob = client(&ctx, 9984, "bob", BOT_TOOLS, &["#help"]).await;
+    let signal = signal_to_helper;
+
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let got = alice.expect(" TAGMSG #help").await;
+    let start = last_step(&got);
+    assert_eq!(start["state"], "start");
+    let asked = got.lines().find(|l| l.contains("do it")).unwrap();
+    let msgid = asked.split("msgid=").nth(1).unwrap();
+    assert_eq!(
+        Some(start["trigger"].as_str().unwrap()),
+        msgid.split([';', ' ']).next()
+    );
+    let step = last_step(&alice.expect(" TAGMSG #help").await);
+    assert_eq!(step["wid"], start["id"]);
+    assert_eq!(step["state"], "pending-approval");
+    assert_eq!(step["content"]["cmd"], "ls");
+
+    // Bob only watches; an operator may stop it, but not talk to it.
+    bob.send(&signal("cancel", &start["id"])).await;
+    bob.send(&signal("approve", &step["sid"])).await;
+    let quiet = bob.sync().await;
+    assert!(!quiet.contains("FAIL"), "{quiet}");
+    op.send(&signal("input", &start["id"])).await;
+    op.sync().await;
+    op.send(&signal("approve", &step["sid"])).await;
+    let told = alice.expect(r#""action""#).await;
+    assert!(told.contains(r#""action":"approve""#), "{told}");
+    for part in [
+        r#""source":"op""#,
+        r#""operator":true"#,
+        r#""workflow":"w""#,
+        r#""step":"s1""#,
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    // Once is enough.
+    alice.send(&signal("approve", &step["sid"])).await;
+    alice.send(&signal("input", &start["id"])).await;
+    let got = alice.expect(" :sunny").await;
+    assert!(!got.contains(r#""action":"approve""#), "{got}");
+    assert!(got.contains(r#""content":"go""#), "{got}");
+    // The answer ends the workflow, with its first line.
+    let end = last_step(&got);
+    assert_eq!(
+        (&end["id"], &end["state"]),
+        (&start["id"], &"complete".into())
+    );
+    let rest = alice.expect(" :warm").await;
+    assert!(!rest.contains("bot-tools"), "{rest}");
+
+    // The next one is another one, although the plugin calls it `w` again.
+    alice.send("PRIVMSG #help :helper: again").await;
+    let next = last_step(&alice.expect(" TAGMSG #help").await);
+    assert_ne!(next["id"], start["id"]);
+    op.send(&signal("cancel", &next["id"])).await;
+    let got = bob.expect(&b64_end(&next["id"])).await;
+    assert_eq!(last_step(&got)["cancelled-by"], "op");
+}
+
+/// A signal to the bot `helper`.
+fn signal_to_helper(action: &str, target: &serde_json::Value) -> String {
+    let json = serde_json::json!({"msg":"action","action":action,"target":target,"content":"go"});
+    format!("@+draft/bot-tools={} TAGMSG helper", b64(&json.to_string()))
+}
+
+#[tokio::test]
+async fn an_answer_that_is_blocked_ends_the_workflow_too() {
+    let ctx = test_context();
+    working_bot(&ctx, true).await;
+    let mut alice = client(&ctx, 9985, "alice", BOT_TOOLS, &["#help"]).await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    alice.expect(" TAGMSG #help").await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" TAGMSG #help").await;
+    let end = last_step(&got);
+    assert_eq!(
+        (&end["id"], &end["state"]),
+        (&start["id"], &"failed".into())
+    );
+    assert!(!got.contains("sunny"), "{got}");
+}
+
+#[tokio::test]
+async fn who_asks_a_bot_from_a_linked_server_steers_it() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botsteps").await;
+    working_bot(&hub_ctx, false).await;
+    let mut alice = client(&leaf_ctx, 13430, "alice", BOT_TOOLS, &["#help"]).await;
+    let mut bob = client(&leaf_ctx, 13431, "bob", BOT_TOOLS, &["#help"]).await;
+    let mut here = client(&hub_ctx, 13432, "here", BOT_TOOLS, &["#help"]).await;
+    alice.expect("here!").await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    bob.send(&signal_to_helper("cancel", &start["id"])).await;
+    bob.sync().await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = here.expect(" :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    // What tells the bot who it was is for nobody else.
+    assert!(!got.contains("ferrix.chat/sender"), "{got}");
+}
+
+/// The value of the tag that ends the workflow `id`, cancelled by op.
+fn b64_end(id: &serde_json::Value) -> String {
+    b64(
+        &serde_json::json!({"msg":"workflow","id":id,"state":"cancelled","cancelled-by":"op"})
+            .to_string(),
+    )
+}
+
 #[tokio::test]
 async fn plugin_network_actions_are_audited_to_operators() {
     let ctx = test_context_with_oper("root", pw("pw"));

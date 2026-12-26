@@ -72,7 +72,7 @@ BATCH +1 draft/bot-cmds alice
 BATCH -1
 ```
 
-The parts are cut from one base64 text. The server refuses a batch with more than 32
+The parts are cut from one base64 text. The server refuses a batch with more than 64
 messages or 32 KiB, or with anything else in it, with `FAIL BATCH BOT_CMDS_INVALID`.
 On its way to a user on a linked server, a batch needs ferrixd 1.17 on both sides.
 

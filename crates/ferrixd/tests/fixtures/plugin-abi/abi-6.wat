@@ -34,6 +34,7 @@
   (import "ferrix" "bot_part" (func $bot_part (param i32 i32 i32 i32) (result i32)))
   (import "ferrix" "bot_say" (func $bot_say (param i32 i32) (result i32)))
   (import "ferrix" "bot_commands" (func $bot_commands (param i32 i32) (result i32)))
+  (import "ferrix" "bot_workflow" (func $bot_workflow (param i32 i32) (result i32)))
   (memory (export "memory") 2)
   (data (i32.const 0) "#general")
   (data (i32.const 64) "alice")
@@ -47,6 +48,7 @@
   (data (i32.const 576) "{\"url\":\"https://api.example/x\"}")
   (data (i32.const 640) "{\"target\":\"#general\",\"text\":\"hi\",\"reply_to\":\"m1\"}")
   (data (i32.const 832) "{\"commands\":[{\"name\":\"hi\",\"description\":\"Say hi\",\"contexts\":[\"pm\"]}]}")
+  (data (i32.const 960) "{\"workflow\":\"w\",\"state\":\"start\",\"target\":\"#c\"}")
   (data (i32.const 704) "greeting")
   (data (i32.const 768) "last")
   (func (export "alloc") (param i32) (result i32) (i32.const 65536))
@@ -124,6 +126,8 @@
       (return (call $bot_say (i32.const 640) (i32.const 49)))))
     (if (i32.eq (local.get $op) (i32.const 27)) (then ;; \: bot_commands
       (return (call $bot_commands (i32.const 832) (i32.const 69)))))
+    (if (i32.eq (local.get $op) (i32.const 28)) (then ;; ]: bot_workflow
+      (return (call $bot_workflow (i32.const 960) (i32.const 46)))))
     (i32.const 0))
 ;; The other hooks keep what they were given in the store (kv_get reads it),
 ;; and all but the message hook say "block".
@@ -182,5 +186,8 @@
     (drop (call $kv_set (i32.const 768) (i32.const 4) (local.get $ptr) (local.get $len)))
     (i32.const 1))
   (func (export "ferrix_on_bot_command") (param $ptr i32) (param $len i32) (result i32)
+    (drop (call $kv_set (i32.const 768) (i32.const 4) (local.get $ptr) (local.get $len)))
+    (i32.const 1))
+  (func (export "ferrix_on_bot_action") (param $ptr i32) (param $len i32) (result i32)
     (drop (call $kv_set (i32.const 768) (i32.const 4) (local.get $ptr) (local.get $len)))
     (i32.const 1)))

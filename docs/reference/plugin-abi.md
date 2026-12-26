@@ -81,6 +81,7 @@ value is ignored).
 | `ferrix_on_bot_message` | `{"source","account","target","channel","private","text","msgid"}` (`channel`/`account`/`msgid` may be `null`) | the plugin's bot was mentioned by name in a channel, or messaged privately (ABI 4). May act |
 | `ferrix_on_bot_status` | `{"nick","connected","reason"}` (`reason` is `null` when `connected`) | the plugin's bot came up or was disconnected (ABI 5); delivered only to that plugin. May act |
 | `ferrix_on_bot_command` | `{"source","account","context","channel","command","options":{…},"msgid"}` (`account`/`channel`/`msgid` may be `null`) | somebody called one of the commands the plugin's bot described (ABI 6); delivered only to that plugin, after the server has checked the call. `context` is `public`, `private` or `pm`. May act |
+| `ferrix_on_bot_action` | `{"source","account","operator","target","action","workflow","step","content"}` (`account`/`step`/`content` may be `null`) | somebody who may do so steers the work of the plugin's bot (ABI 6), see [steps of a bot](#steps-of-a-bot); delivered only to that plugin. May act |
 
 Rules:
 
@@ -201,8 +202,9 @@ like to any user.
 | --- | --- | --- | --- |
 | `bot_join` | `bot` | `(cptr, clen) -> i32` | join a channel |
 | `bot_part` | `bot` | `(cptr, clen, rptr, rlen) -> i32` | leave a channel |
-| `bot_say` | `bot` | `(ptr, len) -> i32` | JSON `{"target","text","reply_to","notice"}`: send a message (or notice). `reply_to` is a `msgid` and becomes a thread reply (`+reply`, plus `+draft/reply` for older clients). Text may contain line breaks; it is split into lines of ≤ 400 bytes, at most 8 per call (longer answers end in `[…]`), up to 4000 bytes in total. `channel_context` (ABI 6, optional) names the channel a private answer is about |
+| `bot_say` | `bot` | `(ptr, len) -> i32` | JSON `{"target","text","reply_to","notice"}`: send a message (or notice). `reply_to` is a `msgid` and becomes a thread reply (`+reply`, plus `+draft/reply` for older clients). Text may contain line breaks; it is split into lines of ≤ 400 bytes, at most 8 per call (longer answers end in `[…]`), up to 4000 bytes in total. `channel_context` (ABI 6, optional) names the channel a private answer is about. `workflow` (ABI 6, optional) is the workflow this answer ends, and `failed` says that it did not work out |
 | `bot_commands` | `bot` | `(ptr, len) -> i32` | say which commands the bot has (ABI 6), see below. The list replaces the one before. `1` if it is not valid; the reason is in the log |
+| `bot_workflow` | `bot` | `(ptr, len) -> i32` | report what the bot is doing (ABI 6), see [below](#steps-of-a-bot). `1` if it is not valid; the reason is in the log |
 
 A bot that is killed or loses its connection comes back by itself, after 2
 seconds and then after longer and longer pauses of up to 5 minutes, to its
@@ -242,6 +244,53 @@ place and what the command requires, answers a wrong call itself, and only then
 calls `ferrix_on_bot_command`. A bot answers with `bot_say` and the `msgid` as
 `reply_to`; for a call in private, `target` is the caller and `channel_context`
 the channel.
+
+#### Steps of a bot
+
+A bot that needs a while can show its [steps](/guide/bot-steps) (ABI 6). It starts a
+workflow, reports steps, and ends the workflow with its answer. Each report is one
+call of `bot_workflow`:
+
+```json
+{ "workflow": "w1", "state": "start", "target": "#help", "name": "Looking it up",
+  "trigger": "<msgid of the question>", "features": ["interactive", "approval"] }
+```
+
+```json
+{ "workflow": "w1", "step": "s1", "type": "tool-call", "state": "pending-approval",
+  "tool": "shell", "label": "Restart the server", "content": { "cmd": "restart" } }
+```
+
+| Field | Values |
+| --- | --- |
+| `workflow`, `step` | IDs of your choice: 1 to 64 of `a-z`, `A-Z`, `0-9`, `-`, `_`, `.`, `~`, `+`. Clients see others, which never come twice |
+| `state` of a workflow | `start`, `reasoning`, `running`, and at the end `complete`, `failed` or `cancelled` |
+| `state` of a step | `start`, `running`, `pending-approval` (needs the feature `approval`), `complete`, `failed`, `cancelled` |
+| `type` of a step | `reasoning`, `tool-call` (needs `tool`), `tool-result`, `text` |
+| `content` | an object for `tool-call`, a string for the others. A string is added to what the step had before |
+| `target`, `name`, `trigger`, `features` | only at the start. `target` is a channel or a nick |
+
+End a workflow with `"workflow": "w1"` in `bot_say`, or with a last report if there is
+no answer. An answer that the server refuses or blocks ends it with `failed`. The server ends one with `failed` after ten minutes without a report or a
+decision.
+
+Decisions of users come to `ferrix_on_bot_action`:
+
+| `action` | Meaning | Who may |
+| --- | --- | --- |
+| `approve`, `reject` | go on with the step, or do not | who asked, and channel operators |
+| `cancel` | stop all of it | who asked, and channel operators |
+| `input` | `content` has a text for you, at most 1000 bytes | who asked |
+
+The server checks this and drops all other decisions. Who asked is whoever sent the
+message in `trigger`, if the plugin got that message; without it, only channel
+operators can decide. `cancel` and `input` need the feature `interactive`. A step is
+decided once. The bot has to act on it: after `cancel` it reports `cancelled`, and
+the server adds who it was.
+
+A string that does not fit into one message goes out in pieces, up to about 20 KB. A
+longer one is cut, an object that is too large is left out, and clients are told so.
+Everybody in the channel sees the steps: **leave out what is secret**.
 
 Action budget: at most **4** actions per hook call and **120** per rolling
 minute per plugin. Server-originated output does **not** re-enter the

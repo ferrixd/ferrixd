@@ -76,6 +76,12 @@ pub enum Cap {
     Metadata3,
     /// `draft/bot-cmds` — commands of bots (see [`crate::botcmds`]).
     BotCmds,
+    /// `draft/bot-tools` — the steps of bots at work (see [`crate::bottools`]).
+    BotTools,
+    /// Not on the wire: the bots of plugins, which run in this process, learn
+    /// the ID of who sent a message ([`crate::deliver::SENDER_TAG`]). It is
+    /// not in [`Cap::ALL`], so nobody can ask for it.
+    SenderId,
 }
 
 impl Cap {
@@ -117,6 +123,7 @@ impl Cap {
         Cap::WebPush,
         Cap::OperTag,
         Cap::BotCmds,
+        Cap::BotTools,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -165,6 +172,8 @@ impl Cap {
             Cap::WebPush => "draft/webpush",
             Cap::OperTag => "draft/oper-tag",
             Cap::BotCmds => "draft/bot-cmds",
+            Cap::BotTools => "draft/bot-tools",
+            Cap::SenderId => "",
         }
     }
 
@@ -260,13 +269,14 @@ impl CapSet {
     /// but `draft/multiline` framing also needs `batch`: a client that
     /// negotiated only the former cannot read a `BATCH` line, so it is
     /// treated as one without either and gets the lines one by one. A batch of
-    /// `draft/bot-cmds` consists of tags, so it needs `message-tags` as well.
+    /// `draft/bot-cmds` or `draft/bot-tools` consists of tags, so it needs
+    /// `message-tags` as well.
     #[must_use]
     pub const fn admits(self, cap: Cap) -> bool {
         self.has(cap)
             && match cap {
                 Cap::Multiline => self.has(Cap::Batch),
-                Cap::BotCmds => self.has(Cap::Batch) && self.has(Cap::MessageTags),
+                Cap::BotCmds | Cap::BotTools => self.has(Cap::Batch) && self.has(Cap::MessageTags),
                 _ => true,
             }
     }

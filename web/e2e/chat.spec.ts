@@ -122,3 +122,27 @@ test("a bot's command is completed, checked and answered", async ({ page, server
   bot.send(`@+reply=${id} PRIVMSG ${channel} :Sunny`);
   await expect(line(page, 'Sunny').locator('.quote')).toContainText('/weather city:Berlin days:3');
 });
+
+test('shows the steps of a bot and lets the one who asked decide', async ({ page, server, irc }) => {
+  const channel = `#${unique('steps')}`;
+  const bot = await irc(unique('robo'), channel);
+  bot.send('CAP REQ :draft/bot-tools');
+  await bot.expect(/ACK :?draft\/bot-tools/);
+  await connect(page, server, unique('ann'));
+  await open(page, channel);
+  await composer(page, channel).fill('restart it, please');
+  await composer(page, channel).press('Enter');
+  const id = /msgid=([^; ]+)/.exec(await bot.expect(/restart it, please/))![1]!;
+  const says = (value: unknown) => bot.send(`@+draft/bot-tools=${Buffer.from(JSON.stringify(value)).toString('base64')} TAGMSG ${channel}`);
+  says({ msg: 'workflow', id: 'w', state: 'start', name: 'Restart', trigger: id, features: ['interactive'] });
+  says({ msg: 'step', wid: 'w', sid: 's', type: 'tool-call', state: 'pending-approval', tool: 'shell', content: { cmd: 'restart nginx' } });
+  const work = line(page, 'restart it, please').locator('details');
+  await expect(work).toContainText('restart nginx');
+  await expect(work.locator('summary')).toContainText('waits for a decision');
+  await work.getByRole('button', { name: 'Refuse' }).click();
+  const signal = await bot.expect(/\+draft\/bot-tools=.* TAGMSG robo/);
+  expect(JSON.parse(Buffer.from(/\+draft\/bot-tools=([^; ]+)/.exec(signal)![1]!, 'base64').toString())).toEqual({ msg: 'action', action: 'reject', target: 's' });
+  says({ msg: 'workflow', id: 'w', state: 'cancelled', 'cancelled-by': 'ann' });
+  await expect(work.locator('summary')).toContainText('stopped by ann');
+  await expect(work.getByRole('button')).toHaveCount(0);
+});

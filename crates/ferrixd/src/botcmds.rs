@@ -16,6 +16,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::bottools;
+use crate::cap::Cap;
+
 /// Asks for the commands of a bot, or of all bots in a channel.
 pub const QUERY_TAG: &str = "+draft/bot-cmds-query";
 /// Carries a list of commands (base64 of JSON), or a piece of one.
@@ -30,8 +33,8 @@ pub const ERROR_TAG: &str = "+draft/bot-cmd-error";
 /// The type of the batch a long list comes in.
 pub const BATCH_TYPE: &str = "draft/bot-cmds";
 /// Most messages in such a batch.
-pub const MAX_PARTS: usize = 32;
-/// Most bytes of the list's value in such a batch, all messages together.
+pub const MAX_PARTS: usize = 64;
+/// Most bytes of the values in such a batch, all messages together.
 pub const MAX_BATCH_BYTES: usize = 32 * 1024;
 /// Bytes of the value the server's own bots put into one message.
 const PART_BYTES: usize = 3000;
@@ -62,9 +65,79 @@ pub fn is_discovery(tags: &str) -> bool {
     })
 }
 
-/// The place of a message in a batch of [`BATCH_TYPE`].
+/// The batches of bots: each holds `TAGMSG`s, which only make sense together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchKind {
+    /// A list of commands ([`BATCH_TYPE`]).
+    Commands,
+    /// All of a finished workflow ([`bottools::WORKFLOW_BATCH`]), by its ID.
+    Workflow(String),
+    /// A long text ([`bottools::STREAM_BATCH`]) of a workflow and a step.
+    Stream(String, String),
+}
+
+impl BatchKind {
+    /// The kind of a batch by its type and the parameters after it. `None` if
+    /// it is not of this family, `Some(Err)` if its IDs are no good.
+    #[must_use]
+    pub fn parse(name: &str, params: &[&str]) -> Option<Result<Self, ()>> {
+        let id = |at: usize| {
+            let id = params.get(at).copied().filter(|id| bottools::is_id(id));
+            id.map(str::to_owned).ok_or(())
+        };
+        Some(match name {
+            BATCH_TYPE => Ok(Self::Commands),
+            bottools::WORKFLOW_BATCH => id(0).map(Self::Workflow),
+            bottools::STREAM_BATCH => id(0).and_then(|wid| id(1).map(|sid| Self::Stream(wid, sid))),
+            _ => return None,
+        })
+    }
+
+    /// The capability a client needs for it.
+    #[must_use]
+    pub fn cap(&self) -> Cap {
+        match self {
+            Self::Commands => Cap::BotCmds,
+            Self::Workflow(_) | Self::Stream(..) => Cap::BotTools,
+        }
+    }
+
+    /// The tag each message of it carries.
+    #[must_use]
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Commands => LIST_TAG,
+            Self::Workflow(_) | Self::Stream(..) => bottools::TAG,
+        }
+    }
+
+    /// The code of the `FAIL` for a wrong one.
+    #[must_use]
+    pub fn error(&self) -> &'static str {
+        match self {
+            Self::Commands => "BOT_CMDS_INVALID",
+            Self::Workflow(_) | Self::Stream(..) => "BOT_TOOLS_INVALID",
+        }
+    }
+
+    /// The type and the IDs, with `separator` between them.
+    #[must_use]
+    pub fn words(&self, separator: char) -> String {
+        match self {
+            Self::Commands => BATCH_TYPE.to_owned(),
+            Self::Workflow(wid) => format!("{}{separator}{wid}", bottools::WORKFLOW_BATCH),
+            Self::Stream(wid, sid) => {
+                format!("{}{separator}{wid}{separator}{sid}", bottools::STREAM_BATCH)
+            }
+        }
+    }
+}
+
+/// The place of a message in a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
+    /// Which batch.
+    pub kind: BatchKind,
     /// The reference of the batch towards clients.
     pub reference: String,
     /// The place, from 0.
@@ -78,11 +151,20 @@ impl Part {
     #[must_use]
     pub fn mark(&self, tags: &str) -> String {
         let Part {
+            kind,
             reference,
             index,
             count,
         } = self;
-        format!("{PART_TAG}={BATCH_TYPE},{reference},{index},{count};{tags}")
+        let words = kind.words(',');
+        // The IDs come last: the type alone does not say how many there are.
+        let (name, ids) = words.split_once(',').unwrap_or((&words, ""));
+        let ids = if ids.is_empty() {
+            String::new()
+        } else {
+            format!(",{ids}")
+        };
+        format!("{PART_TAG}={name},{reference},{index},{count}{ids};{tags}")
     }
 
     /// Take the mark off tags from a linked server. A server that does not
@@ -96,19 +178,20 @@ impl Part {
         else {
             return (None, tags);
         };
-        let mut fields = mark.split(',');
+        let fields: Vec<&str> = mark.split(',').collect();
         let part = (|| {
-            if fields.next()? != BATCH_TYPE {
+            let [name, reference, index, count, ids @ ..] = fields.as_slice() else {
                 return None;
-            }
-            let reference = fields.next()?;
-            let index = fields.next()?.parse().ok()?;
-            let count = fields.next()?.parse().ok()?;
+            };
+            let kind = BatchKind::parse(name, ids)?.ok()?;
+            let index = index.parse().ok()?;
+            let count = count.parse().ok()?;
             (crate::session::valid_batch_reference(reference)
                 && index < count
                 && count <= MAX_PARTS)
                 .then(|| Part {
-                    reference: reference.to_owned(),
+                    kind,
+                    reference: (*reference).to_owned(),
                     index,
                     count,
                 })
@@ -560,6 +643,7 @@ mod tests {
     #[test]
     fn the_place_in_a_batch_survives_a_link() {
         let part = Part {
+            kind: BatchKind::Commands,
             reference: "42F-1".to_owned(),
             index: 1,
             count: 3,
