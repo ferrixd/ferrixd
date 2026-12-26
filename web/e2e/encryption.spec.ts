@@ -21,6 +21,10 @@ const test = base.extend<object, { server: Ferrixd }>({
   ],
 });
 
+// Several browsers, one after the other, each with a new account: WebKit takes
+// nearly 40 seconds for some of these when all goes well.
+test.describe.configure({ timeout: 90_000 });
+
 const PASSWORD = 'correct horse battery';
 
 /** A browser of its own, logged in to a new account. */

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { type Bundle, type Directory, Engine, type Letter, SealError } from '../src/e2ee/engine';
 import { certify, newAccountKey, readCode, readCredential, encodeCredential, safetyNumber } from '../src/e2ee/identity';
-import { MAX_MESSAGES } from '../src/e2ee/mls';
+import { MAX_MESSAGES, Mls } from '../src/e2ee/mls';
 import { MemoryStore, StoreError, alone } from '../src/e2ee/store';
 import { cutText, decodeContent, decodeLetter, encodeContent, encodeLetter, fromTagValue, tagValue } from '../src/e2ee/wire';
 import { fromBase64Url, toBase64Url } from '../src/filecrypt';
@@ -733,5 +733,28 @@ describe('when something fails', () => {
   it('a task that fails says so, and lets the next one in', async () => {
     await expect(alone('y', () => Promise.reject(new Error('no')))).rejects.toThrow('no');
     await expect(alone('y', () => Promise.resolve(1))).resolves.toBe(1);
+  });
+});
+
+describe('a browser that cannot make every signature key', () => {
+  const failing = (times: number) => {
+    const make = crypto.subtle.generateKey.bind(crypto.subtle) as (...args: unknown[]) => Promise<unknown>;
+    let left = times;
+    return vi.spyOn(crypto.subtle, 'generateKey').mockImplementation(((...args: unknown[]) => (left-- > 0 ? Promise.reject(new DOMException('failed', 'OperationError')) : make(...args))) as never);
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it('tries again, as WebKit with libgcrypt makes the next one', async () => {
+    failing(2);
+    const mls = await Mls.load();
+    vi.restoreAllMocks();
+    failing(4);
+    expect((await mls.deviceKey()).publicKey).toHaveLength(32);
+  });
+
+  it('gives up if it makes none at all', async () => {
+    const make = failing(Infinity);
+    await expect(Mls.load()).rejects.toThrow('Signature key generation failed');
+    expect(make).toHaveBeenCalledTimes(5);
   });
 });

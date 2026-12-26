@@ -74,13 +74,25 @@ export interface Opened {
   plaintext: Uint8Array;
 }
 
+/** WebKit with libgcrypt (on Linux) fails to make about one Ed25519 key in
+ * 140, and makes the next one. */
+async function signatureKey(suite: MlsContext['cipherSuite']): Promise<DeviceKey> {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await generateSignatureKeyPair(suite);
+    } catch (err) {
+      if (tries === 5) throw err;
+    }
+  }
+}
+
 export class Mls {
   private constructor(private readonly context: MlsContext) {}
 
   /** Fails in a browser without Ed25519 in Web Crypto. */
   static async load(): Promise<Mls> {
     const cipherSuite = await getCiphersuiteImpl(CIPHERSUITE);
-    await cipherSuite.signature.keygen();
+    await signatureKey(cipherSuite);
     return new Mls({
       cipherSuite,
       authService: {
@@ -101,7 +113,7 @@ export class Mls {
   }
 
   async deviceKey(): Promise<DeviceKey> {
-    return generateSignatureKeyPair(this.context.cipherSuite);
+    return signatureKey(this.context.cipherSuite);
   }
 
   private async generate(credential: Credential, key: DeviceKey) {
