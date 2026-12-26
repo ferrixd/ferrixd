@@ -946,6 +946,8 @@ pub struct PluginHost {
     http_allow: HashMap<String, Vec<String>>,
     /// What to do when a manifest requests more than is granted.
     missing_grants: MissingGrants,
+    /// Commands of bots described in `ferrix_on_load`, until there is a server.
+    described: Vec<Action>,
 }
 
 /// What the host does with a plugin whose manifest requests capabilities the
@@ -979,7 +981,13 @@ impl PluginHost {
             plugins: Vec::new(),
             http_allow: HashMap::new(),
             missing_grants: MissingGrants::Refuse,
+            described: Vec::new(),
         }
+    }
+
+    /// What plugins said about their bots while they were loaded.
+    pub fn take_described(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.described)
     }
 
     /// Cap each plugin instance's linear memory (bytes). Applies to plugins
@@ -1421,7 +1429,7 @@ impl PluginHost {
 
         // Lifecycle hook: tell the plugin what it was granted. Return value
         // and any queued state changes apply; actions are discarded (there is
-        // no event to act on yet).
+        // no event to act on yet), but for what its bot can do.
         if plugin.hooks.contains_key(&Hook::Load) {
             let mut granted = String::from("{\"api\":");
             granted.push_str(&ABI_VERSION.to_string());
@@ -1435,7 +1443,13 @@ impl PluginHost {
                 push_json_string(&mut granted, cap.name());
             }
             granted.push_str("]}");
-            let _ = plugin.call(Hook::Load, &granted, self.fuel, false);
+            let (_, scratch) = plugin.call(Hook::Load, &granted, self.fuel, false);
+            self.described.extend(
+                scratch
+                    .actions
+                    .into_iter()
+                    .filter(|a| matches!(a, Action::BotCommands { .. })),
+            );
         }
 
         self.plugins.push(Mutex::new(plugin));
@@ -2770,7 +2784,7 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                     return 1;
                 };
                 let state = caller.data_mut();
-                if !state.require_bot("bot_commands") {
+                if !state.require_cap(Capability::Bot, "bot_commands") {
                     return 1;
                 }
                 let list = match crate::botcmds::List::parse(&raw) {

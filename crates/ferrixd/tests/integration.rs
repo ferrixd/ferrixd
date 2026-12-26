@@ -4355,6 +4355,31 @@ async fn weather_bot() -> ConnContext {
     ctx
 }
 
+/// The place to do that is `ferrix_on_load`, before there is a server.
+#[test]
+fn a_plugin_describes_its_bot_s_commands_while_it_is_loaded() {
+    let wat = r#"(module
+      (import "ferrix" "bot_commands" (func $describe (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "{\"commands\":[{\"name\":\"roll\",\"description\":\"Dice\",\"contexts\":[\"pm\"]}]}")
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_load") (param i32 i32) (result i32)
+        (call $describe (i32.const 0) (i32.const 69))))"#;
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&std::collections::HashMap::from([(
+        "dice".to_owned(),
+        vec!["bot".to_owned()],
+    )]));
+    let ctx = test_context();
+    // Also when the bot is away, as it is then.
+    let world: std::sync::Weak<dyn ferrixd::plugin::WorldView> = Arc::downgrade(&ctx.server) as _;
+    host.set_world(world);
+    host.load_bytes("dice", &wat::parse_str(wat).unwrap())
+        .unwrap();
+    ctx.server.attach_plugins(host);
+    assert!(ctx.server.bots.list("dice").is_some_and(|l| l.has("roll")));
+}
+
 #[tokio::test]
 async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
     let ctx = weather_bot().await;
