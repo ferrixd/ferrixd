@@ -613,6 +613,32 @@ describe('while the first encrypted message is being read', () => {
     expect(room.outgoing.value).toEqual([]);
   });
 
+  test('a reaction is one, too', async () => {
+    const network = new Network();
+    const bob = await device(network, 'bob');
+    const { chat, feed, out, texts, mine } = await setup(network);
+    feed(':me!u@h JOIN #room', '@account=bob :bob!u@h JOIN #room bob :Bob', '@msgid=p;account=bob :bob!u@h PRIVMSG #room :in the open');
+    const room = chat.find('#room')!;
+    room.members.value = new Map([['bob', { nick: 'bob', prefix: '', account: 'bob' }], ['me', { nick: 'me', prefix: '', account: 'me' }]] as never);
+    const react = async (to: Place) => feed(`@msgid=r${String(to)};account=bob;${MESSAGE_TAG}=${await bob.seal({ to, reply: 'p', react: '🎉' }, ['me'], false)} :bob!u@h TAGMSG #room`);
+    // One that is not for here changes nothing.
+    await react('#elsewhere');
+    await chat.encryption.idle();
+    await settled();
+    expect(chat.encryption.encrypts(room)).toBe(false);
+    const go = slow(mine);
+    await react('#room');
+    chat.say(room, 'top secret');
+    chat.react(room, 'p', '👍');
+    await settled();
+    expect(out()).toEqual([]);
+    go();
+    await vi.waitFor(() => expect(texts('#room')).toEqual(['in the open', 'open: top secret']));
+    await vi.waitFor(() => expect(out()).toHaveLength(2));
+    for (const line of out()) expect(line).toContain(MESSAGE_TAG);
+    expect(room.lines.value.find((l) => l.msgid === 'p')?.reactions).toHaveProperty('🎉');
+  });
+
   test('what was taken back meanwhile does not go out', async () => {
     const network = new Network();
     const bob = await device(network, 'bob');
@@ -735,6 +761,154 @@ describe('names', () => {
     feed(':me!u@h JOIN #old');
     expect((await found(buffer)).map(([, text]) => text)).toEqual(['another treasure']);
   });
+});
+
+describe('a name that changes while a message is encrypted', () => {
+  /** Holds back the first message the engine encrypts. */
+  const slow = (mine: Engine) => {
+    const seal = mine.seal.bind(mine);
+    let go = () => undefined as void;
+    const held = new Promise<void>((resolve) => (go = resolve));
+    const spy = vi.spyOn(mine, 'seal').mockImplementation(async (...args) => {
+      const value = await seal(...args);
+      await held;
+      return value;
+    });
+    return { go: () => go(), spy };
+  };
+  afterEach(() => vi.restoreAllMocks());
+  const sealedIn = (line: string) => /e2ee=([^; ]+)/.exec(line)![1]!;
+
+  test('of a channel', async () => {
+    const network = new Network();
+    const bob = await device(network, 'bob');
+    const { chat, feed, hear, out, texts, mine } = await setup(network);
+    feed(':me!u@h JOIN #old');
+    const room = chat.find('#old')!;
+    room.members.value = new Map([['bob', { nick: 'bob', prefix: '', account: 'bob' }], ['me', { nick: 'me', prefix: '', account: 'me' }]] as never);
+    const id = await hear(bob, 'bob', '#old', 'psst', '#old');
+    await vi.waitFor(() => expect(texts('#old')).toEqual(['open: psst']));
+    const { go, spy } = slow(mine);
+    chat.say(room, 'top secret');
+    chat.react(room, id, '👍');
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+    feed(':srv RENAME #old #New :moved');
+    go();
+    await vi.waitFor(() => expect(out()).toHaveLength(2));
+    expect(out()[0]).toContain(' PRIVMSG #New ');
+    expect(out()[1]).toMatch(/ TAGMSG #New\b/);
+    await bob.receive();
+    // Encrypted for where it went, too.
+    for (const [i, line] of out().entries()) expect(await bob.open(sealedIn(line), { account: 'me', to: '#new', id: `x${i}`, time: Date.now() })).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(room.outgoing.value).toEqual([]));
+  });
+
+  test('of whom it is for', async () => {
+    const network = new Network();
+    await device(network, 'bob');
+    const { chat, feed, out, mine } = await setup(network);
+    feed(':me!u@h JOIN #room', '@account=bob :bob!u@h JOIN #room bob :Bob');
+    const buffer = query(chat, 'bob');
+    await chat.encryption.turn(buffer, true);
+    const { go, spy } = slow(mine);
+    chat.say(buffer, 'top secret');
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+    feed(':bob!u@h NICK robert');
+    expect(buffer.name.value).toBe('robert');
+    go();
+    await vi.waitFor(() => expect(out()).toHaveLength(1));
+    expect(out()[0]).toContain(' PRIVMSG robert ');
+  });
+});
+
+describe('another account logs in while the keys of the first are loaded', () => {
+  const start = async () => {
+    const network = new Network();
+    const fake = await setup(network, { account: null });
+    const loading: { name: string; done: () => Promise<void>; dispose: ReturnType<typeof vi.fn> }[] = [];
+    (fake.chat.encryption as unknown as { load: unknown }).load = (_: unknown, name: string) =>
+      new Promise((resolve) => {
+        const account = name.split(' ').at(-1)!;
+        const dispose = vi.fn();
+        loading.push({ name: account, dispose, done: async () => resolve({ engine: await device(network, account), directory: { ...network.directory(account), dispose } }) });
+      });
+    const log = (account: string | null) => (fake.chat.client.account.value = account);
+    const running = () => (fake.chat.encryption as unknown as { engine: { options: { account: string } } | null }).engine?.options.account;
+    return { ...fake, loading, log, running };
+  };
+
+  test('it gets its own', async () => {
+    const { chat, loading, log, running } = await start();
+    log('ann');
+    log('ben');
+    log('cem');
+    expect(loading.map((l) => l.name)).toEqual(['ann']);
+    await loading[0]!.done();
+    await vi.waitFor(() => expect(loading.map((l) => l.name)).toEqual(['ann', 'cem']));
+    expect(loading[0]!.dispose).toHaveBeenCalled();
+    expect(running()).toBeUndefined();
+    await loading[1]!.done();
+    await vi.waitFor(() => expect(running()).toBe('cem'));
+    await vi.waitFor(() => expect(chat.encryption.status.value).toBe('ready'));
+    expect(loading[1]!.dispose).not.toHaveBeenCalled();
+  });
+
+  test('the first one stays if it is back', async () => {
+    const { chat, loading, log, running } = await start();
+    log('ann');
+    log('ben');
+    log('ann');
+    await loading[0]!.done();
+    await vi.waitFor(() => expect(chat.encryption.status.value).toBe('ready'));
+    await settled();
+    expect([running(), loading.length]).toEqual(['ann', 1]);
+  });
+
+  test('nobody has any after a logout', async () => {
+    const { chat, loading, log, running } = await start();
+    log('ann');
+    log(null);
+    await loading[0]!.done();
+    await vi.waitFor(() => expect(loading[0]!.dispose).toHaveBeenCalled());
+    await settled();
+    expect([running(), chat.encryption.status.value]).toEqual([undefined, 'guest']);
+  });
+});
+
+test('a message deleted while the page was closed is not found any more', async () => {
+  const network = new Network();
+  const bob = await device(network, 'bob');
+  const first = await setup(network);
+  const day = (n: number) => new Date(Date.UTC(2026, 0, n)).toISOString();
+  const line = async (id: string, n: number, more: { text?: string; reply?: string; react?: string }) => {
+    const value = await bob.seal({ to: ME_BOB, ...more }, ['me'], true);
+    return { id, line: `time=${day(n)};msgid=${id};account=bob;${MESSAGE_TAG}=${value} :bob!u@h ${more.react ? 'TAGMSG me' : `PRIVMSG me :${FALLBACK_TEXT}`}` };
+  };
+  const all = [await line('m1', 1, { text: 'old treasure' }), await line('m2', 2, { text: 'first treasure' }), await line('m3', 3, { text: 'second treasure' }), await line('r', 4, { reply: 'm2', react: '🎉' }), await line('m5', 5, { text: 'third treasure' }), await line('m6', 6, { text: 'new treasure' })];
+  first.feed(...all.map((l) => `@${l.line}`));
+  await vi.waitFor(() => expect(first.texts('bob')).toHaveLength(5));
+  const found = async () => (await first.mine.search(['treasure'], {}, 10)).map((k) => k.id).sort();
+  expect(await found()).toEqual(['m1', 'm2', 'm3', 'm5', 'm6']);
+
+  // The next page: nothing is shown yet.
+  const { chat, feed } = await setup(network, {}, first.mine);
+  query(chat, 'bob');
+  const page = async (...lines: string[]) => {
+    feed(':srv BATCH +h chathistory bob', ...lines.map((l) => `@batch=h;${l}`), ':srv BATCH -h');
+    await chat.encryption.idle();
+    await settled();
+    await chat.encryption.idle();
+  };
+  // Another history: it says nothing about these.
+  const other = [await line('x1', 1, { text: 'something' }), await line('x9', 9, { text: 'else' })];
+  await page(...other.map((l) => l.line));
+  expect(await found()).toHaveLength(5);
+  // The third message is gone. The page starts after the first one, ends
+  // before the last, and does not show the reaction.
+  await page(all[1]!.line, all[4]!.line);
+  expect(await found()).toEqual(['m1', 'm2', 'm5', 'm6']);
+  const reaction = await first.mine.open(/e2ee=([^; ]+)/.exec(all[3]!.line)![1]!, { account: 'bob', to: ME_BOB, id: 'r', time: 4 });
+  expect(reaction).toMatchObject({ ok: true, content: { react: '🎉' } });
 });
 
 test('a message deleted while one was away is forgotten here, too', async () => {

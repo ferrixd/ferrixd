@@ -2400,30 +2400,45 @@ impl Server {
     }
 
     /// Keep an encrypted message of `message.account` for the account
-    /// `message.target`, to which nobody is logged in, and wake that
-    /// account's devices.
-    pub fn keep_sealed(&self, message: crate::history::StoredMessage, sealed: &str) {
+    /// `message.target`, to which nobody was logged in when it was sent, and
+    /// wake that account's devices. Under the [`Self::history_order`] of
+    /// [`Self::kept_key`].
+    fn keep_sealed(&self, mut message: crate::history::StoredMessage, sealed: &str) {
         let Some(account) = message.account.clone() else {
             return;
         };
-        let line = format!(
-            ":{} {} {} :{}",
-            message.source,
-            message.kind.command(),
-            message.target,
-            crate::e2ee::FALLBACK_TEXT
-        );
-        let event = crate::deliver::Event::new(line)
+        let folded = self.fold(&message.target);
+        let silences =
+            |user: &ClientEntry, source: &str| user.silences(source, self.info.casemapping);
+        message.withheld_from = self
+            .user_of_account(&folded)
+            .0
+            .filter(|user| silences(user, &message.source))
+            .map(|user| self.client_dm_identity(&user));
+        let message = Arc::new(message);
+        self.history
+            .record(&self.kept_key(&account, &folded), message.clone());
+        let event_to = |to: &str| {
+            crate::deliver::Event::new(format!(
+                ":{} {} {to} :{}",
+                message.source,
+                message.kind.command(),
+                crate::e2ee::FALLBACK_TEXT
+            ))
             .with_time(format_server_time(message.time_ms))
             .with_account(Some(account.clone()))
             .with_bot(message.bot)
             .with_msgid(message.msgid.clone())
-            .with_client_tags(format!("{}={sealed}", crate::e2ee::MESSAGE_TAG));
-        let target = message.target.clone();
-        let wakes = message.kind == crate::history::MessageKind::PrivMsg;
-        self.history
-            .record(&self.kept_key(&account, &target), Arc::new(message));
-        if wakes {
+            .with_client_tags(format!("{}={sealed}", crate::e2ee::MESSAGE_TAG))
+        };
+        // Whoever has logged in since gets it now. (Looked up once it is
+        // stored: who comes later finds it in the history.)
+        if let Some(user) = self.user_of_account(&folded).0
+            && !silences(&user, &message.source)
+        {
+            crate::deliver::to_client(&user, &event_to(&user.nick()));
+        }
+        if message.kind == crate::history::MessageKind::PrivMsg && message.withheld_from.is_none() {
             let mut caps = crate::cap::CapSet::empty();
             for cap in [
                 crate::cap::Cap::MessageTags,
@@ -2432,7 +2447,12 @@ impl Server {
             ] {
                 caps.insert(cap);
             }
-            self.push_to_account(&target, caps, &event, Some(&account));
+            self.push_to_account(
+                &message.target,
+                caps,
+                &event_to(&message.target),
+                Some(&account),
+            );
         }
     }
 
@@ -2442,13 +2462,35 @@ impl Server {
         crate::history::pair_key(&party(a), &party(b))
     }
 
-    /// A peer's `SKEPT`. Returns whether it is to be passed on: not one that
-    /// is here already, or that is no ciphertext.
-    pub fn keep_remote_sealed(&self, message: crate::history::StoredMessage, sealed: &str) -> bool {
+    /// [`Self::keep_sealed`] here and on every other server. A redaction
+    /// comes before all of it or after.
+    pub fn keep_sealed_everywhere(
+        &self,
+        message: crate::history::StoredMessage,
+        sealed: &str,
+        line: &bytes::Bytes,
+    ) {
+        let account = message.account.as_deref().unwrap_or_default();
+        let _order = self.history_order(&self.kept_key(account, &message.target));
+        self.propagate_to_links(line);
+        self.keep_sealed(message, sealed);
+    }
+
+    /// A peer's `SKEPT` (`line`), kept and passed on, unless it is here
+    /// already or no ciphertext. A redaction comes before that or after.
+    /// Returns whether it was passed on.
+    pub fn keep_remote_sealed(
+        &self,
+        peer_sid: &str,
+        message: crate::history::StoredMessage,
+        sealed: &str,
+        line: &bytes::Bytes,
+    ) -> bool {
         let Some(account) = message.account.as_deref() else {
             return false;
         };
         let key = self.kept_key(account, &message.target);
+        let _order = self.history_order(&key);
         if !crate::e2ee::valid_message(sealed) || self.history.find(&key, &message.msgid).is_some()
         {
             return false;
@@ -2457,6 +2499,7 @@ impl Server {
         if self.accounts.exists(&message.target) {
             self.keep_sealed(message, sealed);
         }
+        self.forward_to_links(peer_sid, line);
         true
     }
 
@@ -12512,7 +12555,7 @@ mod tests {
                 target: target.to_owned(),
                 text: crate::e2ee::stored_text("", Some(sealed)),
             };
-            server.keep_remote_sealed(message, sealed)
+            server.keep_remote_sealed("2BB", message, sealed, &Bytes::new())
         };
         let kept = |target: &str| {
             let key = crate::history::pair_key("a:alice", &format!("a:{target}"));
@@ -12529,6 +12572,95 @@ mod tests {
         // Not known here, but maybe further on.
         assert!(take("m4", "carol", Some("alice"), &sealed));
         assert_eq!(kept("carol"), 0);
+    }
+
+    fn kept_message(msgid: &str, sealed: &str) -> crate::history::StoredMessage {
+        crate::history::StoredMessage {
+            withheld_from: None,
+            bot: false,
+            msgid: msgid.to_owned(),
+            time_ms: 1,
+            source: "alice!a@h".to_owned(),
+            account: Some("alice".to_owned()),
+            kind: crate::history::MessageKind::PrivMsg,
+            target: "bob".to_owned(),
+            text: crate::e2ee::stored_text("", Some(sealed)),
+        }
+    }
+
+    #[test]
+    fn a_kept_message_is_stored_and_passed_on_as_one_step_for_a_redaction() {
+        let server = test_server();
+        server
+            .accounts
+            .register("bob", "a-password", None, None)
+            .unwrap();
+        let (link, mut rx) = link_handle("3CC", "irc.c");
+        server.register_link(link);
+        let key = server.kept_key("alice", "bob");
+        let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+        for own in [true, false] {
+            let id = format!("m{own}");
+            // A redaction (or anything else in this conversation) is at work.
+            let order = server.history_order(&key);
+            let keeping = {
+                let (server, sealed) = (server.clone(), sealed.clone());
+                let message = kept_message(&id, &sealed);
+                std::thread::spawn(move || {
+                    let line = Bytes::from_static(b"the line\r\n");
+                    if own {
+                        server.keep_sealed_everywhere(message, &sealed, &line);
+                    } else {
+                        server.keep_remote_sealed("2BB", message, &sealed, &line);
+                    }
+                })
+            };
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(server.history.find(&key, &id).is_none(), "{id}");
+            assert!(rx.try_recv().is_err(), "{id}");
+            drop(order);
+            keeping.join().unwrap();
+            assert!(server.history.find(&key, &id).is_some(), "{id}");
+            assert_eq!(&*rx.try_recv().unwrap(), b"the line\r\n", "{id}");
+        }
+    }
+
+    #[test]
+    fn a_kept_message_reaches_whoever_has_logged_in_since() {
+        let server = test_server();
+        server
+            .accounts
+            .register("bob", "a-password", None, None)
+            .unwrap();
+        let (robert, mut rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        {
+            let mut d = robert.data.lock();
+            d.nick = "robert".to_owned();
+            d.registered = true;
+            d.account = Some("Bob".to_owned());
+        }
+        let mut caps = CapSet::empty();
+        caps.insert(crate::cap::Cap::MessageTags);
+        robert.set_caps(caps);
+        server.claim_nick("robert", &robert);
+        let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+        let line = Bytes::new();
+        server.keep_remote_sealed("2BB", kept_message("m1", &sealed), &sealed, &line);
+        // Another link brings it as well: once is enough.
+        server.keep_remote_sealed("3CC", kept_message("m1", &sealed), &sealed, &line);
+        server.keep_sealed_everywhere(kept_message("m2", &sealed), &sealed, &line);
+        let got = drain_mailbox(&mut rx);
+        for id in ["m1", "m2"] {
+            assert_eq!(got.matches(&format!("msgid={id}")).count(), 1, "{got}");
+        }
+        assert_eq!(got.matches(&sealed).count(), 2, "{got}");
+        assert!(got.contains(":alice!a@h PRIVMSG robert :"), "{got}");
+        // From somebody who is ignored: neither now nor later.
+        robert.data.lock().silence.insert("alice!*@*".to_owned());
+        server.keep_remote_sealed("2BB", kept_message("m3", &sealed), &sealed, &line);
+        assert!(!drain_mailbox(&mut rx).contains(&sealed));
+        let stored = server.history.find(&server.kept_key("alice", "bob"), "m3");
+        assert_eq!(stored.unwrap().withheld_from.as_deref(), Some("a:bob"));
     }
 
     #[test]

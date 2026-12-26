@@ -227,6 +227,20 @@ describe('the key directory', () => {
     await expect(directory.send(['bob/phone'], 'two')).resolves.toBeUndefined();
   });
 
+  test('what waits to be sent ends with the directory, and is not sent for whoever comes next', async () => {
+    const { directory, wait, lines } = setup(({ params }) => (params[0] === 'SEND' ? [':srv FAIL KEYS RATE_LIMITED SEND :Slow down'] : undefined));
+    let go = () => {};
+    wait.mockImplementation(() => new Promise<void>((resolve) => (go = resolve)));
+    const uploads = [directory.send(['bob/phone'], 'one'), directory.send(['bob/phone'], 'two'), directory.addPrekeys('mine', ['a'])];
+    const ended = uploads.map((upload) => expect(upload).rejects.toMatchObject({ code: 'CLOSED' }));
+    await vi.waitFor(() => expect(wait).toHaveBeenCalledOnce());
+    const before = lines.length;
+    directory.dispose();
+    go();
+    await Promise.all(ended);
+    expect(lines).toHaveLength(before);
+  });
+
   test('an open question ends with the directory', async () => {
     const { directory } = setup();
     const asked = directory.mail('phone');

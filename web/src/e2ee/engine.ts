@@ -763,6 +763,10 @@ export class Engine {
     return this.alone(async () => {
       const key = `m/${await digest(value)}`;
       let kept = await this.store.get<Kept>(key);
+      const belongs = ({ bad, account, content: { to } }: Kept) => !bad && account === at.account && (typeof at.to === 'function' ? at.to(to) : samePlace(to, at.to));
+      // The message ID is its own once it stands where it belongs: shown
+      // elsewhere before, it can still be read there.
+      const named = (kept: Kept): Kept => (at.id && belongs(kept) ? { ...kept, id: at.id, time: at.time, ...(at.nick ? { nick: at.nick } : {}) } : kept);
       if (!kept) {
         const message = fromTagValue(value);
         const group = message && this.mls.groupOf(message);
@@ -776,28 +780,25 @@ export class Engine {
           return { ok: false, reason: 'broken' };
         }
         const content = decodeContent(opened.plaintext);
-        kept = {
+        kept = named({
           content: content ?? { to: '' },
           account: meta.account,
           device: meta.device,
           key: meta.key,
           time: at.time,
-          ...(at.id ? { id: at.id } : {}),
-          ...(at.nick ? { nick: at.nick } : {}),
           ...(content ? {} : { bad: true as const }),
-        };
+        });
         // Together: the key is gone once the text is kept.
-        await this.store.write([[key, kept], [`s/${group}`, opened.state], ...(at.id ? [[`i/${at.id}`, key] as Change] : [])]);
+        await this.store.write([[key, kept], [`s/${group}`, opened.state], ...(kept.id ? [[`i/${kept.id}`, key] as Change] : [])]);
       } else if (kept.id && at.id && kept.id !== at.id) {
         return { ok: false, reason: 'replay' };
-      } else if (!kept.id && at.id) {
+      } else if (!kept.id) {
         // One of this device's own, back from the server.
-        kept = { ...kept, id: at.id, time: at.time, ...(at.nick ? { nick: at.nick } : {}) };
-        await this.store.write([[key, kept], [`i/${at.id}`, key]]);
+        kept = named(kept);
+        if (kept.id) await this.store.write([[key, kept], [`i/${kept.id}`, key]]);
       }
       if (kept.bad) return { ok: false, reason: 'broken' };
-      const fits = typeof at.to === 'function' ? at.to(kept.content.to) : samePlace(kept.content.to, at.to);
-      if (kept.account !== at.account || !fits) return { ok: false, reason: 'foreign' };
+      if (!belongs(kept)) return { ok: false, reason: 'foreign' };
       return { ok: true, content: kept.content, account: kept.account, device: kept.device, trust: await this.trustOf(kept) };
     });
   }
@@ -840,6 +841,19 @@ export class Engine {
     await this.alone(async () => {
       const key = await this.store.get<string>(`i/${id}`);
       if (key) await this.store.write([[key, undefined], [`i/${id}`, undefined]]);
+    });
+  }
+
+  /** The server's history of a conversation has the messages `ids`, and no
+   * others after `from` up to `until`: those kept here were deleted. Only if
+   * it has one that is kept here; otherwise it is another history. */
+  async forgetOthers(inPlace: (kept: Kept) => boolean, ids: ReadonlySet<string>, from: number, until: number): Promise<void> {
+    await this.alone(async () => {
+      const here = (await this.store.list<Kept>('m/')).filter(([, kept]) => kept.id && inPlace(kept));
+      if (!here.some(([, { id }]) => ids.has(id!))) return;
+      // (The page need not have the reactions.)
+      const gone = here.filter(([, { id, time, content }]) => content.text !== undefined && time > from && time <= until && !ids.has(id!));
+      if (gone.length) await this.store.write(gone.flatMap(([key, { id }]): Change[] => [[key, undefined], [`i/${id!}`, undefined]]));
     });
   }
 

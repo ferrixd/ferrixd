@@ -95,10 +95,11 @@ impl SearchIndex {
         // Only messages (PRIVMSG = 0, NOTICE = 1), never membership events.
         sql.push_str(" WHERE h.kind IN (0, 1)");
         // End-to-end encrypted bodies are ciphertext: never search results.
-        // (Nor are texts in the form that older clients used for it.)
+        // (Nor what older clients sent as text: a prefix, and no spaces. A
+        // text about it has some.)
         sql.push_str(
             " AND substr(h.body, 1, 13) != char(13) || 'ferrix-e2ee:' \
-             AND substr(h.body, 1, 12) != 'ferrix-e2ee:'",
+             AND (substr(h.body, 1, 12) != 'ferrix-e2ee:' OR instr(h.body, ' ') > 0)",
         );
         if let Some(expr) = fts {
             sql.push_str(" AND history_fts MATCH ?");
@@ -326,6 +327,8 @@ mod tests {
         for (n, text) in [
             (6, sealed.as_str()),
             (7, "borrow ferrix-e2ee: is what it is called"),
+            (8, "ferrix-e2ee: is what older clients put first"),
+            (9, "ferrix-e2ee:AAEAAhborrow"),
         ] {
             let m = msg(n, "bob", "#rust", text);
             assert!(sink.send(crate::history::PersistOp::Store("#rust".to_owned(), m)));
@@ -341,9 +344,12 @@ mod tests {
                     ..alice.clone()
                 })
                 .unwrap();
-            assert!(!hits.iter().any(|m| m.msgid == "m6"), "{text:?}");
-            let found = text != Some("AAEAAhborrow");
-            assert_eq!(hits.iter().any(|m| m.msgid == "m7"), found, "{text:?}");
+            let ids: Vec<&str> = hits.iter().map(|m| m.msgid.as_str()).collect();
+            let found: &[&str] = match text {
+                Some("AAEAAhborrow") => &[],
+                _ => &["m7", "m8"],
+            };
+            assert_eq!(ids, found, "{text:?}");
         }
     }
 

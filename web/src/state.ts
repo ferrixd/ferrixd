@@ -859,9 +859,15 @@ export class Chat {
   private async openLinesNow(buffer: Buffer, lines: readonly Line[], live: boolean): Promise<Line[]> {
     const wanted = lines.map(({ crypt, ...line }) => ({ ...line, value: crypt?.value ?? '' }));
     const opened = await this.encryption.open(buffer, wanted, live);
+    this.noticeNewest(buffer, lines, opened);
+    return lines.map((line, i) => this.withContent(line, opened[i]?.crypt, opened[i]?.content));
+  }
+
+  /** What was `opened` in `buffer` makes it an encrypted conversation, if it
+   * belongs there. */
+  private noticeNewest(buffer: Buffer, lines: readonly { nick: string; account?: string; time: number }[], opened: readonly { crypt: Crypt }[]): void {
     const newest = lines.findLast((_, i) => ['open', 'unknown'].includes(opened[i]?.crypt.state ?? ''));
     if (newest) this.encryption.noticed(buffer, newest);
-    return lines.map((line, i) => this.withContent(line, opened[i]?.crypt, opened[i]?.content));
   }
 
   private withContent(line: Line, crypt: Crypt | undefined, content: Content | undefined): Line {
@@ -916,10 +922,15 @@ export class Chat {
   private readonly reactedAt = new Map<string, number>();
 
   /** Decrypt reactions to messages of `buffer`. */
-  private async openReactions(buffer: Buffer, messages: readonly Message[], live = false): Promise<void> {
-    if (!messages.length) return;
+  private openReactions(buffer: Buffer, messages: readonly Message[], live = false): Promise<void> {
+    if (!messages.length) return Promise.resolve();
+    return this.encryption.whileReading(buffer, this.openReactionsNow(buffer, messages, live));
+  }
+
+  private async openReactionsNow(buffer: Buffer, messages: readonly Message[], live: boolean): Promise<void> {
     const wanted = messages.map((m) => ({ value: m.tags[MESSAGE_TAG]!, nick: m.source?.name ?? '', time: parseTime(m.tags.time), ...(m.tags.msgid ? { msgid: m.tags.msgid } : {}), ...(m.tags.account ? { account: m.tags.account } : {}) }));
     const opened = await this.encryption.open(buffer, wanted, live);
+    this.noticeNewest(buffer, wanted, opened);
     batch(() => {
       for (const [i, { crypt, content }] of opened.entries()) {
         const msg = messages[i]!;
@@ -1487,8 +1498,8 @@ export class Chat {
     buffer.gap = null;
     buffer.request = null;
     const known = new Set(buffer.lines.peek().map((l) => l.msgid));
+    const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0);
     batch(() => {
-      const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0);
       for (const id of deletedIn(buffer.lines.peek(), page, until)) {
         buffer.update(id, redacted);
         this.encryption.forget(id);
@@ -1502,6 +1513,8 @@ export class Chat {
     });
     const sealed = new Set(b.messages.flatMap((m) => (m.tags[MESSAGE_TAG] && m.tags.msgid ? [m.tags.msgid] : [])));
     if (sealed.size) {
+      // (What this page showed is not all that is kept decrypted.)
+      if (page[0]) this.encryption.forgetOthers(buffer, new Set(b.messages.flatMap((m) => m.tags.msgid ?? [])), page[0].time, until);
       void this.openLoaded(buffer, [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])].filter((l) => l.crypt?.state === 'waiting' && sealed.has(l.msgid ?? '')));
       void this.openReactions(buffer, b.messages.filter((m) => m.command === 'TAGMSG' && m.tags[MESSAGE_TAG] && !this.ignored.has(m.source?.name, m.tags.account)));
     }
@@ -1771,7 +1784,7 @@ export class Chat {
       if (tracked && !lost) timer = setTimeout(() => this.outgoingUnconfirmed(buffer, id), SEND_TIMEOUT_MS);
     };
     if (seal) {
-      this.saySealed(buffer, message, action ? text.slice(4) : text, (value, label, piece) => {
+      this.saySealed(buffer, message, action ? text.slice(4) : text, (value, target, label, piece) => {
         // (Given up, or taken back, while it was encrypted.)
         if (lost || !buffer.outgoing.peek().some((o) => o.id === id)) return false;
         this.sending.set(label, { buffer, id, text: piece });
@@ -1802,7 +1815,7 @@ export class Chat {
   }
 
   /** Encrypt `message` piece by piece, and `send` each. */
-  private saySealed(buffer: Buffer, message: Outgoing, text: string, send: (value: string, label: string, piece: string) => boolean, parts: string[]): void {
+  private saySealed(buffer: Buffer, message: Outgoing, text: string, send: (value: string, target: string, label: string, piece: string) => boolean, parts: string[]): void {
     parts.push(...cutText(text.replace(/\r/g, '')));
     const { id, replyTo, tags, action } = message;
     const voice = tags[VOICE_TAG];
@@ -1810,7 +1823,7 @@ export class Chat {
     const contents = parts.map((part) => ({ text: part, ...(action ? { action } : {}), ...(replyTo ? { reply: replyTo } : {}), ...(voice ? { voice } : {}) }));
     const pieces = [...parts];
     this.encryption
-      .seal(buffer, contents, (value, i) => send(value, `m${id}.${i + 1}`, pieces[i]!))
+      .seal(buffer, contents, (value, target, i) => send(value, target, `m${id}.${i + 1}`, pieces[i]!))
       .catch((err: Error) => this.outgoingFailed(buffer, id, err.message));
     if (this.typingIn === buffer) this.client.send('TAGMSG', [buffer.name.peek()], { '+typing': 'done' });
     this.typingIn = null;
@@ -1909,7 +1922,7 @@ export class Chat {
       if (!seal) return this.client.send('TAGMSG', params, tags);
       const content = { reply: msgid, ...(mine ? { unreact: emoji } : { react: emoji }) };
       this.encryption
-        .seal(buffer, [content], (value) => this.client.send('TAGMSG', params, { [MESSAGE_TAG]: value, '+draft/persist': '' }))
+        .seal(buffer, [content], (value, target) => this.client.send('TAGMSG', [target], { [MESSAGE_TAG]: value, '+draft/persist': '' }))
         .catch((err: Error) => {
           settle();
           this.toast(err.message, 'error');

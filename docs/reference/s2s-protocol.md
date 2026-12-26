@@ -129,7 +129,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SKMAIL <id> <time_ms> <account> :<account/device> …` | an encryption handshake from `account` for these devices; its content follows in `SKDATA`. If the devices do not fit one line, there are several `SKMAIL` with the same `id` before the first `SKDATA`. Every server passes it on once and keeps it for 30 days. Added in 1.17 |
 | `SKDATA <id> <+\|.> :<piece>` | a piece of that handshake; `.` marks the last. Added in 1.17 |
 | `SKACK <account/device> :<id> …` | the device has fetched these handshakes: they no longer wait for it, and every server deletes those that wait for no other device. Added in 1.17 |
-| `SKEPT <msgid> <time_ms> <source> <account> <target> <flags> :<ciphertext>` | an encrypted direct message from `account` for the account `target`, to which nobody is logged in. Every server keeps it in its history and passes it on once. `flags`: `n` a `NOTICE`, `b` from a bot, `-` neither. A server that is not linked at that moment does not get it later. Added in 1.17 |
+| `SKEPT <msgid> <time_ms> <source> <account> <target> <flags> :<ciphertext>` | an encrypted direct message from `account` for the account `target`, to which nobody is logged in. Every server keeps it in its history, delivers it to whoever has logged in to `target` meanwhile, and passes it on once. `flags`: `n` a `NOTICE`, `b` from a bot, `-` neither. A server that is not linked at that moment does not get it later. Added in 1.17 |
 
 Since 1.17, `SKEY` leaves out one-time prekeys of encrypting clients that are too large
 for a link line; other servers hand out the signed prekey only. A server before 1.17

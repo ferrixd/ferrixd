@@ -545,10 +545,11 @@ anyone may fetch a bundle (rate-limited), as in Signal.
 **Messages** carry their ciphertext in the tag `+ferrix.chat/e2ee`. The server replaces their
 text with `[Encrypted message: this client cannot show it]` and removes tags that say
 something about the content. The [search index](/guide/history#searching-history) never contains them, and
-neither the older form, a text that starts with `ferrix-e2ee:`. The ciphertext goes to every
+neither the older form, a text without spaces that starts with `ferrix-e2ee:`. The ciphertext goes to every
 client that negotiated `message-tags`; others get only the replacement text. An encrypted direct
 message to an account that is not logged in, but has published keys, is kept in the history for
-it, on every server linked at that moment.
+it, on every server linked at that moment. If somebody logs in to it before the message
+has reached their server, they get it at once.
 
 The directory is persisted with `[persistence]`, as is the mailbox, and synced network-wide
 over S2S. A removed device leaves a tombstone, so a stale copy from a server that missed the

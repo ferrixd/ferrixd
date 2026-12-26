@@ -255,8 +255,8 @@ impl Mailbox {
             .collect()
     }
 
-    /// Delete everything that waits for `device` (it was removed). Returns
-    /// the ids.
+    /// Delete everything that waits for `device` (it was removed), or is
+    /// arriving for it. Returns the ids of the former.
     pub fn forget_device(&self, device: &Device) -> Vec<String> {
         let mut state = self.state.lock();
         let ids: Vec<String> = state
@@ -268,6 +268,10 @@ impl Mailbox {
         for id in &ids {
             state.settle(id, device);
         }
+        state.partial.retain(|_, partial| {
+            partial.recipients.retain(|d| d != device);
+            !partial.recipients.is_empty()
+        });
         ids
     }
 
@@ -560,6 +564,24 @@ mod tests {
         }
         let stored = mailbox.piece("2BB", "m", "AA", true).unwrap();
         assert_eq!(stored.recipients, [laptop, phone]);
+    }
+
+    #[test]
+    fn nothing_arrives_for_a_device_that_was_removed_meanwhile() {
+        let mailbox = Mailbox::default();
+        let (phone, laptop) = (device("bob/phone"), device("bob/laptop"));
+        let both = vec![phone.clone(), laptop.clone()];
+        assert!(mailbox.begin("2BB", mail("both", "a", 1, ""), both, 0));
+        assert!(mailbox.begin("2BB", mail("one", "a", 1, ""), vec![phone.clone()], 0));
+        for id in ["both", "one"] {
+            assert_eq!(mailbox.piece("2BB", id, "AA", false), None);
+        }
+        assert!(mailbox.forget_device(&phone).is_empty());
+        let stored = mailbox.piece("2BB", "both", "BB", true).unwrap();
+        assert_eq!(stored.recipients, std::slice::from_ref(&laptop));
+        assert_eq!(mailbox.piece("2BB", "one", "BB", true), None);
+        assert!(mailbox.waiting(&phone, 100).0.is_empty());
+        assert_eq!(&*mailbox.waiting(&laptop, 100).0[0].content, "AABB");
     }
 
     #[test]

@@ -59,6 +59,23 @@ describe('encrypted messages between two people', () => {
     expect(await bob.open('2:AAEAAg', at('alice', AB))).toEqual({ ok: false, reason: 'broken' });
   });
 
+  it('can be read where they belong also when they were shown elsewhere first', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const value = await say(alice, AB, 'nur für dich', ['bob']);
+    await bob.receive();
+    for (const wrong of [at('alice', '#all', 'wrong'), at('mallory', AB, 'wrong'), at('alice', '#all', 'again')]) expect(await bob.open(value, wrong)).toEqual({ ok: false, reason: 'foreign' });
+    // Nothing of it is found meanwhile.
+    expect(await bob.search(['dich'], {}, 10)).toEqual([]);
+    expect(await bob.open(value, at('alice', AB, 'real'))).toMatchObject({ ok: true, content: { text: 'nur für dich' } });
+    expect(await bob.search(['dich'], {}, 10)).toMatchObject([{ id: 'real', nick: 'alice' }]);
+    // From then on it is that one.
+    expect(await bob.open(value, at('alice', AB, 'other'))).toEqual({ ok: false, reason: 'replay' });
+    await bob.forget('real');
+    expect(await bob.search(['dich'], {}, 10)).toEqual([]);
+  });
+
   it('are not sent to somebody without keys', async () => {
     const net = new Network();
     const alice = await device(net, 'alice');

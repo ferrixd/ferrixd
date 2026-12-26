@@ -690,9 +690,7 @@ where
                     target,
                     text: crate::e2ee::stored_text("", Some(&sealed)),
                 };
-                if server.keep_remote_sealed(message, &sealed) {
-                    server.forward_to_links(peer_sid, &raw);
-                }
+                server.keep_remote_sealed(peer_sid, message, &sealed, &raw);
             }
             LinkMessage::CallSync { id, channel, state } => {
                 crate::calls::on_link_sync(server, peer_sid, &id, &channel, &state, &raw);

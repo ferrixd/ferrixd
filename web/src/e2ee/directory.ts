@@ -51,6 +51,7 @@ export class ServerDirectory implements Directory {
   /** What was wrong with a piece of the upload under way. */
   private trouble: KeysRefused | null = null;
   private readonly off: (() => void)[];
+  private disposed = false;
 
   /** `changed`: an account's devices did; `mail`: something came for one of
    * this account's devices. */
@@ -62,7 +63,10 @@ export class ServerDirectory implements Directory {
     this.off = [client.onMessage((msg) => this.heard(msg)), client.onClose(() => this.reset())];
   }
 
+  /** For good: what still waits is not sent, or it would go out for
+   * whoever is logged in then. */
   dispose(): void {
+    this.disposed = true;
     for (const off of this.off) off();
     this.reset();
   }
@@ -131,6 +135,7 @@ export class ServerDirectory implements Directory {
   /** Again after a while when the server says it is too much. */
   private async patiently<T>(task: () => Promise<T>): Promise<T> {
     for (let tries = 1; ; tries++) {
+      if (this.disposed) throw new KeysRefused('CLOSED', 'Not in use any more');
       try {
         return await task();
       } catch (err) {

@@ -40,6 +40,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,
   but the start of the batch, which carries the tags of the whole message, did
   not. The same went for messages from linked servers.
+- **Search finds ordinary messages that start with `ferrix-e2ee:`.** It only leaves out
+  those without spaces, the form in which older clients sent encrypted text.
 - **History keeps the `bot` tag.** `CHATHISTORY` and `SEARCH` return a bot's
   messages with it, as they were delivered. Messages stored before this version
   stay without it. The database gets a new column by itself, and an older server

@@ -149,8 +149,18 @@ export class Encryption {
 
   private starting: Promise<void> | null = null;
 
+  /** Whether the connection is not logged in to `account` any more. */
+  private left(account: string): boolean {
+    return this.client.state.peek() === 'connected' && this.client.fold(this.client.account.peek() ?? '') !== account;
+  }
+
   private start(account: string): Promise<void> {
-    if (this.starting) return this.starting;
+    if (this.starting) {
+      // Another account's start is not this one's: after it, if that is
+      // still who is logged in.
+      if (this.account === account) return this.starting;
+      return this.starting.then(() => (this.left(account) ? undefined : this.start(account)));
+    }
     if (this.ended) {
       this.status.value = 'closed';
       return Promise.resolve();
@@ -172,6 +182,12 @@ export class Encryption {
           });
           this.engine = this.loaded.engine;
           if (this.ended) return; // A logout waits for it.
+          if (this.left(account)) {
+            this.loaded.directory.dispose();
+            this.engine = null;
+            this.account = '';
+            return;
+          }
           dropSettled(this.storeName(account));
         }
         await this.engine.start();
@@ -207,7 +223,7 @@ export class Encryption {
 
   private async changed(): Promise<void> {
     const { engine } = this;
-    if (!engine) return;
+    if (!engine || this.left(this.account)) return;
     this.status.value = engine.status;
     // Encrypted on another device: here, too.
     const places = await engine.places();
@@ -517,6 +533,15 @@ export class Encryption {
     });
   }
 
+  /** The server's history of `buffer` has the messages `ids` and no others
+   * after `from` up to `until`. */
+  forgetOthers(buffer: Buffer, ids: ReadonlySet<string>, from: number, until: number): void {
+    void this.queue(async () => {
+      const engine = await this.running();
+      await engine?.forgetOthers((kept) => this.fits(buffer, kept)(kept.content.to), ids, from, until);
+    }).catch((err: unknown) => console.warn('Could not look for deleted messages', err));
+  }
+
   /** The storage failed: try again in a while, and less often each time. */
   private readAgain(): void {
     if (this.rereading !== undefined || this.ended) return;
@@ -548,9 +573,9 @@ export class Encryption {
   }
 
   /** Encrypt `parts` for `buffer`, one message each, and hand them to
-   * `send` in order. Throws `Unsendable` rather than letting anything go
-   * out readable. */
-  seal(buffer: Buffer, parts: readonly Omit<Content, 'to'>[], send: (value: string, index: number) => boolean): Promise<void> {
+   * `send` in order, with the name the conversation has then. Throws
+   * `Unsendable` rather than letting anything go out readable. */
+  seal(buffer: Buffer, parts: readonly Omit<Content, 'to'>[], send: (value: string, target: string, index: number) => boolean): Promise<void> {
     return this.queue(async () => {
       try {
         const engine = await this.running();
@@ -558,14 +583,21 @@ export class Encryption {
         if (!this.available(buffer)) throw new Unsendable(t(`crypt.not.${status === 'guest' || status === 'failed' || status === 'closed' ? status : 'off'}`));
         if (!engine) throw new Unsendable(t('crypt.not.starting'));
         if (engine.status !== 'ready') throw new Unsendable(t(`crypt.not.${engine.status}`));
-        await this.settle(buffer);
-        const nick = buffer.name.peek();
-        const stranger = this.stranger(buffer);
-        if (stranger) throw new Unsendable(t('crypt.stranger', { nick, account: stranger }));
-        const place = this.place(buffer);
-        if (!place) throw new Unsendable(t('crypt.noAccount', { nick }));
-        const accounts = await this.audience(buffer);
-        for (const [i, part] of parts.entries()) if (!send(await engine.seal({ to: place, ...part }, accounts, buffer.kind === 'query'), i)) return;
+        for (let i = 0; i < parts.length; ) {
+          await this.settle(buffer);
+          const nick = buffer.name.peek();
+          const stranger = this.stranger(buffer);
+          if (stranger) throw new Unsendable(t('crypt.stranger', { nick, account: stranger }));
+          const place = this.place(buffer);
+          if (!place) throw new Unsendable(t('crypt.noAccount', { nick }));
+          const accounts = await this.audience(buffer);
+          for (; i < parts.length; i++) {
+            const value = await engine.seal({ to: place, ...parts[i]! }, accounts, buffer.kind === 'query');
+            // It has another name meanwhile: encrypted for that one, then.
+            if (buffer.name.peek() !== nick) break;
+            if (!send(value, nick, i)) return;
+          }
+        }
         this.noticed(buffer, { nick: this.client.nick.peek(), time: Date.now() });
         if (buffer.kind === 'query') this.keepPeer(buffer);
       } catch (err) {

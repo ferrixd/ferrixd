@@ -4699,8 +4699,8 @@ impl Session {
                         bot: is_bot,
                         sealed: sealed.to_owned(),
                     };
-                    self.server.propagate_to_links(&relayed.to_line());
-                    self.server.keep_sealed(message, sealed);
+                    self.server
+                        .keep_sealed_everywhere(message, sealed, &relayed.to_line());
                     let mut event = Event::new(
                         Line::user(&nick, &user, &host)
                             .command(command)
