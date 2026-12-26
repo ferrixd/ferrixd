@@ -12186,6 +12186,95 @@ async fn an_account_verified_before_connecting_is_enough() {
     dora.expect(" 001 dora ").await;
 }
 
+/// A delivery that has begun and ends when the file `go` is there: well when
+/// that says `ok`, else as a failure.
+fn deliver_on_command(dir: &std::path::Path) -> ferrixd::config::RegistrationConfig {
+    let dir = dir.display();
+    ferrixd::config::RegistrationConfig {
+        verification: ferrixd::config::VerificationMode::Command,
+        required: true,
+        command: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "echo > {dir}/begun; while [ ! -s {dir}/go ]; do sleep 0.05; done; \
+                 grep -q ok {dir}/go && echo \"$FERRIXD_CODE\" > {dir}/mail"
+            ),
+        ],
+        ..Default::default()
+    }
+}
+
+async fn appears(path: &std::path::Path) {
+    for _ in 0..100 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} never came", path.display());
+}
+
+/// The web client waits 20 seconds for the answer to `REGISTER`, less than a
+/// delivery may take: the answer must not wait for the delivery.
+#[tokio::test]
+async fn a_registration_is_answered_while_its_mail_is_still_on_the_way() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut erin = Conn::spawn(ctx.clone(), 13530);
+    erin.send("CAP LS 302").await;
+    erin.send("REGISTER erin erin@example.org erin-secret")
+        .await;
+    erin.expect("REGISTER VERIFICATION_REQUIRED erin").await;
+    appears(&dir.path().join("begun")).await;
+    // It goes on (nothing has ended it), and the connection is not held up.
+    assert!(!erin.sync().await.contains("Could not send"));
+    assert!(!dir.path().join("mail").exists());
+
+    // Who got the answer hangs up, as the web client does: the mail comes.
+    drop(erin);
+    std::fs::write(dir.path().join("go"), "ok").unwrap();
+    let code = delivered(&dir.path().join("mail")).await;
+    let mut erin = Conn::spawn(ctx.clone(), 13531);
+    erin.send("CAP LS 302").await;
+    erin.send(&format!("VERIFY erin {code}")).await;
+    erin.expect("VERIFY SUCCESS erin").await;
+}
+
+/// A delivery that fails after its client has gone does not keep the name.
+#[tokio::test]
+async fn a_mail_that_fails_later_frees_the_name_also_without_its_client() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut finn = Conn::spawn(ctx.clone(), 13532);
+    finn.send("CAP LS 302").await;
+    finn.send("REGISTER finn finn@example.org finn-secret")
+        .await;
+    finn.expect("REGISTER VERIFICATION_REQUIRED finn").await;
+    appears(&dir.path().join("begun")).await;
+    drop(finn);
+    assert!(ctx.server.accounts.exists("finn"));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    for _ in 0..100 {
+        if !ctx.server.accounts.exists("finn") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(dir.path().join("go"), "ok").unwrap();
+    let mut finn = Conn::spawn(ctx.clone(), 13533);
+    finn.send("CAP LS 302").await;
+    finn.send("REGISTER finn finn@example.org finn-secret")
+        .await;
+    finn.expect("REGISTER VERIFICATION_REQUIRED finn").await;
+}
+
 #[tokio::test]
 async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() {
     let ctx = context_with_config(&format!("{REQUIRED}false\n"));

@@ -183,6 +183,27 @@ describe('a forgotten password', () => {
     expect(lines.some((l) => /^(NICK|USER|CAP END)/.test(l))).toBe(false);
   });
 
+  it('waits 20 seconds for the answer, and no longer', async () => {
+    vi.useFakeTimers();
+    try {
+      let late = 19_900;
+      vi.stubGlobal('WebSocket', class extends Socket {
+        override send(line: string) {
+          if (line.startsWith('REGISTER')) setTimeout(() => this.onmessage?.({ data: ':srv REGISTER VERIFICATION_REQUIRED alice :sent' }), late);
+        }
+      });
+      const slow = registerBefore('wss://x/irc', 'alice', 'a@example.org', 'secret-1');
+      await vi.advanceTimersByTimeAsync(19_900);
+      expect(await slow).toEqual({ done: 'VERIFICATION_REQUIRED' });
+      late = 60_000;
+      const never = registerBefore('wss://x/irc', 'alice', 'a@example.org', 'secret-1');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await never).refused).toContain('No answer');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('says so when the server does not answer', async () => {
     answer = () => undefined;
     expect((await resetPassword('wss://x/irc', 'alice', undefined, undefined, 5)).refused).toContain('No answer');
