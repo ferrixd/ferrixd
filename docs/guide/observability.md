@@ -122,6 +122,7 @@ instead of on the human-readable `message` (which may be reworded):
 | `web.auth_failed` | warn | `peer` — a wrong password for an upload |
 | `multiclient.attach` / `multiclient.detached` / `multiclient.expired` | info | `peer`, `nick`, `connections` / `nick` / `count` |
 | `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
+| `account.removed` | info | `account` (taken out of `[[accounts]]`, noticed by `REHASH`) |
 | `account.verification_failed` | warn | `account`, `err` |
 | `account.expired` | info | `count` |
 | `account.drop_pending` | warn | `count` — dropped accounts whose rows could not be deleted from the database yet; it is retried |
