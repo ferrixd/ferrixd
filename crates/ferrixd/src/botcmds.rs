@@ -50,14 +50,15 @@ const MAX_VALUE_BYTES: usize = 1000;
 /// The tag that marks a piece of a batch between servers.
 const PART_TAG: &str = "ferrix.chat/batch";
 
-/// Whether client tags ask for or answer with a list. They are of use for the
-/// moment only and never stored, whatever else they come with.
+/// Whether client tags ask for or answer with a list, or call a command. They
+/// are of use for the moment only and never stored, whatever else they come
+/// with.
 #[must_use]
-pub fn is_discovery(tags: &str) -> bool {
+pub fn is_momentary(tags: &str) -> bool {
     tags.split(';').any(|tag| {
         matches!(
             tag.split('=').next(),
-            Some(QUERY_TAG | LIST_TAG | CHANGED_TAG)
+            Some(QUERY_TAG | LIST_TAG | CHANGED_TAG | CALL_TAG)
         )
     })
 }

@@ -4435,6 +4435,7 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
+                .with_sender((!anonymous).then(|| self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper)
                 .with_fallback_tags(fallback_tags.clone());
@@ -4678,6 +4679,7 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
+                .with_sender(Some(self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper)
                 .with_fallback_tags(fallback_tags);
@@ -4880,6 +4882,7 @@ impl Session {
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account)
+                .with_sender((!anonymous).then(|| self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper);
             deliver::to_channel_capped_status(
@@ -4972,6 +4975,7 @@ impl Session {
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(self.account())
+                .with_sender(Some(self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper);
             let withheld_from = self.withheld_from(&dest, &source_mask);

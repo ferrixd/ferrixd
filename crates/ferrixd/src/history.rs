@@ -1080,11 +1080,11 @@ fn take_first_after(
 }
 
 /// Whether a `TAGMSG` with these client tags is kept in the history: one with
-/// a reaction, its withdrawal or `+draft/persist`, but nothing that only looks
-/// for commands of bots.
+/// a reaction, its withdrawal or `+draft/persist`, but nothing that looks for
+/// commands of bots or calls one.
 #[must_use]
 pub fn tags_are_kept(tags: &str) -> bool {
-    !crate::botcmds::is_discovery(tags)
+    !crate::botcmds::is_momentary(tags)
         && tags.split(';').any(|tag| {
             matches!(
                 tag.split('=').next(),

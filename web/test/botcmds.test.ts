@@ -79,6 +79,17 @@ describe('commands of bots', () => {
     expect(sent).toHaveLength(3);
   });
 
+  it('are left alone without an echo of our calls', () => {
+    const { chat, channel, sent } = setup();
+    const { caps } = chat.client as unknown as { caps: Set<string> };
+    caps.delete('echo-message');
+    chat.bots.want(chat.placeOf(channel));
+    expect(sent).toEqual([]);
+    caps.add('echo-message');
+    chat.bots.want(chat.placeOf(channel));
+    expect(sent).toHaveLength(1);
+  });
+
   it('are offered with their options, and say whose they are', () => {
     const { chat, channel, feed } = setup(WEATHER);
     expect(completionsAt(chat, channel, '/wea', 4)?.items).toEqual([{ value: '/weather ', label: '/weather city [days] [unit]', hint: 'Look it up · bot helper' }]);

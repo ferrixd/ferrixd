@@ -4592,26 +4592,118 @@ async fn a_batch_of_commands_is_checked() {
     old.expect("FAIL BATCH UNKNOWN_TYPE l draft/bot-cmds").await;
 }
 
-/// Questions for commands and their answers are of the moment, even with a
-/// tag that keeps others in the history.
+/// A bot can be behind with its queue. By then the caller has another nick,
+/// and an operator has the one the call came from.
 #[tokio::test]
-async fn questions_for_commands_are_not_kept() {
-    let ctx = test_context();
+async fn a_call_is_of_who_sent_it_not_of_who_has_the_nick() {
+    let ctx = weather_bot().await;
+    let mut caller = client(&ctx, 9977, "caller", BOT_CMDS, &["#help"]).await;
+    let mut op = client(&ctx, 9978, "op", BOT_CMDS, &["#help"]).await;
+    let op_id = ctx.server.find_client("op").unwrap().id;
+    let channel = ctx.server.find_channel("#help").unwrap();
+    let prefix = |id, op| channel.data.lock().members.get_mut(&id).unwrap().prefix.op = op;
+    prefix(op_id, true);
+    let uid = |nick: &str| {
+        ctx.server
+            .local_uid(ctx.server.find_client(nick).unwrap().id)
+    };
+    let call = b64(r##"{"name":"purge","channel":"#help"}"##);
+    let late = |uid: &str, nick: &str| {
+        let line = format!(
+            "@ferrix.chat/sender={uid};msgid=late;+draft/bot-cmd={call} :{nick}!c@h TAGMSG helper\r\n"
+        );
+        ctx.server.find_client("helper").unwrap().send(line.into());
+    };
+    let caller_uid = uid("caller");
+    let op_uid = uid("op");
+    caller.send("NICK before").await;
+    caller.expect("NICK").await;
+    op.send("NICK caller").await;
+    op.expect("NICK :caller").await;
+    late(&caller_uid, "caller");
+    let got = caller.expect(" NOTICE before ").await;
+    assert!(got.contains("+draft/bot-cmd-error=NOT_PERMITTED"), "{got}");
+    assert!(!op.sync().await.contains("bot-cmd-error"));
+
+    // The operator may, whoever has the old nick now. The plugin learns the
+    // nick to answer to.
+    let mut alice = client(&ctx, 9979, "alice", BOT_CMDS, &["#help"]).await;
+    late(&op_uid, "op");
+    let told = alice.expect(r#""command":"purge""#).await;
+    assert!(told.contains(r#""source":"caller""#), "{told}");
+    // Nobody is there any more to have called it.
+    late("1ZZ99", "caller");
+    let quiet = alice.sync().await + &op.sync().await;
+    assert!(
+        !quiet.contains("purge") && !quiet.contains("bot-cmd-error"),
+        "{quiet}"
+    );
+}
+
+/// Clients never see the tag that tells a bot who sent a message.
+#[tokio::test]
+async fn the_id_of_a_sender_is_for_bots_only() {
+    let ctx = weather_bot().await;
+    let mut alice = client(&ctx, 9987, "alice", BOT_CMDS, &["#help"]).await;
+    let mut bob = client(&ctx, 9988, "bob", BOT_CMDS, &["#help"]).await;
+    alice.send("PRIVMSG #help :one").await;
+    alice.send("@+x=1 TAGMSG #help").await;
+    alice.send("@+x=2 TAGMSG bob").await;
+    alice.send("PRIVMSG bob :last").await;
+    let got = bob.expect(":last").await + &alice.sync().await;
+    assert!(
+        got.contains("+x=2") && !got.contains("ferrix.chat/sender"),
+        "{got}"
+    );
+    // Nor can they claim to be somebody.
+    alice.send("CAP REQ :ferrix.chat/sender").await;
+    alice.expect(" NAK ").await;
+    let call = b64(r#"{"name":"weather","options":{"city":"x"}}"#);
+    alice
+        .send(&format!(
+            "@ferrix.chat/sender=1ZZ99;+draft/bot-cmd={call} TAGMSG #help"
+        ))
+        .await;
+    alice.expect(r#""source":"alice""#).await;
+}
+
+/// Questions for commands and their answers are of the moment, even with a
+/// tag that keeps others in the history, here or on a linked server.
+#[tokio::test]
+async fn questions_for_commands_and_calls_are_not_kept() {
+    let (_hub, _leaf, ctx, leaf_ctx) = linked_call_servers("botkeep").await;
     let caps = "message-tags batch server-time draft/chathistory draft/event-playback";
-    let mut alice = client(&ctx, 9976, "alice", caps, &["#t"]).await;
+    let mut alice = client(&ctx, 13450, "alice", caps, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13451, "there", caps, &["#t"]).await;
+    alice.expect("there!").await;
     for tag in [
         "+draft/bot-cmds-query",
         "+draft/bot-cmds=aaaa",
         "+draft/bot-cmds-changed",
+        "+draft/bot-cmd=aaaa",
+        "+draft/react=y;+reply=m;+draft/bot-cmd=aaaa",
     ] {
+        for target in ["#t", "there"] {
+            alice
+                .send(&format!("@+draft/persist;{tag} TAGMSG {target}"))
+                .await;
+        }
+    }
+    for target in ["there", "#t"] {
         alice
-            .send(&format!("@+draft/persist;{tag} TAGMSG #t"))
+            .send(&format!("@+draft/persist;+x=kept TAGMSG {target}"))
             .await;
     }
-    alice.send("@+draft/persist;+x=kept TAGMSG #t").await;
-    let replay = reply(&mut alice, "CHATHISTORY LATEST #t * 10").await;
-    assert!(replay.contains("+x=kept"), "{replay}");
-    assert!(!replay.contains("bot-cmds"), "{replay}");
+    alice.send("PRIVMSG #t :last").await;
+    alice.sync().await;
+    there.expect(":last").await;
+    for (conn, other) in [(&mut alice, "there"), (&mut there, "alice")] {
+        for target in ["#t", other] {
+            let replay = reply(conn, &format!("CHATHISTORY LATEST {target} * 10")).await;
+            assert!(replay.contains("+x=kept"), "{target}: {replay}");
+            assert!(!replay.contains("draft/bot-cmd"), "{target}: {replay}");
+        }
+    }
 }
 
 #[tokio::test]

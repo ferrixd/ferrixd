@@ -24,7 +24,9 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::botcmds::{self, Call, Context, List, Rank, Refusal};
+use crate::cap::Cap;
 use crate::config::BotConfig;
+use crate::deliver::SENDER_TAG;
 use crate::session::Session;
 use crate::state::{ClientEntry, Outbound, Server};
 
@@ -200,7 +202,7 @@ async fn bot_task(
     let mut session = Session::new(server.clone(), entry.clone(), peer, None);
     run(
         &mut session,
-        "CAP REQ :message-tags server-time batch draft/bot-cmds",
+        "CAP REQ :message-tags server-time account-tag batch draft/bot-cmds",
     );
     let mut nick = config.nick.clone();
     for _ in 0..4 {
@@ -211,6 +213,10 @@ async fn bot_task(
         nick.push('_');
     }
     run(&mut session, &format!("USER bot 0 * :{}", config.realname));
+    // Only here: a client cannot ask for it.
+    let mut caps = entry.own_caps();
+    caps.insert(Cap::SenderId);
+    entry.set_caps(caps);
     run(&mut session, "CAP END");
     if !session.registered {
         let reason = session
@@ -368,9 +374,17 @@ fn calls(
         if !verb.eq_ignore_ascii_case("TAGMSG") || server.fold(source.name) == server.fold(&nick) {
             continue;
         }
+        // Whoever it was may have another nick by now, or be gone. (Nobody
+        // can be told anything in an anonymous channel.)
+        let Some(person) = sender(&message) else {
+            continue;
+        };
+        let Some(from) = server.nick_of_uid(&person.uid) else {
+            continue;
+        };
         if message.tag(botcmds::QUERY_TAG).is_some() {
-            if may_ask(asked, server.fold(source.name)) {
-                send_list(session, &list, source.name);
+            if may_ask(asked, person.uid) {
+                send_list(session, &list, &from);
             }
             continue;
         }
@@ -399,21 +413,21 @@ fn calls(
                 None => (Context::Pm, None),
             }
         };
-        let caller = Caller::find(&server, source.name, channel, session.entry.id);
+        let caller = Caller::find(&server, &person, channel, session.entry.id);
         let checked = if channel.is_some() && caller.channel.is_none() {
             Err(Refusal {
                 code: "BAD_CONTEXT",
                 text: "You and the bot have to be in that channel".to_owned(),
             })
         } else {
-            list.check(&call, context, caller.rank, caller.account.is_some())
+            list.check(&call, context, caller.rank, person.account.is_some())
         };
         let msgid = message.tag("msgid").flatten().map(|v| v.to_string());
         match checked {
             Ok(options) => events.push(
                 json!({
-                    "source": source.name,
-                    "account": caller.account,
+                    "source": from,
+                    "account": person.account,
                     "context": context.name(),
                     "channel": caller.channel,
                     "command": call.name.to_ascii_lowercase(),
@@ -431,7 +445,7 @@ fn calls(
                         "@{}={};{tags} NOTICE {} :{}",
                         botcmds::ERROR_TAG,
                         refusal.code,
-                        source.name,
+                        from,
                         refusal.text
                     ),
                 );
@@ -471,38 +485,45 @@ fn send_list(session: &mut Session, list: &List, nick: &str) {
     run(session, "BATCH -list");
 }
 
-/// Who calls a command. The server knows, so nothing is taken from tags.
+/// Who sent a message to a bot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Person {
+    /// The network-wide ID of the connected user.
+    uid: String,
+    /// The account, if logged in.
+    account: Option<String>,
+}
+
+/// Who sent `message`, as the server knew it then: by the time the bot reads
+/// it, the nick can be somebody else's. `None` for a server, a service, or an
+/// anonymous channel.
+fn sender(message: &Message<'_>) -> Option<Person> {
+    let tag = |name| message.tag(name).flatten().map(|v| v.to_string());
+    Some(Person {
+        uid: tag(SENDER_TAG)?,
+        account: tag("account"),
+    })
+}
+
+/// Where somebody is when they call a command.
 #[derive(Debug, Default)]
 struct Caller {
-    account: Option<String>,
     /// The channel's name, if both the caller and the bot are in it.
     channel: Option<String>,
     rank: Option<Rank>,
 }
 
 impl Caller {
-    fn find(server: &Server, nick: &str, channel: Option<&str>, bot: u64) -> Self {
-        let folded = server.fold(nick);
-        let local = server.find_client(&folded);
-        let account = match &local {
-            Some(client) => client.data.lock().account.clone(),
-            None => server.find_remote_user(&folded).and_then(|u| u.account),
-        };
-        let mut caller = Caller {
-            account,
-            ..Caller::default()
-        };
+    fn find(server: &Server, person: &Person, channel: Option<&str>, bot: u64) -> Self {
+        let mut caller = Caller::default();
         let Some(channel) = channel.and_then(|name| server.find_channel(&server.fold(name))) else {
             return caller;
         };
+        let local = server.client_by_uid(&person.uid);
         let data = channel.data.lock();
         let prefix = match &local {
             Some(client) => data.members.get(&client.id).map(|m| m.prefix),
-            None => data
-                .remote_members
-                .values()
-                .find(|m| server.fold(&m.nick) == folded)
-                .map(|m| m.prefix),
+            None => data.remote_members.get(&person.uid).map(|m| m.prefix),
         };
         if let Some(prefix) = prefix.filter(|_| data.members.contains_key(&bot)) {
             caller.channel = Some(data.name.clone());
