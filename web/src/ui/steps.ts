@@ -39,7 +39,9 @@ function workflow(scope: Scope, chat: Chat, buffer: Buffer, line: Line, flow: Si
   const input = h('form', { class: 'steps-input', onsubmit: (e: Event) => {
     e.preventDefault();
     const text = field.value.trim();
-    if (text && tell('input', id, text)) field.value = '';
+    // What is not sent stays in the field.
+    if (new TextEncoder().encode(text).length > MAX_INPUT) chat.toast(t('steps.tooLong'), 'error');
+    else if (text && tell('input', id, text)) field.value = '';
   } }, field, h('button', { type: 'submit', class: 'small' }, t('chat.send')));
   const details = h(
     'details',

@@ -46,6 +46,10 @@ const PAUSE: Duration = Duration::from_millis(200);
 const REQUEST_SECS: u64 = 7 * 86_400;
 /// How long after a refusal nobody can ask for that bot again.
 const DENIED_SECS: u64 = 86_400;
+/// Most bots in one batch; the others come after [`PAUSE`].
+const AT_ONCE: usize = 256;
+/// How long to wait for clients that do not read what they have got.
+const STALLED: Duration = Duration::from_secs(1);
 /// Longest text with a request, in characters.
 pub const MAX_MESSAGE: usize = 200;
 
@@ -234,8 +238,19 @@ impl BotLists {
                 let Some(server) = server.upgrade() else {
                     return;
                 };
+                // Whoever is behind gets the next part in the next round.
+                let (mut behind, mut moving) = (false, false);
                 for user in server.clients_snapshot() {
-                    update(&server, &user);
+                    if let Some(sent) = update(&server, &user) {
+                        behind = true;
+                        moving |= sent > 0;
+                    }
+                }
+                if behind {
+                    if !moving {
+                        tokio::time::sleep(STALLED).await;
+                    }
+                    wake.notify_one();
                 }
             }
         });
@@ -300,6 +315,13 @@ impl BotLists {
         let record = self.change(server, old, std::mem::take);
         self.change(server, new, |r| *r = record);
         self.touch();
+    }
+
+    /// A channel that is not registered is gone, and its operators with it.
+    pub fn forget(&self, server: &Server, folded: &str) {
+        if self.records.lock().contains_key(folded) {
+            self.change(server, folded, std::mem::take);
+        }
     }
 
     /// `plugin`'s bot left a channel: it is not to come back by itself.
@@ -424,31 +446,57 @@ fn wanted(server: &Server, user: &ClientEntry) -> BTreeMap<String, Item> {
     items
 }
 
-/// The lines for a client that was told `shown`: what changed, and all in the
-/// channel `again`.
+/// At most `limit` lines for a client that was told `shown`: what changed, and
+/// all in the channel `again`. Also whether that is not everything: `shown`
+/// has only what is in the lines, so the rest is found the next time.
 fn changes(
     shown: &mut HashMap<String, Told>,
     items: &BTreeMap<String, Item>,
     again: Option<&str>,
-) -> Vec<Bytes> {
+    limit: usize,
+) -> (Vec<Bytes>, bool) {
     let mut lines = Vec::new();
+    let mut rest = false;
     shown.retain(|uid, told| {
-        let stays = items.get(uid).is_some_and(|i| i.told.nick == told.nick);
-        if !stays {
-            lines.push(gone(told));
+        let item = items.get(uid);
+        if item.is_some_and(|i| i.told.nick == told.nick) {
+            // Forgotten, it comes as a new one.
+            return !again.is_some_and(|a| item.is_some_and(|i| i.channels.iter().any(|c| c == a)));
         }
-        stays
+        if lines.len() >= limit {
+            rest = true;
+            return true;
+        }
+        lines.push(gone(told));
+        false
     });
     for (uid, item) in items {
-        let before = shown.insert(uid.clone(), item.told.clone());
-        let again = again.is_some_and(|a| item.channels.iter().any(|c| c == a));
-        if again || before.is_none() {
-            lines.push(item.line("add"));
-        } else if before.is_some_and(|b| b.hash != item.told.hash) {
-            lines.push(item.line("update"));
+        let event = match shown.get(uid) {
+            None => "add",
+            Some(before) if before.nick != item.told.nick => continue,
+            Some(before) if before.hash != item.told.hash => "update",
+            Some(_) => continue,
+        };
+        if lines.len() >= limit {
+            rest = true;
+            break;
         }
+        shown.insert(uid.clone(), item.told.clone());
+        lines.push(item.line(event));
     }
-    lines
+    (lines, rest)
+}
+
+/// How many bots the connections of `user` that want the lists can be told of
+/// now. The queue keeps room for everything else.
+fn room(user: &Arc<ClientEntry>) -> usize {
+    user.connections()
+        .iter()
+        .filter(|c| c.own_caps().admits(Cap::ChannelBots))
+        .map(|c| (c.send_room() / 2).saturating_sub(1))
+        .min()
+        .unwrap_or(0)
+        .min(AT_ONCE)
 }
 
 fn wants_lists(user: &Arc<ClientEntry>) -> bool {
@@ -484,13 +532,18 @@ fn send(server: &Server, user: &Arc<ClientEntry>, lines: &[Bytes], except: Optio
     }
 }
 
-/// Tell `user` what changed.
-fn update(server: &Server, user: &Arc<ClientEntry>) {
-    if wants_lists(user) {
-        let mut shown = user.bots_shown.lock();
-        let lines = changes(&mut shown, &wanted(server, user), None);
-        send(server, user, &lines, None);
+/// Tell `user` what changed. If there is more to tell, how much was told.
+pub(crate) fn update(server: &Server, user: &Arc<ClientEntry>) -> Option<usize> {
+    if !wants_lists(user) {
+        return None;
     }
+    let mut shown = user.bots_shown.lock();
+    let (lines, rest) = changes(&mut shown, &wanted(server, user), None, room(user));
+    send(server, user, &lines, None);
+    if rest {
+        server.bot_lists.wake.notify_one();
+    }
+    rest.then_some(lines.len())
 }
 
 /// Send this connection the bots of a channel its user just joined, or all it
@@ -503,11 +556,22 @@ pub fn show(session: &Session, channel: Option<&str>) {
     server.bot_lists.start(server);
     let mut shown = user.bots_shown.lock();
     let items = wanted(server, user);
-    let lines = changes(&mut shown, &items, channel);
+    let room = room(user);
+    // All at once if it fits. Otherwise it comes in parts, for the user's
+    // other connections once more.
+    let whole = channel.is_none() && items.len() <= room;
+    if channel.is_none() && !whole {
+        shown.clear();
+    }
+    let (lines, rest) = changes(&mut shown, &items, channel, room);
+    if rest {
+        server.bot_lists.wake.notify_one();
+    }
     send(server, user, &lines, Some(session.conn.id));
-    let own: Vec<Bytes> = match channel {
-        Some(_) => lines,
-        None => items.values().map(|item| item.line("add")).collect(),
+    let own: Vec<Bytes> = if whole {
+        items.values().map(|item| item.line("add")).collect()
+    } else {
+        lines
     };
     if own.is_empty() || !session.caps().admits(Cap::ChannelBots) {
         return;
@@ -700,17 +764,38 @@ mod tests {
         let mut items = BTreeMap::from([("1".to_owned(), item("a", 1, "#x"))]);
         items.insert("2".to_owned(), item("b", 1, "#y"));
         assert_eq!(
-            events(changes(&mut shown, &items, None)),
+            events(changes(&mut shown, &items, None, 9).0),
             ["add a", "add b"]
         );
-        assert!(changes(&mut shown, &items, None).is_empty());
-        assert_eq!(events(changes(&mut shown, &items, Some("#y"))), ["add b"]);
+        assert!(changes(&mut shown, &items, None, 9).0.is_empty());
+        assert_eq!(
+            events(changes(&mut shown, &items, Some("#y"), 9).0),
+            ["add b"]
+        );
         items.insert("1".to_owned(), item("a", 2, "#x"));
         items.insert("2".to_owned(), item("c", 1, "#y"));
         assert_eq!(
-            events(changes(&mut shown, &items, None)),
+            events(changes(&mut shown, &items, None, 9).0),
             ["remove b", "update a", "add c"]
         );
-        assert_eq!(events(changes(&mut shown, &BTreeMap::new(), None)).len(), 2);
+        assert_eq!(
+            events(changes(&mut shown, &BTreeMap::new(), None, 9).0).len(),
+            2
+        );
+        // What does not fit now comes the next time.
+        let mut told = Vec::new();
+        for left in [true, false] {
+            let (lines, rest) = changes(&mut shown, &items, None, 1);
+            assert_eq!((lines.len(), rest), (1, left));
+            told.extend(events(lines));
+        }
+        assert_eq!(told, ["add a", "add c"]);
+        items.remove("1");
+        items.insert("2".to_owned(), item("d", 1, "#y"));
+        for (left, event) in [(true, "remove"), (true, "remove"), (false, "add d")] {
+            let (lines, rest) = changes(&mut shown, &items, None, 1);
+            assert_eq!(rest, left);
+            assert!(events(lines)[0].starts_with(event));
+        }
     }
 }

@@ -345,6 +345,8 @@ struct RemoteMultiline<'a> {
     time_ms: u64,
     tags: Option<&'a str>,
     account: Option<String>,
+    /// The network-wide ID of the source.
+    sender: Option<String>,
     bot: bool,
     oper: bool,
 }
@@ -386,6 +388,7 @@ impl RemoteMultiline<'_> {
             ))
             .with_time(time.clone())
             .with_account(self.account.clone())
+            .with_sender(self.sender.clone())
             .with_bot(self.bot)
             .with_oper(self.oper)
             .with_batch(Cap::Multiline, reference.clone())
@@ -5294,7 +5297,7 @@ impl Server {
                 return;
             };
             let text = text.as_str();
-            let (account, bot, oper) = self.remote_source_meta(source);
+            let (account, bot, oper, sender) = self.remote_source_meta(source);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
@@ -5335,6 +5338,7 @@ impl Server {
             let mut event = crate::deliver::Event::new(body)
                 .with_time(format_server_time(now_ms))
                 .with_account(account)
+                .with_sender(sender)
                 .with_msgid(msgid)
                 .with_bot(bot)
                 .with_oper(oper);
@@ -6045,7 +6049,7 @@ impl Server {
         if lines.iter().all(|(text, _)| text.is_empty()) {
             return;
         }
-        let (account, bot, oper) = self.remote_source_meta(&batch.source);
+        let (account, bot, oper, sender) = self.remote_source_meta(&batch.source);
         let joined = join_batch_lines(&lines);
         if status.is_none() {
             self.record_channel_history(
@@ -6077,6 +6081,7 @@ impl Server {
             time_ms: batch.time_ms,
             tags: batch.tags.as_deref(),
             account: account.clone(),
+            sender,
             bot,
             oper,
         };
@@ -6155,7 +6160,7 @@ impl Server {
             return;
         }
         let key = key_of(&batch);
-        let (account, bot, oper) = self.remote_source_meta(&batch.source);
+        let (account, bot, oper, sender) = self.remote_source_meta(&batch.source);
         // Only the user it was for when it opened gets it, under the name
         // it has now: not one that took that name since it left.
         let (client, remote) = self.remote_batch_user(&batch);
@@ -6196,6 +6201,7 @@ impl Server {
                 time_ms: batch.time_ms,
                 tags: batch.tags.as_deref(),
                 account: account.clone(),
+                sender,
                 bot,
                 oper,
             };
@@ -6219,6 +6225,7 @@ impl Server {
                 time_ms: batch.time_ms,
                 tags: batch.tags.as_deref(),
                 account,
+                sender,
                 bot,
                 oper,
             };
@@ -6272,21 +6279,26 @@ impl Server {
         Some(sids.iter().filter_map(|sid| self.route_for(sid)).collect())
     }
 
-    /// The account and bot flag of a relayed message's remote source. Extracts
-    /// both values and returns immediately, so the `remote_users` shard guard
+    /// The account, the bot and the oper flag, and the ID of a relayed
+    /// message's remote source. Extracts the values and returns immediately, so the `remote_users` shard guard
     /// is never held across delivery fan-out (which could block writers or
     /// deadlock if a delivery path touched the same shard).
     ///
     /// `source` is the full source: a user is always a full mask, and a bare
     /// name is a server (which may share its name with a user) that must not
     /// borrow that user's tags.
-    fn remote_source_meta(&self, source: &str) -> (Option<String>, bool, bool) {
+    fn remote_source_meta(&self, source: &str) -> (Option<String>, bool, bool, Option<String>) {
         let Some((nick, _)) = source.split_once('!') else {
-            return (None, false, false);
+            return (None, false, false, None);
         };
         match self.remote_users.get(&self.fold(nick)) {
-            Some(user) => (user.account.clone(), user.bot, user.oper),
-            None => (None, false, false),
+            Some(user) => (
+                user.account.clone(),
+                user.bot,
+                user.oper,
+                Some(user.uid.clone()),
+            ),
+            None => (None, false, false, None),
         }
     }
 
@@ -6297,7 +6309,7 @@ impl Server {
     pub(crate) fn remote_event(&self, source: &str, body: String) -> crate::deliver::Event {
         // A user source is always a full mask; a bare name is a server
         // (which may share its name with a user) and gets only `time`.
-        let (account, bot, oper) = self.remote_source_meta(source);
+        let (account, bot, oper, _) = self.remote_source_meta(source);
         crate::deliver::Event::new(body)
             .with_time(format_server_time(now_millis()))
             .with_account(account)
@@ -6325,7 +6337,7 @@ impl Server {
         tags: &str,
         origin: Option<(String, u64)>,
     ) {
-        let (account, bot, oper) = self.remote_source_meta(source);
+        let (account, bot, oper, sender) = self.remote_source_meta(source);
         let marked = tags;
         let (part, tags) = crate::botcmds::Part::unmark(tags);
         // Call signalling only ever goes to a user, and only to connections
@@ -6382,6 +6394,7 @@ impl Server {
                 .with_time(format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account.clone())
+                .with_sender(sender)
                 .with_bot(bot)
                 .with_oper(oper);
             crate::deliver::tags_to_channel(&channel, &event, part.as_ref(), status, None);
@@ -6451,6 +6464,7 @@ impl Server {
                         .with_time(format_server_time(now_ms))
                         .with_msgid(msgid)
                         .with_account(account)
+                        .with_sender(sender)
                         .with_bot(bot)
                         .with_oper(oper);
                 match &part {
@@ -7751,6 +7765,8 @@ impl Server {
         // bounded like any other; the channel list is the operator's).
         if removed.is_some() && !self.is_channel_registered(folded) {
             self.history.forget(folded);
+            // Whoever takes the name next starts anew.
+            self.bot_lists.forget(self, folded);
         }
     }
 
@@ -8249,6 +8265,9 @@ impl Server {
             && let Some(store) = self.chanreg.get()
         {
             store.delete(folded);
+        }
+        if self.find_channel(folded).is_none() {
+            self.bot_lists.forget(self, folded);
         }
     }
 
@@ -10217,7 +10236,7 @@ impl Server {
             None => text,
         };
         let display = channel.data.lock().name.clone();
-        let (account, bot, oper) = self.remote_source_meta(source);
+        let (account, bot, oper, sender) = self.remote_source_meta(source);
         let push_account = account.clone();
         // Keep the origin's msgid/time when the wire carried them, so the
         // message is identical on every server (cross-server msgid refs).
@@ -10258,6 +10277,7 @@ impl Server {
         let mut event = crate::deliver::Event::new(body)
             .with_time(format_server_time(now_ms))
             .with_account(account)
+            .with_sender(sender)
             .with_msgid(msgid.clone())
             .with_bot(bot)
             .with_oper(oper);
@@ -14571,6 +14591,7 @@ mod tests {
             time_ms: 1,
             tags: None,
             account: None,
+            sender: None,
             bot: false,
             oper: false,
         };

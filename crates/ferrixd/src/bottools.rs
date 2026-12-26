@@ -276,6 +276,15 @@ pub enum Out {
     Stream(String, String, Vec<String>),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Step {
+    /// Clients see the ID of the workflow with this number: the plugin's own
+    /// ID may be as long as an ID can get.
+    number: usize,
+    /// Whether it waits for approval.
+    waits: bool,
+}
+
 #[derive(Debug)]
 struct Live {
     /// The ID the plugin uses.
@@ -285,8 +294,8 @@ struct Live {
     target: String,
     features: Vec<Feature>,
     asker: Option<Person>,
-    /// The steps, and whether they wait for approval.
-    steps: HashMap<String, bool>,
+    /// The steps, by the ID the plugin uses.
+    steps: HashMap<String, Step>,
     reports: usize,
     cancelled_by: Option<String>,
     touched: Instant,
@@ -374,18 +383,26 @@ impl Workflows {
             let value = json!({"msg": "workflow", "id": live.wire, "state": report.state});
             return Ok((target, vec![Out::One(encode(&value))]));
         };
+        let waits = report.state == State::PendingApproval;
+        if waits && !live.features.contains(&Feature::Approval) {
+            return Err("pending-approval needs a workflow with the feature approval");
+        }
         live.count()?;
-        if !live.steps.contains_key(step) && live.steps.len() >= MAX_STEPS {
+        let number = live
+            .steps
+            .get(step)
+            .map_or(live.steps.len() + 1, |old| old.number);
+        if number > MAX_STEPS {
             return Err("too many steps");
         }
-        live.steps
-            .insert(step.clone(), report.state == State::PendingApproval);
-        Ok((target, live.step(report, step)))
+        live.steps.insert(step.clone(), Step { number, waits });
+        Ok((target, live.step(report, number)))
     }
 
-    /// The bot's answer ends the workflow `id` in `target`: the value of
-    /// [`TAG`] for it, unless there is no such workflow.
-    pub fn answered(&mut self, id: &str, target: &str, failed: bool) -> Option<String> {
+    /// The bot's answer ends the workflow `id` in `target`, unless there is no
+    /// such workflow: the value of [`TAG`] for the answer, and the one for the
+    /// case that the answer does not get through.
+    pub fn answered(&mut self, id: &str, target: &str, failed: bool) -> Option<(String, String)> {
         let at = self
             .live
             .iter()
@@ -395,7 +412,8 @@ impl Workflows {
         } else {
             State::Complete
         };
-        Some(self.live.swap_remove(at).end(state))
+        let live = self.live.swap_remove(at);
+        Some((live.end(state), live.end(State::Failed)))
     }
 
     /// End what was forgotten: each target with its value of [`TAG`].
@@ -425,9 +443,13 @@ impl Workflows {
                     .then_some((live, None))
             }
             Verb::Approve | Verb::Reject => self.live.iter().find_map(|w| {
-                let step = signal.target.strip_prefix(&w.wire)?.strip_prefix('.')?;
+                let number = signal.target.strip_prefix(&w.wire)?.strip_prefix('.')?;
                 // Only while it waits.
-                w.steps.get(step)?.then(|| (w, Some(step.to_owned())))
+                let (id, _) = w
+                    .steps
+                    .iter()
+                    .find(|(_, step)| step.waits && step.number.to_string() == number)?;
+                Some((w, Some(id.clone())))
             }),
         }
     }
@@ -449,8 +471,8 @@ impl Workflows {
         let wire = live.wire.clone();
         let live = self.live.iter_mut().find(|w| w.wire == wire)?;
         live.touched = Instant::now();
-        if let Some(step) = &step {
-            live.steps.insert(step.clone(), false);
+        if let Some(step) = step.as_ref().and_then(|id| live.steps.get_mut(id)) {
+            step.waits = false;
         }
         let action = match signal.action {
             Verb::Cancel => "cancel",
@@ -499,8 +521,8 @@ impl Live {
         encode(&value)
     }
 
-    fn step(&self, report: &Report, step: &str) -> Vec<Out> {
-        let sid = format!("{}.{step}", self.wire);
+    fn step(&self, report: &Report, number: usize) -> Vec<Out> {
+        let sid = format!("{}.{number}", self.wire);
         let base = |state: State| {
             let mut object = Map::new();
             put(&mut object, "msg", Some("step"));
@@ -682,15 +704,13 @@ mod tests {
 
     #[test]
     fn a_step_is_approved_once_and_only_while_it_waits() {
-        let mut all = started("");
+        let wait = r#"{"workflow":"w","step":"s","type":"tool-call","tool":"sh","state":"pending-approval"}"#;
+        assert!(send(&mut started(r#""interactive""#), wait).is_err());
+        let mut all = started(r#""approval""#);
         let alice = person("1", None);
-        let yes = signal(&json!({"msg":"action","action":"approve","target":"W1.s"})).unwrap();
+        let yes = signal(&json!({"msg":"action","action":"approve","target":"W1.1"})).unwrap();
         assert!(all.signal(&yes, "alice", &alice, false).is_none());
-        send(
-            &mut all,
-            r#"{"workflow":"w","step":"s","type":"tool-call","tool":"sh","state":"pending-approval"}"#,
-        )
-        .unwrap();
+        send(&mut all, wait).unwrap();
         let event = all.signal(&yes, "alice", &alice, false).unwrap();
         assert_eq!(
             (&event["action"], &event["step"]),
@@ -721,13 +741,13 @@ mod tests {
     fn long_texts_come_in_pieces_and_long_objects_not_at_all() {
         let mut all = started("");
         let text = "ä\"\n".repeat(2000);
-        let report =
-            json!({"workflow":"w","step":"s","type":"text","state":"complete","content":text});
+        let report = json!({"workflow":"w","step":"s".repeat(MAX_ID),"type":"text","state":"complete","content":text});
         let out = send(&mut all, &report.to_string()).unwrap();
         let (Some(Out::Stream(wid, sid, values)), last) = (out.first(), one(out.last())) else {
             unreachable!("{out:?}")
         };
-        assert_eq!((wid.as_str(), sid.as_str()), ("W1", "W1.s"));
+        // Also with the longest ID of a step the batch can name it.
+        assert_eq!((wid.as_str(), sid.as_str()), ("W1", "W1.1"));
         assert!(values.iter().all(|v| v.len() <= 4000));
         let joined: String = values
             .iter()

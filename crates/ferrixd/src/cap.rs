@@ -81,6 +81,10 @@ pub enum Cap {
     /// `obby.world/channel-bots` — which bots a channel has (see
     /// [`crate::botlist`]).
     ChannelBots,
+    /// Not on the wire: the bots of plugins, which run in this process, learn
+    /// the ID of who sent a message ([`crate::deliver::SENDER_TAG`]). It is
+    /// not in [`Cap::ALL`], so nobody can ask for it.
+    SenderId,
 }
 
 impl Cap {
@@ -174,6 +178,7 @@ impl Cap {
             Cap::BotCmds => "draft/bot-cmds",
             Cap::BotTools => "draft/bot-tools",
             Cap::ChannelBots => "obby.world/channel-bots",
+            Cap::SenderId => "",
         }
     }
 

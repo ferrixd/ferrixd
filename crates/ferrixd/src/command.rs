@@ -2272,9 +2272,10 @@ impl Session {
                         }
                         return;
                     }
-                    match batch.bot {
-                        Some(bot) => self.flush_bot(bot, batch.label, &batch.target),
-                        None => self.flush_multiline(batch),
+                    if batch.bot.is_some() {
+                        self.flush_bot(batch);
+                    } else {
+                        self.flush_multiline(batch);
                     }
                 }
                 other => {
@@ -2290,13 +2291,24 @@ impl Session {
     /// Deliver a completed batch of a bot to its target, in a batch again:
     /// connections that cannot read one get nothing of a list of commands,
     /// because a piece of it is of no use, and steps one by one.
-    fn flush_bot(&mut self, bot: crate::session::BotBatch, label: Option<String>, target: &str) {
-        let crate::session::BotBatch { kind, messages } = bot;
-        self.under_label(label, |this| {
+    fn flush_bot(&mut self, mut batch: MultilineBatch) {
+        let Some(crate::session::BotBatch { kind, messages }) = batch.bot.take() else {
+            return;
+        };
+        self.under_label(batch.label.take(), |this| {
             if messages.is_empty() {
                 this.fail("BATCH", kind.error(), &[], "The batch is empty");
                 return;
             }
+            let Some(target) = this.batch_recipient(&batch) else {
+                this.numeric(
+                    ERR_NOSUCHNICK,
+                    &[&batch.target],
+                    Some("No such nick/channel"),
+                );
+                return;
+            };
+            let target = target.as_str();
             // All or nothing: half of it helps nobody.
             let nick = this.entry.nick();
             let channel = split_status(&this.server, target).1;
@@ -2454,13 +2466,7 @@ impl Session {
         };
         let batch_channel = match &batch.bound {
             Some(crate::session::BoundTarget::Channel(opened)) => {
-                let listed = opened.upgrade().filter(|channel| {
-                    let folded = self.server.fold(&channel.data.lock().name);
-                    self.server
-                        .find_channel(&folded)
-                        .is_some_and(|now| Arc::ptr_eq(&now, channel))
-                });
-                let Some(channel) = listed else {
+                let Some(channel) = self.listed_channel(opened) else {
                     if !batch.is_notice {
                         self.numeric(
                             ERR_NOSUCHNICK,
@@ -2663,6 +2669,30 @@ impl Session {
                 .find_client(&self.server.fold(&client.nick()))
                 .is_some_and(|listed| Arc::ptr_eq(&listed, client))
         })
+    }
+
+    /// A bound channel, while it is still the one listed under its name.
+    fn listed_channel(&self, opened: &std::sync::Weak<ChannelEntry>) -> Option<Arc<ChannelEntry>> {
+        opened.upgrade().filter(|channel| {
+            let folded = self.server.fold(&channel.data.lock().name);
+            self.server
+                .find_channel(&folded)
+                .is_some_and(|now| Arc::ptr_eq(&now, channel))
+        })
+    }
+
+    /// The target of what `batch` was opened for, under the name it has now:
+    /// not whoever took the old one. `None` once it is gone.
+    fn batch_recipient(&self, batch: &MultilineBatch) -> Option<String> {
+        match batch.bound.as_ref()? {
+            crate::session::BoundTarget::User(user) => self.dm_recipient_nick(user),
+            crate::session::BoundTarget::Channel(opened) => {
+                let (status, _) = split_status(&self.server, &batch.target);
+                let channel = self.listed_channel(opened)?;
+                let name = channel.data.lock().name.clone();
+                Some(status_target(status, &name))
+            }
+        }
     }
 
     /// The nick a bound recipient has now; `None` once it is gone.
@@ -4161,6 +4191,8 @@ impl Session {
             self.server.bot_lists.touch();
         }
         self.deliver_self(&event);
+        // The bots there are out of sight now.
+        crate::botlist::update(&self.server, &self.entry);
     }
 
     fn cmd_topic(&mut self, params: &[&str]) {
@@ -4482,9 +4514,11 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
+                .with_sender((!anonymous).then(|| self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper)
                 .with_fallback_tags(fallback_tags.clone());
+            self.messages_accepted += 1;
             if let Some(shown) = shown_msgid.clone() {
                 event = event.with_msgid(shown);
             }
@@ -4609,6 +4643,7 @@ impl Session {
             let Some(dest) = local else {
                 // Not local: relay to a remote user over the S2S link if known.
                 if let Some(remote) = remote {
+                    self.messages_accepted += 1;
                     // Record the outbound DM so CHATHISTORY covers cross-server
                     // conversations from this side too: keyed by the
                     // recipient found, not looked up by its nick again.
@@ -4725,9 +4760,11 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
+                .with_sender(Some(self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper)
                 .with_fallback_tags(fallback_tags);
+            self.messages_accepted += 1;
             if let Some(shown) = shown_msgid {
                 event = event.with_msgid(shown);
             }
@@ -4927,6 +4964,7 @@ impl Session {
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account)
+                .with_sender((!anonymous).then(|| self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper);
             deliver::tags_to_channel(&channel, &event, part, status, Some(self.entry.id));
@@ -5013,6 +5051,7 @@ impl Session {
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(self.account())
+                .with_sender(Some(self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper);
             let withheld_from = self.withheld_from(&dest, &source_mask);

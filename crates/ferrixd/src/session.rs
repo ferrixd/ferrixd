@@ -109,6 +109,9 @@ pub struct Session {
     /// [`MAX_IGNORED_BATCHES`]: when full, no new batch is opened until a
     /// close frees room (none is forgotten early).
     pub ignored_batches: std::collections::VecDeque<String>,
+    /// How many `PRIVMSG` and `NOTICE` lines of this session went out, and
+    /// were not refused or blocked.
+    pub messages_accepted: u64,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
     /// The history record of the multiline batch being delivered: its lines
@@ -411,6 +414,7 @@ impl Session {
             first_command_received: false,
             multiline: None,
             ignored_batches: std::collections::VecDeque::new(),
+            messages_accepted: 0,
             multiline_send: None,
             multiline_history: None,
             label: RefCell::new(None),

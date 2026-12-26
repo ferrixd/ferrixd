@@ -217,6 +217,8 @@ export interface Place {
   has: (nick: string) => boolean;
 }
 
+const BOT_LISTS = 'obby.world/channel-bots';
+
 export class Bots {
   /** By folded nick. */
   readonly known: Signal<ReadonlyMap<string, Bot>> = signal(new Map());
@@ -228,7 +230,7 @@ export class Bots {
   constructor(private readonly client: IrcClient) {}
 
   private get on(): boolean {
-    return this.client.has(BOT_CMDS) && this.client.has('batch');
+    return ['message-tags', 'batch', BOT_CMDS].every((cap) => this.client.has(cap));
   }
 
   /** Somebody starts to type a command in `place`: ask what there is. */
@@ -260,6 +262,21 @@ export class Bots {
     this.known.value = known;
   }
 
+  /** `from` is `to` now, with the same commands. */
+  renamed(from: string, to: string): void {
+    const bot = this.known.peek().get(this.client.fold(from));
+    this.forget(from);
+    this.forget(to);
+    if (bot) this.known.value = new Map([...this.known.peek(), [this.client.fold(to), { ...bot, nick: to }]]);
+  }
+
+  /** Forget the bots whose (folded) nick is not `here`. */
+  keep(here: (nick: string) => boolean): void {
+    // (The server says who is out of sight, and who is to be known all the same.)
+    if (this.client.has(BOT_LISTS)) return;
+    for (const nick of [...this.known.peek().keys()]) if (!here(nick)) this.forget(nick);
+  }
+
   /** A bot came to `channel`: ask it, if the channel was asked before. */
   arrived(msg: Message, channel: string): void {
     if ('bot' in msg.tags && msg.source && this.asked.has(this.client.fold(channel))) this.ask(msg.source.name);
@@ -271,7 +288,13 @@ export class Bots {
     if (INFO in msg.tags || NAMES in msg.tags) {
       const info = decode(msg.tags[INFO]);
       if (nick && info?.event === 'remove') this.forget(nick);
-      else if (nick) this.learn(nick, true, commandsIn(info));
+      else if (nick) {
+        const commands = commandsIn(info);
+        if (commands) this.learn(nick, true, commands);
+        // The server leaves out what is too long, and what it does not know:
+        // the bot says it, if somebody wanted to know.
+        else if (this.known.peek().has(this.client.fold(nick)) || this.asked.size) this.ask(nick);
+      }
       return true;
     }
     if (LIST in msg.tags) {

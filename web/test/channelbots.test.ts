@@ -42,9 +42,24 @@ describe('the bots of a channel', () => {
     expect(chat.bots.known.peek().get('helper')?.marked).toBe(true);
     tell('update', [{ ...WEATHER, name: 'rain' }]);
     expect(names()).toEqual(['rain']);
+    // Who anybody can write to stays known without a common channel.
+    feed(':me!u@h JOIN #d', ':me!u@h PART #d', ':helper!b@h PART #c');
+    expect(chat.bots.known.peek().has('helper')).toBe(true);
     tell('remove', []);
     expect(names()).toEqual([]);
-    expect(sent).toEqual([]);
+    expect(sent.filter((l) => l.includes('TAGMSG'))).toEqual([]);
+  });
+
+  it('are asked when the list does not say their commands', () => {
+    const { chat, channel, feed, sent } = setup();
+    const asked = () => sent.filter((l) => l.includes('draft/bot-cmds-query')).map((l) => l.trim().split(' ').at(-1));
+    const tell = (nick: string) => feed(`@draft/bot-cmds=x :${nick}!b@h TAGMSG *`);
+    tell('helper');
+    expect(asked()).toEqual([]);
+    chat.bots.want(chat.placeOf(channel));
+    tell('helper');
+    tell('helper');
+    expect(asked()).toEqual(['#c', 'helper']);
   });
 
   it('answer to a message like a reply', () => {
