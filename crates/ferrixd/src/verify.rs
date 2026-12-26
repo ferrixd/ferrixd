@@ -27,6 +27,15 @@ const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 /// account (draft/account-registration).
 pub const ACCOUNT_REQUIRED_TOKEN: &str = "draft/ACCOUNTREQUIRED";
 
+/// How `ISUPPORT` says that an account is now `required`, or no longer.
+pub(crate) fn account_required_change(required: bool) -> &'static str {
+    if required {
+        ACCOUNT_REQUIRED_TOKEN
+    } else {
+        "-draft/ACCOUNTREQUIRED"
+    }
+}
+
 /// Most source networks whose registrations are tracked at once.
 const MAX_SOURCES: usize = 100_000;
 

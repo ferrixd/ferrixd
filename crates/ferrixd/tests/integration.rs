@@ -12217,6 +12217,46 @@ async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() 
     late.register("late").await;
 }
 
+/// A client that fetched `ISUPPORT` early gets no second list when it is
+/// connected, but what changed in between.
+#[tokio::test]
+async fn requiring_an_account_is_also_news_while_connecting() {
+    let ctx = context_with_config(&format!("{REQUIRED}false\n"));
+    let set = |on: bool| {
+        let config = parse_config(&format!("{REQUIRED}{on}\n")).unwrap();
+        ctx.server.apply_config(&config).unwrap();
+    };
+    for (port, before, token) in [
+        (13524, false, " draft/ACCOUNTREQUIRED "),
+        (13525, true, " -draft/ACCOUNTREQUIRED "),
+    ] {
+        set(before);
+        let mut alice = Conn::spawn(ctx.clone(), port);
+        alice
+            .send("CAP REQ :sasl batch message-tags draft/extended-isupport")
+            .await;
+        alice.expect("ACK").await;
+        alice.send("AUTHENTICATE PLAIN").await;
+        alice.expect("AUTHENTICATE +").await;
+        let login = plain_payload("alice", "alice-secret");
+        alice.send(&format!("AUTHENTICATE {login}")).await;
+        alice.expect(" 903 ").await;
+        alice.send("ISUPPORT").await;
+        let early = alice.expect("BATCH -").await;
+        assert_eq!(early.contains("draft/ACCOUNTREQUIRED"), before, "{early}");
+        set(!before);
+        alice.send("NICK alice").await;
+        alice.send("USER alice 0 * :Alice").await;
+        alice.send("CAP END").await;
+        let burst = alice.expect(" 422 ").await;
+        let told: Vec<&str> = burst.lines().filter(|l| l.contains(" 005 ")).collect();
+        assert!(told.len() == 1 && told[0].contains(token), "{burst}");
+        assert!(told[0].starts_with("@batch="), "{burst}");
+        alice.send("QUIT").await;
+        until_closed(&mut alice).await;
+    }
+}
+
 #[tokio::test]
 async fn services_and_plugin_bots_need_no_account() {
     let wat = r#"(module (memory (export "memory") 1)

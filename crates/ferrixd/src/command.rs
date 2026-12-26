@@ -257,8 +257,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("ISUPPORT")
             if !session.registered && session.entry.caps().has(Cap::ExtendedIsupport) =>
         {
-            session.send_isupport();
-            session.isupport_sent = true;
+            session.send_isupport_once();
             return;
         }
         _ => {}
@@ -286,8 +285,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
 
     match upper {
         Some("ISUPPORT") => {
-            session.send_isupport();
-            session.isupport_sent = true;
+            session.send_isupport_once();
         }
         Some("BATCH") => session.cmd_batch(params, client_tag_string(msg)),
         Some("ACCOUNT") => session.cmd_account(params),
@@ -1651,8 +1649,7 @@ impl Session {
                 // before RPL_WELCOME, for clients that asked for it early.
                 if !self.registered && !self.isupport_sent && self.caps().has(Cap::ExtendedIsupport)
                 {
-                    self.send_isupport();
-                    self.isupport_sent = true;
+                    self.send_isupport_once();
                 }
                 self.maybe_register();
             }

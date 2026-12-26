@@ -2026,43 +2026,46 @@ impl Server {
             for conn in user.connections() {
                 // A connection still registering gets the current state
                 // in its welcome burst; a 005 before 001 would confuse it.
-                let nick = conn.nick();
-                if nick.is_empty() || !conn.data.lock().registered {
-                    continue;
-                }
-                let line = Line::server(&self.info.name)
-                    .command("005")
-                    .param(&nick)
-                    .param(token)
-                    .trailing("are supported by this server")
-                    .build();
-                // draft/extended-isupport: with `batch` too, a 005 travels
-                // only in a `draft/isupport` batch (as from `ISUPPORT`).
-                let caps = conn.own_caps();
-                if caps.has(crate::cap::Cap::Batch) && caps.has(crate::cap::Cap::ExtendedIsupport) {
-                    let reference = self.history.next_msgid();
-                    conn.send_direct(
-                        Line::server(&self.info.name)
-                            .command("BATCH")
-                            .param(&format!("+{reference}"))
-                            .param("draft/isupport")
-                            .build(),
-                    );
-                    conn.send_direct(crate::session::prepend_tag(
-                        &line,
-                        &format!("batch={reference}"),
-                    ));
-                    conn.send_direct(
-                        Line::server(&self.info.name)
-                            .command("BATCH")
-                            .param(&format!("-{reference}"))
-                            .build(),
-                    );
-                } else {
-                    conn.send_direct(line);
+                if !conn.nick().is_empty() && conn.data.lock().registered {
+                    self.send_isupport_token(&conn, token);
                 }
             }
         }
+    }
+
+    /// Send one `ISUPPORT` token to `conn` (see [`Self::announce_isupport`]).
+    pub(crate) fn send_isupport_token(&self, conn: &ClientEntry, token: &str) {
+        let line = Line::server(&self.info.name)
+            .command("005")
+            .param(&conn.nick())
+            .param(token)
+            .trailing("are supported by this server")
+            .build();
+        // draft/extended-isupport: with `batch` too, a 005 travels
+        // only in a `draft/isupport` batch (as from `ISUPPORT`).
+        let caps = conn.own_caps();
+        if !(caps.has(crate::cap::Cap::Batch) && caps.has(crate::cap::Cap::ExtendedIsupport)) {
+            conn.send_direct(line);
+            return;
+        }
+        let reference = self.history.next_msgid();
+        conn.send_direct(
+            Line::server(&self.info.name)
+                .command("BATCH")
+                .param(&format!("+{reference}"))
+                .param("draft/isupport")
+                .build(),
+        );
+        conn.send_direct(crate::session::prepend_tag(
+            &line,
+            &format!("batch={reference}"),
+        ));
+        conn.send_direct(
+            Line::server(&self.info.name)
+                .command("BATCH")
+                .param(&format!("-{reference}"))
+                .build(),
+        );
     }
 
     /// Re-apply the switchable settings: override, else config value.
@@ -6683,9 +6686,7 @@ impl Server {
             .set_config(config.account_registration.clone());
         let required = self.registration.account_required();
         if required != required_before {
-            let sign = if required { "" } else { "-" };
-            let token = crate::verify::ACCOUNT_REQUIRED_TOKEN;
-            self.announce_isupport(&format!("{sign}{token}"));
+            self.announce_isupport(crate::verify::account_required_change(required));
         }
         *self.link_configs.write() = config.links.clone();
         *self.toggle_base.write() = crate::overrides::Base {

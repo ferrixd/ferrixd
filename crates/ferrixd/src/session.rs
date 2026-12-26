@@ -96,6 +96,9 @@ pub struct Session {
     /// Whether `RPL_ISUPPORT` has already been sent (draft/extended-isupport
     /// sends it during CAP negotiation; the registration burst then skips it).
     pub isupport_sent: bool,
+    /// Whether that list said that an account is required, which `REHASH`
+    /// may change before the registration ends.
+    isupport_account_required: bool,
     /// When this connection's recent `SETNAME` changes happened (rate limit,
     /// see [`crate::command::SETNAME_BURST`]).
     pub setname_times: Vec<std::time::Instant>,
@@ -399,6 +402,7 @@ impl Session {
             account_created_ms: None,
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
+            isupport_account_required: false,
             setname_times: Vec::new(),
             quit: None,
             first_command_received: false,
@@ -1638,9 +1642,14 @@ impl Session {
         );
         // draft/extended-isupport may have already sent this during CAP
         // negotiation; the spec lets the registration burst skip it then.
+        // What changed since then has not been announced to this connection.
+        let required = self.server.registration.account_required();
         if !self.isupport_sent {
-            self.send_isupport();
-            self.isupport_sent = true;
+            self.send_isupport_once();
+        } else if self.isupport_account_required != required {
+            self.isupport_account_required = required;
+            self.server
+                .send_isupport_token(&self.conn, crate::verify::account_required_change(required));
         }
         self.send_lusers();
         // draft/metadata: a client that negotiated the cap gets its own
@@ -1680,6 +1689,13 @@ impl Session {
             self.close_reply_batch();
         }
         self.send_motd();
+    }
+
+    /// [`Self::send_isupport`], and note that the registration burst need not.
+    pub(crate) fn send_isupport_once(&mut self) {
+        self.isupport_account_required = self.server.registration.account_required();
+        self.send_isupport();
+        self.isupport_sent = true;
     }
 
     /// Send `RPL_ISUPPORT` (005) with the tokens we advertise, split across as
