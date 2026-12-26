@@ -39,7 +39,7 @@ use crate::wire::Line;
 
 mod accounts;
 mod calls;
-mod rfc2812;
+pub(crate) mod rfc2812;
 mod search;
 mod webpush;
 
@@ -75,93 +75,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
     let Some(upper) = upper_verb(name, &mut buf) else {
         return "other";
     };
-    match upper {
-        "CAP" => "CAP",
-        "AUTHENTICATE" => "AUTHENTICATE",
-        "WEBIRC" => "WEBIRC",
-        "PASS" => "PASS",
-        "NICK" => "NICK",
-        "USER" => "USER",
-        "PING" => "PING",
-        "PONG" => "PONG",
-        "QUIT" => "QUIT",
-        "AWAY" => "AWAY",
-        "BATCH" => "BATCH",
-        "REGISTER" => "REGISTER",
-        "VERIFY" => "VERIFY",
-        "SEARCH" => "SEARCH",
-        "CALL" => "CALL",
-        "KEYS" => "KEYS",
-        "WEBPUSH" => "WEBPUSH",
-        "LISTING" => "LISTING",
-        "ACCOUNT" => "ACCOUNT",
-        "JOIN" => "JOIN",
-        "PART" => "PART",
-        "PRIVMSG" => "PRIVMSG",
-        "NOTICE" => "NOTICE",
-        "TAGMSG" => "TAGMSG",
-        "NAMES" => "NAMES",
-        "WHO" => "WHO",
-        "WHOIS" => "WHOIS",
-        "USERHOST" => "USERHOST",
-        "ISON" => "ISON",
-        "TOPIC" => "TOPIC",
-        "MODE" => "MODE",
-        "SETNAME" => "SETNAME",
-        "KICK" => "KICK",
-        "INVITE" => "INVITE",
-        "MONITOR" => "MONITOR",
-        "WATCH" => "WATCH",
-        "SILENCE" => "SILENCE",
-        "GLOBOPS" => "GLOBOPS",
-        "OPERWALL" => "OPERWALL",
-        "MAP" => "MAP",
-        "MARKREAD" => "MARKREAD",
-        "REDACT" => "REDACT",
-        "RENAME" => "RENAME",
-        "OPER" => "OPER",
-        "WALLOPS" => "WALLOPS",
-        "KILL" => "KILL",
-        "KLINE" => "KLINE",
-        "UNKLINE" => "UNKLINE",
-        "GLINE" => "GLINE",
-        "UNGLINE" => "UNGLINE",
-        "DLINE" => "DLINE",
-        "UNDLINE" => "UNDLINE",
-        "CHANNEL" => "CHANNEL",
-        "UNREGISTER" => "UNREGISTER",
-        "SAMODE" => "SAMODE",
-        "SAJOIN" => "SAJOIN",
-        "CHGHOST" => "CHGHOST",
-        "REHASH" => "REHASH",
-        "CONNECT" => "CONNECT",
-        "SQUIT" => "SQUIT",
-        "CHATHISTORY" => "CHATHISTORY",
-        "METADATA" => "METADATA",
-        "LIST" => "LIST",
-        "LUSERS" => "LUSERS",
-        "MOTD" => "MOTD",
-        "VERSION" => "VERSION",
-        "ISUPPORT" => "ISUPPORT",
-        "TIME" => "TIME",
-        "ADMIN" => "ADMIN",
-        "INFO" => "INFO",
-        "LINKS" => "LINKS",
-        "HELP" => "HELP",
-        "HELPOP" => "HELPOP",
-        "WHOWAS" => "WHOWAS",
-        "STATS" => "STATS",
-        "KNOCK" => "KNOCK",
-        "DIE" => "DIE",
-        "SERVICE" => "SERVICE",
-        "SERVLIST" => "SERVLIST",
-        "SQUERY" => "SQUERY",
-        "TRACE" => "TRACE",
-        "RESTART" => "RESTART",
-        "SUMMON" => "SUMMON",
-        "USERS" => "USERS",
-        _ => "other",
-    }
+    crate::commands::known(upper).unwrap_or("other")
 }
 
 /// Route a parsed message to its handler.
@@ -1618,6 +1532,7 @@ impl Session {
                         let before = self.caps();
                         let caps = apply_caps(before, &changes);
                         self.conn.set_caps(caps);
+                        self.commands_changed = self.registered;
                         // A multiclient user renders for all its connections.
                         self.entry.recompute_caps();
                         // draft/metadata-3: without the capability or `batch`
@@ -5629,6 +5544,7 @@ impl Session {
                         d.oper_name = None;
                         d.topics = crate::oper::Watches::default();
                         changed.push(false, 'o');
+                        self.commands_changed = true;
                     }
                     'i' | 'w' | 'o' => {} // no-op change
                     // Server notices: `+s [<topics>]`, `-s`.
@@ -6591,6 +6507,7 @@ impl Session {
             d.oper = true;
             d.oper_name = Some(name.to_owned());
         }
+        self.commands_changed = true;
         self.server.snotice(
             Watch::Oper,
             &format!("{hostmask} [{real_ip}] is now operator {name}"),

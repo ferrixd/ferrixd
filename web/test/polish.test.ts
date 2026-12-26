@@ -247,6 +247,28 @@ describe('completion', () => {
     expect(at('at 10:30')).toBeUndefined();
   });
 
+  it('knows which commands the server offers', () => {
+    const { chat, buffer, feed } = open();
+    const at = (text: string) => completionsAt(chat, buffer, text, text.length)?.items.map((i) => i.value);
+    const list = (id: string, changes: string) => {
+      feed(`:irc.test BATCH +${id} obsidianirc/cmdslist`);
+      for (const line of changes.split('|')) feed(`@batch=${id} :irc.test CMDSLIST ${line}`);
+      feed(`:irc.test BATCH -${id}`);
+    };
+    // Not told: everything is offered, and nothing is known for /quote.
+    expect(at('/sea')).toEqual(['/search ']);
+    expect(at('/quote ki')).toBeUndefined();
+    list('a', '+join +kick|+oper +privmsg +kill');
+    expect(at('/sea')).toBeUndefined();
+    expect(at('/jo')).toEqual(['/join ']);
+    expect(at('/help')).toEqual(['/help']);
+    expect(at('/quote ki')).toEqual(['KICK ', 'KILL ']);
+    expect(at('/quote KICK ki')).toBeUndefined();
+    list('b', '+search -kill');
+    expect(at('/sea')).toEqual(['/search ']);
+    expect(at('/raw ki')).toEqual(['KICK ']);
+  });
+
   it('puts who spoke last first', () => {
     const { chat, buffer, feed } = open();
     feed('@msgid=1 :alice!u@h PRIVMSG #rust :hi');

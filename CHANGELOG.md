@@ -13,6 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draft/chathistory-context`, also when they are newer than the page. They do not
   count towards the limit. For clients with `message-tags`; `draft/event-playback`
   is no longer needed for reactions. The web client uses them.
+- **Clients learn which commands they can use** (#301). With
+  `obsidianirc/cmdslist` and `batch`, the server lists them after the welcome and
+  sends the changes when an operator status, the configuration or a runtime setting
+  changes them. The web client completes `/quote` with them and does not suggest its
+  own commands that the server does not offer.
 
 ### Changed
 

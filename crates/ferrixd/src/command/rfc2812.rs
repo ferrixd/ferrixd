@@ -17,7 +17,7 @@ const SERVICE_COMMANDS: &[&str] = &[
 ];
 
 /// Whether a registered service may issue `verb` (already upper-cased).
-pub(super) fn service_may_use(verb: &str) -> bool {
+pub(crate) fn service_may_use(verb: &str) -> bool {
     SERVICE_COMMANDS.contains(&verb)
 }
 

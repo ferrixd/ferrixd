@@ -20,6 +20,7 @@ pub mod cli;
 pub mod cloak;
 pub mod codec;
 pub mod command;
+pub mod commands;
 pub mod config;
 pub mod connection;
 pub mod control;

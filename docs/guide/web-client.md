@@ -107,7 +107,8 @@ through. Mind two more things:
 - **Conversations**: channels and direct messages, a member list with
   prefixes and away state that can be searched, topics, nick changes, `/join`,
   `/msg`, `/me`, `/topic`, `/away`, `/nick`, `/quote` (`/help` lists them all,
-  and Tab completes commands and names). `Ctrl+K` goes to a conversation by a
+  and Tab completes commands and names; on ferrixd 1.17 and later also what
+  follows `/quote`). `Ctrl+K` goes to a conversation by a
   few letters. Each one keeps its unsent text and its reading position. After
   a reload, the channels and the direct conversations are back, those with a
   channel key too.
