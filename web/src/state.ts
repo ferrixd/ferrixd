@@ -22,7 +22,7 @@ import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
 /** Numerics kept out of the server buffer: machine-readable lines (004
  * server modes, 005 ISUPPORT) and replies other views show (names, channel
  * modes, creation and topic times). */
-const QUIET_NUMERICS = new Set([4, 5, 324, 329, 333, 353, 366]);
+const QUIET_NUMERICS = new Set([4, 5, 324, 329, 333, 353, 366, 964, 965]);
 /** Numerics shown by their text alone (their counts are in it). */
 const TEXT_ONLY = new Set([265, 266]);
 
@@ -730,7 +730,7 @@ export class Chat {
     const handler = this.handlers.get(msg.command);
     if (handler) handler(msg, msg.params);
     // The answer to a question of the client's own is not for the log.
-    else if (/^[0-9]{3}$/.test(msg.command) && !(asked(msg.tags.label) && msg.command < '400')) this.numeric(msg);
+    else if (/^[0-9]{3}$/.test(msg.command) && !(asked(msg.tags.label) && (msg.command < '400' || /^96[0-5]$/.test(msg.command)))) this.numeric(msg);
   }
 
   /** What each command does to the chat; other numerics go to `numeric`. */
@@ -768,6 +768,13 @@ export class Chat {
       if (buffer?.kind !== 'channel') return;
       this.applyModes(buffer, modes);
       buffer.add([this.line(msg, 'mode', modes.join(' '))], false);
+    }],
+    // `MODE` with names. Those we do not know are shown as they are.
+    ['PROP', (msg, [target = '', ...items]) => {
+      const buffer = this.find(target);
+      if (buffer?.kind !== 'channel') return;
+      this.applyNamedModes(buffer, items);
+      buffer.add([this.line(msg, 'mode', items.join(' '))], false);
     }],
     ['AWAY', (msg, params) => this.setMember(msg.source?.name ?? '', (m) => ({ ...m, away: params.length > 0 }))],
     ['ACCOUNT', (msg, [account = '*']) => this.setMember(msg.source?.name ?? '', ({ account: _old, ...m }) => (account === '*' ? m : { ...m, account }))],
@@ -1257,6 +1264,32 @@ export class Chat {
     buffer.modes.value = set;
   }
 
+  /** The same for `+name=value -name`. A mode that has no letter is kept
+   * under its name. */
+  private applyNamedModes(buffer: Buffer, items: string[]): void {
+    let letters = '';
+    const args: string[] = [];
+    const others = new Map<string, string | null>();
+    for (const item of items.flatMap((i) => i.split(' '))) {
+      const [, sign, name, value] = /^([+-])([^=]+)(?:=(.*))?$/.exec(item) ?? [];
+      if (!sign || !name) continue;
+      const mode = this.client.modeNames.get(name);
+      if (!mode?.letter) others.set(name, sign === '+' ? (value ?? '') : null);
+      else {
+        letters += sign + mode.letter;
+        if (value !== undefined) args.push(value);
+      }
+    }
+    this.applyModes(buffer, [letters, ...args]);
+    if (!others.size) return;
+    const set = new Map(buffer.modes.peek());
+    for (const [name, value] of others) {
+      if (value === null) set.delete(name);
+      else set.set(name, value);
+    }
+    buffer.modes.value = set;
+  }
+
   /** The channel has another key, or none any more. */
   private keyChanged(buffer: Buffer, key: string | undefined): void {
     const name = this.key(buffer.name.peek());
@@ -1340,6 +1373,7 @@ export class Chat {
       case 'TOPIC':
         return event('topic', second);
       case 'MODE':
+      case 'PROP':
         return event('mode', m.params.slice(1).join(' '));
       default:
         return null;

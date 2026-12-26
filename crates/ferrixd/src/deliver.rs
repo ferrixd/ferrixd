@@ -161,6 +161,8 @@ pub fn with_net_batch<R>(batch: &Arc<NetBatch>, f: impl FnOnce() -> R) -> R {
 pub struct Event {
     /// The fixed line body: `:source COMMAND params [:trailing]` (no CRLF).
     body: String,
+    /// The body of a `MODE` line as `PROP`, for `draft/named-modes`.
+    named: Option<String>,
     /// `server-time` value, attached for recipients with that cap.
     time: Option<String>,
     /// `account-tag` value (the source's account), attached for recipients with
@@ -205,6 +207,7 @@ impl Event {
             body.truncate(body.floor_char_boundary(max));
         }
         Self {
+            named: crate::namedmodes::from_mode(&body),
             body,
             time: None,
             account: None,
@@ -301,6 +304,9 @@ impl Event {
         if self.oper {
             mask |= Cap::OperTag.bit();
         }
+        if self.named.is_some() {
+            mask |= Cap::NamedModes.bit();
+        }
         if let Some((cap, _)) = &self.suffix {
             mask |= cap.bit();
         }
@@ -383,7 +389,8 @@ impl Event {
         if wrote_tag {
             out.push(' ');
         }
-        out.push_str(&self.body);
+        let named = self.named.as_ref().filter(|_| caps.has(Cap::NamedModes));
+        out.push_str(named.unwrap_or(&self.body));
         if let Some((cap, suffix)) = &self.suffix
             && caps.has(*cap)
         {

@@ -1204,6 +1204,11 @@ impl Session {
         self.emit(line.build());
     }
 
+    /// Queue a `MODE` line, as `PROP` for a client with `draft/named-modes`.
+    pub fn send_modes(&self, line: Line) {
+        self.emit(crate::deliver::Event::new(line.body()).render_for(self.caps()));
+    }
+
     /// Queue raw, already-rendered bytes to this client (used by handlers like
     /// CHATHISTORY that frame their own batch). Labeled-response buffering
     /// applies, so a labeled request keeps its lines together and in order.
@@ -1597,6 +1602,9 @@ impl Session {
             self.send_isupport();
             self.isupport_sent = true;
         }
+        if self.caps().has(Cap::NamedModes) {
+            self.send_mode_names();
+        }
         self.send_lusers();
         // draft/metadata: a client that negotiated the cap gets its own
         // metadata (profile included, and what it set before registration)
@@ -1637,6 +1645,27 @@ impl Session {
         self.send_motd();
     }
 
+    /// `RPL_CHMODELIST` and `RPL_UMODELIST`: the names of all modes
+    /// (`draft/named-modes`).
+    pub(crate) fn send_mode_names(&self) {
+        let nick = self.nick_or_star();
+        // `:server 964 nick * …`
+        let taken = self.server_name().len() + nick.len() + 12;
+        let budget = crate::cap::MAX_LINE.saturating_sub(taken);
+        for (code, channel) in [(RPL_CHMODELIST, true), (RPL_UMODELIST, false)] {
+            let modes = crate::namedmodes::advertised(channel);
+            let lines = crate::cap::group_tokens(&modes, 13, budget);
+            for (at, modes) in lines.iter().enumerate() {
+                let more = (at + 1 < lines.len()).then_some("*");
+                let words: Vec<&str> = more
+                    .into_iter()
+                    .chain(modes.iter().map(String::as_str))
+                    .collect();
+                self.numeric(code, &words, None);
+            }
+        }
+    }
+
     /// Send `RPL_ISUPPORT` (005) with the tokens we advertise, split across as
     /// many lines as needed (each well under the 512-byte line limit).
     pub(crate) fn send_isupport(&self) {
@@ -1654,6 +1683,8 @@ impl Session {
             // These four are enforced by the handlers from the same constants,
             // so the advertisement cannot drift from the behaviour.
             format!("MODES={}", crate::command::MAX_MODE_CHANGES),
+            // The same for `PROP` (draft/named-modes).
+            format!("MAXMODES={}", crate::command::MAX_MODE_CHANGES),
             "EXCEPTS=e".to_owned(),
             "INVEX=I".to_owned(),
             // `~a:<account>` matches an account (+b/+e/+I), `~m:<mask>` mutes

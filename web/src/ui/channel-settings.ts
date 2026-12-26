@@ -10,6 +10,16 @@ import { type Scope, h, icon } from './dom';
 
 /** The switches, in this order (`docs/reference/modes.md`). */
 const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C'] as const;
+/** Not for operators of a channel, or not for most channels. */
+const HIDDEN = new Set(['ferrix.chat/quiet', 'ferrix.chat/anonymous']);
+
+/** The other switches of this server, by name: we show them as they are. */
+function moreSwitches(chat: Chat): { mode: string; name: string }[] {
+  const known = new Set<string>(SWITCHES);
+  return [...chat.client.modeNames]
+    .filter(([name, { type, letter }]) => type === 4 && !HIDDEN.has(name) && !(letter && known.has(letter)))
+    .map(([name, { letter }]) => ({ mode: letter ?? name, name }));
+}
 
 export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Scope): Promise<void> {
   await loadModes(chat, buffer);
@@ -20,7 +30,8 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
 
   const topic = h('textarea', { id: 'channel-topic', rows: 2, ...(max ? { maxlength: max } : {}) });
   topic.value = buffer.topic.peek();
-  const switches = new Map<string, HTMLInputElement>(SWITCHES.map((mode) => [mode, h('input', { id: `channel-mode-${mode}`, type: 'checkbox', role: 'switch', checked: modes.has(mode) })]));
+  const more = moreSwitches(chat);
+  const switches = new Map<string, HTMLInputElement>([...SWITCHES, ...more.map((m) => m.mode)].map((mode) => [mode, h('input', { id: `channel-mode-${mode}`, type: 'checkbox', role: 'switch', checked: modes.has(mode) })]));
   const key = h('input', { id: 'channel-key', value: modes.get('k') ?? '', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', pattern: '[^\\s,:][^\\s,]*', title: t('channel.keyHelp') });
   const limit = h('input', { id: 'channel-limit', type: 'number', min: 1, step: 1, value: modes.get('l') ?? '' });
 
@@ -44,7 +55,8 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
     // (The server ignores what is more than it takes at a time.)
     const most = Number(client.isupport.get('MODES')) || 3;
     const letters = (sign: string, some: typeof on) => (some.length ? sign + some.map((c) => c.mode).join('') : '');
-    const changes = [...on, ...off];
+    for (const { mode } of [...on, ...off]) if (mode.length > 1) client.send('PROP', [name, (on.some((c) => c.mode === mode) ? '+' : '-') + mode]);
+    const changes = [...on, ...off].filter((c) => c.mode.length === 1);
     for (let i = 0; i < changes.length; i += most) {
       const some = changes.slice(i, i + most);
       const change = letters('+', some.filter((c) => on.includes(c))) + letters('-', some.filter((c) => off.includes(c)));
@@ -82,7 +94,10 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
       },
     },
     h('div', { class: 'field' }, h('label', { for: 'channel-topic' }, t('channel.topic')), topic),
-    ...[...switches].map(([mode, input]) => h('div', { class: 'field switch' }, input, h('label', { for: input.id }, t(`channel.mode_${mode}`), ' ', h('span', { class: 'muted small' }, `+${mode}`)))),
+    ...[...switches].map(([mode, input]) => {
+      const name = more.find((m) => m.mode === mode)?.name;
+      return h('div', { class: 'field switch' }, input, h('label', { for: input.id }, name ?? t(`channel.mode_${mode}`), ' ', h('span', { class: 'muted small' }, name === mode ? '' : `+${mode}`)));
+    }),
     field(key, t('channel.key'), t('channel.keyHelp')),
     field(limit, t('channel.limit')),
     h('div', { class: 'row end' }, h('button', { type: 'submit', class: 'primary' }, icon('check'), t('channel.save'))),

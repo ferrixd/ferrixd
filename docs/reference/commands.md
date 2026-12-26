@@ -45,6 +45,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `PART <#chan>[,…] [:<reason>]` | | leave |
 | `TOPIC <#chan> [:<text>]` | @ | get, or set (op-only while `+t` — the default) |
 | `MODE <#chan> [modes…]` | @ | query or change channel modes — full table in [Modes & ISUPPORT](/reference/modes); ≤ 6 changes per command |
+| `PROP <#chan> [<list> \| <+\|-><name>[=<value>]…]` | @ | the same with [names](/reference/modes#names), e.g. `PROP #chan +moderated` |
 | `KICK <#chan> <nick>[,<nick>…] [:<reason>]` | @ | remove up to 4 members (`TARGMAX=KICK:4`); also `<#chan>,<#chan> <nick>,<nick>` in pairs |
 | `INVITE [<nick> <#chan>]` | @ | invite (op-only when `+i`); lifts `+i` for the next join, and the member limit `+l` if an op invites; `invite-notify` informs other ops; works cross-server; with no arguments lists your pending invitations (336/337) |
 | `KNOCK <#chan>` | | ask the ops of an invite-only channel for an invitation (710 to ops, 711 to you) |

@@ -169,6 +169,33 @@ describe('moderation', () => {
     scope.dispose();
   });
 
+  it('shows modes it does not know by their names', async () => {
+    const { chat, c, sent, feed } = inChannel('@', (msg) => {
+      if (msg.command === 'PROP' && msg.params.length === 1) return [':srv 961 me #c noextmsg example.org/calm', ':srv 960 me #c :End'];
+      return msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +nR'] : undefined;
+    });
+    feed(':srv 964 me * 5:op=o 1:ban=b 2:key=k 3:limit=l 4:moderated=m 9:later=x', ':srv 964 me 4:noextmsg=n 4:regonly=R 4:example.org/calm 4:ferrix.chat/quiet=q');
+    // Changes come as PROP.
+    feed(':bob!b@h PROP #c +moderated +limit=5 +op=bob', ':bob!b@h PROP #c -limit -example.org/calm +example.org/loud=3');
+    expect([...c.modes.peek()]).toEqual([['m', ''], ['example.org/loud', '3']]);
+    expect(c.members.peek().get('bob')?.prefix).toBe('@');
+    expect(c.lines.peek().at(-1)?.text).toBe('-limit -example.org/calm +example.org/loud=3');
+
+    const scope = new Scope();
+    await openChannelSettings(chat, c, scope);
+    const input = (id: string) => document.getElementById(id) as HTMLInputElement;
+    expect(input('channel-mode-R').checked).toBe(true);
+    expect(document.querySelector('label[for="channel-mode-R"]')?.textContent).toBe('regonly +R');
+    expect(input('channel-mode-example.org/calm').checked).toBe(true);
+    expect(input('channel-mode-q')).toBeNull();
+    input('channel-mode-R').checked = false;
+    input('channel-mode-example.org/calm').checked = false;
+    sent.length = 0;
+    button('Save')?.click();
+    expect(plain(sent)).toEqual(['PROP #c -example.org/calm', 'MODE #c -R']);
+    scope.dispose();
+  });
+
   it('saves more settings than one MODE takes', async () => {
     const { chat, c, sent } = inChannel('@', (msg) => (msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +nt'] : undefined));
     const scope = new Scope();

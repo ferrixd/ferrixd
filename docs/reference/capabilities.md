@@ -4,7 +4,7 @@ keywords: [IRCv3, draft/metadata-3, draft/multiline]
 
 # IRCv3 Capabilities
 
-ferrixd implements **35 negotiable capabilities**. 31 of them are always
+ferrixd implements **36 negotiable capabilities**. 32 of them are always
 advertised in `CAP LS 302`; the other four — `soju.im/search`,
 `draft/webpush`, `ferrix.chat/calls` and `ferrix.chat/e2ee` — only when
 their feature is enabled (search is on by default whenever `[persistence]`
@@ -81,12 +81,13 @@ experimental) is a separate question, answered in
 | `draft/pre-away` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/pre-away.md) | always | set `AWAY` before registration completes (bouncers, multi-connection clients) |
 | `draft/extended-isupport` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/extended-isupport.md) | always | receive `RPL_ISUPPORT` during CAP negotiation, before `RPL_WELCOME`, and on request with the `ISUPPORT` command (also before registration); with `batch`, every 005 comes in a `draft/isupport` batch |
 | `draft/oper-tag` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/oper-tag.md) | always | a bare `draft/oper` tag on the messages an IRC operator sends and on their channel `JOIN`s (users on linked servers included; not on `WALLOPS`, and not in anonymous `+a` channels), visible to every client that negotiated the cap |
+| `draft/named-modes` | proposed | [open proposal](https://github.com/ircv3/ircv3-specifications/pull/484) | always | modes have names: a client gets the list of them, `PROP` to read and change them, and mode changes as `PROP` instead of `MODE` — [names](/reference/modes#names) |
 | `draft/webpush` | proposed | [open proposal](https://github.com/ircv3/ircv3-specifications/pulls?q=webpush) | `[webpush] enabled = true` | Web Push subscriptions via `WEBPUSH REGISTER`/`UNREGISTER`; direct messages and mentions are pushed, encrypted for the browser (RFC 8291), to a closed tab. Also offered as `soju.im/webpush`; the VAPID key is in `ISUPPORT VAPID` — [guide](/guide/web-push). Offered only with `[webpush] enabled = true` |
 | `soju.im/search` | vendor | [soju docs](https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md) | `[persistence]` with `search = true` (default on) | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
 | `ferrix.chat/calls` | vendor | [ferrixd docs](/guide/calls-e2ee#calls) | `[calls] enabled = true` | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
 | `ferrix.chat/e2ee` | vendor | [ferrixd docs](/guide/calls-e2ee#end-to-end-encryption-key-directory) | `[e2ee] enabled = true` | **experimental**: end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
 
-Counted as **35**: every row except `sts`. The matrix is checked
+Counted as **36**: every row except `sts`. The matrix is checked
 against the implementation by a unit test (`cap::tests::capability_matrix_matches_the_implementation`):
 a capability added to the code without a row here, a row for a capability the
 server does not implement, a spec status that contradicts the name, or a
