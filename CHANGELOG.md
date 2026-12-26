@@ -25,6 +25,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to that message. Other reactions keep their place.
 - A client with `draft/event-playback` but without `message-tags` no longer gets
   `TAGMSG` lines without their tags in the history.
+- The idle time in `WHOIS` and `ferrixd ctl clients` no longer starts anew with every
+  `PING` or `PONG`, which clients send by themselves (#302).
 
 ### Fixed
 

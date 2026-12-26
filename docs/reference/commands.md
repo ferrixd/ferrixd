@@ -117,7 +117,8 @@ reply to `WHOIS`, up to and including `318`, in one batch per user:
 - Each connection of the user has a batch of its own: its number, how many there
   are, and since when it is connected. Inside are its address (`378`), its
   encryption (`671`), the fingerprint of its client certificate (`276`) and its
-  idle time (`317`).
+  idle time (`317`). `PING` and `PONG`, which clients send by themselves, do not
+  count for it.
 - Only the user and operators with the [`inspect` privilege](/guide/operators#operator-classes)
   see the connections. Everyone else gets one `671` and `317` for the user, and
   `320 … :is connected from 2 sessions` if there are several. To hide that number,

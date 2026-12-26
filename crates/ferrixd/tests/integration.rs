@@ -12462,6 +12462,31 @@ fn named_batches(reply: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn keepalives_do_not_end_the_idle_time() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ctx = context_with_config(TWO_DEVICES);
+    let caps = "batch message-tags labeled-response obby.world/whois";
+    let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
+    let alice = ctx.server.find_client("alice").unwrap();
+    let conns = alice.connections();
+    alice.data.lock().last_active = 1;
+    for conn in &conns {
+        conn.last_command.store(1, Relaxed);
+    }
+    let active = || {
+        let used = conns.iter().filter(|c| c.last_command.load(Relaxed) > 1);
+        (alice.data.lock().last_active > 1, used.count())
+    };
+    one.send("PONG :irc.test").await;
+    one.send("ping :still here").await;
+    one.expect("still here").await;
+    assert_eq!(active(), (false, 0));
+    // Any other command does, on the device it comes from.
+    reply(&mut one, "MODE alice").await;
+    assert_eq!(active(), (true, 1));
+}
+
+#[tokio::test]
 async fn whois_shows_each_connection_in_its_own_batch() {
     let caps = "batch message-tags labeled-response obby.world/whois";
     let ctx = context_with_config(TWO_DEVICES);

@@ -11043,6 +11043,7 @@ pub struct ClientData {
     /// When the client connected (Unix seconds).
     pub connected_at: u64,
     /// Last time the client sent a command (Unix seconds), for WHOIS idle.
+    /// `PING` and `PONG` do not count.
     pub last_active: u64,
     /// `user@host` values this session showed before a host change
     /// (`CHGHOST`, a cloak), newest last, at most [`MAX_FORMER_MASKS`]: its
