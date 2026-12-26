@@ -258,6 +258,8 @@ async function main(): Promise<void> {
         account,
         async (code) => {
           const { refused } = await verifyBefore(url, account, code);
+          // (Left for later meanwhile: the login screen is there.)
+          if (done.signal.aborted) return;
           if (refused === undefined) start(login);
           else step.fail(refused);
         },

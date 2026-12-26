@@ -12746,6 +12746,163 @@ async fn an_account_taken_out_of_the_configuration_ends_its_logins() {
     assert!(reply(&mut bob, "WHOIS bob").await.contains(" 330 "));
 }
 
+/// Whoever is a guest when an account becomes required may stay, but nobody
+/// becomes one after that, however close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn nobody_becomes_a_guest_once_an_account_is_required() {
+    let ctx = test_context();
+    let require = |required| {
+        let config = ferrixd::config::RegistrationConfig {
+            required,
+            ..Default::default()
+        };
+        ctx.server.registration.set_config(config);
+    };
+    let (mut stayed, mut refused) = (0, 0);
+    let mut wait = Duration::from_micros(200);
+    for round in 0..600u16 {
+        require(false);
+        let nick = format!("g{round}");
+        let mut guest = Conn::spawn(ctx.clone(), 20000 + round);
+        guest.send(&format!("NICK {nick}")).await;
+        guest.sync().await;
+        guest.send(&format!("USER {nick} 0 * :x")).await;
+        let start = std::time::Instant::now();
+        while start.elapsed() < wait {
+            std::hint::spin_loop();
+        }
+        require(true);
+        let guest_by_then = ctx
+            .server
+            .find_client(&nick)
+            .is_some_and(|c| c.data.lock().registered);
+        let got = expect_any(&mut guest, &[" 001 ", "ERROR "]).await;
+        let guest_now = got.contains(" 001 ");
+        assert_eq!(guest_now, guest_by_then, "round {round}: {got}");
+        // Stay close to the moment it happens.
+        if guest_now {
+            stayed += 1;
+            wait = wait.saturating_sub(Duration::from_micros(3));
+        } else {
+            refused += 1;
+            wait += Duration::from_micros(3);
+        }
+    }
+    assert!(stayed > 0 && refused > 0, "{stayed} {refused}");
+}
+
+/// The end of a SCRAM login, computed from the server's first message.
+fn scram_final(bare: &str, server_first: &str, password: &str) -> String {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let part = |key: &str| server_first.split(',').find_map(|p| p.strip_prefix(key));
+    let salt = engine.decode(part("s=").unwrap()).unwrap();
+    let rounds = part("i=").unwrap().parse().unwrap();
+    let mut salted = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        rounds,
+        &salt,
+        password.as_bytes(),
+        &mut salted,
+    );
+    let sign = |key: &[u8], data: &[u8]| {
+        ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data)
+    };
+    let client_key = sign(&salted, b"Client Key");
+    let stored = ring::digest::digest(&ring::digest::SHA256, client_key.as_ref());
+    let without_proof = format!("c=biws,r={}", part("r=").unwrap());
+    let signature = sign(
+        stored.as_ref(),
+        format!("{bare},{server_first},{without_proof}").as_bytes(),
+    );
+    let proof: Vec<u8> = client_key
+        .as_ref()
+        .iter()
+        .zip(signature.as_ref())
+        .map(|(a, b)| a ^ b)
+        .collect();
+    engine.encode(format!("{without_proof},p={}", engine.encode(proof)))
+}
+
+/// An account that comes back is another one: who logged in to the earlier
+/// one, or was about to, does not get in with that.
+#[tokio::test]
+async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is_back() {
+    let ctx = test_context();
+    let set = |names: &[&str], secret: &str| {
+        let mut config = accounts_in_config(true, names);
+        for account in &mut config.accounts {
+            account.password = Some(secret.to_owned());
+        }
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(&["bob"], "old-secret");
+    let mut conns = Vec::new();
+    for port in 13550..13554 {
+        let mut conn = Conn::spawn(ctx.clone(), port);
+        conn.send("CAP REQ :sasl").await;
+        conn.expect("ACK").await;
+        conns.push(conn);
+    }
+    let mut take = || conns.pop().unwrap();
+    let (mut done, mut late, mut proven, mut fresh) = (take(), take(), take(), take());
+    // Logged in, ...
+    done.send("AUTHENTICATE PLAIN").await;
+    done.expect("AUTHENTICATE +").await;
+    let old = plain_payload("bob", "old-secret");
+    done.send(&format!("AUTHENTICATE {old}")).await;
+    done.expect(" 903 ").await;
+    // ... or only a word away from it, once with the password proven.
+    let engine = base64::engine::general_purpose::STANDARD;
+    let bare = "n=bob,r=nonce";
+    let mut finals = Vec::new();
+    for conn in [&mut late, &mut proven] {
+        conn.send("AUTHENTICATE SCRAM-SHA-256").await;
+        conn.expect("AUTHENTICATE +").await;
+        conn.send(&format!(
+            "AUTHENTICATE {}",
+            engine.encode(format!("n,,{bare}"))
+        ))
+        .await;
+        let first = conn.expect("AUTHENTICATE ").await;
+        let first = first.trim().rsplit(' ').next().unwrap().to_owned();
+        let first = String::from_utf8(engine.decode(first).unwrap()).unwrap();
+        finals.push(scram_final(bare, &first, "old-secret"));
+    }
+    proven.send(&format!("AUTHENTICATE {}", finals[1])).await;
+    proven.expect("AUTHENTICATE ").await;
+    fresh.send("AUTHENTICATE PLAIN").await;
+    fresh.expect("AUTHENTICATE +").await;
+
+    set(&[], "");
+    set(&["bob"], "new-secret");
+    late.send(&format!("AUTHENTICATE {}", finals[0])).await;
+    late.expect("AUTHENTICATE ").await;
+    for conn in [&mut late, &mut proven] {
+        conn.send("AUTHENTICATE +").await;
+        conn.expect(" 903 ").await;
+    }
+    for (name, mut conn) in [("done", done), ("late", late), ("proven", proven)] {
+        conn.send(&format!("NICK {name}")).await;
+        conn.send(&format!("USER {name} 0 * :x")).await;
+        conn.send("CAP END").await;
+        let got = until_closed(&mut conn).await;
+        assert!(
+            got.contains("FAIL * ACCOUNT_REQUIRED") && !got.contains(" 001 "),
+            "{name}: {got}"
+        );
+    }
+    // With the new password, also if the exchange was opened before.
+    let new = plain_payload("bob", "new-secret");
+    fresh.send(&format!("AUTHENTICATE {new}")).await;
+    fresh.expect(" 903 ").await;
+    fresh.send("NICK fresh").await;
+    fresh.send("USER fresh 0 * :x").await;
+    fresh.send("CAP END").await;
+    fresh.expect(" 001 ").await;
+    assert!(!fresh.sync().await.contains(" 901 "));
+}
+
 /// Every device leaves, and so does a user who is only there because of
 /// `always_on`: nobody is connected who could be told.
 #[tokio::test]

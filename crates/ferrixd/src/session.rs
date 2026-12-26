@@ -89,6 +89,9 @@ pub struct Session {
     /// incarnation): a later account registered under the same name is
     /// another account, which this login does not speak for.
     pub account_created_ms: Option<u64>,
+    /// When the credentials of the SASL exchange in progress were looked up
+    /// ([`Server::config_removals`]).
+    pub(crate) login_began: Option<u64>,
     /// The subscribed metadata keys this connection knows the values of, or
     /// was told to ask for. The subscriptions are the user's, so another
     /// connection may have added some.
@@ -409,6 +412,7 @@ impl Session {
             password_failures: 0,
             passkey_reg: None,
             account_created_ms: None,
+            login_began: None,
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
             isupport_account_required: false,
@@ -1397,6 +1401,19 @@ impl Session {
             && self.account().is_none()
     }
 
+    /// Make this connection a connected user, unless an account is required
+    /// by now and it has none: who is let in as a guest is one before that
+    /// changes.
+    fn admit(&mut self) -> bool {
+        let exempt = self.internal || self.is_service;
+        let mut data = self.entry.data.lock();
+        self.registered = self.server.registration.with_required(|required| {
+            data.registered = !required || exempt || data.account.is_some();
+            data.registered
+        });
+        self.registered
+    }
+
     /// `FAIL * ACCOUNT_REQUIRED` (draft/account-registration), and the end of
     /// the connection.
     fn refuse_without_account(&mut self) {
@@ -1421,8 +1438,11 @@ impl Session {
     /// Whether this login was to an account that the configuration no longer
     /// has.
     pub(crate) fn login_ended(&self) -> bool {
-        self.account()
-            .is_some_and(|a| self.server.config_login_ended(&a, self.account_created_ms))
+        let (account, created_ms, began) = {
+            let d = self.entry.data.lock();
+            (d.account.clone(), d.account_created_ms, d.login_began)
+        };
+        account.is_some_and(|a| self.server.config_login_ended(&a, created_ms, began))
     }
 
     /// Emit the post-registration burst (001–005, LUSERS, MOTD) and flip state.
@@ -1499,8 +1519,10 @@ impl Session {
         }
 
         self.apply_cloak();
-        self.registered = true;
-        self.entry.data.lock().registered = true;
+        if !self.admit() {
+            self.refuse_without_account();
+            return;
+        }
         self.server.snotice(
             crate::oper::Watch::Connect,
             &format!(

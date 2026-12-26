@@ -77,6 +77,13 @@ impl Registration {
         self.config.read().required
     }
 
+    /// Decide something by whether an account is required, which does not
+    /// change until `decide` is done.
+    pub fn with_required<T>(&self, decide: impl FnOnce(bool) -> T) -> T {
+        let config = self.config.read();
+        decide(config.required)
+    }
+
     /// Whether whoever has no account can get as far as registering one:
     /// not when connecting takes an account and registering a connection.
     #[must_use]
@@ -605,6 +612,29 @@ mod tests {
         assert!(reg.allow(ip));
         assert!(!reg.allow(ip));
         assert!(reg.allow("192.0.2.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_requirement_does_not_change_while_something_is_decided_by_it() {
+        let reg = Registration::default();
+        let require = |required| RegistrationConfig {
+            required,
+            ..RegistrationConfig::default()
+        };
+        reg.set_config(require(false));
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            reg.with_required(|required| {
+                assert!(!required);
+                s.spawn(|| {
+                    reg.set_config(require(true));
+                    changed.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!changed.load(std::sync::atomic::Ordering::SeqCst));
+            });
+        });
+        assert!(reg.with_required(|required| required));
     }
 
     #[test]

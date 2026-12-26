@@ -1347,8 +1347,10 @@ pub const GLINE_BY_SETTER: &str = "by-setter";
 #[derive(Debug, Default)]
 struct ConfigAccounts {
     now: HashSet<String>,
-    /// Taken out since the start, and not back.
-    removed: HashSet<String>,
+    /// When each was taken out last, counted in [`Self::removals`]. (Kept if
+    /// it is back: that does not bring its earlier logins back.)
+    removed: HashMap<String, u64>,
+    removals: u64,
 }
 
 /// The whole mutable server: the two registries plus identity.
@@ -6739,8 +6741,11 @@ impl Server {
         let gone: Vec<String> = {
             let mut known = self.config_accounts.write();
             let gone: Vec<String> = known.now.difference(&now).cloned().collect();
-            known.removed.extend(gone.iter().cloned());
-            known.removed.retain(|a| !now.contains(a));
+            if !gone.is_empty() {
+                known.removals += 1;
+                let nth = known.removals;
+                known.removed.extend(gone.iter().map(|a| (a.clone(), nth)));
+            }
             known.now = now;
             gone
         };
@@ -6754,22 +6759,35 @@ impl Server {
         self.logout_local_users(|d| {
             d.account
                 .as_deref()
-                .is_some_and(|a| self.config_login_ended(a, d.account_created_ms))
+                .is_some_and(|a| self.config_login_ended(a, d.account_created_ms, d.login_began))
         });
     }
 
-    /// Whether a login to `account` was one to an account that has been
-    /// taken out of the configuration since. `created_ms`: of the account
-    /// logged in to, which tells it from a registered one of the same name.
-    pub(crate) fn config_login_ended(&self, account: &str, created_ms: Option<u64>) -> bool {
+    /// How often accounts were taken out of the configuration: the `began`
+    /// of a login that starts now, for [`Self::config_login_ended`].
+    pub(crate) fn config_removals(&self) -> u64 {
+        self.config_accounts.read().removals
+    }
+
+    /// Whether a login to `account` that `began` then was one to an account
+    /// that has been taken out of the configuration since. `created_ms`: of
+    /// the account logged in to, which tells it from a registered one of the
+    /// same name (those of the configuration all have 0).
+    pub(crate) fn config_login_ended(
+        &self,
+        account: &str,
+        created_ms: Option<u64>,
+        began: u64,
+    ) -> bool {
         self.config_accounts
             .read()
             .removed
-            .contains(&self.fold(account))
+            .get(&self.fold(account))
+            .is_some_and(|&nth| nth > began)
             && self
                 .accounts
                 .info(account)
-                .is_none_or(|i| Some(i.created_ms) != created_ms)
+                .is_none_or(|i| i.created_ms == 0 || Some(i.created_ms) != created_ms)
     }
 
     /// Load persisted self-registered accounts into the live store (no-op
@@ -11108,6 +11126,8 @@ pub struct ClientData {
     /// the same registration, not to a login to an earlier account of the
     /// same name.
     pub account_created_ms: Option<u64>,
+    /// When that login began ([`Server::config_removals`]).
+    pub(crate) login_began: u64,
     /// `SILENCE` list: `nick!user@host` globs whose private messages this
     /// client refuses (a personal, server-side ignore).
     pub silence: HashSet<String>,
@@ -11169,6 +11189,7 @@ impl ClientData {
             metadata_subs: HashSet::new(),
             profile_account: None,
             account_created_ms: None,
+            login_began: 0,
             silence: HashSet::new(),
             service: false,
             dnsbl_mark: None,
@@ -13244,19 +13265,28 @@ mod tests {
         server.apply_config(&config(&["bob"])).unwrap();
         let configured = server.accounts.info("bob").unwrap().created_ms;
         assert_ne!(configured, registered);
-        assert!(!server.config_login_ended("bob", Some(configured)));
+        let first = server.config_removals();
+        assert!(!server.config_login_ended("bob", Some(configured), first));
         // One that was checked while the accounts were read again is fine.
-        assert!(!server.config_login_ended("bob", None));
+        assert!(!server.config_login_ended("bob", None, first));
 
         server.apply_config(&config(&[])).unwrap();
         assert_eq!(server.accounts.info("bob").unwrap().created_ms, registered);
-        assert!(server.config_login_ended("BOB", Some(configured)));
-        assert!(server.config_login_ended("bob", None));
-        assert!(!server.config_login_ended("bob", Some(registered)));
-        assert!(!server.config_login_ended("alice", Some(configured)));
+        assert!(server.config_login_ended("BOB", Some(configured), first));
+        assert!(server.config_login_ended("bob", None, first));
+        assert!(!server.config_login_ended("bob", Some(registered), first));
+        assert!(!server.config_login_ended("alice", Some(configured), first));
 
         server.apply_config(&config(&["bob"])).unwrap();
-        assert!(!server.config_login_ended("bob", Some(configured)));
+        // Back: a new login is one to it, the earlier one is not.
+        let second = server.config_removals();
+        assert!(!server.config_login_ended("bob", Some(configured), second));
+        assert!(server.config_login_ended("bob", Some(configured), first));
+        // That others are taken out does not matter.
+        server.apply_config(&config(&["bob", "eve"])).unwrap();
+        server.apply_config(&config(&["bob"])).unwrap();
+        assert!(!server.config_login_ended("bob", Some(configured), second));
+        assert!(server.config_login_ended("eve", Some(configured), second));
     }
 
     #[test]

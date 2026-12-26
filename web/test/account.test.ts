@@ -408,6 +408,15 @@ describe('a server that requires an account', () => {
     link.click();
     [...document.querySelectorAll('button')].find((b) => b.textContent === 'Verify later')!.click();
     expect(document.activeElement).toBe(link);
+    // Also while the answer is on its way, which is of no interest then.
+    link.click();
+    type('verify-code', '4711');
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    [...document.querySelectorAll('button')].find((b) => b.textContent === 'Verify later')!.click();
+    await settled();
+    await settled();
+    expect(lines.filter((l) => l === 'VERIFY alice 4711')).toHaveLength(2);
+    expect(document.activeElement).toBe(link);
     scope.dispose();
     vi.unstubAllGlobals();
   });

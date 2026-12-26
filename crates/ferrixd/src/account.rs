@@ -1911,6 +1911,14 @@ impl AccountStore {
             .map(|a| a.display.clone())
     }
 
+    /// Whether the code of any registration can still be entered (`now_ms`).
+    #[must_use]
+    pub fn awaits_code(&self, now_ms: u64) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| !a.verified && a.pending.as_ref().is_some_and(|p| p.expires_ms > now_ms))
+    }
+
     /// Self-managed accounts whose registration was never verified and whose
     /// code has lapsed by `now_ms`.
     #[must_use]

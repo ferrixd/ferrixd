@@ -180,6 +180,87 @@ test('says that the code could not be sent also if both answers come at once', a
   }
 });
 
+test('takes a code that was sent before codes were turned off', async ({ page, server }, info) => {
+  const mail = info.outputPath('mail');
+  const changed = new Ferrixd(server.port + 5, '', `required = true\nverification = "command"\ncommand = ["/bin/sh", "-c", "echo $FERRIXD_CODE > '${mail}'"]`);
+  await changed.start();
+  try {
+    const account = unique('hal');
+    await page.goto(changed.url);
+    await page.getByRole('tab', { name: 'Create an account' }).click();
+    await page.locator('#login-account').fill(account);
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-email').fill('hal@example.org');
+    await page.locator('#login-panel button[type=submit]').click();
+    await expect(page.locator('#verify-code')).toBeVisible();
+    await expect.poll(() => existsSync(mail) && readFileSync(mail, 'utf8').trim()).toBeTruthy();
+    changed.reload('required = true\nmin_password_length = 9');
+    const config = async () => (await (await page.request.get(`${changed.url}config.json`)).json()) as object;
+    // (Another change of the same reload tells when it is there.)
+    await expect.poll(config).toMatchObject({ min_password_length: 9 });
+    expect(await config()).toMatchObject({ email_verification: true });
+    await page.reload();
+    await page.locator('#login-account').fill(account);
+    await page.getByRole('button', { name: 'Enter the code from the e-mail' }).click();
+    await page.locator('#verify-code').fill(readFileSync(mail, 'utf8').trim());
+    await page.getByRole('button', { name: 'Verify', exact: true }).click();
+    await page.locator('#login-nick').fill(account);
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-panel button[type=submit]').click();
+    await expect(page.locator('.sidebar')).toContainText(account);
+    // Nobody is waited for any more.
+    expect(await config()).toMatchObject({ email_verification: false });
+  } finally {
+    await changed.destroy();
+  }
+});
+
+test('does not log in after all once the code is left for later', async ({ page, server }, info) => {
+  const mail = info.outputPath('mail');
+  const closed = new Ferrixd(server.port + 5, '', `required = true\nverification = "command"\ncommand = ["/bin/sh", "-c", "echo $FERRIXD_CODE > '${mail}'"]`);
+  await closed.start();
+  try {
+    const account = unique('ivo');
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    let logins = 0;
+    // The answer to the code takes its time.
+    await page.routeWebSocket(/\/irc$/, (socket) => {
+      const upstream = socket.connectToServer();
+      socket.onMessage((line) => {
+        if (String(line).startsWith('AUTHENTICATE')) logins++;
+        upstream.send(line);
+      });
+      upstream.onMessage(async (line) => {
+        if (String(line).includes('VERIFY SUCCESS')) await answered;
+        socket.send(line);
+      });
+    });
+    await page.goto(closed.url);
+    await page.getByRole('tab', { name: 'Create an account' }).click();
+    await page.locator('#login-account').fill(account);
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-email').fill('ivo@example.org');
+    await page.locator('#login-panel button[type=submit]').click();
+    await expect.poll(() => existsSync(mail) && readFileSync(mail, 'utf8').trim()).toBeTruthy();
+    await page.locator('#verify-code').fill(readFileSync(mail, 'utf8').trim());
+    await page.getByRole('button', { name: 'Verify', exact: true }).click();
+    await page.getByRole('button', { name: 'Verify later' }).click();
+    await page.locator('#login-password').fill('typing');
+    answer();
+    await page.waitForTimeout(1500);
+    expect(logins).toBe(0);
+    await expect(page.locator('#login-password')).toHaveValue('typing');
+    // The code counted all the same.
+    await page.locator('#login-nick').fill(account);
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-panel button[type=submit]').click();
+    await expect(page.locator('.sidebar')).toContainText(account);
+  } finally {
+    await closed.destroy();
+  }
+});
+
 test('takes a code left for later also if codes are new to the server', async ({ page, server }, info) => {
   const mail = info.outputPath('mail');
   const changed = new Ferrixd(server.port + 5, '', 'required = true');

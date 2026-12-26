@@ -150,6 +150,8 @@ export function loginView(
     if (!url.reportValidity() || !account.reportValidity()) return;
     const [server, name] = [url.value.trim(), account.value.trim()];
     const leave = (field: HTMLElement) => {
+      // (Left already when the answer came.)
+      if (!step.view.isConnected) return;
       step.view.replaceWith(view);
       field.focus();
     };

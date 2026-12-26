@@ -25,7 +25,8 @@ export interface ServerConfig {
   minPasswordLength: number;
   /** A forgotten password can be reset by e-mail. */
   passwordReset: boolean;
-  /** New accounts have to enter a code sent by e-mail; undefined when unknown. */
+  /** New accounts have to enter a code sent by e-mail, or some still have to;
+   * undefined when unknown. */
   emailVerification?: boolean;
 }
 

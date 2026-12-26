@@ -1754,6 +1754,13 @@ impl Session {
                     self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
                 }
                 ChunkResult::Complete(data) => {
+                    // (SCRAM looks the account up once, for its first message.)
+                    if !matches!(
+                        self.sasl.scram,
+                        ScramPhase::AwaitingClientFinal(_) | ScramPhase::AwaitingFinalAck(_)
+                    ) {
+                        self.login_began = Some(self.server.config_removals());
+                    }
                     // Checked again for every payload, not just when the
                     // exchange starts: an exchange opened before the source
                     // was locked out must not reach the secret afterwards.
@@ -9389,7 +9396,13 @@ impl Session {
         self.passkey_reg = None;
         self.account_created_ms =
             account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
-        self.entry.data.lock().account_created_ms = self.account_created_ms;
+        let began = self.login_began.take();
+        let began = began.unwrap_or_else(|| self.server.config_removals());
+        {
+            let mut data = self.entry.data.lock();
+            data.account_created_ms = self.account_created_ms;
+            data.login_began = began;
+        }
         if self.login_ended() {
             // Taken out of the configuration while the login was checked.
             self.entry.force_logout();

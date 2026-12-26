@@ -79,7 +79,9 @@ impl WebService {
                 "account_required": self.server.registration.account_required(),
                 "min_password_length": self.server.registration.config().min_password_length,
                 "password_reset": self.server.registration.reset_offered(),
-                "email_verification": self.server.registration.email_required(),
+                // (Codes sent before this was turned off are still good.)
+                "email_verification": self.server.registration.email_required()
+                    || self.server.accounts.awaits_code(crate::state::now_millis()),
                 "calls": self.server.cap_available(crate::cap::Cap::Calls),
                 "e2ee": self.server.cap_available(crate::cap::Cap::E2ee),
                 "passkeys": self.server.passkeys.rp().is_some(),
