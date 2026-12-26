@@ -24,7 +24,7 @@ param-when-set, flags). Up to **6** mode changes per `MODE` command
 | `i` | off | invite-only; join requires `INVITE` or matching `+I` |
 | `a` | off | anonymous (RFC 2811) — **`&` channels only**; other members see every message, typing notice, reaction, redaction, join, part, kick, topic and mode change as from `anonymous!anonymous@anonymous.` (nicks in `+o`/`+v` are masked too, and no invite-notify is sent), and `NAMES`/`WHO` show only yourself. The nick `anonymous` is reserved |
 | `C` | off | no CTCP: a `PRIVMSG` to the channel that starts with `\x01` is refused with `404`, except `ACTION` (`/me`); a CTCP `NOTICE` is dropped silently, as nothing answers a `NOTICE`. Applies to everyone, to `@#channel` messages, and to a multi-line message if any of its lines is a CTCP |
-| `E` | off | only end-to-end encrypted messages: anything else is refused with `404`. Can be set only with [`[e2ee]`](/reference/config#e2ee-optional) enabled. Since 1.17 |
+| `E` | off | only end-to-end encrypted messages: anything else is refused with `404`. Set it only where [`[e2ee]`](/reference/config#e2ee-optional) is enabled: elsewhere clients cannot encrypt, so nobody can write. Since 1.17 |
 | `m` | off | moderated; only `+o`/`+v` may speak |
 | `n` | **on** | no external messages (must be a member to send) |
 | `p` | off | private (RFC 2811) — listed in `LIST` but with its topic withheld from non-members; hidden from non-members' `WHOIS`/`NAMES`/`WHO`; `NAMES` symbol `*` |
