@@ -94,6 +94,7 @@ it came back.
 | 1.16.0 | `NAMES` and `WHO` showed `+i` users of linked servers | `federation::remote_users_are_as_visible_as_local_ones` |
 | 1.16.1 | A client that requested both versions of `draft/metadata` was refused all its capabilities | `integration::both_metadata_versions_at_once_mean_version_3` |
 | 1.17.0 | The start of a bot's multiline batch, and its messages in history, had no `bot` tag | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
+| 1.17.0 | The `REDACT` of a direct message went to devices without `draft/message-redaction` if another device of the user had it | `integration::a_deletion_reaches_only_the_devices_that_know_it` |
 
 ## Keeping it current
 

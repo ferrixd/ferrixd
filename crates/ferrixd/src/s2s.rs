@@ -178,12 +178,15 @@ pub enum LinkMessage {
     /// `SREDACT <source> <target> <msgid> :<reason>` — a message redaction
     /// (draft/message-redaction). `target` is a channel display name or a nick;
     /// every server deletes the message from its history and tells capable
-    /// local clients.
+    /// local clients. The message tag `sealed` says that it is an encrypted
+    /// direct message: a server that has it no more could not tell, and one
+    /// that does not know the tag ignores it.
     Sredact {
         source: String,
         target: String,
         msgid: String,
         reason: String,
+        sealed: bool,
     },
     /// `SMULTI +<msgid> <source> <target> <P|N> <time_ms> <tags|*>` — a
     /// `draft/multiline` message starts. Its lines follow as ordinary
@@ -705,8 +708,13 @@ impl LinkMessage {
                 target,
                 msgid,
                 reason,
+                sealed,
             } => Line::bare()
-                .command("SREDACT")
+                .command(if *sealed {
+                    "@sealed SREDACT"
+                } else {
+                    "SREDACT"
+                })
                 .param(source)
                 .param(target)
                 .param(msgid)
@@ -1252,6 +1260,7 @@ impl LinkMessage {
                 target: s(1)?,
                 msgid: s(2)?,
                 reason: s(3).unwrap_or_default(),
+                sealed: msg.tags.iter().any(|tag| tag.key == "sealed"),
             }),
             "SRENAME" => Some(LinkMessage::Srename {
                 source: s(0)?,
@@ -1684,12 +1693,15 @@ mod tests {
             tags: "+draft/react=x;+draft/reply=m1".into(),
             origin: Some(("42F-00000000000000ff".into(), 1_720_000_000_456)),
         });
-        roundtrip(LinkMessage::Sredact {
-            source: "42BAAAAAA".into(),
-            target: "#global".into(),
-            msgid: "42F-00000000000000ff".into(),
-            reason: "oops".into(),
-        });
+        for sealed in [false, true] {
+            roundtrip(LinkMessage::Sredact {
+                source: "42BAAAAAA".into(),
+                target: "#global".into(),
+                msgid: "42F-00000000000000ff".into(),
+                reason: "oops".into(),
+                sealed,
+            });
+        }
         roundtrip(LinkMessage::Srename {
             source: "42BAAAAAA".into(),
             old: "#global".into(),

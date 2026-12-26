@@ -5679,6 +5679,78 @@ async fn the_deletion_of_an_encrypted_message_reaches_every_user_of_the_account(
         };
         assert_eq!(redacted(c).await, want, "{nick}");
     }
+    // The same for a reaction.
+    let sealed = ciphertext("four");
+    for (tags, encrypted) in [
+        (format!("+ferrix.chat/e2ee={sealed};+draft/persist"), true),
+        ("+draft/react=x;+draft/reply=some-message".to_owned(), false),
+    ] {
+        a.send(&format!("@{tags} TAGMSG bob")).await;
+        let id = id_of(&a.expect("TAGMSG bob").await);
+        a.send(&format!("REDACT bob {id}")).await;
+        a.expect(&format!("REDACT bob {id}")).await;
+        for (nick, c) in &mut users {
+            let want = match *nick {
+                "bert" => Vec::new(),
+                nick if encrypted || nick == "bob" => vec![format!("{nick} {id}")],
+                _ => Vec::new(),
+            };
+            assert_eq!(redacted(c).await, want, "{encrypted} {nick}");
+        }
+    }
+}
+
+/// A user's devices are told of a deletion one by one: a device that did not
+/// ask for it is not, whichever other device did.
+#[tokio::test]
+async fn a_deletion_reaches_only_the_devices_that_know_it() {
+    let ctx = calls_context(60);
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    a.send("CAP REQ :draft/message-redaction").await;
+    a.expect("ACK").await;
+    sealed_login(&ctx, 9997, "bob", "phone").await;
+    let mut devices = Vec::new();
+    for (port, nick, knows) in [
+        (9998, "bob", true),
+        (9999, "bob", false),
+        (10000, "robert", true),
+        (10001, "robert", false),
+    ] {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        let redaction = if knows { "draft/message-redaction" } else { "" };
+        c.send(&format!("CAP REQ :message-tags {redaction}")).await;
+        c.expect("ACK").await;
+        sasl_register(&mut c, "bob", pw("pw"), nick).await;
+        devices.push((nick, knows, c));
+    }
+    for from_a_link in [false, true] {
+        let sealed = ciphertext("one");
+        a.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG bob :x"))
+            .await;
+        let sent = a.expect(&sealed).await;
+        let id = sent.split("msgid=").last().unwrap();
+        let id = id.split([';', ' ']).next().unwrap().to_owned();
+        if from_a_link {
+            ctx.server.remote_redact("alice!a@h", "bob", &id, "", false);
+        } else {
+            a.send(&format!("REDACT bob {id}")).await;
+            a.expect(&format!("REDACT bob {id}")).await;
+        }
+        for (nick, knows, c) in &mut devices {
+            c.send("PING :there").await;
+            let got = c.expect("PONG").await;
+            assert_eq!(
+                got.contains(" REDACT "),
+                *knows,
+                "{from_a_link} {nick}: {got}"
+            );
+        }
+    }
 }
 
 /// The value of the `ferrix.chat/data` tags of the `KEYS <verb>` lines in

@@ -53,6 +53,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   connection, and only registration commands go out before that.
 - **Web client: scrolling no longer marks a message as deleted that is still there.**
   It could happen to one with the same time as the last message of a loaded page.
+- **A device is only told of a deletion if it asked for that.** With `[multiclient]`, the
+  `REDACT` of a direct message went to all devices of the recipient as soon as one of
+  them had `draft/message-redaction`.
 
 ## [1.16.1] — 2026-12-24
 

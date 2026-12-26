@@ -123,6 +123,16 @@ pub fn stored_tag(text: &str) -> Option<String> {
     valid_message(value).then(|| format!("{MESSAGE_TAG}={value}"))
 }
 
+/// Whether a message of the history is an encrypted one: a text with its
+/// ciphertext in place of the text, or a `TAGMSG` with its tags.
+#[must_use]
+pub fn is_sealed(message: &crate::history::StoredMessage) -> bool {
+    match message.kind {
+        crate::history::MessageKind::Tagmsg => sealed_value(&message.text).is_some(),
+        _ => stored_tag(&message.text).is_some(),
+    }
+}
+
 /// Whether a client tag (`key=value`) says something about the content of a
 /// conversation: more than that somebody is typing, and not encrypted.
 fn is_plaintext_tag(tag: &str) -> bool {

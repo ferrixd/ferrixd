@@ -862,6 +862,29 @@ async fn an_encrypted_message_waits_wherever_the_account_logs_in() {
     let id = id.split([';', ' ']).next().unwrap().to_owned();
     alice.run(&format!("REDACT bob {id}")).await;
     bob.expect(&format!("REDACT robert {id}")).await;
+
+    // Also if that server has it no more: other messages took its place. (It
+    // is as long as real ones are, and still one message.)
+    let long = format!("1:AAEAAh{}", "A".repeat(1200));
+    alice
+        .send(&format!("@+ferrix.chat/e2ee={long} PRIVMSG bob :hidden"))
+        .await;
+    let sent = alice.expect(&long).await;
+    let id = sent.split("msgid=").last().unwrap();
+    let id = id.split([';', ' ']).next().unwrap().to_owned();
+    bob.expect(&long).await;
+    let last = servers[2].history.find(&key, &id).unwrap();
+    for n in 0..servers[2].info.history_len {
+        let mut other = (*last).clone();
+        other.msgid = format!("other-{n}");
+        servers[2].history.record(&key, std::sync::Arc::new(other));
+    }
+    assert!(servers[2].history.find(&key, &id).is_none());
+    alice.run(&format!("REDACT bob {id}")).await;
+    net.converged().await;
+    let got = bob.run("PING x").await;
+    assert_eq!(got.matches(" REDACT ").count(), 1, "{got}");
+    assert!(got.contains(&format!("REDACT robert {id}\r\n")), "{got}");
 }
 
 /// Log a registered connection in to `account`.

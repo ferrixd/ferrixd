@@ -9237,7 +9237,8 @@ impl Session {
                 // Removed meanwhile by another REDACT: still named.
                 removed.push(stored);
             }
-            let recipients = self.server.redaction_recipients(target, &removed);
+            let sealed = removed.iter().any(|m| crate::e2ee::is_sealed(m));
+            let recipients = self.server.redaction_recipients(target, sealed);
             for shown in removed.iter().map(|m| m.msgid.as_str()) {
                 let event_to = |to: &str| {
                     let mut line = Line::user(&nick, &user, &host)
@@ -9252,11 +9253,12 @@ impl Session {
                 let event = event_to(target);
                 for dest in recipients.iter().filter(|d| d.id != self.entry.id) {
                     let to = dest.nick();
-                    if self.server.fold(&to) == folded_target {
-                        deliver::to_client(dest, &event);
+                    let event = if self.server.fold(&to) == folded_target {
+                        &event
                     } else {
-                        deliver::to_client(dest, &event_to(&to));
-                    }
+                        &event_to(&to)
+                    };
+                    deliver::to_client_capped(dest, event, Cap::MessageRedaction);
                 }
                 if self.caps().has(Cap::MessageRedaction) {
                     self.deliver_self(&event);
