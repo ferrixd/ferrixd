@@ -10887,6 +10887,43 @@ async fn reactions_come_with_their_message_in_the_history() {
 }
 
 #[tokio::test]
+async fn a_reaction_in_a_direct_message_follows_its_account_and_ends_with_a_redaction() {
+    let ctx = test_context();
+    let caps = "message-tags draft/chathistory batch echo-message draft/message-redaction \
+                draft/account-registration";
+    let mut eve = client(&ctx, 13035, "eve", caps, &[]).await;
+    let mut usr = client(&ctx, 13036, "usr", caps, &[]).await;
+    for conn in [&mut eve, &mut usr] {
+        let made = reply(conn, "REGISTER * * password1").await;
+        assert!(made.contains("REGISTER SUCCESS"), "{made}");
+    }
+    let id = msgid_in(&reply(&mut usr, "PRIVMSG eve :hello").await, "hello");
+    reply(&mut eve, &format!("@+draft/react=x;+reply={id} TAGMSG usr")).await;
+    let y = reply(&mut eve, &format!("@+draft/react=y;+reply={id} TAGMSG usr")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eve * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+x]", "*[+y]"], "{page}");
+
+    // Taken back under another nick: only that is sent.
+    reply(&mut eve, "NICK eva").await;
+    reply(
+        &mut eve,
+        &format!("@+draft/unreact=x;+reply={id} TAGMSG usr"),
+    )
+    .await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+y]", "*[-x]"], "{page}");
+
+    // A deleted reaction is gone, and with a deleted message all of its own.
+    let y = msgid_in(&y, "TAGMSG");
+    reply(&mut eve, &format!("REDACT usr {y}")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[-x]"], "{page}");
+    reply(&mut usr, &format!("REDACT eva {id}")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert!(page_of(&page).is_empty(), "{page}");
+}
+
+#[tokio::test]
 async fn a_silenced_reaction_does_not_come_with_its_message() {
     let ctx = test_context();
     let caps = "message-tags draft/chathistory batch echo-message";

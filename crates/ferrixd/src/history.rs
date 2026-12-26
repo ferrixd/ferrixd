@@ -274,7 +274,9 @@ pub type PageContext<'a> = HashMap<&'a str, Vec<&'a StoredMessage>>;
 
 /// The reactions among `msgs` (a [`History::view`] with events) to the
 /// messages of `page`. Of one user's same reaction to a message only the last
-/// word counts, so nobody pushes out the others by toggling theirs; beyond
+/// word counts, so nobody pushes out the others by toggling theirs, and one
+/// taken back under another nick is gone. A user is an account, or a nick
+/// without one: a nick can have had several owners. Beyond
 /// [`MAX_MESSAGE_CONTEXT`] and [`MAX_PAGE_CONTEXT`] the oldest are left out.
 #[must_use]
 pub fn page_context<'a>(
@@ -296,8 +298,11 @@ pub fn page_context<'a>(
         let Some((parent, reaction)) = message.reaction() else {
             continue;
         };
-        let nick = message.source.split('!').next().unwrap_or_default();
-        if !parents.contains(parent) || !settled.insert((parent, nick, reaction)) {
+        let user = match message.account.as_deref() {
+            Some(account) => (true, account),
+            None => (false, message.source.split('!').next().unwrap_or_default()),
+        };
+        if !parents.contains(parent) || !settled.insert((parent, user, reaction)) {
             continue;
         }
         let of_parent = context.entry(parent).or_default();
@@ -1184,6 +1189,35 @@ mod tests {
             .map(|m| m.text.split(';').next().unwrap())
             .collect();
         assert_eq!(texts, ["+draft/react=y", "+draft/unreact=x"]);
+
+        // By account, whatever the nick was then.
+        let from = |id: u64, nick: &str, account: Option<&str>, verb: &str| {
+            let mut r = (*by(id, nick, &format!("+draft/{verb}=x;+reply={:016x}", 1))).clone();
+            r.account = account.map(str::to_owned);
+            Arc::new(r)
+        };
+        let sent = |reactions: [Arc<StoredMessage>; 2]| {
+            let msgs: Vec<_> = page.iter().cloned().chain(reactions).collect();
+            page_context(&msgs, &page)["0000000000000001"]
+                .iter()
+                .map(|m| m.source.clone())
+                .collect::<Vec<_>>()
+        };
+        let renamed = [
+            from(2, "eve", Some("eve"), "react"),
+            from(3, "eva", Some("eve"), "unreact"),
+        ];
+        assert_eq!(sent(renamed), ["eva!u@h"]);
+        let reused = [
+            from(2, "eve", Some("eve"), "react"),
+            from(3, "eve", Some("mallory"), "react"),
+        ];
+        assert_eq!(sent(reused).len(), 2);
+        let guest = [
+            from(2, "eve", Some("eve"), "react"),
+            from(3, "eve", None, "react"),
+        ];
+        assert_eq!(sent(guest).len(), 2);
 
         // More reactions than fit: the newest of each message.
         let page: Vec<_> = (1..=20).map(|i| msg(i, i)).collect();
