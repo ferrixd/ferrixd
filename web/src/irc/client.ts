@@ -1098,7 +1098,7 @@ export class IrcClient {
       }
       case 'ACK': {
         for (const cap of list.split(' ').filter(Boolean)) {
-          if (cap.startsWith('-')) this.caps.delete(cap.slice(1));
+          if (cap.startsWith('-')) this.dropCap(cap.slice(1));
           else this.caps.add(cap);
         }
         if (this.capListing) this.finishCap();
@@ -1109,11 +1109,17 @@ export class IrcClient {
         break;
       case 'DEL':
         for (const cap of list.split(' ')) {
-          this.caps.delete(cap);
+          this.dropCap(cap);
           this.available.delete(cap);
         }
         break;
     }
+  }
+
+  private dropCap(cap: string): void {
+    this.caps.delete(cap);
+    // Nobody tells us of changes any more; the list starts anew with the capability.
+    if (cap === 'obsidianirc/cmdslist' || cap === 'batch') this.commands = null;
   }
 
   private finishCap(): void {

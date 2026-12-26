@@ -267,6 +267,17 @@ describe('completion', () => {
     list('b', '+search -kill');
     expect(at('/sea')).toEqual(['/search ']);
     expect(at('/raw ki')).toEqual(['KICK ']);
+    // Without the capabilities, the list would go stale.
+    for (const lost of ['CAP me DEL :obsidianirc/cmdslist', 'CAP me ACK :-batch']) {
+      feed(`:irc.test ${lost}`);
+      expect(at('/raw ki')).toBeUndefined();
+      expect(at('/sea')).toEqual(['/search ']);
+      list('c', '+join');
+      expect(at('/raw j')).toEqual(['JOIN ']);
+      expect(at('/raw ki')).toBeUndefined();
+    }
+    feed(':irc.test CAP me DEL :away-notify');
+    expect(at('/raw j')).toEqual(['JOIN ']);
   });
 
   it('puts who spoke last first', () => {

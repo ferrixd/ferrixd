@@ -290,7 +290,14 @@ mod tests {
     #[test]
     fn long_lists_are_split() {
         let changes: Vec<String> = (0..200).map(|i| format!("+command{i}")).collect();
-        let lines = batch("irc.example.org", "0123456789abcdef", &changes);
+        // (Bytes count, not characters.)
+        for server in ["irc.example.org", &"ü".repeat(100)] {
+            check_lines(server, &changes);
+        }
+    }
+
+    fn check_lines(server: &str, changes: &[String]) {
+        let lines = batch(server, "0123456789abcdef", changes);
         assert!(lines.len() > 4);
         let count = |line: &Bytes| line.split(|b| *b == b' ').count();
         assert!(lines.iter().all(|l| count(l) <= 3 + MAX_PARAMS));
