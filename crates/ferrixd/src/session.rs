@@ -91,7 +91,9 @@ pub struct Session {
     pub account_created_ms: Option<u64>,
     /// When the credentials of the SASL exchange in progress were looked up
     /// ([`Server::config_removals`]).
-    pub(crate) login_began: Option<u64>,
+    pub(crate) login_began: u64,
+    /// The creation time of the account they are of.
+    pub(crate) login_created_ms: u64,
     /// The subscribed metadata keys this connection knows the values of, or
     /// was told to ask for. The subscriptions are the user's, so another
     /// connection may have added some.
@@ -412,7 +414,8 @@ impl Session {
             password_failures: 0,
             passkey_reg: None,
             account_created_ms: None,
-            login_began: None,
+            login_began: 0,
+            login_created_ms: 0,
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
             isupport_account_required: false,

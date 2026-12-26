@@ -6754,7 +6754,9 @@ impl Server {
         }
         for account in &gone {
             tracing::info!(event = "account.removed", %account, "account is no longer in the configuration");
-            self.revoke_web_tokens(account);
+            // (Not those of a registered account of the same name, which is
+            // back now.)
+            self.revoke_web_tokens_of(account, 0);
         }
         self.logout_local_users(|d| {
             d.account
@@ -13265,6 +13267,10 @@ mod tests {
         server.apply_config(&config(&["bob"])).unwrap();
         let configured = server.accounts.info("bob").unwrap().created_ms;
         assert_ne!(configured, registered);
+        let [own, namesake] = [registered, configured].map(|created| {
+            let issued = server.web_tokens.issue("bob", created, now_millis());
+            issued.unwrap().0
+        });
         let first = server.config_removals();
         assert!(!server.config_login_ended("bob", Some(configured), first));
         // One that was checked while the accounts were read again is fine.
@@ -13272,6 +13278,9 @@ mod tests {
 
         server.apply_config(&config(&[])).unwrap();
         assert_eq!(server.accounts.info("bob").unwrap().created_ms, registered);
+        // Neither are the upload tokens of one those of the other.
+        assert!(server.web_tokens.check(&own).is_some());
+        assert!(server.web_tokens.check(&namesake).is_none());
         assert!(server.config_login_ended("BOB", Some(configured), first));
         assert!(server.config_login_ended("bob", None, first));
         assert!(!server.config_login_ended("bob", Some(registered), first));

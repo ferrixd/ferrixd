@@ -1759,7 +1759,7 @@ impl Session {
                         self.sasl.scram,
                         ScramPhase::AwaitingClientFinal(_) | ScramPhase::AwaitingFinalAck(_)
                     ) {
-                        self.login_began = Some(self.server.config_removals());
+                        self.login_began = self.server.config_removals();
                     }
                     // Checked again for every payload, not just when the
                     // exchange starts: an exchange opened before the source
@@ -1795,9 +1795,9 @@ impl Session {
                     // the account's (it may have changed, or the account
                     // been dropped and registered again, while it was
                     // hashed).
-                    Ok(Ok((display, checked))) => checked
+                    Ok(Ok((display, created_ms, checked))) => checked
                         .is_none_or(|c| accounts.password_current(&authcid, &c))
-                        .then_some(display),
+                        .then_some((display, created_ms)),
                     Ok(Err(_)) => None,
                     Err(crate::authlimit::Busy) => {
                         busy = true;
@@ -1814,7 +1814,10 @@ impl Session {
             Mechanism::Scram | Mechanism::WebAuthn => None,
         };
         match result {
-            Some(account) => self.sasl_success(&account),
+            Some((account, created_ms)) => {
+                self.login_created_ms = created_ms;
+                self.sasl_success(&account);
+            }
             // Too many password checks at once: a temporary refusal that
             // costs no attempt (the slot is given back by the caller).
             None if busy => self.numeric(
@@ -1904,11 +1907,16 @@ impl Session {
                 };
                 let accounts = &self.server.accounts;
                 let server = &self.server;
+                let created_ms = &mut self.login_created_ms;
                 match scram::Exchange::start_folded(
                     text,
                     &nonce,
                     |name| server.fold(name),
-                    |user| accounts.scram_lookup(user),
+                    |user| {
+                        let (account, creds, created) = accounts.scram_lookup(user)?;
+                        *created_ms = created;
+                        Some((account, creds))
+                    },
                 ) {
                     Some((exchange, server_first)) => {
                         self.send(
@@ -1990,7 +1998,8 @@ impl Session {
                 let Some(id) = assertion.credential_id() else {
                     return fail(self);
                 };
-                let Some((owner, credential)) = self.server.accounts.passkey_owner(&id) else {
+                let Some((owner, created_ms, credential)) = self.server.accounts.passkey_owner(&id)
+                else {
                     return fail(self);
                 };
                 if account
@@ -2022,6 +2031,7 @@ impl Session {
                         });
                         self.server.sync_account(&owner);
                         self.sasl.reset();
+                        self.login_created_ms = created_ms;
                         self.sasl_success(&owner);
                     }
                     Err(err) => {
@@ -2034,10 +2044,27 @@ impl Session {
         }
     }
 
-    /// Common success path for any SASL mechanism.
+    /// Common success path for any SASL mechanism: the credentials were those
+    /// of `account` as it was at `login_began`, created at `login_created_ms`.
     fn sasl_success(&mut self, account: &str) {
+        let (created_ms, began) = (self.login_created_ms, self.login_began);
+        // Another account has the name now (this one was dropped and
+        // registered again, or a configured one no longer hides it): these
+        // are not its credentials.
+        match self.server.accounts.info(account) {
+            Some(current) if current.created_ms == created_ms => {}
+            Some(_) => return self.auth_failed(),
+            // Dropped meanwhile, or the configuration is being read again.
+            None => {
+                return self.numeric(
+                    ERR_SASLFAIL,
+                    &[],
+                    Some("The account is not available, try again shortly"),
+                );
+            }
+        }
         self.entry.data.lock().account = Some(account.to_owned());
-        self.announce_account(Some(account));
+        self.announce_login(Some(account), Some(created_ms), began);
         let (nick, user, host) = self.identity();
         let nick = if nick == "*" { "*".to_owned() } else { nick };
         let user = if user.is_empty() {
@@ -9392,12 +9419,16 @@ impl Session {
     /// Tell co-members with `account-notify` that this client's login state
     /// changed: `:nick!user@host ACCOUNT <account|*>`.
     fn announce_account(&mut self, account: Option<&str>) {
+        let created_ms = account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
+        self.announce_login(account, created_ms, self.server.config_removals());
+    }
+
+    /// [`Session::announce_account`] for a login that `began` then
+    /// ([`Server::config_removals`]) to the account created at `created_ms`.
+    fn announce_login(&mut self, account: Option<&str>, created_ms: Option<u64>, began: u64) {
         // A passkey challenge belongs to the login that asked for it.
         self.passkey_reg = None;
-        self.account_created_ms =
-            account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
-        let began = self.login_began.take();
-        let began = began.unwrap_or_else(|| self.server.config_removals());
+        self.account_created_ms = created_ms;
         {
             let mut data = self.entry.data.lock();
             data.account_created_ms = self.account_created_ms;

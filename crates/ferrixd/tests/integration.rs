@@ -12903,6 +12903,97 @@ async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is
     assert!(!fresh.sync().await.contains(" 901 "));
 }
 
+/// A login is one to the account whose password was checked, not to another
+/// one that has its name by the end: a registered account that a configured
+/// one was hiding, or one that was registered again.
+#[tokio::test]
+async fn a_login_does_not_end_up_in_another_account_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = test_context();
+    let (store, records) =
+        ferrixd::chanreg::ChanRegStore::open(&dir.path().join("db").display().to_string()).unwrap();
+    ctx.server.attach_chanreg(store, records).unwrap();
+    let register = |name: &str, secret: &str| {
+        let accounts = &ctx.server.accounts;
+        accounts.register(name, secret, None, None).unwrap();
+        assert!(ctx.server.persist_account(name));
+    };
+    let set = |names: &[&str]| {
+        let config = accounts_in_config(true, names);
+        ctx.server.apply_config(&config).unwrap();
+    };
+    for name in ["bob", "carol", "dave"] {
+        register(name, "registered-secret");
+    }
+    set(&["bob"]);
+    // Each up to the proof (`false`) or past it (`true`).
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut logins = Vec::new();
+    for (i, (name, secret)) in [
+        ("bob", "bob-secret"),
+        ("carol", "registered-secret"),
+        ("dave", "registered-secret"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for proven in [false, true] {
+            let port = 13560 + u16::try_from(i).unwrap() * 2 + u16::from(proven);
+            let mut conn = Conn::spawn(ctx.clone(), port);
+            conn.send("CAP REQ :sasl").await;
+            conn.expect("ACK").await;
+            conn.send("AUTHENTICATE SCRAM-SHA-256").await;
+            conn.expect("AUTHENTICATE +").await;
+            let bare = format!("n={name},r=nonce");
+            let first = engine.encode(format!("n,,{bare}"));
+            conn.send(&format!("AUTHENTICATE {first}")).await;
+            let first = conn.expect("AUTHENTICATE ").await;
+            let first = first.trim().rsplit(' ').next().unwrap().to_owned();
+            let first = String::from_utf8(engine.decode(first).unwrap()).unwrap();
+            let last = scram_final(&bare, &first, secret);
+            if proven {
+                conn.send(&format!("AUTHENTICATE {last}")).await;
+                conn.expect("AUTHENTICATE ").await;
+            }
+            logins.push((name, proven, last, conn));
+        }
+    }
+
+    // The configured `bob` goes, the registered one is back; `carol` is
+    // somebody else now, and `dave` is gone.
+    set(&[]);
+    assert!(ctx.server.accounts.info("bob").unwrap().managed);
+    assert!(ctx.server.drop_account("carol", None, true));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    register("carol", "another-secret");
+    assert!(ctx.server.drop_account("dave", None, true));
+    for (name, proven, last, mut conn) in logins {
+        if !proven {
+            conn.send(&format!("AUTHENTICATE {last}")).await;
+            conn.expect("AUTHENTICATE ").await;
+        }
+        conn.send("AUTHENTICATE +").await;
+        let got = conn.expect(" 90").await;
+        assert!(
+            got.contains(" 904 ") && !got.contains(" 900 "),
+            "{name} {proven}: {got}"
+        );
+        conn.send(&format!("NICK {name}")).await;
+        conn.send(&format!("USER {name} 0 * :x")).await;
+        conn.send("CAP END").await;
+        let got = until_closed(&mut conn).await;
+        assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{name}: {got}");
+    }
+    // Their own passwords let them in.
+    for (port, name, secret) in [
+        (13570, "bob", "registered-secret"),
+        (13571, "carol", "another-secret"),
+    ] {
+        let mut conn = Conn::spawn(ctx.clone(), port);
+        sasl_register_caps(&mut conn, name, secret, "").await;
+    }
+}
+
 /// Every device leaves, and so does a user who is only there because of
 /// `always_on`: nobody is connected who could be told.
 #[tokio::test]
