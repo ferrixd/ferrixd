@@ -141,7 +141,7 @@ through. Mind two more things:
   `server-time`, `echo-message`. Broadcasts of operators (`WALLOPS`) are shown
   to those who set `/mode <your nick> +w`.
 - **Your account** (Settings → Security): change password and e-mail address,
-  log out other devices, delete the account. A forgotten password can be
+  see your connected devices and log out the others, delete the account. A forgotten password can be
   [reset](/guide/accounts#forgotten-password) from the login screen when the
   server sends mail. The IRC command behind it cannot carry a *current*
   password that contains a space or begins with a colon: reset such a password

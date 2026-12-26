@@ -13,6 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draft/chathistory-context`, also when they are newer than the page. They do not
   count towards the limit. For clients with `message-tags`; `draft/event-playback`
   is no longer needed for reactions. The web client uses them.
+- **`WHOIS` shows each connection** (#302). With `obby.world/whois` and `batch`, a
+  reply is one batch, and every connection of a user has its own inside: address,
+  encryption, certificate, idle time. Only the user and operators with `inspect` see
+  them; others see how many there are, unless `[multiclient] whois_sessions` is off.
+  The web client lists your connected devices in Settings → Security → Devices.
 
 ### Changed
 

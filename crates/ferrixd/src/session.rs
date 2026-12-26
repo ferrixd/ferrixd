@@ -1095,6 +1095,37 @@ impl Session {
         );
     }
 
+    /// Open a batch inside the open reply batch; the replies that follow
+    /// belong to it. `tag` goes on its opening line. Returns what
+    /// [`Session::close_nested_batch`] needs, `None` without an open batch.
+    #[must_use]
+    pub fn open_nested_batch(&self, kind: &str, params: &[&str], tag: &str) -> Option<String> {
+        let outer = self.reply_batch.borrow().clone()?;
+        let reference = self.server.history.next_msgid();
+        let mut line = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param(kind);
+        for param in params {
+            line = line.param(param);
+        }
+        self.emit(prepend_tag(&line.build(), tag));
+        *self.reply_batch.borrow_mut() = Some(reference);
+        Some(outer)
+    }
+
+    /// Close the innermost batch and go on in `outer`.
+    pub fn close_nested_batch(&self, outer: String) {
+        let Some(reference) = self.reply_batch.borrow_mut().replace(outer) else {
+            return;
+        };
+        self.send(
+            Line::server(self.server_name())
+                .command("BATCH")
+                .param(&format!("-{reference}")),
+        );
+    }
+
     /// The client's logged-in account name, if any.
     #[must_use]
     pub fn account(&self) -> Option<String> {

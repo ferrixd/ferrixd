@@ -1,8 +1,8 @@
 /** Settings for the account: password, e-mail address, other devices and
  * deletion. */
 
-import { type Outcome, changeEmail, changePassword, currentEmail, deleteAccount, endLogins, minPasswordLength, verifyEmail } from '../account';
-import { t } from '../i18n';
+import { type Outcome, changeEmail, changePassword, currentEmail, deleteAccount, endLogins, minPasswordLength, ownDevices, verifyEmail } from '../account';
+import { i18n, t } from '../i18n';
 import type { Chat } from '../state';
 import { type Scope, h, icon } from './dom';
 
@@ -128,7 +128,31 @@ export function accountSettings(scope: Scope, chat: Chat, events: AccountEvents)
     },
   );
 
-  // ----- other devices
+  // ----- devices
+  const devices = h('ul', { class: 'device-list', 'aria-label': t('account.connected') });
+  devices.hidden = true;
+  const when = (time: number) => new Date(time).toLocaleString(i18n.$locale.peek(), { dateStyle: 'medium', timeStyle: 'short' });
+  if (client.has('obby.world/whois')) {
+    void ownDevices(client).then((list) => {
+      if (!alive) return;
+      devices.hidden = !list.length;
+      devices.replaceChildren(
+        ...list.map((d) =>
+          h(
+            'li',
+            {},
+            icon(d.secure ? 'shield' : 'unlock'),
+            h(
+              'div',
+              {},
+              h('strong', {}, d.here ? t('account.thisDevice') : t('account.lastActive', { time: when(d.active) })),
+              h('p', { class: 'muted small' }, t(d.secure ? 'account.connectedSecurely' : 'account.connectedPlain', { address: d.address, time: when(d.since) })),
+            ),
+          ),
+        ),
+      );
+    });
+  }
   const logins = requestForm([h('p', { class: 'muted' }, t('account.devicesHelp'))], h('button', { type: 'submit' }, icon('logout'), t('account.endLogins')), () => endLogins(client), () => {
     events.loginsEnded();
     return t('account.loginsEnded');
@@ -153,7 +177,7 @@ export function accountSettings(scope: Scope, chat: Chat, events: AccountEvents)
     h('h3', { id: 'account-heading', tabindex: '-1' }, icon('user'), t('account.heading')),
     part('account-password', t('account.changePassword'), passwordForm),
     part('account-mail', t('account.changeEmail'), now, emailForm, codeForm),
-    part('account-devices', t('account.devices'), logins),
+    part('account-devices', t('account.devices'), devices, logins),
     part('account-delete', t('account.delete'), drop),
   );
 }

@@ -62,6 +62,7 @@ Test references are `<file>::<test>`:
 | 25 | WASM plugins | Bots | `KILL` and bans | P2 | covered | `integration::a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban` |
 | 26 | Bot mode | Multiline, message history | Federation, anonymous channels | P2 | covered | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
 | 28 | Reactions (`TAGMSG`) | `CHATHISTORY` pages and their limit | `draft/event-playback`, `SILENCE` | P1 | covered | `integration::reactions_come_with_their_message_in_the_history`, `integration::a_reaction_in_a_direct_message_follows_its_account_and_ends_with_a_redaction`, `integration::a_silenced_reaction_does_not_come_with_its_message`, `integration::a_search_finds_messages_without_their_reactions`. A reaction taken back meanwhile, also after a nick change: `web/test/history.test.ts` |
+| 32 | `WHOIS` in batches | Multiclient | Operators, `labeled-response`, linked servers | P1 | covered | `integration::whois_shows_each_connection_in_its_own_batch`, `integration::whois_keeps_the_connections_of_others_private`, `integration::whois_shows_the_profile_of_a_user_on_another_server`. The web client: `web/e2e/people.spec.ts` |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover
