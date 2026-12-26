@@ -7,7 +7,7 @@
 //! effect network-wide. Operators manage other accounts with `ACCOUNT SET`.
 
 use super::*;
-use crate::account::{MAX_FINGERPRINTS, PendingVerification};
+use crate::account::{AccountRecord, MAX_FINGERPRINTS, PendingVerification};
 use crate::verify::{self, CodeMessage};
 
 /// Failed `VERIFY` attempts a connection may make before it is refused.
@@ -204,7 +204,7 @@ impl Session {
                             "Account created; a verification code was sent to {email}"
                         )),
                 );
-                self.spawn_code_delivery(&name, &email, code, true);
+                self.spawn_code_delivery(&name, &email, code, Some(created_ms));
             }
             _ => {
                 if !self.log_in_registered("REGISTER", &name, created_ms) {
@@ -222,9 +222,15 @@ impl Session {
     }
 
     /// Send `code` to `email` in the background. If delivery fails the user
-    /// is told; a fresh registration is then rolled back so the name is free
-    /// again. (Not with `FAIL REGISTER`: clients count the answers to it.)
-    fn spawn_code_delivery(&self, account: &str, email: &str, code: String, rollback: bool) {
+    /// is told; a fresh registration (`registered`: when) is then rolled back
+    /// so the name is free again. (Not with `FAIL REGISTER`: clients count the answers to it.)
+    fn spawn_code_delivery(
+        &self,
+        account: &str,
+        email: &str,
+        code: String,
+        registered: Option<u64>,
+    ) {
         let server = self.server.clone();
         // The user may have other devices: the answer is for this one.
         let (entry, conn) = (self.entry.clone(), self.conn.clone());
@@ -246,8 +252,16 @@ impl Session {
                     %err,
                     "verification code delivery failed"
                 );
-                if rollback {
-                    server.drop_account(&message.account, None, true);
+                let mut verified = false;
+                if let Some(created_ms) = registered {
+                    // Only that one, and not if its code came all the same.
+                    let same = |r: &AccountRecord| r.created_ms == created_ms;
+                    server.drop_account_if(&message.account, |r| same(r) && !r.verified);
+                    let now = server.accounts.record(&message.account);
+                    verified = now.is_some_and(|r| same(&r) && r.verified);
+                }
+                if verified {
+                    return;
                 }
                 let line = Line::server(&server.info.name);
                 let line = if conn.own_caps().has(Cap::StandardReplies) {
@@ -1769,7 +1783,7 @@ impl Session {
                     "A verification code was sent to {addr}; confirm with VERIFY {account} <code>"
                 ),
             );
-            self.spawn_code_delivery(account, addr, code, false);
+            self.spawn_code_delivery(account, addr, code, None);
             return;
         }
         self.server

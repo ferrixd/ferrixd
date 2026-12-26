@@ -637,6 +637,13 @@ const EXTENSIONS_MARKER: &str = "x";
 const LOGIN_TOKENS_MARKER: &str = "x2";
 
 impl AccountRecord {
+    /// Whether the registration was never verified, and its code has lapsed
+    /// by `now_ms`.
+    #[must_use]
+    pub fn registration_lapsed(&self, now_ms: u64) -> bool {
+        !self.verified && self.pending.as_ref().is_none_or(|p| p.expires_ms <= now_ms)
+    }
+
     /// Serialise everything but the name and clock as an IRCv3-tag-style
     /// `key=value;…` list (values escaped) — the `SACCT` payload. Unknown
     /// keys are ignored on decode, so the record can grow compatibly.
@@ -1290,24 +1297,23 @@ impl AccountStore {
 
     /// [`AccountStore::remove_managed`], returning the record it removed.
     pub fn take_managed(&self, name: &str, older_than: Option<u64>) -> Option<AccountRecord> {
-        self.take_managed_if(name, older_than, None)
+        self.take_managed_if(name, older_than, |_| true)
     }
 
-    /// [`AccountStore::take_managed`], and with `checked` only while the
-    /// account still has the registration and password that were checked
-    /// (compared under the entry lock).
+    /// [`AccountStore::take_managed`], only if the account is still one that
+    /// is `meant` (looked at under the entry lock).
     pub fn take_managed_if(
         &self,
         name: &str,
         older_than: Option<u64>,
-        checked: Option<&CheckedPassword>,
+        meant: impl Fn(&AccountRecord) -> bool,
     ) -> Option<AccountRecord> {
         let folded = self.casemapping.fold(name);
         match self.accounts.entry(folded) {
             dashmap::mapref::entry::Entry::Occupied(o)
                 if o.get().managed
                     && older_than.is_none_or(|t| o.get().updated_ms <= t)
-                    && checked.is_none_or(|c| c.matches(o.get())) =>
+                    && meant(&o.get().to_record()) =>
             {
                 // Under the entry lock: a registration of the same name made
                 // right after keeps its own revisions.

@@ -2073,9 +2073,9 @@ impl Session {
                 );
             }
         }
-        #[cfg(test)]
-        self.server.race_hook.call_outer("login");
-        self.log_in(login);
+        if !self.log_in(login) {
+            return self.auth_failed();
+        }
         let (nick, user, host) = self.identity();
         let nick = if nick == "*" { "*".to_owned() } else { nick };
         let user = if user.is_empty() {
@@ -9430,36 +9430,35 @@ impl Session {
     /// just registered or verified with `command`. Not if that one is there no
     /// more: another one may have the name by now. Returns whether it did.
     fn log_in_registered(&mut self, command: &str, account: &str, created_ms: u64) -> bool {
-        #[cfg(test)]
-        self.server.race_hook.call_outer("registered");
         let login = state::Login {
             account: account.to_owned(),
             created_ms: Some(created_ms),
             began: self.server.config_removals(),
         };
-        if self.server.login_ended(&login) {
+        let done = self.log_in(login);
+        if !done {
             self.fail(
                 command,
                 "TEMPORARILY_UNAVAILABLE",
                 &[account],
                 "The account is not available any more",
             );
-            return false;
         }
-        self.log_in(login);
-        true
+        done
     }
 
-    /// Log in, and tell everybody.
-    fn log_in(&mut self, login: state::Login) {
-        let account = login.account.clone();
-        self.account_created_ms = login.created_ms;
-        self.entry.log_in(login);
-        // Whoever ended the account before this did not see the login; from
-        // here on they do.
-        self.entry
-            .force_logout_if(|d| d.login().is_some_and(|l| self.server.login_ended(&l)));
+    /// Log in, and tell everybody. Not if the account is there no more.
+    /// Returns whether it did.
+    fn log_in(&mut self, login: state::Login) -> bool {
+        #[cfg(test)]
+        self.server.race_hook.call_outer("login");
+        let (account, created_ms) = (login.account.clone(), login.created_ms);
+        if !self.entry.log_in(login, |l| self.server.login_ended(l)) {
+            return false;
+        }
+        self.account_created_ms = created_ms;
         self.announce_account(Some(&account));
+        true
     }
 
     /// Tell co-members with `account-notify` that this client's login state

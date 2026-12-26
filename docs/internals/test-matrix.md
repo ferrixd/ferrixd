@@ -94,6 +94,8 @@ it came back.
 | 1.16.0 | `NAMES` and `WHO` showed `+i` users of linked servers | `federation::remote_users_are_as_visible_as_local_ones` |
 | 1.16.1 | A client that requested both versions of `draft/metadata` was refused all its capabilities | `integration::both_metadata_versions_at_once_mean_version_3` |
 | 1.17.0 | The start of a bot's multiline batch, and its messages in history, had no `bot` tag | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
+| 1.17.0 | A verification code that could not be sent, or was not used in time, also deleted another account that had the name by then, or one that had been verified all the same | `integration::a_failed_mail_undoes_only_its_own_registration`, `connection::the_end_of_a_registration_spares_its_successor` |
+| 1.17.0 | Whoever logged in while the account was being deleted was told that it had worked | `connection::a_login_fails_if_its_account_goes_meanwhile`, `connection::a_registration_does_not_log_in_to_another_account_of_the_name` |
 
 ## Keeping it current
 

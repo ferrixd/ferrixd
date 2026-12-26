@@ -1521,11 +1521,10 @@ pub struct Server {
     /// correction. `"register"`: a connection registers, its login was looked
     /// at. `"attach"`: it is about to become another device of a user.
     /// `"command"`: a command is about to run. `"detach"`: an always-on user
-    /// is about to be without a connection. `"login"`: a SASL login is about
+    /// is about to be without a connection. `"login"`: a login is about
     /// to count. `"dropped"`: an account is deleted, its logins are not
     /// ended yet. `"code"`: a verification code was right, the account is
-    /// about to be verified. `"registered"`: whoever registered or verified
-    /// an account is about to be logged in to it.
+    /// about to be verified.
     #[cfg(test)]
     pub(crate) race_hook: SendHook,
     /// Which directly-connected peer each network SID is reachable through
@@ -7200,7 +7199,7 @@ impl Server {
         older_than: Option<u64>,
         propagate: bool,
     ) -> AccountDrop {
-        self.drop_account_inner(name, older_than, None, propagate)
+        self.drop_account_inner(name, older_than, |_| true, propagate)
     }
 
     /// A self-service drop ([`Server::drop_account`], propagated): with
@@ -7211,14 +7210,24 @@ impl Server {
         name: &str,
         checked: Option<&crate::account::CheckedPassword>,
     ) -> AccountDrop {
-        self.drop_account_inner(name, None, checked, true)
+        self.drop_account_if(name, |r| checked.is_none_or(|c| c.holds(r)))
+    }
+
+    /// [`Server::drop_account`], propagated, only if the account of that name
+    /// is still one that is `meant`.
+    pub(crate) fn drop_account_if(
+        &self,
+        name: &str,
+        meant: impl Fn(&crate::account::AccountRecord) -> bool,
+    ) -> AccountDrop {
+        self.drop_account_inner(name, None, meant, true)
     }
 
     fn drop_account_inner(
         &self,
         name: &str,
         older_than: Option<u64>,
-        checked: Option<&crate::account::CheckedPassword>,
+        meant: impl Fn(&crate::account::AccountRecord) -> bool,
         propagate: bool,
     ) -> AccountDrop {
         let mut outcome = AccountDrop::Dropped;
@@ -7234,7 +7243,7 @@ impl Server {
             let _io = self.account_io.lock();
             // The record as removed (under its entry lock), so a failed
             // delete restores exactly that one.
-            let Some(record) = self.accounts.take_managed_if(name, older_than, checked) else {
+            let Some(record) = self.accounts.take_managed_if(name, older_than, meant) else {
                 return AccountDrop::Refused;
             };
             // Only a deletion that is stored counts: otherwise the account
@@ -7383,10 +7392,13 @@ impl Server {
     /// Remove self-registered accounts whose verification lapsed (run
     /// periodically). Returns how many were removed.
     pub fn expire_unverified_accounts(&self) -> usize {
-        let expired = self.accounts.expired_unverified(now_millis());
+        let now = now_millis();
+        let expired = self.accounts.expired_unverified(now);
         let mut count = 0;
         for name in expired {
-            if self.drop_account(&name, None, true) {
+            // (By its turn the name may be another account's.)
+            let dropped = self.drop_account_if(&name, |r| r.registration_lapsed(now));
+            if dropped == AccountDrop::Dropped {
                 count += 1;
             }
         }
@@ -10780,14 +10792,21 @@ impl ClientEntry {
         ended
     }
 
-    /// This client is logged in with `login` now. A logout still pending was
-    /// for the login before.
-    pub(crate) fn log_in(&self, login: Login) {
+    /// This client is logged in with `login` now, unless that `ended`; then
+    /// nothing changes. A logout still pending was for the login before.
+    /// Looked at and logged in in one step: whoever ends the account after
+    /// this finds the login ([`Self::force_logout_if`]). Returns whether it
+    /// is logged in.
+    pub(crate) fn log_in(&self, login: Login, ended: impl Fn(&Login) -> bool) -> bool {
         let mut data = self.data.lock();
+        if ended(&login) {
+            return false;
+        }
         data.account = Some(login.account);
         data.account_created_ms = login.created_ms;
         data.login_began = login.began;
         self.forced_logout.store(false, Ordering::SeqCst);
+        true
     }
 
     /// Take a pending forced logout: whether there was one, and the client

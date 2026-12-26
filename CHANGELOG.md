@@ -66,6 +66,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "Loading messages…" with several `You have not registered` errors, or looked empty.
   Its history and read marker are now requested once connected, also after a lost
   connection, and only registration commands go out before that.
+- **Only the registration whose code could not be sent is undone.** If somebody else had
+  registered the name by then, that account was deleted, and so was one that had been
+  verified all the same. The same went for registrations that nobody completed in time.
+- **Nobody is told that they are logged in to an account that was deleted a moment ago.**
+  The login fails now. Before, they were logged in and out again.
 
 ## [1.16.1] — 2026-12-24
 

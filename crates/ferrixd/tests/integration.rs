@@ -12586,6 +12586,59 @@ async fn a_client_cannot_stay_by_asking_for_more_and_more_codes() {
     assert!(ctx.server.accounts.exists("second"));
 }
 
+/// The registration whose code could not be sent is undone, but no other one
+/// that has the name by then, nor one that was completed all the same.
+#[tokio::test]
+async fn a_failed_mail_undoes_only_its_own_registration() {
+    for (port, then) in [(13550, "stays"), (13551, "another"), (13552, "verified")] {
+        let ctx = test_context();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = deliver_on_command(dir.path());
+        config.command[2] += &format!("; touch {}/done; exit 1", dir.path().display());
+        ctx.server.registration.set_config(config);
+        let mut ida = Conn::spawn(ctx.clone(), port);
+        ida.send("CAP REQ :standard-replies").await;
+        ida.expect("ACK").await;
+        ida.send("REGISTER ida ida@example.org first-secret").await;
+        ida.expect("REGISTER VERIFICATION_REQUIRED ida").await;
+        let accounts = &ctx.server.accounts;
+        let first = accounts.info("ida").unwrap().created_ms;
+        match then {
+            "another" => {
+                assert!(ctx.server.drop_account("ida", None, true));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let mail = Some("new@example.org".to_owned());
+                accounts.register("ida", pw("pw"), mail, None).unwrap();
+                // Not verified either.
+                accounts.update_managed("ida", |r| r.verified = false);
+            }
+            "verified" => {
+                // (The mail got through, and only then was there an error.)
+                accounts.update_managed("ida", |r| {
+                    r.verified = true;
+                    r.pending = None;
+                });
+            }
+            _ => {}
+        }
+        std::fs::write(dir.path().join("go"), "no").unwrap();
+        if then == "verified" {
+            wait_for("the delivery to end", || dir.path().join("done").exists()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let told = ida.sync().await;
+            assert!(!told.contains("DELIVERY_FAILED"), "{told}");
+        } else {
+            ida.expect("FAIL VERIFY DELIVERY_FAILED ida").await;
+        }
+        let now = accounts.info("ida").map(|i| i.created_ms);
+        match then {
+            "stays" => assert_eq!(now, None),
+            "another" => assert!(now.is_some_and(|now| now != first), "{now:?}"),
+            _ => assert_eq!(now, Some(first)),
+        }
+    }
+}
+
 /// A new address that cannot be reached is no reason to lose the account.
 #[tokio::test]
 async fn a_failed_mail_to_a_new_address_leaves_the_account() {

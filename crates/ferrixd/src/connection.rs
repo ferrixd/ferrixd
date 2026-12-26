@@ -1104,11 +1104,14 @@ mod race_tests {
                 register(server);
                 // The user is the new owner's by now.
                 let user = server.find_client("bob").unwrap();
-                user.log_in(crate::state::Login {
-                    account: "bob".to_owned(),
-                    created_ms: server.accounts.info("bob").map(|i| i.created_ms),
-                    began: server.config_removals(),
-                });
+                user.log_in(
+                    crate::state::Login {
+                        account: "bob".to_owned(),
+                        created_ms: server.accounts.info("bob").map(|i| i.created_ms),
+                        began: server.config_removals(),
+                    },
+                    |_| false,
+                );
             });
             old.send(&["CAP END", "PING :there"]).await;
             let got = old.until("PONG").await;
@@ -1192,7 +1195,7 @@ mod race_tests {
                 .register("bob", "bob", mail, code.map(pending))
                 .unwrap();
         };
-        for (point, verify) in [("registered", false), ("registered", true), ("code", true)] {
+        for (point, verify) in [("login", false), ("login", true), ("code", true)] {
             for then in ["stays", "gone", "another", "configured"] {
                 let case = format!("{point} {verify} {then}");
                 let server = server(&[], &required(false));
@@ -1249,6 +1252,93 @@ mod race_tests {
         }
     }
 
+    /// Whose account goes while they log in is not told that they are logged
+    /// in, and stays logged in to the one before, if there was one.
+    #[tokio::test]
+    async fn a_login_fails_if_its_account_goes_meanwhile() {
+        for before in [false, true] {
+            for then in ["gone", "another", "configured"] {
+                let case = format!("{before} {then}");
+                let server = server(&["eve"], &required(false));
+                let register = |server: &Arc<Server>| {
+                    let accounts = &server.accounts;
+                    accounts.register("bob", "bob", None, None).unwrap();
+                };
+                register(&server);
+                let mut client = if before {
+                    Client::connected(&server, "eve", "").await
+                } else {
+                    let mut guest = Client::new(&server);
+                    guest
+                        .send(&["CAP REQ :sasl", "NICK eve", "USER eve 0 * :x", "CAP END"])
+                        .await;
+                    guest.until(" 001 ").await;
+                    guest
+                };
+                let came = at(&server, "login", move |server| {
+                    if then == "configured" {
+                        return configure(server, &["eve", "bob"], &required(false));
+                    }
+                    assert!(server.drop_account("bob", None, true));
+                    if then == "another" {
+                        std::thread::sleep(Duration::from_millis(5));
+                        register(server);
+                    }
+                });
+                client.send(&["AUTHENTICATE PLAIN"]).await;
+                client.until("AUTHENTICATE +").await;
+                let plain = base64::engine::general_purpose::STANDARD.encode("bob\0bob\0bob");
+                client
+                    .send(&[&format!("AUTHENTICATE {plain}"), "PING :there"])
+                    .await;
+                let got = client.until("PONG").await;
+                assert!(came.load(Ordering::SeqCst), "{case}");
+                assert!(got.contains(" 904 "), "{case}: {got}");
+                for not in [" 900 ", " 901 ", " 903 "] {
+                    assert!(!got.contains(not), "{case}: {got}");
+                }
+                let user = server.find_client("eve").unwrap();
+                let account = user.data.lock().account.clone();
+                assert_eq!(account.as_deref(), before.then_some("eve"), "{case}");
+            }
+        }
+    }
+
+    /// Registrations whose time is up are deleted one after the other. Whoever
+    /// has one of the names by its turn keeps it.
+    #[test]
+    fn the_end_of_a_registration_spares_its_successor() {
+        let server = server(&[], &required(false));
+        for name in ["bob", "eve"] {
+            let pending = crate::account::PendingVerification {
+                code_hash: crate::verify::hash_code("111111"),
+                expires_ms: 1,
+                new_email: None,
+            };
+            let mail = Some("x@example.org".to_owned());
+            let accounts = &server.accounts;
+            accounts.register(name, "bob", mail, None).unwrap();
+            accounts.update_managed(name, |r| {
+                r.verified = false;
+                r.pending = Some(pending.clone());
+            });
+        }
+        let came = at(&server, "dropped", |server| {
+            // (Either may be the first.)
+            for name in ["bob", "eve"] {
+                if server.accounts.exists(name) {
+                    assert!(server.drop_account(name, None, true));
+                    std::thread::sleep(Duration::from_millis(5));
+                    let accounts = &server.accounts;
+                    accounts.register(name, "new", None, None).unwrap();
+                }
+            }
+        });
+        assert_eq!(server.expire_unverified_accounts(), 1);
+        assert!(came.load(Ordering::SeqCst));
+        assert_eq!(server.accounts.names().len(), 1);
+    }
+
     /// Nor does deleting an account log out who has registered its name
     /// again by the time that the logins are looked at.
     #[tokio::test]
@@ -1267,11 +1357,14 @@ mod race_tests {
             register(server, "bob");
             // Eve's connection is the new owner's.
             let user = server.find_client("eve").unwrap();
-            user.log_in(crate::state::Login {
-                account: "bob".to_owned(),
-                created_ms: server.accounts.info("bob").map(|i| i.created_ms),
-                began: server.config_removals(),
-            });
+            user.log_in(
+                crate::state::Login {
+                    account: "bob".to_owned(),
+                    created_ms: server.accounts.info("bob").map(|i| i.created_ms),
+                    began: server.config_removals(),
+                },
+                |_| false,
+            );
         });
         assert!(server.drop_account("bob", None, true));
         assert!(came.load(Ordering::SeqCst));
