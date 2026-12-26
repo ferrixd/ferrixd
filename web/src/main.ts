@@ -8,7 +8,7 @@ import { effect, signal } from '@bquery/bquery/reactive';
 
 import './styles.css';
 import { isUndelivered, registerBefore, verifyBefore } from './account';
-import { loadConfig } from './config';
+import { loadConfig, noteAccountRequired } from './config';
 import { clearDrafts } from './drafts';
 import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
@@ -648,6 +648,8 @@ async function main(): Promise<void> {
       chat.toast(msg.params.at(-1) ?? text);
     };
     client.onMessage((msg) => {
+      // (Before the welcome is complete, the list may be, too.)
+      if (msg.command === '376' || msg.command === '422' || (msg.command === '005' && welcomed)) noteAccountRequired(config, login.url, client.isupport);
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
         // A reconnect: the server may have been upgraded meanwhile.

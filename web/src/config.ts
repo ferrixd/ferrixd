@@ -29,6 +29,13 @@ export interface ServerConfig {
   emailVerification?: boolean;
 }
 
+/** Take what the server at `url` says about it now (`ISUPPORT`), which can
+ * change while connected. */
+export function noteAccountRequired(config: ServerConfig, url: string, isupport: ReadonlyMap<string, string>): void {
+  if (isupport.has('draft/ACCOUNTREQUIRED')) config.accountRequired.add(url);
+  else config.accountRequired.delete(url);
+}
+
 export async function loadConfig(): Promise<ServerConfig> {
   const fallback: ServerConfig = { registration: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false, accountRequired: new Set() };
   try {

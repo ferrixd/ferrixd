@@ -12332,6 +12332,40 @@ async fn a_client_is_told_that_its_code_could_not_be_sent() {
     assert!(!ctx.server.accounts.exists("gina") && !ctx.server.accounts.exists("hugo"));
 }
 
+/// One that is quickly done does not make up for another that is not.
+#[tokio::test]
+async fn a_client_waits_for_every_code_it_asked_for() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(3);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = deliver_on_command(dir.path());
+    let slow = config.command[2].clone();
+    config.command[2] = format!("[ \"$FERRIXD_ACCOUNT\" = quick ] || {{ {slow}; }}");
+    ctx.server.registration.set_config(config);
+    let mut gina = Conn::spawn(ctx.clone(), 13538);
+    gina.send("CAP LS 302").await;
+    gina.send("CAP REQ :standard-replies").await;
+    gina.expect("ACK").await;
+    for name in ["slow", "quick"] {
+        gina.send(&format!("REGISTER {name} {name}@example.org {name}-secret"))
+            .await;
+        gina.expect(&format!("REGISTER VERIFICATION_REQUIRED {name}"))
+            .await;
+    }
+    let mut idle = Conn::spawn(ctx.clone(), 13539);
+    tokio::time::sleep(ctx.registration_timeout).await;
+    assert!(
+        until_closed(&mut idle)
+            .await
+            .contains("Registration timeout")
+    );
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    let told = until_closed(&mut gina).await;
+    assert!(told.contains("FAIL VERIFY DELIVERY_FAILED slow "), "{told}");
+    assert!(!told.contains("DELIVERY_FAILED quick"), "{told}");
+    assert!(ctx.server.accounts.exists("quick") && !ctx.server.accounts.exists("slow"));
+}
+
 /// A new address that cannot be reached is no reason to lose the account.
 #[tokio::test]
 async fn a_failed_mail_to_a_new_address_leaves_the_account() {

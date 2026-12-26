@@ -62,8 +62,9 @@ pub struct Session {
     pub registered: bool,
     /// Failed `VERIFY` attempts on this connection (brute-force guard).
     pub verify_failures: u8,
-    /// The delivery of a verification code this connection asked for.
-    pub(crate) delivery: Option<tokio::task::AbortHandle>,
+    /// Held by every delivery of a verification code this connection asked
+    /// for, while it lasts.
+    pub(crate) deliveries: Arc<()>,
     /// Failed SASL/`OPER` credential checks on this connection; the
     /// connection is closed after a few (see [`crate::authlimit`] for the
     /// per-network count that survives reconnects).
@@ -396,7 +397,7 @@ impl Session {
             is_service: false,
             internal: false,
             verify_failures: 0,
-            delivery: None,
+            deliveries: Arc::default(),
             auth_failures: 0,
             auth_slot: None,
             attempted_nick: None,
@@ -1110,7 +1111,7 @@ impl Session {
     /// cannot be delivered, so the connection stays until that is known.
     #[must_use]
     pub fn awaits_delivery(&self) -> bool {
-        self.delivery.as_ref().is_some_and(|d| !d.is_finished())
+        Arc::strong_count(&self.deliveries) > 1
     }
 
     /// The client's logged-in account name, if any.

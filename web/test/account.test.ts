@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { changePassword, endLogins, minPasswordLength, registerBefore, resetPassword, verifyBefore } from '../src/account';
+import { noteAccountRequired } from '../src/config';
 import type { Message } from '../src/irc/message';
 import { accountSettings } from '../src/ui/account-settings';
 import { Scope } from '../src/ui/dom';
@@ -392,6 +393,25 @@ describe('a server that requires an account', () => {
     // Not known: only where one is stuck without it.
     expect(hidden({})).toBe(false);
     expect(hidden({}, 'https://y/irc')).toBe(true);
+  });
+
+  it('is so for as long as it says so', () => {
+    const { chat, feed } = fakeChat();
+    const { client } = chat;
+    const servers = { ...config, accountRequired: new Set(['https://y/irc']) };
+    client.onMessage((msg) => void (msg.command === '005' && noteAccountRequired(servers, here, client.isupport)));
+    const after = (tokens: string) => {
+      feed(`:srv 005 me ${tokens} :are supported by this server`);
+      // The other one has nothing to do with it.
+      expect(servers.accountRequired.has('https://y/irc')).toBe(true);
+      return servers.accountRequired.has(here);
+    };
+    expect(after('NICKLEN=30')).toBe(false);
+    expect(after('draft/ACCOUNTREQUIRED')).toBe(true);
+    // Something else changes, then this.
+    expect(after('-VAPID')).toBe(true);
+    expect(after('-draft/ACCOUNTREQUIRED')).toBe(false);
+    expect(after('draft/ACCOUNTREQUIRED')).toBe(true);
   });
 
   it('is recognised when it refuses the connection', () => {

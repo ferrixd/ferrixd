@@ -223,7 +223,7 @@ impl Session {
     /// Send `code` to `email` in the background. If delivery fails the user
     /// is told; a fresh registration is then rolled back so the name is free
     /// again. (Not with `FAIL REGISTER`: clients count the answers to it.)
-    fn spawn_code_delivery(&mut self, account: &str, email: &str, code: String, rollback: bool) {
+    fn spawn_code_delivery(&self, account: &str, email: &str, code: String, rollback: bool) {
         let server = self.server.clone();
         let entry = self.entry.clone();
         let policy = server.registration.config();
@@ -235,7 +235,8 @@ impl Session {
             email: email.to_owned(),
             code,
         };
-        let delivery = tokio::spawn(async move {
+        let running = self.deliveries.clone();
+        tokio::spawn(async move {
             if let Err(err) = verify::deliver(&policy, &message).await {
                 tracing::warn!(
                     event = "account.verification_failed",
@@ -260,8 +261,8 @@ impl Session {
                     message.account
                 )));
             }
+            drop(running);
         });
-        self.delivery = Some(delivery.abort_handle());
     }
 
     /// `VERIFY <account> <code>` — complete a registration (and log in) or
