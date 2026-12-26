@@ -28,11 +28,21 @@ pub struct File {
 pub fn file(content_type: &str, mut body: Vec<u8>) -> Option<File> {
     let delimiter = format!("\r\n--{}", boundary(content_type)?);
     let find = memmem::Finder::new(&delimiter);
+    // Where the next boundary is, from `from` on. Text of a file can start
+    // like one: only a line end or `--` makes it a boundary.
+    let next = |body: &[u8], from: usize| {
+        find.find_iter(body.get(from..)?)
+            .map(|at| from + at)
+            .find(|at| {
+                let rest = &body[at + delimiter.len()..];
+                rest.starts_with(b"\r\n") || rest.starts_with(b"--")
+            })
+    };
     // The first boundary may stand at the very start, without a line end.
     let mut at = if body.starts_with(&delimiter.as_bytes()[2..]) {
         delimiter.len() - 2
     } else {
-        find.find(&body)? + delimiter.len()
+        next(&body, 0)? + delimiter.len()
     };
     loop {
         // `--` after a boundary ends the form.
@@ -42,7 +52,7 @@ pub fn file(content_type: &str, mut body: Vec<u8>) -> Option<File> {
         let head_len = memmem::find(part.get(..part.len().min(MAX_FRAMING))?, b"\r\n\r\n")?;
         let head = std::str::from_utf8(&part[..head_len]).ok()?;
         let data = start + head_len + 4;
-        let end = data + find.find(body.get(data..)?)?;
+        let end = next(&body, data)?;
         if let Some(name) = header(head, "content-disposition").and_then(file_name) {
             let mime = header(head, "content-type")
                 .unwrap_or("application/octet-stream")
@@ -113,6 +123,16 @@ mod tests {
         assert_eq!(got.name, "a;b \"c\".png");
         assert_eq!(got.mime, "image/png");
         assert_eq!(got.data, b"\0PNG\r\n--x\r\n");
+    }
+
+    #[test]
+    fn a_line_that_starts_like_a_boundary_belongs_to_the_file() {
+        let got = form(
+            "------Form7\nContent-Disposition: form-data; name=\"f\"; filename=\"e\"\n\n\
+             a\n------Form7x\nb\n------Form7--",
+        )
+        .unwrap();
+        assert_eq!(got.data, b"a\r\n------Form7x\r\nb");
     }
 
     #[test]
