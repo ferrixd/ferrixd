@@ -38,6 +38,38 @@ test('a remembered login survives a reload', async ({ page, server }) => {
   await expect(page.getByRole('button', { name: new RegExp(`#${account}`) }).first()).toBeVisible();
 });
 
+test('registering with "Remember me" is done only once the login is saved', async ({ page, server, context }) => {
+  const account = unique('cat');
+  // The server's answer to `REGISTER`, and what follows it, waits for `answer`.
+  const waiting: (() => void)[] = [];
+  let holding = true;
+  await page.routeWebSocket(/./, (ws) => {
+    const upstream = ws.connectToServer();
+    ws.onMessage((message) => upstream.send(message));
+    upstream.onMessage((message) => {
+      if (holding && (waiting.length || String(message).includes('REGISTER SUCCESS'))) waiting.push(() => ws.send(message));
+      else ws.send(message);
+    });
+  });
+  const answer = () => {
+    holding = false;
+    for (const send of waiting.splice(0)) send();
+  };
+
+  // Without the answer there is no login to save: `register` gives up on it,
+  // although the app is there.
+  await expect(register(page, server, account, PASSWORD, true)).rejects.toThrow('fxlt1.');
+  await expect(page.locator('.shell')).toBeVisible();
+  expect(waiting.length).toBeGreaterThan(0);
+
+  answer();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('ferrix.login'))).toContain('fxlt1.');
+  const second = await context.newPage();
+  await second.goto(server.url);
+  await expect(second.locator('.shell')).toBeVisible();
+  await expect(second.locator('.sidebar')).toContainText(account);
+});
+
 test('explains a nickname the server would refuse', async ({ page, server }) => {
   await page.goto(server.url);
   await page.locator('#login-nick').fill('1 bad nick');
