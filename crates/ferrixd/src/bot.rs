@@ -166,6 +166,7 @@ async fn bot_task(
     }
     let peer: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 0));
     let mut session = Session::new(server.clone(), entry.clone(), peer, None);
+    session.internal = true;
     run(&mut session, "CAP REQ :message-tags server-time");
     let mut nick = config.nick.clone();
     for _ in 0..4 {

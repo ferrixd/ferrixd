@@ -179,6 +179,8 @@ export class IrcClient {
   /** The server asked to try the login again later (a retryable 904) and
    * the client is backing off to do so: not a failure to report. */
   authRetry = false;
+  /** The server lets nobody connect without an account, and we had none. */
+  accountRequired = false;
   /** The secret the last SASL attempt sent as its PLAIN password (a
    * password or a login token): what a 904 rejected, even if the stored
    * credentials changed meanwhile. */
@@ -885,6 +887,10 @@ export class IrcClient {
         this.lastError.value = msg.params[0] ?? 'Disconnected';
         break;
       case 'FAIL':
+        if (msg.params[0] === '*' && msg.params[1] === 'ACCOUNT_REQUIRED') {
+          this.accountRequired = true;
+          throw new FatalError(t('login.accountRequired'));
+        }
         if (msg.params[0] === 'AUTHENTICATE' || (this.state.value === 'registering' && msg.params[0] === 'NICK')) {
           throw new FatalError(msg.params.at(-1) ?? t('errors.login'));
         }

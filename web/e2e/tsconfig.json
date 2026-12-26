@@ -3,6 +3,7 @@
   "compilerOptions": {
     "allowImportingTsExtensions": true,
     "noEmit": true,
+    "erasableSyntaxOnly": true,
     "types": ["node"]
   },
   "include": ["*.ts", "../playwright.config.ts"]

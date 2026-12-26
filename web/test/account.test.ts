@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { changePassword, endLogins, minPasswordLength, resetPassword } from '../src/account';
+import { changePassword, endLogins, minPasswordLength, registerBefore, resetPassword, verifyBefore } from '../src/account';
+import { noteAccountRequired } from '../src/config';
 import type { Message } from '../src/irc/message';
 import { accountSettings } from '../src/ui/account-settings';
 import { Scope } from '../src/ui/dom';
@@ -141,7 +142,7 @@ describe('a forgotten password', () => {
       line === 'ACCOUNT RESET alice' ? ':srv NOTE ACCOUNT RESET_REQUESTED alice :sent' : line === 'ACCOUNT RESET alice 4711 new-password' ? ':srv NOTE ACCOUNT PASSWORD_CHANGED alice :ok' : line.startsWith('ACCOUNT') ? ':srv FAIL ACCOUNT INVALID_CODE alice :Invalid' : undefined;
     const scope = new Scope();
     // (The test DOM does not take `wss:` for an address.)
-    const config = { registration: true, calls: false, e2ee: false, websocketUrl: 'https://x/irc', minPasswordLength: 8, passwordReset: true };
+    const config = { registration: true, calls: false, e2ee: false, websocketUrl: 'https://x/irc', minPasswordLength: 8, passwordReset: true, accountRequired: new Set<string>() };
     document.body.append(loginView(scope, config, { account: 'alice' }, () => null, (_result: LoginResult) => undefined));
     const submit = async () => {
       document.querySelector('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
@@ -166,13 +167,301 @@ describe('a forgotten password', () => {
 
   it('is only offered where the server can send e-mail', () => {
     const scope = new Scope();
-    document.body.append(loginView(scope, { registration: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false }, { account: 'alice' }, () => null, () => undefined));
+    document.body.append(loginView(scope, { registration: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false, accountRequired: new Set() }, { account: 'alice' }, () => null, () => undefined));
     expect(document.querySelector<HTMLElement>('.forgot')?.hidden).toBe(true);
     scope.dispose();
+  });
+
+  it('has a counterpart for registering before connecting', async () => {
+    answer = (line) =>
+      line === 'REGISTER alice a@example.org secret-1' ? ':srv REGISTER VERIFICATION_REQUIRED alice :Check your mail' : line === 'REGISTER bob * secret-1' ? ':srv REGISTER SUCCESS bob :Created' : line.startsWith('REGISTER') ? ':srv FAIL REGISTER ACCOUNT_EXISTS carol :Account already exists' : line === 'VERIFY alice 4711' ? ':srv VERIFY SUCCESS alice :ok' : line.startsWith('VERIFY') ? ':srv FAIL VERIFY INVALID_CODE alice :Invalid' : undefined;
+    expect(await registerBefore('wss://x/irc', 'alice', 'a@example.org', 'secret-1')).toEqual({ done: 'VERIFICATION_REQUIRED' });
+    expect(await registerBefore('wss://x/irc', 'bob', '', 'secret-1')).toEqual({ done: 'SUCCESS' });
+    expect((await registerBefore('wss://x/irc', 'carol', '', 'secret-1')).refused).toBe('Account already exists');
+    expect((await verifyBefore('wss://x/irc', 'alice', '1')).refused).toBe('The code is wrong or has expired.');
+    expect(await verifyBefore('wss://x/irc', 'alice', '4711')).toEqual({ done: 'VERIFIED' });
+    // Neither logs in: the connection ends without a nick.
+    expect(lines.some((l) => /^(NICK|USER|CAP END)/.test(l))).toBe(false);
+  });
+
+  it('waits 20 seconds for the answer, and no longer', async () => {
+    vi.useFakeTimers();
+    try {
+      let late = 19_900;
+      vi.stubGlobal('WebSocket', class extends Socket {
+        override send(line: string) {
+          if (line.startsWith('REGISTER')) setTimeout(() => this.onmessage?.({ data: ':srv REGISTER VERIFICATION_REQUIRED alice :sent' }), late);
+        }
+      });
+      const slow = registerBefore('wss://x/irc', 'alice', 'a@example.org', 'secret-1');
+      await vi.advanceTimersByTimeAsync(19_900);
+      expect(await slow).toEqual({ done: 'VERIFICATION_REQUIRED' });
+      late = 60_000;
+      const never = registerBefore('wss://x/irc', 'alice', 'a@example.org', 'secret-1');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await never).refused).toContain('No answer');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  describe('whose code cannot be sent', () => {
+    let socket: Socket;
+    const closed = vi.fn();
+    const required = ':srv REGISTER VERIFICATION_REQUIRED alice :sent';
+    const failed = ':srv FAIL VERIFY DELIVERY_FAILED alice :Could not send';
+    beforeEach(() => {
+      closed.mockClear();
+      vi.stubGlobal('WebSocket', class extends Socket {
+        constructor() {
+          super();
+          socket = this;
+        }
+        override close() {
+          closed();
+          this.onclose?.();
+        }
+        onclose?: () => void;
+      });
+    });
+    const register = (tell: () => void, until: AbortSignal) => registerBefore('wss://x/irc', 'alice', 'a@example.org', 'secret-1', { tell, until });
+    const hear = (data: string) => socket.onmessage?.({ data });
+
+    it('is told later, once, on the connection that stays for it', async () => {
+      answer = (line) => (line.startsWith('REGISTER') ? required : undefined);
+      const tell = vi.fn();
+      expect(await register(tell, new AbortController().signal)).toEqual({ done: 'VERIFICATION_REQUIRED' });
+      expect(closed).not.toHaveBeenCalled();
+      hear('PING :still-there');
+      expect(lines.at(-1)).toMatch(/^PONG :?still-there$/);
+      // Neither of these says that.
+      hear(':srv NOTICE * :Something else\r\n:srv FAIL VERIFY INVALID_CODE alice :Invalid');
+      hear(':srv FAIL REGISTER ACCOUNT_EXISTS alice :Exists');
+      expect(tell).not.toHaveBeenCalled();
+      hear(failed);
+      hear(failed);
+      expect(tell).toHaveBeenCalledOnce();
+      expect(closed).toHaveBeenCalled();
+    });
+
+    it('is told also when it fails at once', async () => {
+      answer = (line) => (line.startsWith('REGISTER') ? `${required}\r\n${failed}` : undefined);
+      const tell = vi.fn();
+      expect(await register(tell, new AbortController().signal)).toEqual({ done: 'VERIFICATION_REQUIRED' });
+      expect(tell).toHaveBeenCalledOnce();
+    });
+
+    it('is not told any more once the screen is left, and the connection ends', async () => {
+      answer = (line) => (line.startsWith('REGISTER') ? required : undefined);
+      const tell = vi.fn();
+      const left = new AbortController();
+      await register(tell, left.signal);
+      left.abort();
+      expect(closed).toHaveBeenCalledOnce();
+      hear(failed);
+      expect(tell).not.toHaveBeenCalled();
+    });
+
+    it('needs no connection after any other answer', async () => {
+      for (const last of [':srv REGISTER SUCCESS alice :ok', ':srv FAIL REGISTER ACCOUNT_EXISTS alice :Exists']) {
+        closed.mockClear();
+        answer = (line) => (line.startsWith('REGISTER') ? last : undefined);
+        await register(() => undefined, new AbortController().signal);
+        expect(closed).toHaveBeenCalledOnce();
+      }
+      // Nor if it was left while waiting for the answer.
+      closed.mockClear();
+      answer = (line) => (line.startsWith('REGISTER') ? required : undefined);
+      await register(() => undefined, AbortSignal.abort());
+      expect(closed).toHaveBeenCalledOnce();
+    });
+
+    it('is not told that when only the connection is lost', async () => {
+      answer = (line) => (line.startsWith('REGISTER') ? required : undefined);
+      const tell = vi.fn();
+      await register(tell, new AbortController().signal);
+      (socket as Socket & { onclose?: () => void }).onclose?.();
+      expect(tell).not.toHaveBeenCalled();
+    });
   });
 
   it('says so when the server does not answer', async () => {
     answer = () => undefined;
     expect((await resetPassword('wss://x/irc', 'alice', undefined, undefined, 5)).refused).toContain('No answer');
+  });
+});
+
+describe('a server that requires an account', () => {
+  // (The test DOM does not take `wss:` for an address.)
+  const here = 'https://x/irc';
+  const config = { registration: true, accountRequired: new Set([here]), calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false };
+  const tabs = () => [...document.querySelectorAll<HTMLElement>('[role=tab]')].filter((x) => !x.hidden).map((x) => x.textContent);
+  const selected = () => document.querySelector('[aria-selected=true]')?.textContent;
+  const type = (id: string, value: string) => {
+    const input = document.getElementById(id) as HTMLInputElement;
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+  };
+
+  it('offers login and registration, but no guest session', () => {
+    const scope = new Scope();
+    document.body.append(loginView(scope, { ...config, websocketUrl: here }, {}, () => null, () => undefined));
+    expect(tabs()).toEqual(['Log in with an account', 'Create an account']);
+    expect(selected()).toBe('Log in with an account');
+    expect(document.body.textContent).toContain('only be used with an account');
+    // The arrow keys do not lead there either.
+    const list = document.querySelector('[role=tablist]')!;
+    for (const left of ['Create an account', 'Log in with an account']) {
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }));
+      expect(selected()).toBe(left);
+    }
+    scope.dispose();
+  });
+
+  it('takes one attempt at a time while an account is registered', async () => {
+    const answers: (() => void)[] = [];
+    const submit = vi.fn(() => new Promise<void>((resolve) => answers.push(resolve)));
+    const retry = vi.fn();
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, { url: here, nick: 'alice', account: 'alice' }, () => null, submit, retry, 'register'));
+    const form = document.querySelector('form')!;
+    const again = [...form.querySelectorAll('button')].find((b) => b.textContent === 'Try again with the saved login')!;
+    const send = () => form.dispatchEvent(new Event('submit', { cancelable: true }));
+    send();
+    expect(form.inert).toBe(true);
+    // Neither once more, nor a login instead.
+    send();
+    document.querySelector<HTMLElement>('#login-tab-account')!.click();
+    send();
+    again.click();
+    expect([submit.mock.calls.length, retry.mock.calls.length]).toEqual([1, 0]);
+    answers[0]!();
+    await settled();
+    expect(form.inert).toBe(false);
+    send();
+    expect(submit).toHaveBeenCalledTimes(2);
+    scope.dispose();
+  });
+
+  it('leaves the form as it is after a login that says nothing about its end', () => {
+    const submit = vi.fn();
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, { url: here, account: 'alice' }, () => null, submit));
+    const form = document.querySelector('form')!;
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect([submit.mock.calls.length, form.inert]).toEqual([2, false]);
+    scope.dispose();
+  });
+
+  it('is no reason to ask for an account on another one', () => {
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, { url: here }, () => null, () => undefined));
+    const hint = [...document.querySelectorAll<HTMLElement>('.login-hint')].find((x) => x.textContent?.includes('only be used'))!;
+    expect([tabs().length, hint.hidden]).toEqual([2, false]);
+    type('login-url', 'https://y/irc');
+    expect([tabs().length, hint.hidden]).toEqual([3, true]);
+    document.querySelector<HTMLElement>('#login-tab-nick')!.click();
+    expect(selected()).toBe('Connect without an account');
+    // And back, with a blank typed along: not left on the hidden tab.
+    type('login-url', ` ${here} `);
+    expect([tabs().length, hint.hidden, selected()]).toEqual([2, false, 'Log in with an account']);
+    scope.dispose();
+  });
+
+  it('lets a code left for later be entered from the login screen', async () => {
+    const lines: string[] = [];
+    vi.stubGlobal('WebSocket', class {
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      constructor() {
+        queueMicrotask(() => this.onopen?.());
+      }
+      send(line: string) {
+        lines.push(line.trim());
+        if (line.startsWith('VERIFY')) queueMicrotask(() => this.onmessage?.({ data: line.includes(' 4711') ? ':srv VERIFY SUCCESS alice :ok' : ':srv FAIL VERIFY INVALID_CODE alice :Invalid' }));
+      }
+      close() {}
+    });
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, { url: here }, () => null, () => undefined));
+    const link = document.querySelector<HTMLButtonElement>('.enter-code')!;
+    // Whose code it is has to be known.
+    link.click();
+    expect(document.querySelector('#verify-code')).toBeNull();
+    type('login-account', 'alice');
+    link.click();
+    const submit = async (code: string) => {
+      type('verify-code', code);
+      document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+      await settled();
+      await settled();
+    };
+    await submit('1');
+    expect(document.querySelector('[role=alert]')!.textContent).toBe('The code is wrong or has expired.');
+    await submit('4711');
+    expect(lines.filter((l) => l.startsWith('VERIFY'))).toEqual(['VERIFY alice 1', 'VERIFY alice 4711']);
+    // Back at the login, where only the password is missing.
+    expect((document.getElementById('login-account') as HTMLInputElement).value).toBe('alice');
+    expect(document.activeElement?.id).toBe('login-password');
+    // It can be left again, too.
+    link.click();
+    [...document.querySelectorAll('button')].find((b) => b.textContent === 'Verify later')!.click();
+    expect(document.activeElement).toBe(link);
+    // Also while the answer is on its way, which is of no interest then.
+    link.click();
+    type('verify-code', '4711');
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    [...document.querySelectorAll('button')].find((b) => b.textContent === 'Verify later')!.click();
+    await settled();
+    await settled();
+    expect(lines.filter((l) => l === 'VERIFY alice 4711')).toHaveLength(2);
+    expect(document.activeElement).toBe(link);
+    scope.dispose();
+    vi.unstubAllGlobals();
+  });
+
+  it('is offered to enter a code only where there are codes', () => {
+    const hidden = (more: object, url = here) => {
+      const scope = new Scope();
+      document.body.replaceChildren(loginView(scope, { ...config, ...more }, { url, account: 'alice' }, () => null, () => undefined));
+      const link = document.querySelector<HTMLElement>('.enter-code')!;
+      const onAccount = link.hidden;
+      document.querySelector<HTMLElement>('#login-tab-register')!.click();
+      expect(link.hidden).toBe(true);
+      scope.dispose();
+      return onAccount;
+    };
+    // Also without the reset of passwords, and where guests are welcome.
+    expect(hidden({ emailVerification: true, passwordReset: false }, 'https://y/irc')).toBe(false);
+    expect(hidden({ emailVerification: false })).toBe(true);
+    // Not known: only where one is stuck without it.
+    expect(hidden({})).toBe(false);
+    expect(hidden({}, 'https://y/irc')).toBe(true);
+  });
+
+  it('is so for as long as it says so', () => {
+    const { chat, feed } = fakeChat();
+    const { client } = chat;
+    const servers = { ...config, accountRequired: new Set(['https://y/irc']) };
+    client.onMessage((msg) => void (msg.command === '005' && noteAccountRequired(servers, here, client.isupport)));
+    const after = (tokens: string) => {
+      feed(`:srv 005 me ${tokens} :are supported by this server`);
+      // The other one has nothing to do with it.
+      expect(servers.accountRequired.has('https://y/irc')).toBe(true);
+      return servers.accountRequired.has(here);
+    };
+    expect(after('NICKLEN=30')).toBe(false);
+    expect(after('draft/ACCOUNTREQUIRED')).toBe(true);
+    // Something else changes, then this.
+    expect(after('-VAPID')).toBe(true);
+    expect(after('-draft/ACCOUNTREQUIRED')).toBe(false);
+    expect(after('draft/ACCOUNTREQUIRED')).toBe(true);
+  });
+
+  it('is recognised when it refuses the connection', () => {
+    const { chat, feed } = fakeChat();
+    expect(() => feed(':srv FAIL * ACCOUNT_REQUIRED :You must log in')).toThrow('only be used with an account');
+    expect(chat.client.accountRequired).toBe(true);
   });
 });

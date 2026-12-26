@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.17 | `[account_registration] required` |
 | 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
 | 1.11 | `[persistence] retain_messages` |
@@ -117,7 +118,7 @@ All fields optional; defaults shown. See also
 | `max_tag_bytes` | int | `4094` | budget for a client's message-tags section (the IRCv3 client limit); longer input is refused with `417 ERR_INPUTTOOLONG` |
 | `max_body_bytes` | int | `512` | wire budget for the message body (RFC 1459) |
 | `max_line_bytes` | int | `8704` | fatal frame length — longer frames drop the connection; must be ≥ `max_tag_bytes + max_body_bytes` |
-| `registration_timeout_secs` | int | `30` | seconds a connection may stay unregistered |
+| `registration_timeout_secs` | int | `30` | seconds a connection may stay unregistered; longer only while a verification code for it is being sent |
 | `handshake_timeout_secs` | int | `15` | TLS handshake budget |
 | `ping_interval_secs` | int | `120` | idle seconds before a server `PING`; a second missed interval disconnects |
 | `max_clients_per_ip` | int | `10` | simultaneous connections per source (IPv4 address or IPv6 /64) |
@@ -146,7 +147,10 @@ SASL seed accounts. See [Accounts & SASL](/guide/accounts).
 | `fingerprints` | array of string | `[]` | permitted TLS client-cert SHA-256 fingerprints (lowercase hex) for SASL EXTERNAL |
 
 `REHASH`-reloadable. Self-registered accounts (via `REGISTER`) are stored
-in `[persistence]` and merged on top.
+in `[persistence]` and merged on top. Whoever is logged in to an account that
+you take out is logged out, and disconnected where an account is
+[required](/guide/accounts#only-with-an-account). A new password counts for the
+next login only.
 
 ## `[[operators]]` — optional, repeatable {#operators-optional-repeatable}
 
@@ -232,6 +236,7 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
+| `required` | bool | `false` | nobody can connect without logging in to an account ([Accounts](/guide/accounts#only-with-an-account)); sent as `ISUPPORT draft/ACCOUNTREQUIRED` |
 | `verification` | string | `"none"` | `"none"` (accounts usable at once), `"smtp"` or `"command"` (code must be confirmed with `VERIFY`; the cap advertises `email-required`) |
 | `code_ttl_secs` | int | `86400` | how long a code is valid; an account still unverified then is deleted |
 | `code_length` | int | `8` | code length, 6–32 |

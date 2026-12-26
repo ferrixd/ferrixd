@@ -12268,6 +12268,949 @@ async fn an_invite_outlasts_a_join_a_plugin_refused() {
     assert!(reply(&mut bob, "JOIN #c").await.contains(" 473 "));
 }
 
+/// Everything up to the end of a connection that the server closes.
+async fn until_closed(conn: &mut Conn) -> String {
+    conn.expect("ERROR ").await
+}
+
+const REQUIRED: &str = "[[accounts]]\nname = \"alice\"\npassword = \"alice-secret\"\n\
+    [account_registration]\nmin_password_length = 1\nrequired = ";
+
+#[tokio::test]
+async fn a_required_account_keeps_guests_out() {
+    let ctx = context_with_config(&format!("{REQUIRED}true\n"));
+
+    // Without capability negotiation, and with it, whatever was negotiated.
+    let mut old = Conn::spawn(ctx.clone(), 13500);
+    old.send("NICK old").await;
+    old.send("USER old 0 * :Old").await;
+    let mut guest = Conn::spawn(ctx.clone(), 13501);
+    guest
+        .send("CAP REQ :batch message-tags draft/extended-isupport")
+        .await;
+    guest.expect("ACK").await;
+    guest.send("ISUPPORT").await;
+    let told = guest.expect("BATCH -").await;
+    assert!(told.contains(" draft/ACCOUNTREQUIRED "), "{told}");
+    guest.send("NICK guest").await;
+    guest.send("USER guest 0 * :Guest").await;
+    guest.send("CAP END").await;
+    for conn in [&mut old, &mut guest] {
+        let got = until_closed(conn).await;
+        assert!(got.contains(":irc.test FAIL * ACCOUNT_REQUIRED :"), "{got}");
+        assert!(!got.contains(" 001 "), "{got}");
+        assert!(got.contains("Account required"), "{got}");
+    }
+
+    // With an account one gets in, also a new one.
+    let mut alice = Conn::spawn(ctx.clone(), 13502);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    assert!(alice.sync().await.contains(" draft/ACCOUNTREQUIRED "));
+    let mut carol = Conn::spawn(ctx.clone(), 13503);
+    carol.send("CAP LS 302").await;
+    let offer = carol.expect("draft/account-registration").await;
+    assert!(offer.contains("before-connect"), "{offer}");
+    carol.send("NICK carol").await;
+    carol.send("USER carol 0 * :Carol").await;
+    carol.send("REGISTER carol * carol-secret").await;
+    carol.expect("REGISTER SUCCESS carol").await;
+    carol.send("CAP END").await;
+    carol.expect(" 001 carol ").await;
+
+    // Whose account ends has to leave; the others stay.
+    ctx.server.drop_account("carol", None, true);
+    let got = until_closed(&mut carol).await;
+    assert!(
+        got.contains(" 901 ") && got.contains("FAIL * ACCOUNT_REQUIRED"),
+        "{got}"
+    );
+    assert!(
+        reply(&mut alice, "ISON carol alice")
+            .await
+            .contains(":alice")
+    );
+}
+
+#[tokio::test]
+async fn an_account_verified_before_connecting_is_enough() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("mail.txt");
+    ctx.server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            required: true,
+            ..deliver_to(&out)
+        });
+    let mut dora = Conn::spawn(ctx.clone(), 13510);
+    dora.send("CAP LS 302").await;
+    dora.expect("CAP * LS").await;
+    dora.send("NICK dora").await;
+    dora.send("USER dora 0 * :Dora").await;
+    dora.send("REGISTER dora dora@example.org dora-secret")
+        .await;
+    dora.expect("REGISTER VERIFICATION_REQUIRED dora").await;
+    let mail = delivered(&out).await;
+    let code = mail.rsplit(' ').next().unwrap();
+    // Not verified is not logged in.
+    dora.send("CAP END").await;
+    assert!(
+        until_closed(&mut dora)
+            .await
+            .contains("FAIL * ACCOUNT_REQUIRED")
+    );
+    // The code can be entered on another connection.
+    let mut dora = Conn::spawn(ctx.clone(), 13511);
+    dora.send("CAP LS 302").await;
+    dora.send(&format!("VERIFY dora {code}")).await;
+    dora.expect("VERIFY SUCCESS dora").await;
+    dora.send("NICK dora").await;
+    dora.send("USER dora 0 * :Dora").await;
+    dora.send("CAP END").await;
+    dora.expect(" 001 dora ").await;
+}
+
+/// A delivery that has begun and ends when the file `go` is there: well when
+/// that says `ok`, else as a failure.
+fn deliver_on_command(dir: &std::path::Path) -> ferrixd::config::RegistrationConfig {
+    let dir = dir.display();
+    ferrixd::config::RegistrationConfig {
+        verification: ferrixd::config::VerificationMode::Command,
+        required: true,
+        command: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "echo > {dir}/begun; while [ ! -s {dir}/go ]; do sleep 0.05; done; \
+                 grep -q ok {dir}/go && echo \"$FERRIXD_CODE\" > {dir}/mail"
+            ),
+        ],
+        ..Default::default()
+    }
+}
+
+async fn appears(path: &std::path::Path) {
+    for _ in 0..100 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} never came", path.display());
+}
+
+/// The web client waits 20 seconds for the answer to `REGISTER`, less than a
+/// delivery may take: the answer must not wait for the delivery.
+#[tokio::test]
+async fn a_registration_is_answered_while_its_mail_is_still_on_the_way() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut erin = Conn::spawn(ctx.clone(), 13530);
+    erin.send("CAP LS 302").await;
+    erin.send("REGISTER erin erin@example.org erin-secret")
+        .await;
+    erin.expect("REGISTER VERIFICATION_REQUIRED erin").await;
+    appears(&dir.path().join("begun")).await;
+    // It goes on (nothing has ended it), and the connection is not held up.
+    assert!(!erin.sync().await.contains("Could not send"));
+    assert!(!dir.path().join("mail").exists());
+
+    // Who got the answer hangs up, as the web client does: the mail comes.
+    drop(erin);
+    std::fs::write(dir.path().join("go"), "ok").unwrap();
+    let code = delivered(&dir.path().join("mail")).await;
+    let mut erin = Conn::spawn(ctx.clone(), 13531);
+    erin.send("CAP LS 302").await;
+    erin.send(&format!("VERIFY erin {code}")).await;
+    erin.expect("VERIFY SUCCESS erin").await;
+}
+
+/// A delivery that fails after its client has gone does not keep the name.
+#[tokio::test]
+async fn a_mail_that_fails_later_frees_the_name_also_without_its_client() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut finn = Conn::spawn(ctx.clone(), 13532);
+    finn.send("CAP LS 302").await;
+    finn.send("REGISTER finn finn@example.org finn-secret")
+        .await;
+    finn.expect("REGISTER VERIFICATION_REQUIRED finn").await;
+    appears(&dir.path().join("begun")).await;
+    drop(finn);
+    assert!(ctx.server.accounts.exists("finn"));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    for _ in 0..100 {
+        if !ctx.server.accounts.exists("finn") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(dir.path().join("go"), "ok").unwrap();
+    let mut finn = Conn::spawn(ctx.clone(), 13533);
+    finn.send("CAP LS 302").await;
+    finn.send("REGISTER finn finn@example.org finn-secret")
+        .await;
+    finn.expect("REGISTER VERIFICATION_REQUIRED finn").await;
+}
+
+/// Who waits for the code hears that it does not come, however long that
+/// takes; whoever waits for nothing has to go as before.
+#[tokio::test]
+async fn a_client_is_told_that_its_code_could_not_be_sent() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(3);
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut gina = Conn::spawn(ctx.clone(), 13535);
+    gina.send("CAP LS 302").await;
+    gina.send("CAP REQ :standard-replies").await;
+    gina.expect("ACK").await;
+    gina.send("REGISTER gina gina@example.org gina-secret")
+        .await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED gina").await;
+    let mut hugo = Conn::spawn(ctx.clone(), 13536);
+    hugo.send("CAP LS 302").await;
+    hugo.send("REGISTER hugo hugo@example.org hugo-secret")
+        .await;
+    hugo.expect("REGISTER VERIFICATION_REQUIRED hugo").await;
+    // The last one to come: once its time is up, theirs is, too.
+    let mut idle = Conn::spawn(ctx.clone(), 13534);
+    tokio::time::sleep(ctx.registration_timeout).await;
+    assert!(
+        until_closed(&mut idle)
+            .await
+            .contains("Registration timeout")
+    );
+    for conn in [&mut gina, &mut hugo] {
+        let meanwhile = conn.sync().await;
+        assert!(!meanwhile.contains("Could not send"), "{meanwhile}");
+    }
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    // One line of the kind the client knows. Not a second answer to REGISTER.
+    let told = until_closed(&mut gina).await;
+    assert!(
+        told.contains(":irc.test FAIL VERIFY DELIVERY_FAILED gina :Could not send"),
+        "{told}"
+    );
+    assert!(
+        !told.contains("NOTICE") && !told.contains("REGISTER"),
+        "{told}"
+    );
+    let told = until_closed(&mut hugo).await;
+    assert!(
+        told.contains(" NOTICE ") && told.contains("Could not send"),
+        "{told}"
+    );
+    assert!(!told.contains("FAIL"), "{told}");
+    // Then the time is up for them, too, and the names are free.
+    assert!(told.contains("Registration timeout"), "{told}");
+    assert!(!ctx.server.accounts.exists("gina") && !ctx.server.accounts.exists("hugo"));
+}
+
+/// One that is quickly done does not make up for another that is not.
+#[tokio::test]
+async fn a_client_waits_for_every_code_it_asked_for() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(3);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = deliver_on_command(dir.path());
+    let slow = config.command[2].clone();
+    config.command[2] = format!("[ \"$FERRIXD_ACCOUNT\" = quick ] || {{ {slow}; }}");
+    ctx.server.registration.set_config(config);
+    let mut gina = Conn::spawn(ctx.clone(), 13538);
+    gina.send("CAP LS 302").await;
+    gina.send("CAP REQ :standard-replies").await;
+    gina.expect("ACK").await;
+    for name in ["slow", "quick"] {
+        gina.send(&format!("REGISTER {name} {name}@example.org {name}-secret"))
+            .await;
+        gina.expect(&format!("REGISTER VERIFICATION_REQUIRED {name}"))
+            .await;
+    }
+    let mut idle = Conn::spawn(ctx.clone(), 13539);
+    tokio::time::sleep(ctx.registration_timeout).await;
+    assert!(
+        until_closed(&mut idle)
+            .await
+            .contains("Registration timeout")
+    );
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    let told = until_closed(&mut gina).await;
+    assert!(told.contains("FAIL VERIFY DELIVERY_FAILED slow "), "{told}");
+    assert!(!told.contains("DELIVERY_FAILED quick"), "{told}");
+    assert!(ctx.server.accounts.exists("quick") && !ctx.server.accounts.exists("slow"));
+}
+
+/// It does so for what was on its way when the time was up: one code after
+/// the other is no way to stay without ever connecting.
+#[tokio::test]
+async fn a_client_cannot_stay_by_asking_for_more_and_more_codes() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(2);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = deliver_on_command(dir.path());
+    config.max_per_ip_per_hour = 0;
+    let slow = config.command[2].clone();
+    let second = dir.path().join("second");
+    config.command[2] = format!(
+        "if [ \"$FERRIXD_ACCOUNT\" = second ]; then touch '{}'; exec sleep 20; fi; {slow}",
+        second.display()
+    );
+    ctx.server.registration.set_config(config);
+    let mut gina = Conn::spawn(ctx.clone(), 13543);
+    gina.send("CAP LS 302").await;
+    gina.send("REGISTER first g@example.org first-secret").await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED first").await;
+    tokio::time::sleep(ctx.registration_timeout + Duration::from_millis(500)).await;
+    gina.send("REGISTER second g@example.org second-secret")
+        .await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED second").await;
+    appears(&second).await;
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    // The first is still reported, the second is not waited for.
+    let told = until_closed(&mut gina).await;
+    assert!(
+        told.contains("Could not send the verification code for first"),
+        "{told}"
+    );
+    assert!(told.contains("Registration timeout"), "{told}");
+    // Its code comes nevertheless.
+    assert!(ctx.server.accounts.exists("second"));
+}
+
+/// A new address that cannot be reached is no reason to lose the account.
+#[tokio::test]
+async fn a_failed_mail_to_a_new_address_leaves_the_account() {
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    ctx.server
+        .accounts
+        .register("ida", pw("pw"), None, None)
+        .unwrap();
+    let mut ida = Conn::spawn(ctx.clone(), 13537);
+    sasl_register_caps(&mut ida, "ida", pw("pw"), "standard-replies").await;
+    ida.send("ACCOUNT EMAIL ida@example.org").await;
+    ida.expect("NOTE ACCOUNT VERIFICATION_REQUIRED ida").await;
+    ida.expect("FAIL VERIFY DELIVERY_FAILED ida").await;
+    assert!(ctx.server.accounts.exists("ida"));
+}
+
+/// With several devices, the one that asked is told, in the way it knows.
+#[tokio::test]
+async fn a_failed_mail_is_reported_to_the_device_that_asked() {
+    let ctx = multiclient_context(false, false);
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    ctx.server
+        .accounts
+        .register("ida", pw("pw"), None, None)
+        .unwrap();
+    let mut phone = Conn::spawn(ctx.clone(), 13540);
+    sasl_register_caps(&mut phone, "ida", pw("pw"), "standard-replies").await;
+    let mut laptop = Conn::spawn(ctx.clone(), 13541);
+    sasl_register_caps(&mut laptop, "ida", pw("pw"), "message-tags").await;
+
+    laptop.send("ACCOUNT EMAIL laptop@example.org").await;
+    let told = laptop.expect("Could not send").await;
+    assert!(told.contains("NOTICE ida :Could not send"), "{told}");
+    let other = phone.sync().await;
+    assert!(!other.contains("Could not send"), "{other}");
+
+    phone.send("ACCOUNT EMAIL phone@example.org").await;
+    phone.expect("FAIL VERIFY DELIVERY_FAILED ida").await;
+    let other = laptop.sync().await;
+    assert!(!other.contains("Could not send"), "{other}");
+}
+
+#[tokio::test]
+async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() {
+    let ctx = context_with_config(&format!("{REQUIRED}false\n"));
+    let caps = "batch message-tags draft/extended-isupport";
+    let mut guest = client(&ctx, 13520, "guest", caps, &[]).await;
+    let mut plain = client(&ctx, 13521, "plain", "", &[]).await;
+    let mut third = Conn::spawn(ctx.clone(), 13522);
+    let burst = third.register("third").await + &third.sync().await;
+    assert!(!burst.contains("ACCOUNTREQUIRED"), "{burst}");
+    let set = |on: bool| {
+        let config = parse_config(&format!("{REQUIRED}{on}\n")).unwrap();
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(true);
+    let got = guest.expect(" 005 ").await;
+    let line = got.lines().last().unwrap();
+    assert!(
+        line.starts_with("@batch=") && line.contains(" 005 guest draft/ACCOUNTREQUIRED :"),
+        "{got}"
+    );
+    plain.expect(" 005 plain draft/ACCOUNTREQUIRED :").await;
+    // Once more with the same setting is no news.
+    set(true);
+    assert!(!plain.sync().await.contains(" 005 "));
+    set(false);
+    plain.expect(" 005 plain -draft/ACCOUNTREQUIRED :").await;
+    guest.expect(" 005 guest -draft/ACCOUNTREQUIRED :").await;
+    let mut late = Conn::spawn(ctx.clone(), 13523);
+    late.register("late").await;
+}
+
+/// `[[accounts]]` with these names, each with the password `<name>-secret`.
+fn accounts_in_config(required: bool, names: &[&str]) -> ferrixd::config::Config {
+    let mut text = String::new();
+    for name in names {
+        let password = format!("{}-secret", name.to_ascii_lowercase());
+        text.push_str(&format!(
+            "[[accounts]]\nname = \"{name}\"\npassword = \"{password}\"\n"
+        ));
+    }
+    text.push_str(&format!(
+        "[account_registration]\nmin_password_length = 1\nrequired = {required}\n"
+    ));
+    parse_config(&text).unwrap()
+}
+
+/// Who is logged in to an account that is taken out of the configuration
+/// has to leave like with a deleted one; nobody else notices.
+#[tokio::test]
+async fn an_account_taken_out_of_the_configuration_ends_its_logins() {
+    let ctx = test_context();
+    let set = |required: bool, names: &[&str]| {
+        let config = accounts_in_config(required, names);
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(true, &["alice", "bob"]);
+    let mut alice = Conn::spawn(ctx.clone(), 13530);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    let mut bob = Conn::spawn(ctx.clone(), 13531);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    // Logged in, but not connected yet.
+    let mut early = Conn::spawn(ctx.clone(), 13532);
+    early.send("CAP REQ :sasl").await;
+    early.expect("ACK").await;
+    early.send("AUTHENTICATE PLAIN").await;
+    early.expect("AUTHENTICATE +").await;
+    let login = plain_payload("bob", "bob-secret");
+    early.send(&format!("AUTHENTICATE {login}")).await;
+    early.expect(" 903 ").await;
+
+    // The same accounts, also in another spelling: nothing happens.
+    set(true, &["Alice", "BOB"]);
+    assert!(!bob.sync().await.contains(" 901 "));
+    set(true, &["alice"]);
+    let got = until_closed(&mut bob).await;
+    assert!(
+        got.contains(" 901 bob ") && got.contains("FAIL * ACCOUNT_REQUIRED"),
+        "{got}"
+    );
+    early.send("NICK early").await;
+    early.send("USER early 0 * :Early").await;
+    early.send("CAP END").await;
+    let got = until_closed(&mut early).await;
+    assert!(
+        got.contains("FAIL * ACCOUNT_REQUIRED") && !got.contains(" 001 "),
+        "{got}"
+    );
+    assert!(!alice.sync().await.contains(" 901 "));
+
+    // It can come back, and stays then.
+    set(true, &["alice", "bob"]);
+    let mut bob = Conn::spawn(ctx.clone(), 13533);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    set(true, &["alice", "bob"]);
+    assert!(!bob.sync().await.contains(" 901 "));
+
+    // Where guests are welcome, the user becomes one.
+    set(false, &["alice", "bob"]);
+    set(false, &["alice"]);
+    bob.expect(" 901 bob ").await;
+    assert!(!reply(&mut bob, "WHOIS bob").await.contains(" 330 "));
+    assert!(reply(&mut alice, "WHOIS alice").await.contains(" 330 "));
+    // The name is free, and its new owner has nothing to do with the old.
+    bob.send("REGISTER bob * other-secret").await;
+    bob.expect("REGISTER SUCCESS bob").await;
+    assert!(!bob.sync().await.contains(" 901 "));
+    assert!(reply(&mut bob, "WHOIS bob").await.contains(" 330 "));
+}
+
+/// Whoever is a guest when an account becomes required may stay, but nobody
+/// becomes one after that, however close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn nobody_becomes_a_guest_once_an_account_is_required() {
+    let ctx = test_context();
+    let require = |required| {
+        let config = ferrixd::config::RegistrationConfig {
+            required,
+            ..Default::default()
+        };
+        ctx.server.registration.set_config(config);
+    };
+    let (mut stayed, mut refused) = (0, 0);
+    let mut wait = Duration::from_micros(200);
+    for round in 0..600u16 {
+        require(false);
+        let nick = format!("g{round}");
+        let mut guest = Conn::spawn(ctx.clone(), 20000 + round);
+        guest.send(&format!("NICK {nick}")).await;
+        guest.sync().await;
+        guest.send(&format!("USER {nick} 0 * :x")).await;
+        let start = std::time::Instant::now();
+        while start.elapsed() < wait {
+            std::hint::spin_loop();
+        }
+        require(true);
+        let guest_by_then = ctx
+            .server
+            .find_client(&nick)
+            .is_some_and(|c| c.data.lock().registered);
+        let got = expect_any(&mut guest, &[" 001 ", "ERROR "]).await;
+        let guest_now = got.contains(" 001 ");
+        assert_eq!(guest_now, guest_by_then, "round {round}: {got}");
+        // Stay close to the moment it happens.
+        if guest_now {
+            stayed += 1;
+            wait = wait.saturating_sub(Duration::from_micros(3));
+        } else {
+            refused += 1;
+            wait += Duration::from_micros(3);
+        }
+    }
+    assert!(stayed > 0 && refused > 0, "{stayed} {refused}");
+}
+
+/// The end of a SCRAM login, computed from the server's first message.
+fn scram_final(bare: &str, server_first: &str, password: &str) -> String {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let part = |key: &str| server_first.split(',').find_map(|p| p.strip_prefix(key));
+    let salt = engine.decode(part("s=").unwrap()).unwrap();
+    let rounds = part("i=").unwrap().parse().unwrap();
+    let mut salted = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        rounds,
+        &salt,
+        password.as_bytes(),
+        &mut salted,
+    );
+    let sign = |key: &[u8], data: &[u8]| {
+        ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data)
+    };
+    let client_key = sign(&salted, b"Client Key");
+    let stored = ring::digest::digest(&ring::digest::SHA256, client_key.as_ref());
+    let without_proof = format!("c=biws,r={}", part("r=").unwrap());
+    let signature = sign(
+        stored.as_ref(),
+        format!("{bare},{server_first},{without_proof}").as_bytes(),
+    );
+    let proof: Vec<u8> = client_key
+        .as_ref()
+        .iter()
+        .zip(signature.as_ref())
+        .map(|(a, b)| a ^ b)
+        .collect();
+    engine.encode(format!("{without_proof},p={}", engine.encode(proof)))
+}
+
+/// An account that comes back is another one: who logged in to the earlier
+/// one, or was about to, does not get in with that.
+#[tokio::test]
+async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is_back() {
+    let ctx = test_context();
+    let set = |names: &[&str], secret: &str| {
+        let mut config = accounts_in_config(true, names);
+        for account in &mut config.accounts {
+            account.password = Some(secret.to_owned());
+        }
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(&["bob"], "old-secret");
+    let mut conns = Vec::new();
+    for port in 13550..13554 {
+        let mut conn = Conn::spawn(ctx.clone(), port);
+        conn.send("CAP REQ :sasl").await;
+        conn.expect("ACK").await;
+        conns.push(conn);
+    }
+    let mut take = || conns.pop().unwrap();
+    let (mut done, mut late, mut proven, mut fresh) = (take(), take(), take(), take());
+    // Logged in, ...
+    done.send("AUTHENTICATE PLAIN").await;
+    done.expect("AUTHENTICATE +").await;
+    let old = plain_payload("bob", "old-secret");
+    done.send(&format!("AUTHENTICATE {old}")).await;
+    done.expect(" 903 ").await;
+    // ... or only a word away from it, once with the password proven.
+    let engine = base64::engine::general_purpose::STANDARD;
+    let bare = "n=bob,r=nonce";
+    let mut finals = Vec::new();
+    for conn in [&mut late, &mut proven] {
+        conn.send("AUTHENTICATE SCRAM-SHA-256").await;
+        conn.expect("AUTHENTICATE +").await;
+        conn.send(&format!(
+            "AUTHENTICATE {}",
+            engine.encode(format!("n,,{bare}"))
+        ))
+        .await;
+        let first = conn.expect("AUTHENTICATE ").await;
+        let first = first.trim().rsplit(' ').next().unwrap().to_owned();
+        let first = String::from_utf8(engine.decode(first).unwrap()).unwrap();
+        finals.push(scram_final(bare, &first, "old-secret"));
+    }
+    proven.send(&format!("AUTHENTICATE {}", finals[1])).await;
+    proven.expect("AUTHENTICATE ").await;
+    fresh.send("AUTHENTICATE PLAIN").await;
+    fresh.expect("AUTHENTICATE +").await;
+
+    set(&[], "");
+    set(&["bob"], "new-secret");
+    late.send(&format!("AUTHENTICATE {}", finals[0])).await;
+    late.expect("AUTHENTICATE ").await;
+    for conn in [&mut late, &mut proven] {
+        conn.send("AUTHENTICATE +").await;
+        let got = conn.expect(" 90").await;
+        assert!(got.contains(" 904 ") && !got.contains(" 900 "), "{got}");
+    }
+    for (name, mut conn) in [("done", done), ("late", late), ("proven", proven)] {
+        conn.send(&format!("NICK {name}")).await;
+        conn.send(&format!("USER {name} 0 * :x")).await;
+        conn.send("CAP END").await;
+        let got = until_closed(&mut conn).await;
+        assert!(
+            got.contains("FAIL * ACCOUNT_REQUIRED") && !got.contains(" 001 "),
+            "{name}: {got}"
+        );
+    }
+    // With the new password, also if the exchange was opened before.
+    let new = plain_payload("bob", "new-secret");
+    fresh.send(&format!("AUTHENTICATE {new}")).await;
+    fresh.expect(" 903 ").await;
+    fresh.send("NICK fresh").await;
+    fresh.send("USER fresh 0 * :x").await;
+    fresh.send("CAP END").await;
+    fresh.expect(" 001 ").await;
+    assert!(!fresh.sync().await.contains(" 901 "));
+}
+
+/// An account that is deleted between the login and the end of the
+/// registration lets nobody in; nobody knows of the connection yet to tell it.
+#[tokio::test]
+async fn a_login_to_an_account_deleted_before_registering_does_not_count() {
+    let ctx = test_context();
+    let set = |required: bool| {
+        ctx.server
+            .apply_config(&accounts_in_config(required, &[]))
+            .unwrap();
+    };
+    for (i, (required, again)) in [(true, false), (true, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        set(required);
+        let register = || {
+            let accounts = &ctx.server.accounts;
+            accounts.register("bob", "bob-secret", None, None).unwrap();
+        };
+        register();
+        let mut conn = Conn::spawn(ctx.clone(), 13580 + u16::try_from(i).unwrap());
+        conn.send("CAP REQ :sasl").await;
+        conn.expect("ACK").await;
+        conn.send("AUTHENTICATE PLAIN").await;
+        conn.expect("AUTHENTICATE +").await;
+        conn.send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("bob", "bob-secret")
+        ))
+        .await;
+        conn.expect(" 903 ").await;
+        assert!(ctx.server.drop_account("bob", None, true));
+        if again {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            register();
+        }
+        conn.send("NICK bob").await;
+        conn.send("USER bob 0 * :x").await;
+        conn.send("CAP END").await;
+        if required {
+            let got = until_closed(&mut conn).await;
+            assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{got}");
+            assert!(got.contains(" 901 ") && !got.contains(" 001 "), "{got}");
+        } else {
+            let got = conn.expect(" 001 ").await;
+            assert!(got.contains(" 901 "), "{got}");
+        }
+        ctx.server.drop_account("bob", None, true);
+    }
+}
+
+/// A login is one to the account whose password was checked, not to another
+/// one that has its name by the end: a registered account that a configured
+/// one was hiding, or one that was registered again.
+#[tokio::test]
+async fn a_login_does_not_end_up_in_another_account_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = test_context();
+    let (store, records) =
+        ferrixd::chanreg::ChanRegStore::open(&dir.path().join("db").display().to_string()).unwrap();
+    ctx.server.attach_chanreg(store, records).unwrap();
+    let register = |name: &str, secret: &str| {
+        let accounts = &ctx.server.accounts;
+        accounts.register(name, secret, None, None).unwrap();
+        assert!(ctx.server.persist_account(name));
+    };
+    let set = |names: &[&str]| {
+        let config = accounts_in_config(true, names);
+        ctx.server.apply_config(&config).unwrap();
+    };
+    for name in ["bob", "carol", "dave"] {
+        register(name, "registered-secret");
+    }
+    set(&["bob"]);
+    // Each up to the proof (`false`) or past it (`true`).
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut logins = Vec::new();
+    for (i, (name, secret)) in [
+        ("bob", "bob-secret"),
+        ("carol", "registered-secret"),
+        ("dave", "registered-secret"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for proven in [false, true] {
+            let port = 13560 + u16::try_from(i).unwrap() * 2 + u16::from(proven);
+            let mut conn = Conn::spawn(ctx.clone(), port);
+            conn.send("CAP REQ :sasl").await;
+            conn.expect("ACK").await;
+            conn.send("AUTHENTICATE SCRAM-SHA-256").await;
+            conn.expect("AUTHENTICATE +").await;
+            let bare = format!("n={name},r=nonce");
+            let first = engine.encode(format!("n,,{bare}"));
+            conn.send(&format!("AUTHENTICATE {first}")).await;
+            let first = conn.expect("AUTHENTICATE ").await;
+            let first = first.trim().rsplit(' ').next().unwrap().to_owned();
+            let first = String::from_utf8(engine.decode(first).unwrap()).unwrap();
+            let last = scram_final(&bare, &first, secret);
+            if proven {
+                conn.send(&format!("AUTHENTICATE {last}")).await;
+                conn.expect("AUTHENTICATE ").await;
+            }
+            logins.push((name, proven, last, conn));
+        }
+    }
+
+    // The configured `bob` goes, the registered one is back; `carol` is
+    // somebody else now, and `dave` is gone.
+    set(&[]);
+    assert!(ctx.server.accounts.info("bob").unwrap().managed);
+    assert!(ctx.server.drop_account("carol", None, true));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    register("carol", "another-secret");
+    assert!(ctx.server.drop_account("dave", None, true));
+    for (name, proven, last, mut conn) in logins {
+        if !proven {
+            conn.send(&format!("AUTHENTICATE {last}")).await;
+            conn.expect("AUTHENTICATE ").await;
+        }
+        conn.send("AUTHENTICATE +").await;
+        let got = conn.expect(" 90").await;
+        assert!(
+            got.contains(" 904 ") && !got.contains(" 900 "),
+            "{name} {proven}: {got}"
+        );
+        conn.send(&format!("NICK {name}")).await;
+        conn.send(&format!("USER {name} 0 * :x")).await;
+        conn.send("CAP END").await;
+        let got = until_closed(&mut conn).await;
+        assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{name}: {got}");
+    }
+    // Their own passwords let them in.
+    for (port, name, secret) in [
+        (13570, "bob", "registered-secret"),
+        (13571, "carol", "another-secret"),
+    ] {
+        let mut conn = Conn::spawn(ctx.clone(), port);
+        sasl_register_caps(&mut conn, name, secret, "").await;
+    }
+}
+
+/// Every device leaves, and so does a user who is only there because of
+/// `always_on`: nobody is connected who could be told.
+#[tokio::test]
+async fn an_account_that_ends_takes_all_devices_and_always_on_users_along() {
+    for (always_on, from_config) in [(false, true), (true, true), (true, false)] {
+        let ctx = test_context();
+        ctx.server
+            .apply_config(&accounts_in_config(true, &["alice", "bob"]))
+            .unwrap();
+        ctx.server
+            .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+                enabled: true,
+                always_on,
+                ..Default::default()
+            });
+        let mut alice = Conn::spawn(ctx.clone(), 13540);
+        sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+        alice.send("JOIN #room").await;
+        alice.expect(" 366 ").await;
+        let name = if from_config { "bob" } else { "carol" };
+        let mut phone = Conn::spawn(ctx.clone(), 13541);
+        if from_config {
+            sasl_register_caps(&mut phone, "bob", "bob-secret", "").await;
+        } else {
+            phone.send("CAP LS 302").await;
+            phone.send("NICK carol").await;
+            phone.send("USER carol 0 * :Carol").await;
+            phone.send("REGISTER carol * carol-secret").await;
+            phone.expect("REGISTER SUCCESS carol").await;
+            phone.send("CAP END").await;
+            phone.expect(" 001 carol ").await;
+        }
+        phone.send("JOIN #room").await;
+        phone.expect(" 366 ").await;
+        let mut laptop = Conn::spawn(ctx.clone(), 13542);
+        sasl_register_caps(&mut laptop, name, &format!("{name}-secret"), "").await;
+        laptop.expect(" 366 ").await;
+        if always_on {
+            for conn in [&mut phone, &mut laptop] {
+                conn.send("QUIT").await;
+                until_closed(conn).await;
+            }
+            assert!(
+                reply(&mut alice, &format!("ISON {name}"))
+                    .await
+                    .contains(&format!(":{name}"))
+            );
+        }
+        if from_config {
+            let mut config = accounts_in_config(true, &["alice"]);
+            config.multiclient = ctx.server.multiclient_policy();
+            ctx.server.apply_config(&config).unwrap();
+        } else {
+            ctx.server.drop_account(name, None, true);
+        }
+        if !always_on {
+            for conn in [&mut phone, &mut laptop] {
+                let got = until_closed(conn).await;
+                assert!(got.contains("Account required"), "{got}");
+            }
+        }
+        alice.expect(&format!(":{name}!")).await;
+        wait_for("the user to be gone", || ctx.server.client_count() == 1).await;
+    }
+}
+
+/// A client that fetched `ISUPPORT` early gets no second list when it is
+/// connected, but what changed in between.
+#[tokio::test]
+async fn requiring_an_account_is_also_news_while_connecting() {
+    let ctx = context_with_config(&format!("{REQUIRED}false\n"));
+    let set = |on: bool| {
+        let config = parse_config(&format!("{REQUIRED}{on}\n")).unwrap();
+        ctx.server.apply_config(&config).unwrap();
+    };
+    for (port, before, token) in [
+        (13524, false, " draft/ACCOUNTREQUIRED "),
+        (13525, true, " -draft/ACCOUNTREQUIRED "),
+    ] {
+        set(before);
+        let mut alice = Conn::spawn(ctx.clone(), port);
+        alice
+            .send("CAP REQ :sasl batch message-tags draft/extended-isupport")
+            .await;
+        alice.expect("ACK").await;
+        alice.send("AUTHENTICATE PLAIN").await;
+        alice.expect("AUTHENTICATE +").await;
+        let login = plain_payload("alice", "alice-secret");
+        alice.send(&format!("AUTHENTICATE {login}")).await;
+        alice.expect(" 903 ").await;
+        alice.send("ISUPPORT").await;
+        let early = alice.expect("BATCH -").await;
+        assert_eq!(early.contains("draft/ACCOUNTREQUIRED"), before, "{early}");
+        set(!before);
+        alice.send("NICK alice").await;
+        alice.send("USER alice 0 * :Alice").await;
+        alice.send("CAP END").await;
+        let burst = alice.expect(" 422 ").await;
+        let told: Vec<&str> = burst.lines().filter(|l| l.contains(" 005 ")).collect();
+        assert!(told.len() == 1 && told[0].contains(token), "{burst}");
+        assert!(told[0].starts_with("@batch="), "{burst}");
+        alice.send("QUIT").await;
+        until_closed(&mut alice).await;
+    }
+}
+
+#[tokio::test]
+async fn services_and_plugin_bots_need_no_account() {
+    let wat = r#"(module (memory (export "memory") 1)
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024)))"#;
+    let ctx = context_with_config(&format!(
+        "{REQUIRED}true\n[[services]]\nname = \"stats\"\npassword = \"svc-secret\"\n"
+    ));
+    ctx.server.attach_plugins(plugin_host("guard", wat));
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "guard",
+        &ferrixd::config::BotConfig {
+            nick: "warden".to_owned(),
+            realname: "Guard".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: false,
+        },
+    );
+    for _ in 0..100 {
+        if ctx.server.bots.is_up("guard") && ctx.server.find_client("warden").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut alice = Conn::spawn(ctx.clone(), 13530);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    let whois = reply(&mut alice, "WHOIS warden").await;
+    assert!(whois.contains("#help"), "{whois}");
+    let mut stats = Conn::spawn(ctx.clone(), 13531);
+    stats.send("PASS svc-secret").await;
+    stats.send("SERVICE stats * * 0 0 :Statistics").await;
+    stats.expect(" 383 ").await;
+}
+
+#[tokio::test]
+async fn users_of_linked_servers_need_no_account_here() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("required").await;
+    leaf_ctx
+        .server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            required: true,
+            min_password_length: 1,
+            ..Default::default()
+        });
+    leaf_ctx
+        .server
+        .accounts
+        .set_password("bob", "bob-secret")
+        .unwrap();
+    let mut guest = client(&hub_ctx, 13540, "guest", "", &["#t"]).await;
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 13541);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    bob.send("JOIN #t").await;
+    guest.expect("bob!").await;
+    guest.send("PRIVMSG #t :hello").await;
+    bob.expect("guest!~guest@127.0.0.1 PRIVMSG #t :hello").await;
+}
+
 /// The names of the tags on the first line of `text` that has `needle`,
 /// without the `batch` a line of a batch is in.
 fn tag_names(text: &str, needle: &str) -> std::collections::BTreeSet<String> {

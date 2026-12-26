@@ -130,6 +130,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `ferrix.chat/FILEHOST-E2EE` | `required` \| `optional` | whether uploads must be end-to-end encrypted |
 | `ferrix.chat/MULTILINE-COST` | `0.1` | what a line of a `draft/multiline` batch counts in the inbound flood limit (a command counts 1) |
 | `VAPID` | public key | the key pushes are signed with, with `[webpush]` |
+| `draft/ACCOUNTREQUIRED` | — | nobody can connect without [an account](/guide/accounts#only-with-an-account); only with `[account_registration] required` |
 | `draft/ICON` | from config | network icon URL, when `server.icon` is set (IRCv3 `draft/network-icon`) |
 
 ::: info Advertised vs. enforced

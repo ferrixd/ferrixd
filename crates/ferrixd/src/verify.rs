@@ -23,6 +23,19 @@ use crate::config::{RegistrationConfig, VerificationMode};
 /// `0`/`O`, `1`/`I`/`L` — codes are typed by hand.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
+/// The `ISUPPORT` token of a server that nobody can connect to without an
+/// account (draft/account-registration).
+pub const ACCOUNT_REQUIRED_TOKEN: &str = "draft/ACCOUNTREQUIRED";
+
+/// How `ISUPPORT` says that an account is now `required`, or no longer.
+pub(crate) fn account_required_change(required: bool) -> &'static str {
+    if required {
+        ACCOUNT_REQUIRED_TOKEN
+    } else {
+        "-draft/ACCOUNTREQUIRED"
+    }
+}
+
 /// Most source networks whose registrations are tracked at once.
 const MAX_SOURCES: usize = 100_000;
 
@@ -56,6 +69,27 @@ impl Registration {
     #[must_use]
     pub fn config(&self) -> RegistrationConfig {
         self.config.read().clone()
+    }
+
+    /// Whether a client must log in to connect (`required`).
+    #[must_use]
+    pub fn account_required(&self) -> bool {
+        self.config.read().required
+    }
+
+    /// Decide something by whether an account is required, which does not
+    /// change until `decide` is done.
+    pub fn with_required<T>(&self, decide: impl FnOnce(bool) -> T) -> T {
+        let config = self.config.read();
+        decide(config.required)
+    }
+
+    /// Whether whoever has no account can get as far as registering one:
+    /// not when connecting takes an account and registering a connection.
+    #[must_use]
+    pub fn reachable(&self) -> bool {
+        let config = self.config.read();
+        !config.required || config.before_connect
     }
 
     /// Whether new accounts must verify an e-mail address.
@@ -578,6 +612,29 @@ mod tests {
         assert!(reg.allow(ip));
         assert!(!reg.allow(ip));
         assert!(reg.allow("192.0.2.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_requirement_does_not_change_while_something_is_decided_by_it() {
+        let reg = Registration::default();
+        let require = |required| RegistrationConfig {
+            required,
+            ..RegistrationConfig::default()
+        };
+        reg.set_config(require(false));
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            reg.with_required(|required| {
+                assert!(!required);
+                s.spawn(|| {
+                    reg.set_config(require(true));
+                    changed.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!changed.load(std::sync::atomic::Ordering::SeqCst));
+            });
+        });
+        assert!(reg.with_required(|required| required));
     }
 
     #[test]

@@ -207,8 +207,7 @@ impl Session {
                 self.spawn_code_delivery(&name, &email, code, true);
             }
             _ => {
-                self.entry.data.lock().account = Some(name.clone());
-                self.announce_account(Some(&name));
+                self.log_in_registered(&name);
                 self.send(
                     Line::server(self.server_name())
                         .command("REGISTER")
@@ -222,10 +221,11 @@ impl Session {
 
     /// Send `code` to `email` in the background. If delivery fails the user
     /// is told; a fresh registration is then rolled back so the name is free
-    /// again.
+    /// again. (Not with `FAIL REGISTER`: clients count the answers to it.)
     fn spawn_code_delivery(&self, account: &str, email: &str, code: String, rollback: bool) {
         let server = self.server.clone();
-        let entry = self.entry.clone();
+        // The user may have other devices: the answer is for this one.
+        let (entry, conn) = (self.entry.clone(), self.conn.clone());
         let policy = server.registration.config();
         let message = CodeMessage {
             network: server.info.network.clone(),
@@ -235,6 +235,7 @@ impl Session {
             email: email.to_owned(),
             code,
         };
+        let running = self.deliveries.clone();
         tokio::spawn(async move {
             if let Err(err) = verify::deliver(&policy, &message).await {
                 tracing::warn!(
@@ -246,16 +247,22 @@ impl Session {
                 if rollback {
                     server.drop_account(&message.account, None, true);
                 }
-                entry.send_line(
-                    Line::server(&server.info.name)
-                        .command("NOTICE")
-                        .param(&entry.nick())
-                        .trailing(&format!(
-                            "Could not send the verification code for {}; please try again later",
-                            message.account
-                        )),
-                );
+                let line = Line::server(&server.info.name);
+                let line = if conn.own_caps().has(Cap::StandardReplies) {
+                    line.command("FAIL")
+                        .param("VERIFY")
+                        .param("DELIVERY_FAILED")
+                        .param(&message.account)
+                } else {
+                    line.command("NOTICE").param(&entry.nick())
+                };
+                let line = line.trailing(&format!(
+                    "Could not send the verification code for {}; please try again later",
+                    message.account
+                ));
+                conn.send_direct(line.build());
             }
+            drop(running);
         });
     }
 
@@ -325,8 +332,7 @@ impl Session {
         self.server.sync_account(&shown);
         tracing::info!(event = "account.verified", account = %shown, "account verified");
         if registration && self.account().is_none() {
-            self.entry.data.lock().account = Some(shown.clone());
-            self.announce_account(Some(&shown));
+            self.log_in_registered(&shown);
             self.send(
                 Line::server(self.server_name())
                     .command("VERIFY")
@@ -489,13 +495,13 @@ impl Session {
         }
     }
 
-    /// Log this client out because its account was dropped or replaced
-    /// (see [`state::ClientEntry::force_logout`]).
+    /// Log this client out if its account was dropped or replaced and that
+    /// is still the login it has (see [`state::ClientEntry::force_logout_if`]).
     pub(crate) fn apply_forced_logout(&mut self) {
-        if self.account().is_none() {
+        if !self.entry.take_forced_logout() {
             return;
         }
-        self.entry.data.lock().account = None;
+        self.account_created_ms = None;
         self.announce_account(None);
         let (nick, user, host) = self.identity();
         self.numeric(
@@ -503,6 +509,7 @@ impl Session {
             &[&format!("{nick}!{user}@{host}")],
             Some("You are now logged out"),
         );
+        self.leave_without_account();
     }
 
     /// `ACCOUNT <subcommand> …` — self-service account management.

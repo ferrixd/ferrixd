@@ -862,6 +862,8 @@ pub struct AccountStore {
     next_profile_rev: AtomicU64,
     /// Held across a local profile save (write, persist, undo on failure).
     profile_save: std::sync::Mutex<()>,
+    /// When [`AccountStore::awaits_code`] last looked, and what it found.
+    code_awaited: parking_lot::Mutex<Option<(u64, bool)>>,
 }
 
 /// One profile key written by [`AccountStore::update_profile`]: what it
@@ -898,6 +900,7 @@ impl AccountStore {
             profile_revs: DashMap::new(),
             next_profile_rev: AtomicU64::new(0),
             profile_save: std::sync::Mutex::new(()),
+            code_awaited: parking_lot::Mutex::new(None),
         }
     }
 
@@ -1001,15 +1004,16 @@ impl AccountStore {
         Ok(())
     }
 
-    /// SCRAM credentials for an account (canonical name + creds).
+    /// SCRAM credentials for an account: canonical name, creds, and when the
+    /// account was created (which tells it from another of the same name).
     #[must_use]
-    pub fn scram_lookup(&self, name: &str) -> Option<(String, ScramCreds)> {
+    pub fn scram_lookup(&self, name: &str) -> Option<(String, ScramCreds, u64)> {
         let key = self.casemapping.fold(name);
         let account = self.accounts.get(&key).filter(|a| a.verified)?;
         account
             .scram
             .as_ref()
-            .map(|c| (account.display.clone(), c.clone()))
+            .map(|c| (account.display.clone(), c.clone(), account.created_ms))
     }
 
     /// Add a permitted certificate fingerprint (lowercase hex) to an account.
@@ -1706,10 +1710,11 @@ impl AccountStore {
     /// Returns [`AuthError::InvalidCredentials`] if neither verifies.
     pub fn verify_login(&self, name: &str, secret: &str) -> Result<String, AuthError> {
         self.verify_login_checked(name, secret)
-            .map(|(display, _)| display)
+            .map(|(display, _, _)| display)
     }
 
-    /// [`AccountStore::verify_login`], also returning the password that was
+    /// [`AccountStore::verify_login`], also returning when the account was
+    /// created and the password that was
     /// checked (`None` for a login token, which is compared in one step
     /// under the account's lock): the password hash takes long, so before
     /// admitting the login the caller confirms with
@@ -1722,15 +1727,15 @@ impl AccountStore {
         &self,
         name: &str,
         secret: &str,
-    ) -> Result<(String, Option<CheckedPassword>), AuthError> {
+    ) -> Result<(String, u64, Option<CheckedPassword>), AuthError> {
         if secret.starts_with(LOGIN_TOKEN_PREFIX)
-            && let Some(display) = self.login_token_holder(name, secret)
+            && let Some((display, created_ms)) = self.login_token_account(name, secret)
         {
-            return Ok((display, None));
+            return Ok((display, created_ms, None));
         }
         // A password may happen to start like a token: it still works.
         self.verify_password_checked(name, secret)
-            .map(|(display, checked)| (display, Some(checked)))
+            .map(|(display, checked)| (display, checked.created_ms, Some(checked)))
     }
 
     /// Whether `name` still has the verified registration and the password
@@ -1746,6 +1751,12 @@ impl AccountStore {
     /// tokens (a hash comparison only, no password check).
     #[must_use]
     pub fn login_token_holder(&self, name: &str, secret: &str) -> Option<String> {
+        self.login_token_account(name, secret)
+            .map(|(display, _)| display)
+    }
+
+    /// [`AccountStore::login_token_holder`] and when it was created.
+    fn login_token_account(&self, name: &str, secret: &str) -> Option<(String, u64)> {
         let hash = token_hash(secret);
         let now = crate::state::now_millis();
         self.accounts
@@ -1760,7 +1771,7 @@ impl AccountStore {
                         && bool::from(t.hash.as_bytes().ct_eq(hash.as_bytes()))
                 })
             })
-            .map(|a| a.display.clone())
+            .map(|a| (a.display.clone(), a.created_ms))
     }
 
     /// An account's passkeys and WebAuthn user handle.
@@ -1772,10 +1783,10 @@ impl AccountStore {
             .unwrap_or_default()
     }
 
-    /// The account holding a passkey with this credential id, and the
-    /// credential.
+    /// The account holding a passkey with this credential id, when it was
+    /// created, and the credential.
     #[must_use]
-    pub fn passkey_owner(&self, id: &[u8]) -> Option<(String, Credential)> {
+    pub fn passkey_owner(&self, id: &[u8]) -> Option<(String, u64, Credential)> {
         self.accounts.iter().find_map(|a| {
             if !a.verified {
                 return None;
@@ -1783,7 +1794,7 @@ impl AccountStore {
             a.passkeys
                 .iter()
                 .find(|c| c.id == id)
-                .map(|c| (a.display.clone(), c.clone()))
+                .map(|c| (a.display.clone(), a.created_ms, c.clone()))
         })
     }
 
@@ -1911,6 +1922,26 @@ impl AccountStore {
             .map(|a| a.display.clone())
     }
 
+    /// Whether the code of any registration can still be entered (`now_ms`).
+    /// Looks through the accounts once a second at most, however often
+    /// anybody asks: the answer can be that old.
+    #[must_use]
+    pub fn awaits_code(&self, now_ms: u64) -> bool {
+        const FRESH_MS: u64 = 1000;
+        let mut last = self.code_awaited.lock();
+        if let Some((at, found)) = *last
+            && now_ms.abs_diff(at) < FRESH_MS
+        {
+            return found;
+        }
+        let found = self
+            .accounts
+            .iter()
+            .any(|a| !a.verified && a.pending.as_ref().is_some_and(|p| p.expires_ms > now_ms));
+        *last = Some((now_ms, found));
+        found
+    }
+
     /// Self-managed accounts whose registration was never verified and whose
     /// code has lapsed by `now_ms`.
     #[must_use]
@@ -2012,12 +2043,17 @@ impl AccountStore {
 
     /// Verify a SASL EXTERNAL login by certificate fingerprint. If `name` is
     /// non-empty it must match the account the fingerprint belongs to.
+    /// Returns the account and when it was created.
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::InvalidCredentials`] if no account authorizes the
     /// fingerprint (or the requested `name` does not match).
-    pub fn verify_fingerprint(&self, name: &str, fingerprint: &str) -> Result<String, AuthError> {
+    pub fn verify_fingerprint(
+        &self,
+        name: &str,
+        fingerprint: &str,
+    ) -> Result<(String, u64), AuthError> {
         for account in self.accounts.iter().filter(|a| a.verified) {
             let matches = account
                 .fingerprints
@@ -2029,7 +2065,7 @@ impl AccountStore {
                 {
                     return Err(AuthError::InvalidCredentials);
                 }
-                return Ok(account.display.clone());
+                return Ok((account.display.clone(), account.created_ms));
             }
         }
         Err(AuthError::InvalidCredentials)
@@ -2857,21 +2893,49 @@ mod tests {
     }
 
     #[test]
+    fn a_code_is_looked_for_once_a_second_at_most() {
+        let s = AccountStore::new(CaseMapping::Ascii);
+        let now = crate::state::now_millis();
+        assert!(!s.awaits_code(now));
+        let pending = PendingVerification {
+            expires_ms: now + 60_000,
+            code_hash: String::new(),
+            new_email: None,
+        };
+        s.register("alice", pw("hunter2"), None, Some(pending))
+            .unwrap();
+        // Not looked again yet, whoever asks; then found, also if the clock
+        // went back.
+        assert!(!s.awaits_code(now) && !s.awaits_code(now + 999));
+        assert!(s.awaits_code(now + 1000));
+        assert!(s.awaits_code(now - 1000));
+        let expires = s.record("alice").unwrap().pending.unwrap().expires_ms;
+        assert!(s.awaits_code(expires - 1));
+        assert!(!s.awaits_code(expires + 1000));
+        // Entered: none is awaited any more.
+        s.update_managed("alice", |r| {
+            r.verified = true;
+            r.pending = None;
+        });
+        assert!(!s.awaits_code(now));
+    }
+
+    #[test]
     fn set_password_uses_distinct_random_salts() {
         let s = AccountStore::new(CaseMapping::Ascii);
         s.set_password("alice", pw("hunter2")).unwrap();
         s.set_password("bob", pw("hunter2")).unwrap();
         // Same password under two accounts must not produce identical hashes.
-        let (_, ca) = s.scram_lookup("alice").unwrap();
-        let (_, cb) = s.scram_lookup("bob").unwrap();
+        let (_, ca, _) = s.scram_lookup("alice").unwrap();
+        let (_, cb, _) = s.scram_lookup("bob").unwrap();
         assert_ne!(ca.salt, cb.salt, "SCRAM salts must be random per account");
         // ...yet both still verify.
         assert_eq!(s.verify_password("alice", pw("hunter2")).unwrap(), "alice");
         assert_eq!(s.verify_password("bob", pw("hunter2")).unwrap(), "bob");
         // Re-setting the same password re-salts (new hash), still verifies.
-        let (_, before) = s.scram_lookup("alice").unwrap();
+        let (_, before, _) = s.scram_lookup("alice").unwrap();
         s.set_password("alice", pw("hunter2")).unwrap();
-        let (_, after) = s.scram_lookup("alice").unwrap();
+        let (_, after, _) = s.scram_lookup("alice").unwrap();
         assert_ne!(before.salt, after.salt);
         assert_eq!(s.verify_password("alice", pw("hunter2")).unwrap(), "alice");
     }
@@ -2897,7 +2961,7 @@ mod tests {
         let token = creds.encode();
         s.upsert_scram("Alice", ScramCreds::decode(&token).unwrap());
 
-        let (display, found) = s.scram_lookup("alice").unwrap();
+        let (display, found, _) = s.scram_lookup("alice").unwrap();
         assert_eq!(display, "Alice");
         assert_eq!(found.stored_key, creds.stored_key);
         assert_eq!(found.server_key, creds.server_key);
@@ -2908,8 +2972,11 @@ mod tests {
     #[test]
     fn fingerprint_auth() {
         let s = store();
-        assert_eq!(s.verify_fingerprint("", "deadbeef").unwrap(), "Alice");
-        assert_eq!(s.verify_fingerprint("alice", "deadbeef").unwrap(), "Alice");
+        assert_eq!(s.verify_fingerprint("", "deadbeef").unwrap().0, "Alice");
+        assert_eq!(
+            s.verify_fingerprint("alice", "deadbeef").unwrap().0,
+            "Alice"
+        );
         assert_eq!(
             s.verify_fingerprint("bob", "deadbeef"),
             Err(AuthError::InvalidCredentials)

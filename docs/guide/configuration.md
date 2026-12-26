@@ -362,7 +362,8 @@ from = "irc@example.org"
 
 `REGISTER` is open by default; with verification, a new account must be
 confirmed with an e-mailed code. Registration can be closed at runtime
-(`ferrixd ctl set registration off`). See
+(`ferrixd ctl set registration off`), and `required = true` lets nobody connect
+[without an account](/guide/accounts#only-with-an-account). See
 [Accounts → Self-registration](/guide/accounts#self-registration-register).
 
 ### `[multiclient]` and `[nicks]` — identity comfort {#multiclient-and-nicks-identity-comfort}

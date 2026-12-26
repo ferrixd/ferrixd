@@ -25,9 +25,11 @@ function outcomeOf(command: string, answer: readonly Message[]): Outcome {
     const known = KNOWN.has(code) && code !== 'WEAK_PASSWORD';
     return { refused: known ? t(`account.${code}`) : (fail.params.at(-1) ?? code) };
   }
+  // `REGISTER` and `VERIFY` answer with themselves.
+  const own = answer.find((m) => m.command === command && command !== 'ACCOUNT');
+  if (own) return { done: command === 'VERIFY' ? 'VERIFIED' : (own.params[0] ?? '') };
   const note = answer.find((m) => m.command === 'NOTE' && m.params[0] === command);
   if (note) return { done: note.params[1] ?? '' };
-  if (command === 'VERIFY' && answer.some((m) => m.command === 'VERIFY' && m.params[0] === 'SUCCESS')) return { done: 'VERIFIED' };
   return { refused: t('account.noAnswer') };
 }
 
@@ -69,21 +71,41 @@ export function minPasswordLength(client: Pick<IrcClient, 'available'>): number 
   return Number(token?.split('=')[1]) || 1;
 }
 
-/** `ACCOUNT RESET` on a connection of its own: whoever forgot the password
- * cannot log in. Without `code` and `next` a code is sent by e-mail. */
-export function resetPassword(url: string, account: string, code?: string, next?: string, timeoutMs = 20_000): Promise<Outcome> {
+/** Whether the server says that it could not send a verification code (a new
+ * account does not exist any more then). */
+export const isUndelivered = (msg: Message): boolean => msg.command === 'FAIL' && msg.params[0] === 'VERIFY' && msg.params[1] === 'DELIVERY_FAILED';
+
+/** What to do if the code of a registration could not be sent, which turns
+ * out only after the answer. Watched until `until` is aborted. */
+export interface Undelivered {
+  tell: () => void;
+  until: AbortSignal;
+}
+
+/** One request on a connection of its own, which does not get as far as
+ * logging in. */
+function askBefore(url: string, command: string, params: readonly string[], timeoutMs = 20_000, undelivered?: Undelivered): Promise<Outcome> {
   return new Promise((resolve) => {
     let line: string;
     try {
-      line = serialize('ACCOUNT', code && next ? ['RESET', account, code, next] : ['RESET', account]);
+      line = serialize(command, params);
     } catch {
       resolve({ refused: t('account.unsendable') });
       return;
     }
     let ws: WebSocket;
+    let watching = false;
+    let over = false;
     const finish = (outcome: Outcome) => {
+      if (over) return;
       clearTimeout(timer);
       resolve(outcome);
+      if (undelivered && !undelivered.until.aborted && !watching && outcome.done === 'VERIFICATION_REQUIRED') {
+        watching = true;
+        undelivered.until.addEventListener('abort', () => finish(outcome), { once: true });
+        return;
+      }
+      over = true;
       try {
         ws?.close();
       } catch {
@@ -103,11 +125,27 @@ export function resetPassword(url: string, account: string, code?: string, next?
     };
     ws.onmessage = (event: MessageEvent) => {
       for (const text of String(event.data).split(/\r?\n/)) {
+        if (over) return;
         const msg = parse(text);
         if (msg?.command === 'PING') ws.send(serialize('PONG', msg.params));
-        if (msg && (msg.command === 'NOTE' || msg.command === 'FAIL') && msg.params[0] === 'ACCOUNT') finish(outcomeOf('ACCOUNT', [msg]));
+        if (watching) {
+          if (!msg || !isUndelivered(msg)) continue;
+          finish({ done: '' });
+          undelivered?.tell();
+          return;
+        }
+        if (msg && (msg.command === command || ((msg.command === 'NOTE' || msg.command === 'FAIL') && msg.params[0] === command))) finish(outcomeOf(command, [msg]));
       }
     };
     ws.onclose = () => finish({ refused: t('account.noAnswer') });
   });
 }
+
+/** `ACCOUNT RESET`: whoever forgot the password cannot log in. Without
+ * `code` and `next` a code is sent by e-mail. */
+export const resetPassword = (url: string, account: string, code?: string, next?: string, timeoutMs?: number): Promise<Outcome> => askBefore(url, 'ACCOUNT', code && next ? ['RESET', account, code, next] : ['RESET', account], timeoutMs);
+
+/** Register where nobody can connect without an account. Done with
+ * `VERIFICATION_REQUIRED` it can be used once its code is entered. */
+export const registerBefore = (url: string, account: string, email: string, password: string, undelivered?: Undelivered): Promise<Outcome> => askBefore(url, 'REGISTER', [account, email || '*', password], undefined, undelivered);
+export const verifyBefore = (url: string, account: string, code: string): Promise<Outcome> => askBefore(url, 'VERIFY', [account, code]);

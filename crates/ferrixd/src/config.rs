@@ -436,6 +436,10 @@ pub struct WebircConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationConfig {
+    /// Whether a client must log in to an account to connect. Clients learn
+    /// it from `ISUPPORT draft/ACCOUNTREQUIRED`.
+    #[serde(default)]
+    pub required: bool,
     /// How a new account proves its e-mail address. `none` (the default)
     /// creates accounts immediately, as before.
     #[serde(default)]
@@ -489,6 +493,7 @@ pub struct RegistrationConfig {
 impl Default for RegistrationConfig {
     fn default() -> Self {
         Self {
+            required: false,
             verification: VerificationMode::None,
             code_ttl_secs: default_code_ttl(),
             code_length: default_code_length(),
@@ -2000,6 +2005,16 @@ pub struct AccountConfig {
     pub fingerprints: Vec<String>,
 }
 
+impl AccountConfig {
+    /// Whether there is any way to log in to it.
+    fn can_log_in(&self) -> bool {
+        self.password.is_some()
+            || self.password_hash.is_some()
+            || self.scram.is_some()
+            || !self.fingerprints.is_empty()
+    }
+}
+
 /// Server identity and listen addresses.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2808,16 +2823,23 @@ impl Config {
             ));
         }
         for account in &self.accounts {
-            if account.password.is_none()
-                && account.password_hash.is_none()
-                && account.scram.is_none()
-                && account.fingerprints.is_empty()
-            {
+            if !account.can_log_in() {
                 out.push(format!(
                     "[[accounts]] {}: nobody can log in, it has no password, scram or fingerprints",
                     account.name
                 ));
             }
+        }
+        let registration = &self.account_registration;
+        if registration.required
+            && !registration.before_connect
+            && !self.accounts.iter().any(AccountConfig::can_log_in)
+        {
+            out.push(
+                "[account_registration] required = true with before_connect = false: nobody can \
+                 get an account, so only accounts registered earlier can connect"
+                    .to_owned(),
+            );
         }
         for range in self
             .proxy
@@ -3455,5 +3477,26 @@ mod tests {
         for part in ["no dot", "nobody can log in", "refuses everybody"] {
             assert!(warnings.contains(part), "{warnings}");
         }
+        // Whether anybody can get an account where one is needed.
+        let nobody = |text: &str| {
+            let config = check(
+                name,
+                &format!("{text}\n[account_registration]\nrequired = true"),
+            );
+            let all = config.unwrap().warnings().join("\n");
+            all.contains("nobody can get an account")
+        };
+        assert!(!nobody(""));
+        let closed = |text: &str| {
+            let config = check(
+                name,
+                &format!("{text}\n[account_registration]\nrequired = true\nbefore_connect = false"),
+            );
+            let all = config.unwrap().warnings().join("\n");
+            all.contains("nobody can get an account")
+        };
+        assert!(closed(""));
+        assert!(closed("[[accounts]]\nname = \"a\""));
+        assert!(!closed("[[accounts]]\nname = \"a\"\npassword = \"p\""));
     }
 }

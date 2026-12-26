@@ -838,17 +838,26 @@ impl Credentials {
 }
 
 #[cfg(test)]
-type SendHookFn = Box<dyn FnMut(&str) + Send>;
+pub(crate) type SendHookFn = Box<dyn FnMut(&str) + Send>;
 
 /// A test hook into [`LinkHandle::send`] (see its `send_hook` field).
 #[cfg(test)]
 #[derive(Clone, Default)]
-struct SendHook(Arc<Mutex<Option<SendHookFn>>>);
+pub(crate) struct SendHook(pub(crate) Arc<Mutex<Option<SendHookFn>>>);
 
 #[cfg(test)]
 impl SendHook {
-    fn call(&self, point: &str) {
+    pub(crate) fn call(&self, point: &str) {
         if let Some(hook) = self.0.lock().as_mut() {
+            hook(point);
+        }
+    }
+
+    /// [`Self::call`], but not for what the hook itself does.
+    pub(crate) fn call_outer(&self, point: &str) {
+        if let Some(mut hook) = self.0.try_lock()
+            && let Some(hook) = hook.as_mut()
+        {
             hook(point);
         }
     }
@@ -858,6 +867,23 @@ impl SendHook {
 impl std::fmt::Debug for SendHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SendHook")
+    }
+}
+
+/// Counts [`Server::accounts_read`] up when a `REHASH` starts to read the
+/// accounts again and when it is done (or gave up).
+struct AccountsRead<'a>(&'a AtomicU64);
+
+impl<'a> AccountsRead<'a> {
+    fn begin(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for AccountsRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1343,6 +1369,16 @@ pub enum RenameError {
 /// The reason of an `SBAN -` that ends only its setter's G-Line on the mask.
 pub const GLINE_BY_SETTER: &str = "by-setter";
 
+/// The names (folded) of the `[[accounts]]`.
+#[derive(Debug, Default)]
+struct ConfigAccounts {
+    now: HashSet<String>,
+    /// When each was taken out last, counted in [`Self::removals`]. (Kept if
+    /// it is back: that does not bring its earlier logins back.)
+    removed: HashMap<String, u64>,
+    removals: u64,
+}
+
 /// The whole mutable server: the two registries plus identity.
 #[derive(Debug)]
 pub struct Server {
@@ -1353,6 +1389,8 @@ pub struct Server {
     pub info: ServerInfo,
     /// Authentication material for SASL.
     pub accounts: AccountStore,
+    /// Which accounts the configuration has, and had.
+    config_accounts: RwLock<ConfigAccounts>,
     /// IRC-operator credentials (name → Argon2 password), verified by `OPER`.
     pub opers: AccountStore,
     /// Server-side message history for `chathistory`.
@@ -1415,6 +1453,9 @@ pub struct Server {
     pub passkeys: crate::passkey::Passkeys,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
     pub web_tokens: crate::passkey::WebTokens,
+    /// Odd while the accounts are being read again (`REHASH`): one that is
+    /// not there may be back in a moment.
+    accounts_read: AtomicU64,
     /// Failed-authentication throttle per source network (SASL, OPER,
     /// VERIFY, web and admin logins), see [`crate::authlimit`].
     pub auth_throttle: crate::authlimit::AuthThrottle,
@@ -1474,6 +1515,17 @@ pub struct Server {
     /// `"registration"` once it has read it.
     #[cfg(test)]
     open_hook: SendHook,
+    /// Test hook into places that something else can come in between.
+    /// Telling a client about `draft/ACCOUNTREQUIRED`, once the setting is
+    /// read: `"list"` for the whole `ISUPPORT` list, `"read"` for a
+    /// correction. `"register"`: a connection registers, its login was looked
+    /// at. `"attach"`: it is about to become another device of a user.
+    /// `"command"`: a command is about to run. `"detach"`: an always-on user
+    /// is about to be without a connection. `"login"`: a SASL login is about
+    /// to count. `"dropped"`: an account is deleted, its logins are not
+    /// ended yet.
+    #[cfg(test)]
+    pub(crate) race_hook: SendHook,
     /// Which directly-connected peer each network SID is reachable through
     /// (`sid` → `peer_sid`). Populated as servers announce themselves; used to
     /// reject a peer that tries to speak for a SID it does not route (S2S
@@ -1637,6 +1689,7 @@ impl Server {
             self_ref: weak.clone(),
             info,
             accounts,
+            config_accounts: RwLock::default(),
             opers,
             history,
             metrics: Metrics::default(),
@@ -1665,6 +1718,7 @@ impl Server {
             reporting: crate::reporting::Reporting::default(),
             passkeys: crate::passkey::Passkeys::default(),
             web_tokens: crate::passkey::WebTokens::default(),
+            accounts_read: AtomicU64::new(0),
             auth_throttle: crate::authlimit::AuthThrottle::default(),
             web_auth_throttle: crate::authlimit::AuthThrottle::default(),
             filehost: std::sync::OnceLock::new(),
@@ -1689,6 +1743,8 @@ impl Server {
             relay_waits: AtomicUsize::new(0),
             #[cfg(test)]
             open_hook: SendHook::default(),
+            #[cfg(test)]
+            race_hook: SendHook::default(),
             remote_routes: DashMap::new(),
             net_joins: DashMap::new(),
             remote_servers: DashMap::new(),
@@ -1786,27 +1842,57 @@ impl Server {
         *self.multiclient.write() = policy;
     }
 
-    /// The local user a connection logged in to `account` should attach to
+    /// The local user the logged-in connection `conn` should attach to
     /// (multiclient), if any: a registered user on this server logged in to
     /// the same account, with room for another connection.
     #[must_use]
-    pub fn multiclient_target(&self, account: &str, conn_id: u64) -> Option<Arc<ClientEntry>> {
+    pub fn multiclient_target(&self, conn: &ClientEntry) -> Option<Arc<ClientEntry>> {
         let policy = self.multiclient.read().clone();
         if !policy.enabled {
             return None;
         }
-        let folded = self.fold(account);
+        let login = conn.data.lock().login()?;
         self.clients.iter().find_map(|entry| {
-            if entry.id == conn_id || entry.was_killed() || entry.torn_down.load(Ordering::SeqCst) {
+            if entry.id == conn.id || entry.has_ended() {
                 return None;
             }
             let d = entry.data.lock();
-            let same = d.registered
-                && !d.service
-                && d.account.as_deref().is_some_and(|a| self.fold(a) == folded);
+            let same = d.registered && !d.service && self.same_account(&d, &login);
             drop(d);
             (same && entry.live_connections() < policy.max_connections).then(|| entry.clone())
         })
+    }
+
+    /// Whether `user` is logged in to the very account that `login` was to,
+    /// not to another one that had or has its name, and both logins count.
+    fn same_account(&self, user: &ClientData, login: &Login) -> bool {
+        user.login().is_some_and(|theirs| {
+            theirs.created_ms == login.created_ms
+                && self.fold(&theirs.account) == self.fold(&login.account)
+                && !self.login_ended(&theirs)
+                && !self.login_ended(login)
+        })
+    }
+
+    /// Whether the account that `login` was to is there no more.
+    pub(crate) fn login_ended(&self, login: &Login) -> bool {
+        self.config_login_ended(&login.account, login.created_ms, login.began)
+            || self.registered_login_ended(&login.account, login.created_ms)
+    }
+
+    /// Attach `conn` to `user` ([`Self::multiclient_target`] chose them), if
+    /// they are still logged in to the account that `conn` is: one step, so
+    /// that `conn` gets nothing that is for somebody else.
+    pub(crate) fn attach_device(&self, user: &ClientEntry, conn: &Arc<ClientEntry>) -> bool {
+        let Some(login) = conn.data.lock().login() else {
+            return false;
+        };
+        let data = user.data.lock();
+        let same = self.same_account(&data, &login);
+        if same {
+            user.attach(conn.clone());
+        }
+        same
     }
 
     /// Forget a connection entry's own nick claim and id index (it became an
@@ -1847,8 +1933,17 @@ impl Server {
         }
         let policy = self.multiclient.read().clone();
         let has_account = user.data.lock().account.is_some();
-        if policy.always_on && has_account && !user.was_killed() {
+        // (With a logout on its way, the account is as good as gone.)
+        if policy.always_on && has_account && !user.was_killed() && !user.logout_pending() {
+            #[cfg(test)]
+            self.race_hook.call_outer("detach");
             user.mark_detached();
+            // Whoever ended it before this left that to its connection, which
+            // is this one; from here on they see that there is none.
+            if user.logout_pending() || user.was_killed() {
+                self.teardown_user(user, reason);
+                return;
+            }
             if user.data.lock().away.is_none() {
                 self.set_away(user, Some(&policy.auto_away_message));
                 user.auto_away.store(true, Ordering::SeqCst);
@@ -2011,52 +2106,62 @@ impl Server {
     /// Tell registered connections that `ISUPPORT VAPID` appeared (with
     /// the key) or went away, as Web Push is switched on or off live.
     fn announce_vapid(&self, on: bool) {
-        let token = match (on, self.webpush.vapid()) {
-            (true, Some(vapid)) => format!("VAPID={}", vapid.public_key()),
-            (true, None) => return,
-            (false, _) => "-VAPID".to_owned(),
-        };
+        match (on, self.webpush.vapid()) {
+            (true, Some(vapid)) => {
+                self.announce_isupport(&format!("VAPID={}", vapid.public_key()));
+            }
+            (true, None) => {}
+            (false, _) => self.announce_isupport("-VAPID"),
+        }
+    }
+
+    /// Tell registered connections that one `ISUPPORT` token appeared or
+    /// changed, or (with a `-` in front) went away.
+    pub(crate) fn announce_isupport(&self, token: &str) {
         for user in self.clients_snapshot() {
             for conn in user.connections() {
                 // A connection still registering gets the current state
                 // in its welcome burst; a 005 before 001 would confuse it.
-                let nick = conn.nick();
-                if nick.is_empty() || !conn.data.lock().registered {
-                    continue;
-                }
-                let line = Line::server(&self.info.name)
-                    .command("005")
-                    .param(&nick)
-                    .param(&token)
-                    .trailing("are supported by this server")
-                    .build();
-                // draft/extended-isupport: with `batch` too, a 005 travels
-                // only in a `draft/isupport` batch (as from `ISUPPORT`).
-                let caps = conn.own_caps();
-                if caps.has(crate::cap::Cap::Batch) && caps.has(crate::cap::Cap::ExtendedIsupport) {
-                    let reference = self.history.next_msgid();
-                    conn.send_direct(
-                        Line::server(&self.info.name)
-                            .command("BATCH")
-                            .param(&format!("+{reference}"))
-                            .param("draft/isupport")
-                            .build(),
-                    );
-                    conn.send_direct(crate::session::prepend_tag(
-                        &line,
-                        &format!("batch={reference}"),
-                    ));
-                    conn.send_direct(
-                        Line::server(&self.info.name)
-                            .command("BATCH")
-                            .param(&format!("-{reference}"))
-                            .build(),
-                    );
-                } else {
-                    conn.send_direct(line);
+                if !conn.nick().is_empty() && conn.data.lock().registered {
+                    self.send_isupport_token(&conn, token);
                 }
             }
         }
+    }
+
+    /// Send one `ISUPPORT` token to `conn` (see [`Self::announce_isupport`]).
+    pub(crate) fn send_isupport_token(&self, conn: &ClientEntry, token: &str) {
+        let line = Line::server(&self.info.name)
+            .command("005")
+            .param(&conn.nick())
+            .param(token)
+            .trailing("are supported by this server")
+            .build();
+        // draft/extended-isupport: with `batch` too, a 005 travels
+        // only in a `draft/isupport` batch (as from `ISUPPORT`).
+        let caps = conn.own_caps();
+        if !(caps.has(crate::cap::Cap::Batch) && caps.has(crate::cap::Cap::ExtendedIsupport)) {
+            conn.send_direct(line);
+            return;
+        }
+        let reference = self.history.next_msgid();
+        conn.send_direct(
+            Line::server(&self.info.name)
+                .command("BATCH")
+                .param(&format!("+{reference}"))
+                .param("draft/isupport")
+                .build(),
+        );
+        conn.send_direct(crate::session::prepend_tag(
+            &line,
+            &format!("batch={reference}"),
+        ));
+        conn.send_direct(
+            Line::server(&self.info.name)
+                .command("BATCH")
+                .param(&format!("-{reference}"))
+                .build(),
+        );
     }
 
     /// Re-apply the switchable settings: override, else config value.
@@ -6608,6 +6713,7 @@ impl Server {
             config.server.admin_contact.clone(),
         ];
         let offered_before = self.offered_caps();
+        let reading = AccountsRead::begin(&self.accounts_read);
         self.accounts.clear();
         for account in &config.accounts {
             if let Some(hash) = &account.password_hash {
@@ -6680,8 +6786,13 @@ impl Server {
         if let Some(host) = self.filehost.get() {
             host.set_config(config.filehost.clone());
         }
+        let required_before = self.registration.account_required();
         self.registration
             .set_config(config.account_registration.clone());
+        let required = self.registration.account_required();
+        if required != required_before {
+            self.announce_isupport(crate::verify::account_required_change(required));
+        }
         *self.link_configs.write() = config.links.clone();
         *self.toggle_base.write() = crate::overrides::Base {
             registration: true,
@@ -6695,7 +6806,80 @@ impl Server {
         // Self-registered accounts survive a REHASH: re-apply the persisted set
         // on top of the config seed (config-defined names win on collision).
         self.restore_persisted_accounts();
+        drop(reading);
+        self.note_config_accounts(config.accounts.iter().map(|a| self.fold(&a.name)).collect());
         Ok(())
+    }
+
+    /// The configuration has the accounts `now` (folded): log out whoever is
+    /// logged in to one it no longer has.
+    fn note_config_accounts(&self, now: HashSet<String>) {
+        let gone: Vec<String> = {
+            let mut known = self.config_accounts.write();
+            let gone: Vec<String> = known.now.difference(&now).cloned().collect();
+            if !gone.is_empty() {
+                known.removals += 1;
+                let nth = known.removals;
+                known.removed.extend(gone.iter().map(|a| (a.clone(), nth)));
+            }
+            known.now = now;
+            gone
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for account in &gone {
+            tracing::info!(event = "account.removed", %account, "account is no longer in the configuration");
+            // (Not those of a registered account of the same name, which is
+            // back now.)
+            self.revoke_web_tokens_of(account, 0);
+        }
+        self.logout_local_users(|d| {
+            d.login()
+                .is_some_and(|l| self.config_login_ended(&l.account, l.created_ms, l.began))
+        });
+    }
+
+    /// How often accounts were taken out of the configuration: the `began`
+    /// of a login that starts now, for [`Self::config_login_ended`].
+    pub(crate) fn config_removals(&self) -> u64 {
+        self.config_accounts.read().removals
+    }
+
+    /// Whether a login to `account` that `began` then was one to an account
+    /// that has been taken out of the configuration since. `created_ms`: of
+    /// the account logged in to, which tells it from a registered one of the
+    /// same name (those of the configuration all have 0).
+    pub(crate) fn config_login_ended(
+        &self,
+        account: &str,
+        created_ms: Option<u64>,
+        began: u64,
+    ) -> bool {
+        self.config_accounts
+            .read()
+            .removed
+            .get(&self.fold(account))
+            .is_some_and(|&nth| nth > began)
+            && self
+                .accounts
+                .info(account)
+                .is_none_or(|i| i.created_ms == 0 || Some(i.created_ms) != created_ms)
+    }
+
+    /// Whether the registered account created at `created_ms` that a login to
+    /// `account` was to is there no more: deleted, or another one has its
+    /// name. (Not while the accounts are being read again.)
+    pub(crate) fn registered_login_ended(&self, account: &str, created_ms: Option<u64>) -> bool {
+        // Those of the configuration all have 0.
+        let Some(created_ms) = created_ms.filter(|&c| c != 0) else {
+            return false;
+        };
+        let before = self.accounts_read.load(Ordering::SeqCst);
+        match self.accounts.info(account) {
+            Some(now) => now.created_ms != created_ms,
+            None => before.is_multiple_of(2) && self.accounts_read.load(Ordering::SeqCst) == before,
+        }
     }
 
     /// Load persisted self-registered accounts into the live store (no-op
@@ -7117,7 +7301,16 @@ impl Server {
         // Log sessions out first, then remove push subscriptions under the
         // subscription lock: a concurrent WEBPUSH REGISTER either finished
         // before (and is removed here) or sees the pending logout.
-        self.logout_local_sessions(name);
+        #[cfg(test)]
+        self.race_hook.call_outer("dropped");
+        // (Not who has registered the name again by now.)
+        self.logout_local_users(|d| {
+            d.account.as_deref().is_some_and(|a| self.fold(a) == folded)
+                && self
+                    .accounts
+                    .info(name)
+                    .is_none_or(|i| Some(i.created_ms) != d.account_created_ms)
+        });
         {
             let _guard = self.webpush.lock();
             self.webpush.forget_account(&folded);
@@ -7166,15 +7359,26 @@ impl Server {
     /// connection task, through the ordinary account-change path).
     pub fn logout_local_sessions(&self, account: &str) {
         let folded = self.fold(account);
-        for entry in self.by_id.iter() {
-            let logged_in = entry
-                .data
-                .lock()
-                .account
-                .as_deref()
-                .is_some_and(|a| self.fold(a) == folded);
-            if logged_in {
-                entry.force_logout();
+        self.logout_local_users(|d| d.account.as_deref().is_some_and(|a| self.fold(a) == folded));
+    }
+
+    /// Log out every local user whose data `ended` picks. An always-on user
+    /// without a connection has no task to do it, and is there for the
+    /// account only: that session ends.
+    fn logout_local_users(&self, ended: impl Fn(&ClientData) -> bool) {
+        // (Collected first: ending a session takes it out of the map.)
+        let users: Vec<Arc<ClientEntry>> = self
+            .by_id
+            .iter()
+            .filter(|e| ended(&e.data.lock()))
+            .map(|e| e.clone())
+            .collect();
+        for user in users {
+            if user.force_logout_if(&ended)
+                && user.live_connections() == 0
+                && user.detached_since().is_some()
+            {
+                self.teardown_user(&user, "Logged out");
             }
         }
     }
@@ -10540,6 +10744,12 @@ impl ClientEntry {
         true
     }
 
+    /// Whether the user is on its way out or gone: killed, or torn down.
+    #[must_use]
+    pub(crate) fn has_ended(&self) -> bool {
+        self.was_killed() || self.torn_down.load(Ordering::SeqCst)
+    }
+
     /// Whether the user was killed (as opposed to a connection dropping).
     #[must_use]
     pub fn was_killed(&self) -> bool {
@@ -10560,16 +10770,39 @@ impl ClientEntry {
     }
 
     /// Ask the connection's task to log this client out (its account was
-    /// dropped or changed underneath it).
-    pub fn force_logout(&self) {
-        self.forced_logout.store(true, Ordering::SeqCst);
-        self.nudge.notify_one();
+    /// dropped or changed underneath it) if `ended` says so of its login.
+    /// Asked and marked in one step, like [`Self::log_in`]: the mark is for
+    /// the login that was looked at, never for a later one.
+    pub(crate) fn force_logout_if(&self, ended: impl Fn(&ClientData) -> bool) -> bool {
+        let data = self.data.lock();
+        let ended = data.account.is_some() && ended(&data);
+        if ended {
+            self.forced_logout.store(true, Ordering::SeqCst);
+            self.nudge.notify_one();
+        }
+        ended
     }
 
-    /// Take a pending forced logout.
-    #[must_use]
-    pub fn take_forced_logout(&self) -> bool {
-        self.forced_logout.swap(false, Ordering::SeqCst)
+    /// This client is logged in with `login` now. A logout still pending was
+    /// for the login before.
+    pub(crate) fn log_in(&self, login: Login) {
+        let mut data = self.data.lock();
+        data.account = Some(login.account);
+        data.account_created_ms = login.created_ms;
+        data.login_began = login.began;
+        self.forced_logout.store(false, Ordering::SeqCst);
+    }
+
+    /// Take a pending forced logout: whether there was one, and the client
+    /// is not logged in any more.
+    pub(crate) fn take_forced_logout(&self) -> bool {
+        let mut data = self.data.lock();
+        let due = self.forced_logout.swap(false, Ordering::SeqCst) && data.account.is_some();
+        if due {
+            data.account = None;
+            data.account_created_ms = None;
+        }
+        due
     }
 
     /// Take a pending forced nick change, if any.
@@ -10965,6 +11198,27 @@ impl crate::plugin::WorldView for Server {
     }
 }
 
+/// A login as it was made ([`ClientData::login`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Login {
+    pub(crate) account: String,
+    /// When the account was created: which one of that name it is.
+    pub(crate) created_ms: Option<u64>,
+    /// [`Server::config_removals`] when it began.
+    pub(crate) began: u64,
+}
+
+impl ClientData {
+    /// The login to the current account, if any.
+    pub(crate) fn login(&self) -> Option<Login> {
+        Some(Login {
+            account: self.account.clone()?,
+            created_ms: self.account_created_ms,
+            began: self.login_began,
+        })
+    }
+}
+
 /// Mutable per-client identity and membership.
 #[derive(Debug)]
 pub struct ClientData {
@@ -11025,6 +11279,8 @@ pub struct ClientData {
     /// the same registration, not to a login to an earlier account of the
     /// same name.
     pub account_created_ms: Option<u64>,
+    /// When that login began ([`Server::config_removals`]).
+    pub(crate) login_began: u64,
     /// `SILENCE` list: `nick!user@host` globs whose private messages this
     /// client refuses (a personal, server-side ignore).
     pub silence: HashSet<String>,
@@ -11086,6 +11342,7 @@ impl ClientData {
             metadata_subs: HashSet::new(),
             profile_account: None,
             account_created_ms: None,
+            login_began: 0,
             silence: HashSet::new(),
             service: false,
             dnsbl_mark: None,
@@ -13128,6 +13385,68 @@ mod tests {
             LinkHandle::new(sid.to_owned(), name.to_owned(), "d".to_owned(), tx),
             rx,
         )
+    }
+
+    /// A configured account hides a registered one of the same name. When it
+    /// goes, its login is not one to the registered account.
+    #[test]
+    fn a_login_to_a_removed_account_is_not_one_to_its_namesake() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, records) =
+            ChanRegStore::open(&dir.path().join("chanreg.sqlite3").display().to_string()).unwrap();
+        let server = test_server();
+        server.attach_chanreg(store, records).unwrap();
+        server
+            .accounts
+            .register("Bob", "registered", None, None)
+            .unwrap();
+        assert!(server.persist_account("bob"));
+        let registered = server.accounts.info("bob").unwrap().created_ms;
+        let config = |names: &[&str]| {
+            let accounts: String = names
+                .iter()
+                .map(|n| format!("[[accounts]]\nname = \"{n}\"\npassword = \"configured\"\n"))
+                .collect();
+            Config::from_toml(&format!(
+                "[server]\nname = \"irc.a\"\nnetwork = \"N\"\ntls_bind = \"127.0.0.1:0\"\n\
+                 [tls]\nself_signed_dev = true\n\
+                 [persistence]\npath = \"{}\"\n{accounts}",
+                dir.path().join("ferrixd.db").display()
+            ))
+            .unwrap()
+        };
+        server.apply_config(&config(&["bob"])).unwrap();
+        let configured = server.accounts.info("bob").unwrap().created_ms;
+        assert_ne!(configured, registered);
+        let [own, namesake] = [registered, configured].map(|created| {
+            let issued = server.web_tokens.issue("bob", created, now_millis());
+            issued.unwrap().0
+        });
+        let first = server.config_removals();
+        assert!(!server.config_login_ended("bob", Some(configured), first));
+        // One that was checked while the accounts were read again is fine.
+        assert!(!server.config_login_ended("bob", None, first));
+
+        server.apply_config(&config(&[])).unwrap();
+        assert_eq!(server.accounts.info("bob").unwrap().created_ms, registered);
+        // Neither are the upload tokens of one those of the other.
+        assert!(server.web_tokens.check(&own).is_some());
+        assert!(server.web_tokens.check(&namesake).is_none());
+        assert!(server.config_login_ended("BOB", Some(configured), first));
+        assert!(server.config_login_ended("bob", None, first));
+        assert!(!server.config_login_ended("bob", Some(registered), first));
+        assert!(!server.config_login_ended("alice", Some(configured), first));
+
+        server.apply_config(&config(&["bob"])).unwrap();
+        // Back: a new login is one to it, the earlier one is not.
+        let second = server.config_removals();
+        assert!(!server.config_login_ended("bob", Some(configured), second));
+        assert!(server.config_login_ended("bob", Some(configured), first));
+        // That others are taken out does not matter.
+        server.apply_config(&config(&["bob", "eve"])).unwrap();
+        server.apply_config(&config(&["bob"])).unwrap();
+        assert!(!server.config_login_ended("bob", Some(configured), second));
+        assert!(server.config_login_ended("eve", Some(configured), second));
     }
 
     #[test]
