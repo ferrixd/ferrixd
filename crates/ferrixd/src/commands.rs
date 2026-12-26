@@ -214,8 +214,11 @@ impl Server {
     }
 }
 
+/// Most parameters of a message (RFC 2812); a client may drop more.
+const MAX_PARAMS: usize = 15;
+
 /// `changes` as an `obsidianirc/cmdslist` batch of lines that fit
-/// [`MAX_LINE`], tags included.
+/// [`MAX_LINE`], tags included, and have at most [`MAX_PARAMS`] names.
 fn batch(server: &str, reference: &str, changes: &[String]) -> Vec<Bytes> {
     let frame = |sign: char| {
         Line::server(server)
@@ -229,6 +232,7 @@ fn batch(server: &str, reference: &str, changes: &[String]) -> Vec<Bytes> {
         let mut len = empty;
         let fit = rest
             .iter()
+            .take(MAX_PARAMS)
             .take_while(|change| {
                 len += 1 + change.len();
                 len <= MAX_LINE
@@ -288,6 +292,8 @@ mod tests {
         let changes: Vec<String> = (0..200).map(|i| format!("+command{i}")).collect();
         let lines = batch("irc.example.org", "0123456789abcdef", &changes);
         assert!(lines.len() > 4);
+        let count = |line: &Bytes| line.split(|b| *b == b' ').count();
+        assert!(lines.iter().all(|l| count(l) <= 3 + MAX_PARAMS));
         let mut names = Vec::new();
         for line in &lines {
             assert!(line.len() <= MAX_LINE, "{} bytes", line.len());
