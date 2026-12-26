@@ -1274,8 +1274,10 @@ export class Chat {
       const [, sign, name, value] = /^([+-])([^=]+)(?:=(.*))?$/.exec(item) ?? [];
       if (!sign || !name) continue;
       const mode = this.client.modeNames.get(name);
-      if (!mode?.letter) others.set(name, sign === '+' ? (value ?? '') : null);
-      else {
+      if (!mode?.letter) {
+        // (Lists and the ranks of members are no settings of the channel.)
+        if (mode?.type !== 1 && mode?.type !== 5) others.set(name, sign === '+' ? (value ?? '') : null);
+      } else {
         letters += sign + mode.letter;
         if (value !== undefined) args.push(value);
       }

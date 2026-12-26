@@ -169,6 +169,30 @@ describe('moderation', () => {
     scope.dispose();
   });
 
+  it('tells ranks, lists and names of one character from settings with a letter', async () => {
+    const { chat, c, sent, feed } = inChannel('@', (msg) => {
+      if (msg.command === 'PROP' && msg.params.length === 1) return [':srv 961 me #c noextmsg', ':srv 960 me #c :End'];
+      return msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +n'] : undefined;
+    });
+    feed(':srv 964 me 5:op=@o 5:example.org/founder 1:example.org/quiet 4:noextmsg=n 4:x');
+    // The modes of users have names, too. They are no modes of channels.
+    feed(':srv 965 me 4:invisible=i 4:bot=B', ':me!u@h PROP me +invisible +bot');
+    expect([...chat.client.modeNames.keys()]).toEqual(['op', 'example.org/founder', 'example.org/quiet', 'noextmsg', 'x']);
+    expect(c.modes.peek().size).toBe(0);
+    feed(':me!u@h PROP #c +example.org/founder=bob +example.org/quiet=a!*@* +op=bob');
+    expect(c.modes.peek().size).toBe(0);
+    expect(c.members.peek().get('bob')?.prefix).toBe('@');
+
+    const scope = new Scope();
+    await openChannelSettings(chat, c, scope);
+    (document.getElementById('channel-mode-x') as HTMLInputElement).checked = true;
+    (document.getElementById('channel-mode-n') as HTMLInputElement).checked = false;
+    sent.length = 0;
+    button('Save')?.click();
+    expect(plain(sent)).toEqual(['PROP #c +x', 'MODE #c -n']);
+    scope.dispose();
+  });
+
   it('shows modes it does not know by their names', async () => {
     const { chat, c, sent, feed } = inChannel('@', (msg) => {
       if (msg.command === 'PROP' && msg.params.length === 1) return [':srv 961 me #c noextmsg example.org/calm', ':srv 960 me #c :End'];

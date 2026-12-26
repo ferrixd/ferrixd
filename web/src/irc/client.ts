@@ -951,10 +951,10 @@ export class IrcClient {
     this.tokenTimer = setTimeout(() => this.fetchUploadToken(), 6 * 60 * 60 * 1000);
   }
 
-  /** `[*] <type>:<name>[=<letter>]…`: types we do not know are left out. */
+  /** `[*] <type>:<name>[=[<symbol>]<letter>]…`: types we do not know are left out. */
   private learnModes(params: string[]): void {
     for (const item of params.flatMap((p) => p.split(' '))) {
-      const [, type, name, letter] = /^([1-5]):([^=]+)(?:=(.))?$/.exec(item) ?? [];
+      const [, type, name, letter] = /^([1-5]):([^=]+)(?:=.?(.))?$/.exec(item) ?? [];
       if (type && name) this.modeNames.set(name, { type: Number(type), letter });
     }
   }

@@ -17,16 +17,16 @@ const NAMES: Record<string, (typeof SWITCHES)[number]> = {
 /** Not for operators of a channel, or not for most channels. */
 const HIDDEN = new Set(['ferrix.chat/quiet', 'ferrix.chat/anonymous']);
 
-/** The switches of this server: the letter, or the name if it has none, and
- * the label. Those we do not know are shown with their name. */
-function switchesOf(chat: Chat): { mode: string; label: string }[] {
+/** The switches of this server: the letter, or the name if it has none
+ * (`named`), and the label. Those we do not know are shown with their name. */
+function switchesOf(chat: Chat): { mode: string; named: boolean; label: string }[] {
   const names = [...chat.client.modeNames].filter(([, { type }]) => type === 4);
-  if (!names.length) return SWITCHES.map((mode) => ({ mode, label: t(`channel.mode_${mode}`) }));
+  if (!names.length) return SWITCHES.map((mode) => ({ mode, named: false, label: t(`channel.mode_${mode}`) }));
   const order = (name: string) => (name in NAMES ? SWITCHES.indexOf(NAMES[name]!) : SWITCHES.length);
   return names
     .filter(([name]) => !HIDDEN.has(name))
     .sort(([a], [b]) => order(a) - order(b))
-    .map(([name, { letter }]) => ({ mode: letter ?? name, label: name in NAMES ? t(`channel.mode_${NAMES[name]!}`) : name }));
+    .map(([name, { letter }]) => ({ mode: letter ?? name, named: !letter, label: name in NAMES ? t(`channel.mode_${NAMES[name]!}`) : name }));
 }
 
 export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Scope): Promise<void> {
@@ -63,8 +63,9 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
     // (The server ignores what is more than it takes at a time.)
     const most = Number(client.isupport.get('MODES')) || 3;
     const letters = (sign: string, some: typeof on) => (some.length ? sign + some.map((c) => c.mode).join('') : '');
-    for (const { mode } of [...on, ...off]) if (mode.length > 1) client.send('PROP', [name, (on.some((c) => c.mode === mode) ? '+' : '-') + mode]);
-    const changes = [...on, ...off].filter((c) => c.mode.length === 1);
+    const named = new Set(shown.filter((s) => s.named).map((s) => s.mode));
+    for (const { mode } of [...on, ...off]) if (named.has(mode)) client.send('PROP', [name, (on.some((c) => c.mode === mode) ? '+' : '-') + mode]);
+    const changes = [...on, ...off].filter((c) => !named.has(c.mode));
     for (let i = 0; i < changes.length; i += most) {
       const some = changes.slice(i, i + most);
       const change = letters('+', some.filter((c) => on.includes(c))) + letters('-', some.filter((c) => off.includes(c)));
