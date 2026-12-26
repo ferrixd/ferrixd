@@ -1452,20 +1452,20 @@ impl Session {
         }
     }
 
-    /// Whether this login was to an account that is there no more.
-    pub(crate) fn login_ended(&self) -> bool {
-        let login = self.entry.data.lock().login();
-        login.is_some_and(|l| self.server.login_ended(&l))
+    /// Log out if the login was to an account that is there no more, or if
+    /// that is asked for already.
+    fn end_dead_login(&mut self) {
+        self.entry
+            .force_logout_if(|d| d.login().is_some_and(|l| self.server.login_ended(&l)));
+        self.apply_forced_logout();
     }
 
     /// Emit the post-registration burst (001–005, LUSERS, MOTD) and flip state.
     fn complete_registration(&mut self) {
         // Nobody knew of this connection yet when the account went.
-        if self.login_ended() {
-            self.apply_forced_logout();
-        }
+        self.end_dead_login();
         #[cfg(test)]
-        self.server.race_hook.call("register");
+        self.server.race_hook.call_outer("register");
         // A configured connection password must have been supplied via PASS.
         if !self.server.client_password_ok(self.pass.as_deref()) {
             self.numeric(ERR_PASSWDMISMATCH, &[], Some("Password incorrect"));
@@ -1527,9 +1527,7 @@ impl Session {
         }
         // Known from here on: what ended before is seen here, what ends later
         // reaches it.
-        if self.entry.take_forced_logout() || self.login_ended() {
-            self.apply_forced_logout();
-        }
+        self.end_dead_login();
         let account = self.account();
 
         self.apply_cloak();
@@ -1589,7 +1587,7 @@ impl Session {
     fn attach_to(&mut self, user: Arc<ClientEntry>) -> bool {
         let reattached = user.live_connections() == 0;
         #[cfg(test)]
-        self.server.race_hook.call("attach");
+        self.server.race_hook.call_outer("attach");
         if !self.server.attach_device(&user, &self.conn) {
             return false;
         }
@@ -1796,7 +1794,7 @@ impl Session {
             }
             self.isupport_account_required = required;
             #[cfg(test)]
-            self.server.race_hook.call("read");
+            self.server.race_hook.call_outer("read");
             self.server
                 .send_isupport_token(&self.conn, crate::verify::account_required_change(required));
         }
@@ -1807,7 +1805,7 @@ impl Session {
     pub(crate) fn send_isupport(&mut self) {
         self.isupport_account_required = self.server.registration.account_required();
         #[cfg(test)]
-        self.server.race_hook.call("list");
+        self.server.race_hook.call_outer("list");
         let info = &self.server.info;
         let max_ch = info.max_channels;
         // CHANMODES type groups: A=list (b,e,I), B=always-param (k), C=param-when-set

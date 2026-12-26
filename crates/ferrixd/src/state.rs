@@ -852,6 +852,15 @@ impl SendHook {
             hook(point);
         }
     }
+
+    /// [`Self::call`], but not for what the hook itself does.
+    pub(crate) fn call_outer(&self, point: &str) {
+        if let Some(mut hook) = self.0.try_lock()
+            && let Some(hook) = hook.as_mut()
+        {
+            hook(point);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1512,7 +1521,9 @@ pub struct Server {
     /// correction. `"register"`: a connection registers, its login was looked
     /// at. `"attach"`: it is about to become another device of a user.
     /// `"command"`: a command is about to run. `"detach"`: an always-on user
-    /// is about to be without a connection.
+    /// is about to be without a connection. `"login"`: a SASL login is about
+    /// to count. `"dropped"`: an account is deleted, its logins are not
+    /// ended yet.
     #[cfg(test)]
     pub(crate) race_hook: SendHook,
     /// Which directly-connected peer each network SID is reachable through
@@ -1925,7 +1936,7 @@ impl Server {
         // (With a logout on its way, the account is as good as gone.)
         if policy.always_on && has_account && !user.was_killed() && !user.logout_pending() {
             #[cfg(test)]
-            self.race_hook.call("detach");
+            self.race_hook.call_outer("detach");
             user.mark_detached();
             // Whoever ended it before this left that to its connection, which
             // is this one; from here on they see that there is none.
@@ -6824,9 +6835,8 @@ impl Server {
             self.revoke_web_tokens_of(account, 0);
         }
         self.logout_local_users(|d| {
-            d.account
-                .as_deref()
-                .is_some_and(|a| self.config_login_ended(a, d.account_created_ms, d.login_began))
+            d.login()
+                .is_some_and(|l| self.config_login_ended(&l.account, l.created_ms, l.began))
         });
     }
 
@@ -7291,7 +7301,16 @@ impl Server {
         // Log sessions out first, then remove push subscriptions under the
         // subscription lock: a concurrent WEBPUSH REGISTER either finished
         // before (and is removed here) or sees the pending logout.
-        self.logout_local_sessions(name);
+        #[cfg(test)]
+        self.race_hook.call_outer("dropped");
+        // (Not who has registered the name again by now.)
+        self.logout_local_users(|d| {
+            d.account.as_deref().is_some_and(|a| self.fold(a) == folded)
+                && self
+                    .accounts
+                    .info(name)
+                    .is_none_or(|i| Some(i.created_ms) != d.account_created_ms)
+        });
         {
             let _guard = self.webpush.lock();
             self.webpush.forget_account(&folded);
@@ -7355,8 +7374,10 @@ impl Server {
             .map(|e| e.clone())
             .collect();
         for user in users {
-            user.force_logout();
-            if user.live_connections() == 0 && user.detached_since().is_some() {
+            if user.force_logout_if(&ended)
+                && user.live_connections() == 0
+                && user.detached_since().is_some()
+            {
                 self.teardown_user(&user, "Logged out");
             }
         }
@@ -10749,16 +10770,39 @@ impl ClientEntry {
     }
 
     /// Ask the connection's task to log this client out (its account was
-    /// dropped or changed underneath it).
-    pub fn force_logout(&self) {
-        self.forced_logout.store(true, Ordering::SeqCst);
-        self.nudge.notify_one();
+    /// dropped or changed underneath it) if `ended` says so of its login.
+    /// Asked and marked in one step, like [`Self::log_in`]: the mark is for
+    /// the login that was looked at, never for a later one.
+    pub(crate) fn force_logout_if(&self, ended: impl Fn(&ClientData) -> bool) -> bool {
+        let data = self.data.lock();
+        let ended = data.account.is_some() && ended(&data);
+        if ended {
+            self.forced_logout.store(true, Ordering::SeqCst);
+            self.nudge.notify_one();
+        }
+        ended
     }
 
-    /// Take a pending forced logout.
-    #[must_use]
-    pub fn take_forced_logout(&self) -> bool {
-        self.forced_logout.swap(false, Ordering::SeqCst)
+    /// This client is logged in with `login` now. A logout still pending was
+    /// for the login before.
+    pub(crate) fn log_in(&self, login: Login) {
+        let mut data = self.data.lock();
+        data.account = Some(login.account);
+        data.account_created_ms = login.created_ms;
+        data.login_began = login.began;
+        self.forced_logout.store(false, Ordering::SeqCst);
+    }
+
+    /// Take a pending forced logout: whether there was one, and the client
+    /// is not logged in any more.
+    pub(crate) fn take_forced_logout(&self) -> bool {
+        let mut data = self.data.lock();
+        let due = self.forced_logout.swap(false, Ordering::SeqCst) && data.account.is_some();
+        if due {
+            data.account = None;
+            data.account_created_ms = None;
+        }
+        due
     }
 
     /// Take a pending forced nick change, if any.
@@ -11157,11 +11201,11 @@ impl crate::plugin::WorldView for Server {
 /// A login as it was made ([`ClientData::login`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Login {
-    account: String,
+    pub(crate) account: String,
     /// When the account was created: which one of that name it is.
-    created_ms: Option<u64>,
+    pub(crate) created_ms: Option<u64>,
     /// [`Server::config_removals`] when it began.
-    began: u64,
+    pub(crate) began: u64,
 }
 
 impl ClientData {

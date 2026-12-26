@@ -207,8 +207,7 @@ impl Session {
                 self.spawn_code_delivery(&name, &email, code, true);
             }
             _ => {
-                self.entry.data.lock().account = Some(name.clone());
-                self.announce_account(Some(&name));
+                self.log_in_registered(&name);
                 self.send(
                     Line::server(self.server_name())
                         .command("REGISTER")
@@ -333,8 +332,7 @@ impl Session {
         self.server.sync_account(&shown);
         tracing::info!(event = "account.verified", account = %shown, "account verified");
         if registration && self.account().is_none() {
-            self.entry.data.lock().account = Some(shown.clone());
-            self.announce_account(Some(&shown));
+            self.log_in_registered(&shown);
             self.send(
                 Line::server(self.server_name())
                     .command("VERIFY")
@@ -497,13 +495,13 @@ impl Session {
         }
     }
 
-    /// Log this client out because its account was dropped or replaced
-    /// (see [`state::ClientEntry::force_logout`]).
+    /// Log this client out if its account was dropped or replaced and that
+    /// is still the login it has (see [`state::ClientEntry::force_logout_if`]).
     pub(crate) fn apply_forced_logout(&mut self) {
-        if self.account().is_none() {
+        if !self.entry.take_forced_logout() {
             return;
         }
-        self.entry.data.lock().account = None;
+        self.account_created_ms = None;
         self.announce_account(None);
         let (nick, user, host) = self.identity();
         self.numeric(

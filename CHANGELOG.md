@@ -42,6 +42,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   login could still succeed.
 - **A login counts only while its account is there.** Whoever logged in before connecting
   stayed logged in if the account was deleted before the connection was registered.
+- **The end of an account does not log out who has just logged in to another one.** The
+  logout was carried out on whatever login the connection had by then.
 - **A device joins a user only if both are logged in to the very same account.** With
   `[multiclient]`, an account that was registered again under the name of a deleted one
   counted as the same.

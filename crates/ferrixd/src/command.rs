@@ -2051,9 +2051,19 @@ impl Session {
         // Another account has the name now (this one was dropped and
         // registered again, or a configured one no longer hides it): these
         // are not its credentials.
+        let login = state::Login {
+            account: account.to_owned(),
+            created_ms: Some(created_ms),
+            began,
+        };
         match self.server.accounts.info(account) {
-            Some(current) if current.created_ms == created_ms => {}
-            Some(_) => return self.auth_failed(),
+            // (One of the configuration may also be back by now.)
+            Some(current)
+                if current.created_ms != created_ms || self.server.login_ended(&login) =>
+            {
+                return self.auth_failed();
+            }
+            Some(_) => {}
             // Dropped meanwhile, or the configuration is being read again.
             None => {
                 return self.numeric(
@@ -2063,8 +2073,9 @@ impl Session {
                 );
             }
         }
-        self.entry.data.lock().account = Some(account.to_owned());
-        self.announce_login(Some(account), Some(created_ms), began);
+        #[cfg(test)]
+        self.server.race_hook.call_outer("login");
+        self.log_in(login);
         let (nick, user, host) = self.identity();
         let nick = if nick == "*" { "*".to_owned() } else { nick };
         let user = if user.is_empty() {
@@ -9415,28 +9426,34 @@ impl Session {
             .with_oper(self.entry.data.lock().oper)
     }
 
+    /// Log in to `account`, which this connection has just registered.
+    fn log_in_registered(&mut self, account: &str) {
+        let began = self.server.config_removals();
+        let created_ms = self.server.accounts.info(account).map(|i| i.created_ms);
+        self.log_in(state::Login {
+            account: account.to_owned(),
+            created_ms,
+            began,
+        });
+    }
+
+    /// Log in, and tell everybody.
+    fn log_in(&mut self, login: state::Login) {
+        let account = login.account.clone();
+        self.account_created_ms = login.created_ms;
+        self.entry.log_in(login);
+        // Whoever ended the account before this did not see the login; from
+        // here on they do.
+        self.entry
+            .force_logout_if(|d| d.login().is_some_and(|l| self.server.login_ended(&l)));
+        self.announce_account(Some(&account));
+    }
+
     /// Tell co-members with `account-notify` that this client's login state
     /// changed: `:nick!user@host ACCOUNT <account|*>`.
     fn announce_account(&mut self, account: Option<&str>) {
-        let created_ms = account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
-        self.announce_login(account, created_ms, self.server.config_removals());
-    }
-
-    /// [`Session::announce_account`] for a login that `began` then
-    /// ([`Server::config_removals`]) to the account created at `created_ms`.
-    fn announce_login(&mut self, account: Option<&str>, created_ms: Option<u64>, began: u64) {
         // A passkey challenge belongs to the login that asked for it.
         self.passkey_reg = None;
-        self.account_created_ms = created_ms;
-        {
-            let mut data = self.entry.data.lock();
-            data.account_created_ms = self.account_created_ms;
-            data.login_began = began;
-        }
-        if self.login_ended() {
-            // Taken out of the configuration while the login was checked.
-            self.entry.force_logout();
-        }
         match account {
             Some(account) => self.load_profile(account),
             None => self.unload_profile(),

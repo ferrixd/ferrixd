@@ -12880,7 +12880,8 @@ async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is
     late.expect("AUTHENTICATE ").await;
     for conn in [&mut late, &mut proven] {
         conn.send("AUTHENTICATE +").await;
-        conn.expect(" 903 ").await;
+        let got = conn.expect(" 90").await;
+        assert!(got.contains(" 904 ") && !got.contains(" 900 "), "{got}");
     }
     for (name, mut conn) in [("done", done), ("late", late), ("proven", proven)] {
         conn.send(&format!("NICK {name}")).await;

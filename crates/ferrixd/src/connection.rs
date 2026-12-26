@@ -394,9 +394,7 @@ pub async fn serve<S>(
             // A server-forced nick change (nick reservation), applied here so
             // it runs through this session's ordinary NICK path.
             () = user.nudge.notified() => {
-                if user.take_forced_logout() {
-                    session.apply_forced_logout();
-                }
+                session.apply_forced_logout();
                 if let Some(forced) = user.take_forced_nick() {
                     session.apply_forced_nick(forced);
                 }
@@ -479,13 +477,11 @@ pub async fn serve<S>(
                 // A logout forced while the command waited (its
                 // account was dropped, say) applies before it runs.
                 #[cfg(test)]
-                ctx.server.race_hook.call("command");
-                if session.entry.take_forced_logout() {
-                    session.apply_forced_logout();
-                    // It may have to leave, and does so without.
-                    if let Some(reason) = session.quit.take() {
-                        break reason;
-                    }
+                ctx.server.race_hook.call_outer("command");
+                session.apply_forced_logout();
+                // It may have to leave, and does so without.
+                if let Some(reason) = session.quit.take() {
+                    break reason;
                 }
                 session.begin_label(&message);
                 let label = command::metric_label(&message);
@@ -1108,9 +1104,11 @@ mod race_tests {
                 register(server);
                 // The user is the new owner's by now.
                 let user = server.find_client("bob").unwrap();
-                assert!(user.take_forced_logout());
-                let created = server.accounts.info("bob").map(|i| i.created_ms);
-                user.data.lock().account_created_ms = created;
+                user.log_in(crate::state::Login {
+                    account: "bob".to_owned(),
+                    created_ms: server.accounts.info("bob").map(|i| i.created_ms),
+                    began: server.config_removals(),
+                });
             });
             old.send(&["CAP END", "PING :there"]).await;
             let got = old.until("PONG").await;
@@ -1134,6 +1132,81 @@ mod race_tests {
         bob.data.lock().account_created_ms = created;
         let _second = Client::connected(&server, "bob", "").await;
         assert_eq!(bob.live_connections(), 2);
+    }
+
+    /// The logout is for the login that ended. Who has just logged in to
+    /// another account is not logged out of that one.
+    #[tokio::test]
+    async fn a_logout_does_not_hit_a_login_made_since() {
+        for from_config in [true, false] {
+            let config = required(true);
+            let server = server(
+                if from_config {
+                    &["bob", "eve"]
+                } else {
+                    &["eve"]
+                },
+                &config,
+            );
+            if !from_config {
+                let accounts = &server.accounts;
+                accounts.register("bob", "bob", None, None).unwrap();
+            }
+            let mut bob = Client::connected(&server, "bob", "").await;
+            let user = server.find_client("bob").unwrap();
+            // The new login is checked; now the old account goes.
+            let came = at(&server, "login", move |server| {
+                if from_config {
+                    configure(server, &["eve"], &config);
+                } else {
+                    assert!(server.drop_account("bob", None, true));
+                }
+                assert!(server.find_client("bob").unwrap().logout_pending());
+            });
+            bob.send(&["AUTHENTICATE PLAIN"]).await;
+            bob.until("AUTHENTICATE +").await;
+            let plain = base64::engine::general_purpose::STANDARD.encode("eve\0eve\0bob");
+            bob.send(&[&format!("AUTHENTICATE {plain}"), "PING :there"])
+                .await;
+            let got = bob.until("PONG").await;
+            assert!(came.load(Ordering::SeqCst));
+            assert!(got.contains(" 903 ") && !got.contains(" 901 "), "{got}");
+            assert_eq!(user.data.lock().account.as_deref(), Some("eve"));
+            assert!(!user.logout_pending());
+        }
+    }
+
+    /// Nor does deleting an account log out who has registered its name
+    /// again by the time that the logins are looked at.
+    #[tokio::test]
+    async fn deleting_an_account_spares_its_successor() {
+        let server = server(&[], &required(true));
+        let register = |server: &Arc<Server>, name: &str| {
+            let accounts = &server.accounts;
+            accounts.register(name, "bob", None, None).unwrap();
+        };
+        register(&server, "bob");
+        let mut old = Client::connected(&server, "bob", "").await;
+        register(&server, "eve");
+        let mut new = Client::connected(&server, "eve", "").await;
+        let came = at(&server, "dropped", move |server| {
+            std::thread::sleep(Duration::from_millis(5));
+            register(server, "bob");
+            // Eve's connection is the new owner's.
+            let user = server.find_client("eve").unwrap();
+            user.log_in(crate::state::Login {
+                account: "bob".to_owned(),
+                created_ms: server.accounts.info("bob").map(|i| i.created_ms),
+                began: server.config_removals(),
+            });
+        });
+        assert!(server.drop_account("bob", None, true));
+        assert!(came.load(Ordering::SeqCst));
+        let got = old.until("ERROR ").await;
+        assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{got}");
+        new.send(&["PING :there"]).await;
+        let got = new.until("PONG").await;
+        assert!(!got.contains(" 901 "), "{got}");
     }
 
     /// Who has to leave because the account is gone does not get to run the
