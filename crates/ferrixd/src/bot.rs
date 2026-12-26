@@ -88,6 +88,12 @@ impl Bots {
         }
     }
 
+    /// The commands `plugin` described.
+    #[must_use]
+    pub fn list(&self, plugin: &str) -> Option<Arc<List>> {
+        self.lists.get(plugin).map(|l| l.value().clone())
+    }
+
     /// Whether `plugin`'s bot is there.
     #[must_use]
     pub fn is_up(&self, plugin: &str) -> bool {

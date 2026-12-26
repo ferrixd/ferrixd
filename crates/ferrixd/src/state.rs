@@ -3081,8 +3081,10 @@ impl Server {
     }
 
     /// Attach the WebAssembly plugin host.
-    pub fn attach_plugins(&self, host: crate::plugin::PluginHost) {
+    pub fn attach_plugins(&self, mut host: crate::plugin::PluginHost) {
+        let described = host.take_described();
         let _ = self.plugins.set(host);
+        self.apply_plugin_actions(described);
     }
 
     /// The plugin host, if any plugins are loaded.
