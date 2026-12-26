@@ -62,6 +62,8 @@ pub struct Session {
     pub registered: bool,
     /// Failed `VERIFY` attempts on this connection (brute-force guard).
     pub verify_failures: u8,
+    /// The delivery of a verification code this connection asked for.
+    pub(crate) delivery: Option<tokio::task::AbortHandle>,
     /// Failed SASL/`OPER` credential checks on this connection; the
     /// connection is closed after a few (see [`crate::authlimit`] for the
     /// per-network count that survives reconnects).
@@ -394,6 +396,7 @@ impl Session {
             is_service: false,
             internal: false,
             verify_failures: 0,
+            delivery: None,
             auth_failures: 0,
             auth_slot: None,
             attempted_nick: None,
@@ -1101,6 +1104,13 @@ impl Session {
                 .command("BATCH")
                 .param(&format!("-{reference}")),
         );
+    }
+
+    /// Whether a verification code is on its way: its client is told if it
+    /// cannot be delivered, so the connection stays until that is known.
+    #[must_use]
+    pub fn awaits_delivery(&self) -> bool {
+        self.delivery.as_ref().is_some_and(|d| !d.is_finished())
     }
 
     /// The client's logged-in account name, if any.

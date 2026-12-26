@@ -12276,6 +12276,83 @@ async fn a_mail_that_fails_later_frees_the_name_also_without_its_client() {
     finn.expect("REGISTER VERIFICATION_REQUIRED finn").await;
 }
 
+/// Who waits for the code hears that it does not come, however long that
+/// takes; whoever waits for nothing has to go as before.
+#[tokio::test]
+async fn a_client_is_told_that_its_code_could_not_be_sent() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(3);
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut gina = Conn::spawn(ctx.clone(), 13535);
+    gina.send("CAP LS 302").await;
+    gina.send("CAP REQ :standard-replies").await;
+    gina.expect("ACK").await;
+    gina.send("REGISTER gina gina@example.org gina-secret")
+        .await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED gina").await;
+    let mut hugo = Conn::spawn(ctx.clone(), 13536);
+    hugo.send("CAP LS 302").await;
+    hugo.send("REGISTER hugo hugo@example.org hugo-secret")
+        .await;
+    hugo.expect("REGISTER VERIFICATION_REQUIRED hugo").await;
+    // The last one to come: once its time is up, theirs is, too.
+    let mut idle = Conn::spawn(ctx.clone(), 13534);
+    tokio::time::sleep(ctx.registration_timeout).await;
+    assert!(
+        until_closed(&mut idle)
+            .await
+            .contains("Registration timeout")
+    );
+    for conn in [&mut gina, &mut hugo] {
+        let meanwhile = conn.sync().await;
+        assert!(!meanwhile.contains("Could not send"), "{meanwhile}");
+    }
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    // One line of the kind the client knows. Not a second answer to REGISTER.
+    let told = until_closed(&mut gina).await;
+    assert!(
+        told.contains(":irc.test FAIL VERIFY DELIVERY_FAILED gina :Could not send"),
+        "{told}"
+    );
+    assert!(
+        !told.contains("NOTICE") && !told.contains("REGISTER"),
+        "{told}"
+    );
+    let told = until_closed(&mut hugo).await;
+    assert!(
+        told.contains(" NOTICE ") && told.contains("Could not send"),
+        "{told}"
+    );
+    assert!(!told.contains("FAIL"), "{told}");
+    // Then the time is up for them, too, and the names are free.
+    assert!(told.contains("Registration timeout"), "{told}");
+    assert!(!ctx.server.accounts.exists("gina") && !ctx.server.accounts.exists("hugo"));
+}
+
+/// A new address that cannot be reached is no reason to lose the account.
+#[tokio::test]
+async fn a_failed_mail_to_a_new_address_leaves_the_account() {
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    ctx.server
+        .accounts
+        .register("ida", pw("pw"), None, None)
+        .unwrap();
+    let mut ida = Conn::spawn(ctx.clone(), 13537);
+    sasl_register_caps(&mut ida, "ida", pw("pw"), "standard-replies").await;
+    ida.send("ACCOUNT EMAIL ida@example.org").await;
+    ida.expect("NOTE ACCOUNT VERIFICATION_REQUIRED ida").await;
+    ida.expect("FAIL VERIFY DELIVERY_FAILED ida").await;
+    assert!(ctx.server.accounts.exists("ida"));
+}
+
 #[tokio::test]
 async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() {
     let ctx = context_with_config(&format!("{REQUIRED}false\n"));

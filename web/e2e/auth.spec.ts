@@ -1,3 +1,5 @@
+import { writeFileSync } from 'node:fs';
+
 import { connect, expect, open, register, say, test, unique } from './fixtures.ts';
 import { Ferrixd } from './server.ts';
 
@@ -79,6 +81,45 @@ test('where an account is required, registers it before connecting', async ({ pa
     await closed.destroy();
   }
 });
+
+for (const [what, required] of [['before connecting', true], ['while connected', false]] as const) {
+  test(`says that the code of a new account could not be sent, ${what}`, async ({ page, server }, info) => {
+    // The mail is on its way until this file is there, then it fails.
+    const fail = info.outputPath('fail');
+    const failing = new Ferrixd(server.port + 5, '', `required = ${required}\nverification = "command"\ncommand = ["/bin/sh", "-c", "while [ ! -e '${fail}' ]; do sleep 0.1; done; exit 1"]`);
+    await failing.start();
+    try {
+      const account = unique('dot');
+      await page.goto(failing.url);
+      const undelivered = page.getByRole('heading', { name: 'The code could not be sent' });
+      const fill = async () => {
+        await page.locator('#login-account').fill(account);
+        await page.locator('#login-password').fill(PASSWORD);
+        await page.locator('#login-email').fill('dot@example.org');
+        await page.locator('#login-panel button[type=submit]').click();
+      };
+      await page.getByRole('tab', { name: 'Create an account' }).click();
+      await fill();
+      await expect(page.getByRole('heading', { name: 'Check your e-mail' })).toBeVisible();
+      writeFileSync(fail, '');
+      await expect(undelivered).toBeVisible();
+      await expect(page.getByRole('alert').first()).toContainText(`${account} was not created`);
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
+      if (required) {
+        // To the form, for the next try: the name is free again. (This one
+        // fails at once.)
+        await expect(page.locator('#login-account')).toHaveValue(account);
+        await fill();
+        await expect(undelivered).toBeVisible();
+      } else {
+        await expect(page.locator('.shell')).toBeVisible();
+        await expect(page.locator('.verify-resume')).toBeHidden();
+      }
+    } finally {
+      await failing.destroy();
+    }
+  });
+}
 
 test('nothing keeps moving while nothing happens', async ({ page, server }) => {
   // Endless decoration costs battery (the login screen once kept WebKit at

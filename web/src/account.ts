@@ -71,9 +71,20 @@ export function minPasswordLength(client: Pick<IrcClient, 'available'>): number 
   return Number(token?.split('=')[1]) || 1;
 }
 
+/** Whether the server says that it could not send a verification code (a new
+ * account does not exist any more then). */
+export const isUndelivered = (msg: Message): boolean => msg.command === 'FAIL' && msg.params[0] === 'VERIFY' && msg.params[1] === 'DELIVERY_FAILED';
+
+/** What to do if the code of a registration could not be sent, which turns
+ * out only after the answer. Watched until `until` is aborted. */
+export interface Undelivered {
+  tell: () => void;
+  until: AbortSignal;
+}
+
 /** One request on a connection of its own, which does not get as far as
  * logging in. */
-function askBefore(url: string, command: string, params: readonly string[], timeoutMs = 20_000): Promise<Outcome> {
+function askBefore(url: string, command: string, params: readonly string[], timeoutMs = 20_000, undelivered?: Undelivered): Promise<Outcome> {
   return new Promise((resolve) => {
     let line: string;
     try {
@@ -83,9 +94,18 @@ function askBefore(url: string, command: string, params: readonly string[], time
       return;
     }
     let ws: WebSocket;
+    let watching = false;
+    let over = false;
     const finish = (outcome: Outcome) => {
+      if (over) return;
       clearTimeout(timer);
       resolve(outcome);
+      if (undelivered && !undelivered.until.aborted && !watching && outcome.done === 'VERIFICATION_REQUIRED') {
+        watching = true;
+        undelivered.until.addEventListener('abort', () => finish(outcome), { once: true });
+        return;
+      }
+      over = true;
       try {
         ws?.close();
       } catch {
@@ -105,8 +125,15 @@ function askBefore(url: string, command: string, params: readonly string[], time
     };
     ws.onmessage = (event: MessageEvent) => {
       for (const text of String(event.data).split(/\r?\n/)) {
+        if (over) return;
         const msg = parse(text);
         if (msg?.command === 'PING') ws.send(serialize('PONG', msg.params));
+        if (watching) {
+          if (!msg || !isUndelivered(msg)) continue;
+          finish({ done: '' });
+          undelivered?.tell();
+          return;
+        }
         if (msg && (msg.command === command || ((msg.command === 'NOTE' || msg.command === 'FAIL') && msg.params[0] === command))) finish(outcomeOf(command, [msg]));
       }
     };
@@ -120,5 +147,5 @@ export const resetPassword = (url: string, account: string, code?: string, next?
 
 /** Register where nobody can connect without an account. Done with
  * `VERIFICATION_REQUIRED` it can be used once its code is entered. */
-export const registerBefore = (url: string, account: string, email: string, password: string): Promise<Outcome> => askBefore(url, 'REGISTER', [account, email || '*', password]);
+export const registerBefore = (url: string, account: string, email: string, password: string, undelivered?: Undelivered): Promise<Outcome> => askBefore(url, 'REGISTER', [account, email || '*', password], undefined, undelivered);
 export const verifyBefore = (url: string, account: string, code: string): Promise<Outcome> => askBefore(url, 'VERIFY', [account, code]);

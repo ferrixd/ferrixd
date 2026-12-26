@@ -238,8 +238,13 @@ VERIFY alice K7PQ2M9X
 
 Until it is verified the account cannot log in (SASL refuses it). Codes are
 random, stored only as a SHA-256 hash, compared in constant time, and a
-connection gets five wrong guesses. If the mail cannot be sent the user is
-told and the registration is rolled back.
+connection gets five wrong guesses.
+
+If the mail cannot be sent, the registration is rolled back and the name is free
+again. The user is told: `FAIL VERIFY DELIVERY_FAILED <account>` for clients with
+`standard-replies`, else a `NOTICE`. A connection that is still registering stays
+open until then. The web client shows it in place of the field for the code. (After
+`ACCOUNT EMAIL`, only the new address is not confirmed. The account stays.)
 
 With `verification = "command"` ferrixd runs your program instead of
 speaking SMTP — a mailer script, a webhook, an SMS gateway. It receives

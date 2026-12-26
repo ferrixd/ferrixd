@@ -309,8 +309,16 @@ function resetView(url: string, name: string, min: number, leave: (account: stri
   return h('main', { class: 'login-screen' }, form);
 }
 
+export interface VerifyView {
+  view: HTMLElement;
+  /** The code was refused. */
+  fail: (message: string) => void;
+  /** There will be no code, and there is no account: only `later` is left. */
+  undelivered: () => void;
+}
+
 /** The e-mail verification step after `REGISTER … VERIFICATION_REQUIRED`. */
-export function verifyView(account: string, submit: (code: string) => void, later: () => void): { view: HTMLElement; fail: (message: string) => void } {
+export function verifyView(account: string, submit: (code: string) => void, later: () => void): VerifyView {
   const code = h('input', { id: 'verify-code', required: true, autocomplete: 'one-time-code', inputmode: 'text' });
   // The server's refusal (a wrong code, say): the code can be entered again.
   const error = h('p', { class: 'error', role: 'alert', hidden: true });
@@ -340,5 +348,10 @@ export function verifyView(account: string, submit: (code: string) => void, late
     error.hidden = false;
     code.select();
   };
-  return { view, fail };
+  const undelivered = () => {
+    const back = h('button', { type: 'button', class: 'primary', onclick: later }, t('login.undeliveredBack'));
+    view.firstElementChild?.replaceChildren(h('h1', {}, t('login.undeliveredHeading')), h('p', { class: 'error', role: 'alert' }, t('login.undelivered', { account })), back);
+    back.focus();
+  };
+  return { view, fail, undelivered };
 }

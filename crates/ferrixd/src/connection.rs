@@ -381,6 +381,13 @@ pub async fn serve<S>(
 
             // Slot guard: a connection that never registers is closed.
             () = &mut reg_deadline, if !session.registered => {
+                // (A delivery has a time limit of its own.)
+                if session.awaits_delivery() {
+                    reg_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                    continue;
+                }
                 break "Registration timeout".to_owned();
             }
 

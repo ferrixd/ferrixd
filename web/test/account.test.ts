@@ -204,6 +204,86 @@ describe('a forgotten password', () => {
     }
   });
 
+  describe('whose code cannot be sent', () => {
+    let socket: Socket;
+    const closed = vi.fn();
+    const required = ':srv REGISTER VERIFICATION_REQUIRED alice :sent';
+    const failed = ':srv FAIL VERIFY DELIVERY_FAILED alice :Could not send';
+    beforeEach(() => {
+      closed.mockClear();
+      vi.stubGlobal('WebSocket', class extends Socket {
+        constructor() {
+          super();
+          socket = this;
+        }
+        override close() {
+          closed();
+          this.onclose?.();
+        }
+        onclose?: () => void;
+      });
+    });
+    const register = (tell: () => void, until: AbortSignal) => registerBefore('wss://x/irc', 'alice', 'a@example.org', 'secret-1', { tell, until });
+    const hear = (data: string) => socket.onmessage?.({ data });
+
+    it('is told later, once, on the connection that stays for it', async () => {
+      answer = (line) => (line.startsWith('REGISTER') ? required : undefined);
+      const tell = vi.fn();
+      expect(await register(tell, new AbortController().signal)).toEqual({ done: 'VERIFICATION_REQUIRED' });
+      expect(closed).not.toHaveBeenCalled();
+      hear('PING :still-there');
+      expect(lines.at(-1)).toMatch(/^PONG :?still-there$/);
+      // Neither of these says that.
+      hear(':srv NOTICE * :Something else\r\n:srv FAIL VERIFY INVALID_CODE alice :Invalid');
+      hear(':srv FAIL REGISTER ACCOUNT_EXISTS alice :Exists');
+      expect(tell).not.toHaveBeenCalled();
+      hear(failed);
+      hear(failed);
+      expect(tell).toHaveBeenCalledOnce();
+      expect(closed).toHaveBeenCalled();
+    });
+
+    it('is told also when it fails at once', async () => {
+      answer = (line) => (line.startsWith('REGISTER') ? `${required}\r\n${failed}` : undefined);
+      const tell = vi.fn();
+      expect(await register(tell, new AbortController().signal)).toEqual({ done: 'VERIFICATION_REQUIRED' });
+      expect(tell).toHaveBeenCalledOnce();
+    });
+
+    it('is not told any more once the screen is left, and the connection ends', async () => {
+      answer = (line) => (line.startsWith('REGISTER') ? required : undefined);
+      const tell = vi.fn();
+      const left = new AbortController();
+      await register(tell, left.signal);
+      left.abort();
+      expect(closed).toHaveBeenCalledOnce();
+      hear(failed);
+      expect(tell).not.toHaveBeenCalled();
+    });
+
+    it('needs no connection after any other answer', async () => {
+      for (const last of [':srv REGISTER SUCCESS alice :ok', ':srv FAIL REGISTER ACCOUNT_EXISTS alice :Exists']) {
+        closed.mockClear();
+        answer = (line) => (line.startsWith('REGISTER') ? last : undefined);
+        await register(() => undefined, new AbortController().signal);
+        expect(closed).toHaveBeenCalledOnce();
+      }
+      // Nor if it was left while waiting for the answer.
+      closed.mockClear();
+      answer = (line) => (line.startsWith('REGISTER') ? required : undefined);
+      await register(() => undefined, AbortSignal.abort());
+      expect(closed).toHaveBeenCalledOnce();
+    });
+
+    it('is not told that when only the connection is lost', async () => {
+      answer = (line) => (line.startsWith('REGISTER') ? required : undefined);
+      const tell = vi.fn();
+      await register(tell, new AbortController().signal);
+      (socket as Socket & { onclose?: () => void }).onclose?.();
+      expect(tell).not.toHaveBeenCalled();
+    });
+  });
+
   it('says so when the server does not answer', async () => {
     answer = () => undefined;
     expect((await resetPassword('wss://x/irc', 'alice', undefined, undefined, 5)).refused).toContain('No answer');

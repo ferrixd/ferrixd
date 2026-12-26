@@ -222,8 +222,8 @@ impl Session {
 
     /// Send `code` to `email` in the background. If delivery fails the user
     /// is told; a fresh registration is then rolled back so the name is free
-    /// again.
-    fn spawn_code_delivery(&self, account: &str, email: &str, code: String, rollback: bool) {
+    /// again. (Not with `FAIL REGISTER`: clients count the answers to it.)
+    fn spawn_code_delivery(&mut self, account: &str, email: &str, code: String, rollback: bool) {
         let server = self.server.clone();
         let entry = self.entry.clone();
         let policy = server.registration.config();
@@ -235,7 +235,7 @@ impl Session {
             email: email.to_owned(),
             code,
         };
-        tokio::spawn(async move {
+        let delivery = tokio::spawn(async move {
             if let Err(err) = verify::deliver(&policy, &message).await {
                 tracing::warn!(
                     event = "account.verification_failed",
@@ -246,17 +246,22 @@ impl Session {
                 if rollback {
                     server.drop_account(&message.account, None, true);
                 }
-                entry.send_line(
-                    Line::server(&server.info.name)
-                        .command("NOTICE")
-                        .param(&entry.nick())
-                        .trailing(&format!(
-                            "Could not send the verification code for {}; please try again later",
-                            message.account
-                        )),
-                );
+                let line = Line::server(&server.info.name);
+                let line = if entry.caps().has(Cap::StandardReplies) {
+                    line.command("FAIL")
+                        .param("VERIFY")
+                        .param("DELIVERY_FAILED")
+                        .param(&message.account)
+                } else {
+                    line.command("NOTICE").param(&entry.nick())
+                };
+                entry.send_line(line.trailing(&format!(
+                    "Could not send the verification code for {}; please try again later",
+                    message.account
+                )));
             }
         });
+        self.delivery = Some(delivery.abort_handle());
     }
 
     /// `VERIFY <account> <code>` — complete a registration (and log in) or

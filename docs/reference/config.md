@@ -118,7 +118,7 @@ All fields optional; defaults shown. See also
 | `max_tag_bytes` | int | `4094` | budget for a client's message-tags section (the IRCv3 client limit); longer input is refused with `417 ERR_INPUTTOOLONG` |
 | `max_body_bytes` | int | `512` | wire budget for the message body (RFC 1459) |
 | `max_line_bytes` | int | `8704` | fatal frame length — longer frames drop the connection; must be ≥ `max_tag_bytes + max_body_bytes` |
-| `registration_timeout_secs` | int | `30` | seconds a connection may stay unregistered |
+| `registration_timeout_secs` | int | `30` | seconds a connection may stay unregistered; longer only while a verification code for it is being sent |
 | `handshake_timeout_secs` | int | `15` | TLS handshake budget |
 | `ping_interval_secs` | int | `120` | idle seconds before a server `PING`; a second missed interval disconnects |
 | `max_clients_per_ip` | int | `10` | simultaneous connections per source (IPv4 address or IPv6 /64) |

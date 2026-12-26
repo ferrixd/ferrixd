@@ -7,7 +7,7 @@
 import { effect, signal } from '@bquery/bquery/reactive';
 
 import './styles.css';
-import { registerBefore, verifyBefore } from './account';
+import { isUndelivered, registerBefore, verifyBefore } from './account';
 import { loadConfig } from './config';
 import { clearDrafts } from './drafts';
 import { setTrustedOrigins } from './trust';
@@ -25,7 +25,7 @@ import { Scope, h } from './ui/dom';
 import { previewText } from './ui/format';
 import { forgetPeople } from './remember';
 import { notify } from './notify';
-import { type LoginResult, type Mode, type SavedLogin, loginView, verifyView } from './ui/login';
+import { type LoginResult, type Mode, type SavedLogin, type VerifyView, loginView, verifyView } from './ui/login';
 import { PushOpener, validTarget } from './pushopen';
 import { type RegisterOp, RegisterQueue } from './register';
 import { hasUnsent } from './ui/messages';
@@ -127,7 +127,7 @@ function trackViewport(): void {
  * again (or left for later); the account whose code is still to be
  * entered is offered again (in the sidebar) until then. */
 function verificationFlow(client: IrcClient, showApp: () => void) {
-  let open: { fail: (message: string) => void } | null = null;
+  let open: VerifyView | null = null;
   const pending = signal<string | null>(null);
   const leave = () => {
     if (!open) return;
@@ -162,7 +162,13 @@ function verificationFlow(client: IrcClient, showApp: () => void) {
     /** The server's answers to the verification step (`account`: the one registered). */
     answer: (msg: Message, account: string | null | undefined) => {
       if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && account) ask(account);
-      if (msg.command === 'FAIL' && msg.params[0] === 'VERIFY') open?.fail(msg.params.at(-1) ?? '');
+      if (isUndelivered(msg)) {
+        // (Not when it was about a new address of an account in use.)
+        const waiting = pending.peek();
+        if (!waiting || client.fold(waiting) !== client.fold(msg.params[2] ?? '')) return;
+        pending.value = null;
+        open?.undelivered();
+      } else if (msg.command === 'FAIL' && msg.params[0] === 'VERIFY') open?.fail(msg.params.at(-1) ?? '');
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS') {
         pending.value = null;
         leave();
@@ -228,7 +234,14 @@ async function main(): Promise<void> {
     const { url, account, password } = login;
     if (registeringFirst || !register || !account || !password) return;
     registeringFirst = true;
-    const outcome = await registerBefore(url, account, register.email, password);
+    const done = new AbortController();
+    let view: VerifyView | null = null;
+    let undelivered = false;
+    const tell = () => {
+      undelivered = true;
+      view?.undelivered();
+    };
+    const outcome = await registerBefore(url, account, register.email, password, { tell, until: done.signal });
     registeringFirst = false;
     if (outcome.refused !== undefined) {
       loginError = outcome.refused;
@@ -236,17 +249,21 @@ async function main(): Promise<void> {
       return;
     }
     if (outcome.done !== 'VERIFICATION_REQUIRED') return start(login);
-    show(() => {
-      const view = verifyView(
+    show((scope) => {
+      scope.onCleanup(() => done.abort());
+      const step = verifyView(
         account,
         async (code) => {
           const { refused } = await verifyBefore(url, account, code);
           if (refused === undefined) start(login);
-          else view.fail(refused);
+          else step.fail(refused);
         },
-        () => showLogin('account', { ...savedLogin(), url, account }),
+        () => showLogin(undelivered ? 'register' : 'account', { ...savedLogin(), url, account }),
       );
-      return view.view;
+      view = step;
+      // (It can fail as soon as it was tried.)
+      if (undelivered) step.undelivered();
+      return step.view;
     });
   };
 
@@ -647,6 +664,8 @@ async function main(): Promise<void> {
       if (answered && msg.command === 'REGISTER') finishRegistration(answered);
       if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS') accountReady(msg, t('login.registered'));
       verifying.answer(msg, login.account);
+      // (That registration is over: a reconnect does not repeat it.)
+      if (isUndelivered(msg) && !client.account.peek()) pendingRegister = null;
       // (With an account already, a new e-mail address was confirmed.)
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && !client.account.peek()) accountReady(msg, t('login.verified'));
     });

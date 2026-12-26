@@ -15,6 +15,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still be registered before connecting, and the web client does that: it offers
   login and registration, no session without an account. Services, plugin bots and
   linked servers are not affected.
+- **A verification code that cannot be sent is reported** as
+  `FAIL VERIFY DELIVERY_FAILED` to clients with `standard-replies` (before, and
+  still for others: a `NOTICE`). The web client says so instead of waiting for the code.
+  A connection is not closed by `registration_timeout_secs` before that is known.
 
 ### Fixed
 
