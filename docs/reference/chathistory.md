@@ -56,11 +56,48 @@ original `time=`. `account=` tags are replayed for clients with
 
 Clients that negotiated `draft/event-playback` additionally receive the
 stored channel events (`JOIN`, `PART`, `QUIT`, `NICK`, `KICK`, `TOPIC`,
-`MODE`) and kept `TAGMSG`s in their original position; everyone else gets
-only `PRIVMSG` and `NOTICE`. A `TOPIC` set on this server is replayed with
+`MODE`) and, with `message-tags`, kept `TAGMSG`s in their original position;
+everyone else gets only `PRIVMSG`, `NOTICE` and the
+[reactions to them](#reactions-with-their-message). A `TOPIC` set on this server is replayed with
 the same msgid it had live; a topic change that arrived from a linked
 server was delivered live without a msgid, so its replayed msgid has no
 live counterpart.
+
+### Reactions with their message <Maturity since="1.17" />
+
+The reactions to a message come right after it, also when they were made much
+later than the page ends. Each one is a `TAGMSG` with the tag
+`draft/chathistory-context`:
+
+```text
+« :irc.example.org BATCH +ref chathistory #forge
+« @batch=ref;msgid=01;time=… :bob!bob@host PRIVMSG #forge :…
+« @draft/chathistory-context;batch=ref;msgid=9f;time=…;+draft/react=👍;+reply=01 :eve!eve@host TAGMSG #forge
+« @batch=ref;msgid=02;time=… :eve!eve@host PRIVMSG #forge :…
+« :irc.example.org BATCH -ref
+```
+
+- Every client with `message-tags` gets them. It does not need
+  `draft/event-playback`.
+- They **do not count** towards the limit.
+- Of each user and reaction, only the last word is sent: the reaction, or its
+  withdrawal (`+draft/unreact`).
+- There are at most 50 per message and 500 per answer, the newest ones.
+- With `draft/event-playback`, a reaction whose message is not in the answer keeps
+  its own place, without the tag. It counts towards the limit there. An answer never
+  has the same reaction twice, but two answers can: compare the `msgid`.
+- Who may not see a reaction (`SILENCE` in a direct conversation) does not get it
+  here either.
+
+::: tip For client authors
+Do not use a message with `draft/chathistory-context` as the selector for the next
+page. It can be newer than messages you have not loaded yet.
+
+Live messages can arrive between the lines of a long answer. They are newer than the
+answer: a reaction taken back live stays away, even if the answer still has it.
+:::
+
+`SEARCH` answers have no context messages.
 
 ## Errors (`standard-replies`)
 

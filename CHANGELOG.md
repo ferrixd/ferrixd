@@ -20,6 +20,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still for others: a `NOTICE`). The web client says so instead of waiting for the code.
   A connection is not closed by `registration_timeout_secs` before that is known.
   A code left for later can be entered from the login screen.
+- **Reactions come with their message in the history** (#260). `CHATHISTORY`
+  sends the reactions to a message right after it, tagged
+  `draft/chathistory-context`, also when they are newer than the page. They do not
+  count towards the limit. For clients with `message-tags`; `draft/event-playback`
+  is no longer needed for reactions. The web client uses them.
+
+### Changed
+
+- With `draft/event-playback`, a reaction whose message is in the same answer moves
+  to that message. Other reactions keep their place.
+- A client with `draft/event-playback` but without `message-tags` no longer gets
+  `TAGMSG` lines without their tags in the history.
 
 ### Fixed
 

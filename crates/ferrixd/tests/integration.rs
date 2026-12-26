@@ -10790,6 +10790,189 @@ async fn read_markers_are_bounded_and_deleted_with_the_account() {
     assert_eq!(server.read_marker_get("a\0alice", "#c1000"), None);
 }
 
+/// The msgid of the message with `text` in `lines`.
+fn msgid_in(lines: &str, text: &str) -> String {
+    let line = lines.lines().find(|l| l.contains(text)).unwrap();
+    let tag = line.split("msgid=").nth(1).unwrap();
+    tag.split([';', ' ']).next().unwrap().to_owned()
+}
+
+/// The lines inside the batch of a `CHATHISTORY` answer, shortened: `text`
+/// of a message, `reaction` in brackets, `*` before a context message.
+fn page_of(answer: &str) -> Vec<String> {
+    answer
+        .lines()
+        .filter(|l| l.contains("batch="))
+        .map(|l| {
+            let context = if l.contains("draft/chathistory-context") {
+                "*"
+            } else {
+                ""
+            };
+            let of = |tag: &str| {
+                let value = l.split(&format!("{tag}=")).nth(1)?;
+                value.split([';', ' ']).next()
+            };
+            if let Some(reaction) = of("+draft/react") {
+                format!("{context}[+{reaction}]")
+            } else if let Some(reaction) = of("+draft/unreact") {
+                format!("{context}[-{reaction}]")
+            } else if l.contains(" PRIVMSG ") {
+                format!("{context}{}", l.rsplit(':').next().unwrap_or_default())
+            } else {
+                format!("{context}{l}")
+            }
+        })
+        .collect()
+}
+
+/// What `SEARCH` finds is a message, as it was delivered: without what
+/// `CHATHISTORY` sends along with it.
+#[tokio::test]
+async fn a_search_finds_messages_without_their_reactions() {
+    let dir = empty_dir("search-context");
+    let ctx = persistent_context(&dir.path().join("ferrixd.db"));
+    let caps = "message-tags draft/chathistory batch echo-message soju.im/search";
+    let mut abot = client(&ctx, 13040, "abot", caps, &["#r"]).await;
+    reply(&mut abot, "MODE abot +B").await;
+    let first = msgid_in(&reply(&mut abot, "PRIVMSG #r :needle one").await, "needle");
+    reply(&mut abot, "MODE abot -B").await;
+    reply(&mut abot, "PRIVMSG #r :needle two").await;
+    let react = format!("@+draft/react=needle;+draft/reply={first} TAGMSG #r");
+    reply(&mut abot, &react).await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // The reaction is there, but not for a search.
+    let page = reply(&mut abot, "CHATHISTORY LATEST #r * 10").await;
+    assert_eq!(page_of(&page), ["needle one", "*[+needle]", "needle two"]);
+    for query in ["text=needle", "in=#r", "in=#r;text=needle"] {
+        let found = reply(&mut abot, &format!("SEARCH {query}")).await;
+        assert!(!found.contains("TAGMSG"), "{query}: {found}");
+        assert!(!found.contains("chathistory-context"), "{query}: {found}");
+        for (text, bot) in [("needle one", true), ("needle two", false)] {
+            let line = found.lines().find(|l| l.ends_with(text)).expect(text);
+            let tags = line.trim_start_matches('@').split(' ').next().unwrap();
+            assert_eq!(tags.split(';').any(|t| t == "bot"), bot, "{query}: {line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn reactions_come_with_their_message_in_the_history() {
+    let ctx = test_context();
+    let plain = "message-tags draft/chathistory batch echo-message";
+    let mut bob = client(&ctx, 13030, "bob", plain, &["#r"]).await;
+    let mut first = String::new();
+    for text in ["one", "two", "three"] {
+        let echo = reply(&mut bob, &format!("PRIVMSG #r :{text}")).await;
+        if text == "one" {
+            first = msgid_in(&echo, "one");
+        }
+    }
+    for tags in [
+        "+draft/react=x",
+        "+draft/react=y",
+        "+draft/unreact=y",
+        "+draft/react=z",
+    ] {
+        reply(&mut bob, &format!("@{tags};+draft/reply={first} TAGMSG #r")).await;
+    }
+    reply(&mut bob, "PRIVMSG #r :four").await;
+
+    // After their message although newer than the page, and not counted.
+    let page = reply(
+        &mut bob,
+        "CHATHISTORY AFTER #r timestamp=2000-01-01T00:00:00.000Z 2",
+    )
+    .await;
+    assert_eq!(page_of(&page), ["one", "*[+x]", "*[-y]", "*[+z]", "two"]);
+    assert!(!page.contains("draft/chathistory-end"), "{page}");
+    // Nothing for messages without reactions, nor for reactions elsewhere.
+    let page = reply(&mut bob, "CHATHISTORY LATEST #r * 2").await;
+    assert_eq!(page_of(&page), ["three", "four"]);
+
+    // With draft/event-playback, a reaction keeps its own place where its
+    // message is not on the page, and is never sent twice.
+    let events = "message-tags draft/chathistory batch draft/event-playback";
+    let mut eve = client(&ctx, 13031, "eve", events, &[]).await;
+    reply(&mut eve, "JOIN #r").await;
+    let four = msgid_in(&reply(&mut bob, "CHATHISTORY LATEST #r * 1").await, "four");
+    let page = reply(&mut eve, &format!("CHATHISTORY BEFORE #r msgid={four} 5")).await;
+    assert_eq!(
+        page_of(&page),
+        ["three", "[+x]", "[+y]", "[-y]", "[+z]"],
+        "{page}"
+    );
+    // Room for more messages where the reactions no longer count.
+    let page = reply(&mut eve, &format!("CHATHISTORY BEFORE #r msgid={four} 7")).await;
+    assert!(
+        page_of(&page)
+            .ends_with(&["one", "*[+x]", "*[-y]", "*[+z]", "two", "three"].map(str::to_owned)),
+        "{page}"
+    );
+
+    // A client that cannot read tags gets no TAGMSG at all.
+    let mut old = client(&ctx, 13032, "old", "draft/chathistory batch", &["#r"]).await;
+    let page = reply(&mut old, "CHATHISTORY LATEST #r * 50").await;
+    assert!(!page.contains("TAGMSG"), "{page}");
+    assert!(page.contains("one"), "{page}");
+}
+
+#[tokio::test]
+async fn a_reaction_in_a_direct_message_follows_its_account_and_ends_with_a_redaction() {
+    let ctx = test_context();
+    let caps = "message-tags draft/chathistory batch echo-message draft/message-redaction \
+                draft/account-registration";
+    let mut eve = client(&ctx, 13035, "eve", caps, &[]).await;
+    let mut usr = client(&ctx, 13036, "usr", caps, &[]).await;
+    for conn in [&mut eve, &mut usr] {
+        let made = reply(conn, "REGISTER * * password1").await;
+        assert!(made.contains("REGISTER SUCCESS"), "{made}");
+    }
+    let id = msgid_in(&reply(&mut usr, "PRIVMSG eve :hello").await, "hello");
+    reply(&mut eve, &format!("@+draft/react=x;+reply={id} TAGMSG usr")).await;
+    let y = reply(&mut eve, &format!("@+draft/react=y;+reply={id} TAGMSG usr")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eve * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+x]", "*[+y]"], "{page}");
+
+    // Taken back under another nick: only that is sent.
+    reply(&mut eve, "NICK eva").await;
+    reply(
+        &mut eve,
+        &format!("@+draft/unreact=x;+reply={id} TAGMSG usr"),
+    )
+    .await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+y]", "*[-x]"], "{page}");
+
+    // A deleted reaction is gone, and with a deleted message all of its own.
+    let y = msgid_in(&y, "TAGMSG");
+    reply(&mut eve, &format!("REDACT usr {y}")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[-x]"], "{page}");
+    reply(&mut usr, &format!("REDACT eva {id}")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert!(page_of(&page).is_empty(), "{page}");
+}
+
+#[tokio::test]
+async fn a_silenced_reaction_does_not_come_with_its_message() {
+    let ctx = test_context();
+    let caps = "message-tags draft/chathistory batch echo-message";
+    let mut bad = client(&ctx, 13033, "bad", caps, &[]).await;
+    let mut usr = client(&ctx, 13034, "usr", caps, &[]).await;
+    let sent = reply(&mut usr, "PRIVMSG bad :hello").await;
+    let id = msgid_in(&sent, "hello");
+    reply(&mut bad, &format!("@+draft/react=x;+reply={id} TAGMSG usr")).await;
+    reply(&mut usr, "SILENCE +bad!*@*").await;
+    reply(&mut bad, &format!("@+draft/react=y;+reply={id} TAGMSG usr")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST bad * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+x]"], "{page}");
+    // The sender's own history shows what it sent.
+    let page = reply(&mut bad, "CHATHISTORY LATEST usr * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+x]", "*[+y]"], "{page}");
+}
+
 #[tokio::test]
 async fn silence_covers_tagmsg_invite_and_the_history() {
     let ctx = test_context();
