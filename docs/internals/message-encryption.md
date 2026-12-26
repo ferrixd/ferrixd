@@ -136,7 +136,8 @@ a **note** between devices, a JSON object:
 
 A letter can come more than once: the server keeps it until the device has acknowledged it, and a
 linked server that was away may bring it again. A reader ignores a letter whose key package is used
-up or whose group it knows. It acknowledges a letter only when the keys in it are stored.
+up or whose group it knows, also the group of a note it has read. It acknowledges a letter only when
+the keys in it are stored.
 
 ### Test vectors
 

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { type Bundle, Engine, SealError } from '../src/e2ee/engine';
+import { type Bundle, Engine, type Letter, SealError } from '../src/e2ee/engine';
 import { certify, newAccountKey, readCode, readCredential, encodeCredential, safetyNumber } from '../src/e2ee/identity';
 import { MAX_MESSAGES } from '../src/e2ee/mls';
 import { MemoryStore, StoreError, alone } from '../src/e2ee/store';
@@ -502,6 +502,73 @@ describe('when something fails', () => {
     const bob = await device(net, 'bob');
     await say(bob, AB, 'an beide', ['alice']);
     expect((await second.ownDevices()).map((d) => d.state).sort()).toEqual(['approved', 'this']);
+  });
+
+  it.each([['one-time keys', true], ['no one-time keys left', false]])('one that comes again changes nothing (%s)', async (_, spare) => {
+    // A linked server that did not hear of the acknowledgement brings it
+    // again, whatever has happened since.
+    const net = new Network();
+    const kept = new Map<string, Letter[]>();
+    const directory = net.directory.bind(net);
+    net.directory = (account) => {
+      const own = directory(account);
+      return {
+        ...own,
+        // (The last package is given out more than once.)
+        fetch: async (of, id) => {
+          const bundle = await own.fetch(of, id);
+          return bundle && (spare ? bundle : { ...bundle, prekeys: [] });
+        },
+        send: async (to, data) => {
+          await own.send(to, data);
+          for (const name of to) kept.set(name, [...(kept.get(name) ?? []), net.mailbox.get(name)!.at(-1)!]);
+        },
+      };
+    };
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    await alice.trust('bob', (await alice.safetyNumber('bob'))!.key, true);
+    const phone = await approved(net, 'alice', alice);
+    const { device: id } = await idOf(phone);
+    const everyone = [[phone, `alice/${id}`], [alice, `alice/${(await idOf(alice)).device}`], [bob, `bob/${(await idOf(bob)).device}`]] as const;
+    const receive = async () => {
+      for (const [engine] of everyone) await engine.receive();
+    };
+    for (const name of ['old name', 'new name']) {
+      await alice.rename(id, name);
+      await receive();
+    }
+    await alice.setEncrypts(AB, true);
+    await receive();
+    await phone.setEncrypts(AB, false);
+    const first = await say(bob, AB, 'one', ['alice']);
+    await receive();
+    expect(await phone.open(first, at('bob', AB, 'first'))).toMatchObject({ ok: true });
+    const group = [...(await phone.store.list<{ account: string }>('g/'))].find(([, meta]) => meta.account === 'bob')![0].slice(2);
+    await phone.askAgain('bob', group);
+    await receive();
+    const second = await say(bob, AB, 'two', ['alice']);
+    await receive();
+    expect(await phone.open(second, at('bob', AB, 'second'))).toMatchObject({ ok: true });
+
+    // (The supply of one-time keys is not what a letter says.)
+    const state = async (engine: Engine) => JSON.stringify((await engine.store.list('')).filter(([key]) => !key.startsWith('kp')).sort(([a], [b]) => (a < b ? -1 : 1)), (_key, value: unknown) => (value instanceof Uint8Array ? toBase64Url(value) : value));
+    let replayed = 0;
+    for (const [engine, name] of everyone) {
+      for (const letter of kept.get(name) ?? []) {
+        const before = await state(engine);
+        net.mailbox.set(name, [letter]);
+        await engine.receive();
+        expect(await state(engine), `letter ${letter.id} to ${name}`).toBe(before);
+        expect(net.mailbox.get(name)).toEqual([]);
+        replayed++;
+      }
+    }
+    expect(replayed).toBeGreaterThan(6);
+    expect((await alice.ownDevices()).find((d) => d.device === id)?.name).toBe('new name');
+    const third = await say(bob, AB, 'three', ['alice']);
+    await receive();
+    expect(await phone.open(third, at('bob', AB, 'third'))).toMatchObject({ ok: true, content: { text: 'three' } });
   });
 
   it('one that cannot be read does not come again', async () => {

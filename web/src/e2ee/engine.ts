@@ -533,19 +533,23 @@ export class Engine {
       await this.store.write(used);
       return false;
     }
+    const known: Change = [`g/${group}`, { account: sender.account, device: sender.device, key: sender.key, made: this.now() } satisfies GroupMeta];
     if (read.message) {
+      // A key that is used once keeps the note from being read twice; with
+      // the other one its group does. (Longer than a server has letters.)
+      const finished = meta?.once ? used : [known];
       try {
         const note = decodeNote((await this.mls.open(state, read.message)).plaintext);
         const changed = note ? await this.note(me, sender, note) : false;
-        await this.store.write(used);
+        await this.store.write(finished);
         return changed;
       } catch (err) {
         // (Its key stays while the note is to be read again.)
-        if (!(err instanceof StoreError)) await this.store.write(used);
+        if (!(err instanceof StoreError)) await this.store.write(finished);
         throw err;
       }
     }
-    await this.store.write([...used, [`s/${group}`, state], [`g/${group}`, { account: sender.account, device: sender.device, key: sender.key, made: this.now() } satisfies GroupMeta]]);
+    await this.store.write([...used, [`s/${group}`, state], known]);
     return group;
   }
 
