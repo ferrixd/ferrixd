@@ -271,8 +271,12 @@ call of `bot_workflow`:
 | `target`, `name`, `trigger`, `features` | only at the start. `target` is a channel or a nick |
 
 End a workflow with `"workflow": "w1"` in `bot_say`, or with a last report if there is
-no answer. An answer that the server refuses or blocks ends it with `failed`. The server ends one with `failed` after ten minutes without a report or a
-decision.
+no answer. An answer that the server refuses or blocks ends it with `failed`. The
+server ends one with `failed` after ten minutes without a report or a decision.
+
+A workflow whose `target` is a nick belongs to that user. If they change their nick,
+the server sends the steps and the answer to the new one; go on using the `target` you
+began with. If they leave, nobody gets them.
 
 Decisions of users come to `ferrix_on_bot_action`:
 

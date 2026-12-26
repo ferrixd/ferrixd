@@ -14,17 +14,12 @@ impl Session {
     /// - `BOT DENY <nick> [:<reason>]`: refuse a request
     pub(super) fn channel_bot(&mut self, name: &str, args: &[&str]) {
         let folded = self.server.fold(name);
-        let place = self.server.find_channel(&folded).map(|channel| {
-            let d = channel.data.lock();
-            let me = d.members.get(&self.entry.id);
-            (
-                d.name.clone(),
-                me.is_some(),
-                me.is_some_and(|m| m.prefix.op),
-            )
-        });
         let oper = self.may(Privilege::Accounts);
-        let Some((display, _, op)) = place.filter(|(_, member, _)| *member || oper) else {
+        let place = self.server.find_channel(&folded).filter(|channel| {
+            let d = channel.data.lock();
+            oper || d.members.contains_key(&self.entry.id)
+        });
+        let Some(channel) = place else {
             self.fail(
                 COMMAND,
                 "NOT_ON_CHANNEL",
@@ -33,7 +28,8 @@ impl Session {
             );
             return;
         };
-        let op = op || oper;
+        let display = channel.data.lock().name.clone();
+        let op = botlist::may_manage(&self.server, &self.entry, &channel);
         let action = args
             .first()
             .map_or_else(|| "LIST".to_owned(), |a| a.to_ascii_uppercase());
@@ -94,7 +90,7 @@ impl Session {
             "ASK" => self.ask_for_channel_bot(&folded, &words, &offer.plugin, text),
             _ => {
                 let command = BotCommand::Fetch {
-                    channel: display.clone(),
+                    channel,
                     asker: self.entry.clone(),
                     bring: action == "ADD",
                 };
@@ -117,12 +113,15 @@ impl Session {
             .is_some_and(|bot| bot.data.lock().channels.contains(folded))
     }
 
-    /// The bots for this channel: the released ones, and those that are there
-    /// from when they were.
+    /// The bots for this channel: the released ones, and those that are still
+    /// there from when they were, so that they can be taken out.
     fn channel_offers(&self, folded: &str) -> Vec<Offer> {
         let added = self.server.bot_lists.record(folded).added;
         let mut offers = self.server.bots.offers(&self.server);
-        offers.retain(|o| o.is_for(folded, &self.server) || added.contains(&o.plugin));
+        offers.retain(|o| {
+            o.is_for(folded, &self.server)
+                || (added.contains(&o.plugin) && self.is_there(o, folded))
+        });
         offers
     }
 

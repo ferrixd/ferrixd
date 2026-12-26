@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 
 use crate::cap::Cap;
 use crate::session::Session;
-use crate::state::{ClientEntry, Server};
+use crate::state::{ChannelEntry, ClientEntry, Server};
 use crate::wire::Line;
 
 /// The type of the batch around a list.
@@ -69,6 +69,8 @@ struct Seen {
 /// What a client was last told about a bot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Told {
+    /// What the client knows the bot by.
+    id: String,
     nick: String,
     mask: String,
     hash: u64,
@@ -99,7 +101,7 @@ impl Item {
 }
 
 fn gone(told: &Told) -> Bytes {
-    let info = json!({"event": "remove", "bot_id": told.nick, "nick": told.nick});
+    let info = json!({"event": "remove", "bot_id": told.id, "nick": told.nick});
     Bytes::from(format!(
         "@{INFO_TAG}={} :{} TAGMSG *\r\n",
         STANDARD.encode(info.to_string()),
@@ -398,6 +400,7 @@ fn wanted(server: &Server, user: &ClientEntry) -> BTreeMap<String, Item> {
             .cloned()
             .collect();
         channels.sort();
+        let id = server.fold(&bot.nick);
         let list = bot.plugin.as_ref().and_then(|p| server.bots.list(p));
         // Anybody may write to it.
         let for_all = list.as_ref().is_some_and(|l| l.in_pm());
@@ -406,7 +409,7 @@ fn wanted(server: &Server, user: &ClientEntry) -> BTreeMap<String, Item> {
         }
         let info = bot.plugin.is_some().then(|| {
             json!({
-                "bot_id": server.fold(&bot.nick),
+                "bot_id": id,
                 "nick": bot.nick,
                 "realname": bot.realname,
                 "scope": if for_all { "server" } else { "channel" },
@@ -429,6 +432,7 @@ fn wanted(server: &Server, user: &ClientEntry) -> BTreeMap<String, Item> {
         let mut hash = DefaultHasher::new();
         (info.as_ref().map(ToString::to_string), &names, &channels).hash(&mut hash);
         let told = Told {
+            id,
             nick: bot.nick.clone(),
             mask: bot.mask.clone(),
             hash: hash.finish(),
@@ -611,27 +615,52 @@ pub fn reply(
     }
 }
 
+/// Whether `user` may decide about the bots of `channel`.
+pub(crate) fn may_manage(server: &Server, user: &ClientEntry, channel: &ChannelEntry) -> bool {
+    let member = channel.data.lock().members.get(&user.id).map(|m| m.prefix);
+    member.is_some_and(|prefix| prefix.op)
+        || (server.client_by_id(user.id).is_some()
+            && server.client_may(user, crate::oper::Privilege::Accounts))
+}
+
 /// Bring `plugin`'s bot, whose session this is, into `channel`, or take it out
-/// again. `asker` is told how it went.
+/// again. `asker` is told how it went. Some time may have passed since they
+/// wanted it, and what keeps others out does not keep the bot out: whether they
+/// may is decided now.
 pub(crate) fn fetch(
     bot: &mut Session,
     plugin: &str,
-    channel: &str,
+    channel: &Arc<ChannelEntry>,
     asker: &Arc<ClientEntry>,
     bring: bool,
 ) {
     let server = bot.server.clone();
-    let folded = server.fold(channel);
-    let there = |bot: &Session| bot.entry.data.lock().channels.contains(&folded);
-    if server.find_channel(&folded).is_some() {
-        if bring {
-            bot.join_channel(channel, None, true);
-        } else {
-            bot.part_one(channel, Some("Removed by a channel operator"));
-        }
-    }
+    let name = channel.data.lock().name.clone();
+    let folded = server.fold(&name);
     let nick = bot.entry.nick();
-    let words = [channel, &nick];
+    let words = [name.as_str(), &nick];
+    let same = server
+        .find_channel(&folded)
+        .is_some_and(|now| Arc::ptr_eq(&now, channel));
+    if !same || !may_manage(&server, asker, channel) {
+        let text = "Only operators of the channel can do this";
+        reply(&server, asker, "FAIL", "OPERATOR_REQUIRED", &words, text);
+        return;
+    }
+    // (The channel may have another name.)
+    let mut offers = server.bots.offers(&server).into_iter();
+    if bring && !offers.any(|o| o.plugin == plugin && o.is_for(&folded, &server)) {
+        let text = "There is no such bot for this channel";
+        reply(&server, asker, "FAIL", "BOT_NOT_OFFERED", &words, text);
+        return;
+    }
+    let channel = name.as_str();
+    let there = |bot: &Session| bot.entry.data.lock().channels.contains(&folded);
+    if bring {
+        bot.join_channel(channel, None, true);
+    } else {
+        bot.part_one(channel, Some("Removed by a channel operator"));
+    }
     if there(bot) != bring {
         let (code, text) = if bring {
             (
@@ -740,6 +769,7 @@ mod tests {
     fn a_client_is_told_what_is_different() {
         let item = |nick: &str, hash: u64, channel: &str| Item {
             told: Told {
+                id: nick.to_owned(),
                 nick: nick.to_owned(),
                 mask: format!("{nick}!u@h"),
                 hash,

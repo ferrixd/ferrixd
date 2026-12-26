@@ -229,8 +229,10 @@ export class Bots {
 
   constructor(private readonly client: IrcClient) {}
 
+  /** (Without `echo-message` a call would not be seen, nor its answer find
+   * its place.) */
   private get on(): boolean {
-    return ['message-tags', 'batch', BOT_CMDS].every((cap) => this.client.has(cap));
+    return ['message-tags', 'batch', 'echo-message', BOT_CMDS].every((cap) => this.client.has(cap));
   }
 
   /** Somebody starts to type a command in `place`: ask what there is. */

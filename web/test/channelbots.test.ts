@@ -62,6 +62,15 @@ describe('the bots of a channel', () => {
     expect(asked()).toEqual(['#c', 'helper']);
   });
 
+  it('are not asked for what the list says, also when somebody wants to know', () => {
+    const { chat, channel, feed, sent } = setup();
+    chat.bots.want(chat.placeOf(channel));
+    sent.length = 0;
+    feed(`@draft/bot-cmds=x;obby.world/bot-info=${info({ event: 'add', nick: 'helper', commands: [WEATHER] })} :helper!b@h TAGMSG *`);
+    expect(sent.filter((l) => l.includes('bot-cmds-query'))).toEqual([]);
+    expect(chat.bots.offers(chat.placeOf(channel), () => false).map((o) => o.written)).toEqual(['weather']);
+  });
+
   it('answer to a message like a reply', () => {
     const { feed, channel } = setup();
     feed('@msgid=q :other!o@h PRIVMSG #c :weather?', '@msgid=a;+obby.world/invoked-by=q :helper!b@h PRIVMSG #c :22C');

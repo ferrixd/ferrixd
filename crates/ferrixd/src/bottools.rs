@@ -267,6 +267,34 @@ impl Person {
     }
 }
 
+/// Who has which nick now.
+pub trait People {
+    /// The ID of the user `target` names, or `None` for a channel.
+    ///
+    /// # Errors
+    ///
+    /// Says that nobody has this nick.
+    fn id_of(&self, target: &str) -> Result<Option<String>, &'static str>;
+    /// The nick of the user with this ID, if still connected.
+    fn nick_of(&self, uid: &str) -> Option<String>;
+}
+
+/// What the bot's answer is for a workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The end of the workflow.
+    Ends {
+        /// Whom it goes to, by the name that is right now.
+        target: String,
+        /// The value of [`TAG`] for the answer.
+        value: String,
+        /// The one for the case that the answer does not get through.
+        lost: String,
+    },
+    /// For somebody who is gone. Their nick may be somebody else's.
+    Gone,
+}
+
 /// What to send for a report, in this order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Out {
@@ -291,7 +319,14 @@ struct Live {
     id: String,
     /// The one clients see, which never comes twice.
     wire: String,
+    /// Where it happens, as the plugin calls it.
+    given: String,
+    /// The same by the name that is right now, see [`Workflows::follow`].
     target: String,
+    /// The user it is for, unless it is in a channel.
+    to: Option<String>,
+    /// Whether that user is gone.
+    gone: bool,
     features: Vec<Feature>,
     asker: Option<Person>,
     /// The steps, by the ID the plugin uses.
@@ -301,11 +336,20 @@ struct Live {
     touched: Instant,
 }
 
+/// A message to the bot that can start a workflow.
+#[derive(Debug)]
+struct Asked {
+    msgid: String,
+    /// The nick the plugin was told.
+    nick: String,
+    person: Person,
+}
+
 /// The unfinished workflows of one bot.
 #[derive(Debug, Default)]
 pub struct Workflows {
     live: Vec<Live>,
-    asked: VecDeque<(String, Person)>,
+    asked: VecDeque<Asked>,
 }
 
 fn encode(value: &Value) -> String {
@@ -313,16 +357,33 @@ fn encode(value: &Value) -> String {
 }
 
 impl Workflows {
-    /// The plugin gets the message `msgid` of `person` now. A workflow with it
-    /// as `trigger` is theirs.
-    pub fn asked(&mut self, msgid: &str, person: Person) {
+    /// The plugin gets the message `msgid` of `person`, called `nick`, now. A
+    /// workflow with it as `trigger` is theirs.
+    pub fn asked(&mut self, msgid: &str, nick: &str, person: Person) {
         if self.asked.len() >= MAX_ASKED {
             self.asked.pop_front();
         }
-        self.asked.push_back((msgid.to_owned(), person));
+        self.asked.push_back(Asked {
+            msgid: msgid.to_owned(),
+            nick: nick.to_owned(),
+            person,
+        });
     }
 
-    /// Take a report of the plugin: where to send what.
+    /// Workflows for a user go with them, whatever their nick is, and nowhere
+    /// once they are gone.
+    fn follow(&mut self, people: &dyn People) {
+        for live in &mut self.live {
+            let Some(uid) = &live.to else { continue };
+            match people.nick_of(uid) {
+                Some(nick) => live.target = nick,
+                None => live.gone = true,
+            }
+        }
+    }
+
+    /// Take a report of the plugin: where to send what. (Nothing, if the user
+    /// it is for is gone.)
     ///
     /// # Errors
     ///
@@ -330,6 +391,7 @@ impl Workflows {
     pub fn report(
         &mut self,
         report: &Report,
+        people: &dyn People,
         wire: impl FnOnce() -> String,
     ) -> Result<(String, Vec<Out>), &'static str> {
         let at = self.live.iter().position(|w| w.id == report.workflow);
@@ -340,15 +402,24 @@ impl Workflows {
             if self.live.len() >= MAX_LIVE {
                 return Err("too many workflows at the same time");
             }
-            let asker = report.trigger.as_ref().and_then(|trigger| {
-                let (_, person) = self.asked.iter().rev().find(|(id, _)| id == trigger)?;
-                Some(person.clone())
-            });
-            let target = report.target.clone().unwrap_or_default();
+            let asker = report
+                .trigger
+                .as_ref()
+                .and_then(|trigger| self.asked.iter().rev().find(|a| a.msgid == *trigger));
+            let given = report.target.clone().unwrap_or_default();
+            // Who asked may have another nick than the plugin was told.
+            let to = match asker.filter(|a| a.nick.eq_ignore_ascii_case(&given)) {
+                Some(asked) => Some(asked.person.uid.clone()),
+                None => people.id_of(&given)?,
+            };
+            let asker = asker.map(|a| a.person.clone());
             let live = Live {
                 id: report.workflow.clone(),
                 wire: wire(),
-                target: target.clone(),
+                target: given.clone(),
+                given,
+                to,
+                gone: false,
                 features: report.features.clone(),
                 asker,
                 steps: HashMap::new(),
@@ -365,11 +436,13 @@ impl Workflows {
                 }
             }
             self.live.push(live);
-            return Ok((target, vec![Out::One(encode(&value))]));
+            self.follow(people);
+            let live = self.live.last().ok_or("it is gone")?;
+            return Ok(live.send(vec![Out::One(encode(&value))]));
         }
         let at = at.ok_or("there is no such unfinished workflow")?;
+        self.follow(people);
         let live = &mut self.live[at];
-        let target = live.target.clone();
         live.touched = Instant::now();
         let Some(step) = &report.step else {
             if matches!(
@@ -377,11 +450,11 @@ impl Workflows {
                 State::Complete | State::Failed | State::Cancelled
             ) {
                 let live = self.live.swap_remove(at);
-                return Ok((target, vec![Out::One(live.end(report.state))]));
+                return Ok(live.send(vec![Out::One(live.end(report.state))]));
             }
             live.count()?;
             let value = json!({"msg": "workflow", "id": live.wire, "state": report.state});
-            return Ok((target, vec![Out::One(encode(&value))]));
+            return Ok(live.send(vec![Out::One(encode(&value))]));
         };
         let waits = report.state == State::PendingApproval;
         if waits && !live.features.contains(&Feature::Approval) {
@@ -396,34 +469,49 @@ impl Workflows {
             return Err("too many steps");
         }
         live.steps.insert(step.clone(), Step { number, waits });
-        Ok((target, live.step(report, number)))
+        Ok(live.send(live.step(report, number)))
     }
 
     /// The bot's answer ends the workflow `id` in `target`, unless there is no
-    /// such workflow: the value of [`TAG`] for the answer, and the one for the
-    /// case that the answer does not get through.
-    pub fn answered(&mut self, id: &str, target: &str, failed: bool) -> Option<(String, String)> {
+    /// such workflow.
+    pub fn answered(
+        &mut self,
+        id: &str,
+        target: &str,
+        failed: bool,
+        people: &dyn People,
+    ) -> Option<Answer> {
+        self.follow(people);
         let at = self
             .live
             .iter()
-            .position(|w| w.id == id && w.target.eq_ignore_ascii_case(target))?;
+            .position(|w| w.id == id && w.given.eq_ignore_ascii_case(target))?;
         let state = if failed {
             State::Failed
         } else {
             State::Complete
         };
         let live = self.live.swap_remove(at);
-        Some((live.end(state), live.end(State::Failed)))
+        if live.gone {
+            return Some(Answer::Gone);
+        }
+        Some(Answer::Ends {
+            value: live.end(state),
+            lost: live.end(State::Failed),
+            target: live.target,
+        })
     }
 
     /// End what was forgotten: each target with its value of [`TAG`].
-    pub fn expire(&mut self, now: Instant) -> Vec<(String, String)> {
+    pub fn expire(&mut self, now: Instant, people: &dyn People) -> Vec<(String, String)> {
+        self.follow(people);
         let (old, live) = std::mem::take(&mut self.live)
             .into_iter()
             .partition(|w| now.saturating_duration_since(w.touched) >= IDLE);
         self.live = live;
         let old: Vec<Live> = old;
         old.into_iter()
+            .filter(|w| !w.gone)
             .map(|w| (w.target.clone(), w.end(State::Failed)))
             .collect()
     }
@@ -487,7 +575,7 @@ impl Workflows {
             "source": nick,
             "account": person.account,
             "operator": operator,
-            "target": live.target,
+            "target": live.given,
             "action": action,
             "workflow": live.id,
             "step": step,
@@ -503,6 +591,12 @@ fn put<T: Serialize>(object: &mut Map<String, Value>, name: &str, value: Option<
 }
 
 impl Live {
+    /// Where to send `out`, if there still is somebody to send it to.
+    fn send(&self, out: Vec<Out>) -> (String, Vec<Out>) {
+        let out = if self.gone { Vec::new() } else { out };
+        (self.target.clone(), out)
+    }
+
     fn count(&mut self) -> Result<(), &'static str> {
         if self.reports >= MAX_REPORTS {
             return Err("too many reports about this workflow");
@@ -621,19 +715,39 @@ mod tests {
         }
     }
 
+    /// The users by nick and ID.
+    struct Nicks(Vec<(&'static str, &'static str)>);
+
+    impl People for Nicks {
+        fn id_of(&self, target: &str) -> Result<Option<String>, &'static str> {
+            if target.starts_with('#') {
+                return Ok(None);
+            }
+            let user = self.0.iter().find(|(nick, _)| *nick == target);
+            Ok(Some(user.ok_or("nobody has this nick")?.1.to_owned()))
+        }
+
+        fn nick_of(&self, uid: &str) -> Option<String> {
+            let user = self.0.iter().find(|(_, id)| *id == uid)?;
+            Some(user.0.to_owned())
+        }
+    }
+
+    const NOBODY: Nicks = Nicks(Vec::new());
+
     fn started(features: &str) -> Workflows {
         let mut all = Workflows::default();
-        all.asked("m1", person("1", Some("alice")));
+        all.asked("m1", "alice", person("1", Some("alice")));
         let start = format!(
             r##"{{"workflow":"w","state":"start","target":"#c","trigger":"m1","features":[{features}]}}"##
         );
-        all.report(&Report::parse(&start).unwrap(), || "W1".to_owned())
+        all.report(&Report::parse(&start).unwrap(), &NOBODY, || "W1".to_owned())
             .unwrap();
         all
     }
 
     fn send(all: &mut Workflows, json: &str) -> Result<Vec<Out>, &'static str> {
-        all.report(&Report::parse(json).unwrap(), String::new)
+        all.report(&Report::parse(json).unwrap(), &NOBODY, String::new)
             .map(|(_, out)| out)
     }
 
@@ -797,11 +911,50 @@ mod tests {
     #[test]
     fn a_forgotten_workflow_fails() {
         let mut all = started("");
-        assert!(all.expire(Instant::now()).is_empty());
-        let ended = all.expire(Instant::now() + IDLE);
+        assert!(all.expire(Instant::now(), &NOBODY).is_empty());
+        let ended = all.expire(Instant::now() + IDLE, &NOBODY);
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].0, "#c");
         assert_eq!(decode(&ended[0].1)["state"], "failed");
-        assert_eq!(all.answered("w", "#c", false), None);
+        assert_eq!(all.answered("w", "#c", false, &NOBODY), None);
+    }
+
+    #[test]
+    fn a_private_workflow_goes_with_its_user_and_to_nobody_else() {
+        let start = r#"{"workflow":"w","state":"start","target":"alice","trigger":"m1"}"#;
+        let running = r#"{"workflow":"w","state":"running"}"#;
+        let send = |all: &mut Workflows, json: &str, now: &Nicks| {
+            all.report(&Report::parse(json).unwrap(), now, || "W1".to_owned())
+                .map(|(target, out)| (target, out.len()))
+        };
+        let to = |nick: &str| Ok((nick.to_owned(), 1));
+        // Eve took the nick before the plugin even began.
+        let swapped = Nicks(vec![("al", "1"), ("alice", "2")]);
+        let gone = Nicks(vec![("alice", "2")]);
+        let begin = |now: &Nicks| {
+            let mut all = Workflows::default();
+            all.asked("m1", "alice", person("1", None));
+            assert_eq!(send(&mut all, start, now), to("al"));
+            all
+        };
+        let mut all = begin(&swapped);
+        assert_eq!(send(&mut all, running, &swapped), to("al"));
+        // The plugin goes on using the name it was told.
+        let Some(Answer::Ends { target, .. }) = all.answered("w", "alice", false, &swapped) else {
+            unreachable!()
+        };
+        assert_eq!(target, "al");
+
+        let mut all = begin(&swapped);
+        assert_eq!(send(&mut all, running, &gone).unwrap().1, 0);
+        assert_eq!(all.answered("w", "alice", false, &gone), Some(Answer::Gone));
+        let mut all = begin(&swapped);
+        assert_eq!(all.expire(Instant::now() + IDLE, &gone), []);
+
+        // Without a message that started it, for who has the nick then.
+        let mut all = Workflows::default();
+        assert_eq!(send(&mut all, start, &gone), to("alice"));
+        assert_eq!(send(&mut all, running, &swapped), to("alice"));
+        assert!(send(&mut Workflows::default(), start, &NOBODY).is_err());
     }
 }
