@@ -108,7 +108,7 @@ behaviour is solid, but the name and details follow upstream.
 | Web Push (`draft/webpush`) | Beta | 1.7 | follows an unmerged upstream proposal |
 | Voice and video calls — 1:1, channel (mesh or SFU), across links, screen sharing | Beta | 1.4–1.6 | quality [measured](/reference/media-quality) on emulated networks only |
 | End-to-end encrypted call media | Beta | 1.5, post-quantum 1.6 | [limits](/guide/encryption#media-of-calls) |
-| E2EE key directory (`ferrix.chat/e2ee`) | Experimental | 1.4 | no first-party client uses it; wire format may change |
+| End-to-end encrypted messages, key directory (`ferrix.chat/e2ee`) | Experimental | 1.17 / 1.4 | off by default; not reviewed independently; wire format may change |
 
 ### Extensibility and operations
 

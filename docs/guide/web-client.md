@@ -188,6 +188,9 @@ through. Mind two more things:
   ring on every open device (with a system notification when the tab is in
   the background) and stop ringing when one device answers. Settings let
   you choose who may call you. See [Calls](/guide/calls-e2ee#calls).
+- **Encrypted conversations** <Maturity level="experimental" since="1.17" />: the lock in the
+  header turns [end-to-end encryption](/guide/encryption#end-to-end-encryption-of-messages) on and shows
+  who can read, when the server offers it.
 - **Mobile-first**: single-pane layout with drawers and edge swipes on
   phones, safe-area insets, the composer stays above the on-screen keyboard,
   44 px touch targets.

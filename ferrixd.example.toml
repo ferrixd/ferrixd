@@ -338,12 +338,13 @@ nick_change_window_secs = 20
 # api_secret_env = "FERRIXD_SFU_SECRET"
 # token_ttl_secs = 600
 
-# --- E2EE key directory, ferrix.chat/e2ee (optional, experimental) ---
+# --- End-to-end encrypted messages, ferrix.chat/e2ee (optional, experimental) ---
 # [e2ee]
 # enabled = true
+# policy = "optional"            # "required": refuse messages that are not encrypted
 # max_devices = 10
 # max_prekeys = 100
-# fetches_per_minute = 30
+# fetches_per_minute = 120
 
 # --- Web Push for direct messages and mentions, draft/webpush (optional) ---
 # Pushes reach a closed tab while the account stays on the server

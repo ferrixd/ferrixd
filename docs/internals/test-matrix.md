@@ -60,6 +60,7 @@ Test references are `<file>::<test>`:
 | 23 | Host names of clients | Bans, operator hosts | Cloaking | P2 | covered | `integration::bans_and_operator_hosts_may_name_a_host`, `integration::a_cloak_hides_the_host_name` |
 | 24 | `SILENCE` | `TAGMSG`, `INVITE`, multiline | Message history, search | P1 | covered | `integration::silence_covers_tagmsg_invite_and_the_history` |
 | 25 | WASM plugins | Bots | `KILL` and bans | P2 | covered | `integration::a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban` |
+| 26 | Encrypted messages | History, search, reactions, `REDACT` | Linked servers, offline accounts, channel mode `+E` | P1 | covered | `integration::encrypted_messages_show_no_text_to_anyone_who_cannot_read_them`, `integration::a_channel_that_requires_encryption_refuses_plaintext`, `integration::an_encrypted_message_waits_for_an_account_that_is_away`, `integration::the_mailbox_keeps_handshakes_for_devices_that_are_away`, `federation::end_to_end_encryption_spans_the_network`; in browsers: `web/e2e/encryption.spec.ts` |
 
 Rows 1–8 are the initial matrix from
 [#148](https://github.com/ferrixd/ferrixd/issues/148). Later rows cover

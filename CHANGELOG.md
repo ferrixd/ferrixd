@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **End-to-end encrypted messages** (#259, experimental). With `[e2ee] enabled = true`,
+  the web client encrypts direct messages and channels, including replies, reactions,
+  voice messages and the links to files. The server and linked servers keep and
+  forward ciphertext. The lock in the header turns it on and shows who can read; people
+  compare a safety number, and a changed key stops sending until it is accepted. Nobody
+  independent has [reviewed the design](https://ferrixd.github.io/ferrixd/internals/message-encryption) yet.
+- **Encryption can be required**: `[e2ee] policy = "required"` for the whole server,
+  channel mode `+E` for a channel.
+- **`KEYS` has a mailbox** for handshakes (`TO`, `SEND`, `MAIL`, `ACK`), takes long keys in
+  pieces (`DATA`), and reports changed devices (`CHANGED`). Linked servers pass
+  handshakes on with `SKMAIL`, `SKDATA` and `SKACK`; older ones ignore them.
+
+### Changed
+
+- **`[e2ee] fetches_per_minute`** is 120 by default instead of 30, and also counts
+  handshakes sent.
+
 ## [1.16.1] — 2026-12-24
 
 Patch release for clients that ask for every version of a capability, such as

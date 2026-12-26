@@ -7,12 +7,13 @@ it** — in particular what the operator of the server can see — so that
 more than they are.
 
 ::: warning The one-sentence summary
-Chat messages are protected **in transit**, not **from the server**: the
-server, its operator and anyone with its database can read every message,
-direct messages included. End-to-end encryption covers **call media** (when
-enabled for the call) and the **contents of uploaded files** — but the key of
-an encrypted file travels inside a chat message, so it is hidden from the
-upload store, not from the chat server.
+Chat messages are protected **in transit**, not **from the server**, unless a
+conversation is encrypted end to end: without that, the server, its operator and
+anyone with its database can read every message, direct messages included.
+End-to-end encryption exists for **messages** (experimental, off by default),
+**call media** (when enabled for the call) and the **contents of uploaded
+files**. The key of an encrypted file travels inside a chat message, so the
+file is hidden from the server only when that message is encrypted too.
 :::
 
 ## Who is who
@@ -51,7 +52,7 @@ observer. See [TLS](/guide/tls).
 | Call media without E2EE | protected (DTLS-SRTP) | **readable by the SFU** (TURN sees only SRTP) | readable if the operator runs the SFU | Beta |
 | Call signalling (who calls whom, SDP, ICE candidates) | protected by TLS | — | **readable** | Beta |
 | Web Push notifications | protected by TLS | ciphertext only (RFC 8291); length and timing visible | **readable** (the server builds the payload) | Beta |
-| Messages encrypted by clients with the key directory (`ferrix-e2ee:` prefix) | protected by TLS | — | ciphertext only — **if** a client implements it; the first-party web client does not | Experimental |
+| [End-to-end encrypted messages](#end-to-end-encryption-of-messages), with their history and the links to files in them | protected by TLS | push service: only that there is a message | **ciphertext only**, unless the server substitutes keys and people do not compare the safety number, or it delivers a manipulated web client | Experimental |
 | Server-to-server traffic | protected by mutual TLS with pinned certificates | — | every linked server decrypts and re-encrypts each frame | Stable |
 | Passwords | protected by TLS | — | stored as Argon2id hashes or SCRAM keys; the plaintext passes through the server at `PLAIN` login | Stable |
 
@@ -101,9 +102,8 @@ Padmé padding) and uploads only ciphertext. The key is put in the link's
 - **What it does not protect:** the link, key included, is sent as a chat
   message. Anyone who can read that message — the chat server, its
   history database and backups, linked servers, every channel member —
-  can open the file. Hiding files from the chat server's operator would
-  need end-to-end encrypted messages, which the web client does not have
-  yet.
+  can open the file. In an [encrypted conversation](#end-to-end-encryption-of-messages)
+  only the people in it can.
 - The server cannot check that an upload is really encrypted; it only
   checks the container framing. A third-party client is trusted to
   encrypt. Details: [File Uploads → End-to-end encryption](/guide/uploads#end-to-end-encryption).
@@ -133,21 +133,52 @@ decrypt. Limits:
 
 Details: [Calls & E2EE → End-to-end encrypted media](/guide/calls-e2ee#end-to-end-encrypted-media).
 
-## End-to-end encryption of messages
+## End-to-end encryption of messages <Maturity level="experimental" since="1.17" />
 
-**Not provided by ferrixd's own clients today.** What exists:
+With `[e2ee] enabled = true`, the web client can encrypt direct messages and
+channels, so that only the devices of the people in them can read. The server
+keeps and forwards ciphertext.
 
-- an **experimental** key directory (`ferrix.chat/e2ee`, `[e2ee] enabled`)
-  that stores and hands out public prekey bundles, Signal-style. The server
-  is a blind broker; key verification and the ratchet are the client's
-  job. Messages encrypted by such a client are ordinary `PRIVMSG`s whose
-  text starts with `ferrix-e2ee:`; history stores them encrypted and search
-  never returns them;
-- **no** first-party client uses it, and its wire format may change to
-  follow the IRCv3 end-to-end encryption work.
+**Turn it on** with the lock in the header of a conversation. When somebody
+writes encrypted, it is on for everybody who can encrypt. It stays on until you
+turn it off yourself; if a message cannot be encrypted, it is not sent.
+Everybody needs an account.
 
-See [Calls & E2EE → Key directory](/guide/calls-e2ee#end-to-end-encryption-key-directory)
-and the [roadmap](/internals/roadmap#horizon).
+**Compare keys.** The server hands out the keys, so it could hand out its own.
+Open the lock, choose *Compare keys*, and compare the number in person or on a
+call. If somebody's key changes later, the client says so and sends nothing to
+them until you accept the new one.
+
+**Your devices.** The first one sets up your key. Each further one shows a code
+that you enter on a device that can already read (Settings → Security). There
+you also rename and remove devices. If a device was stolen, *start over with a
+new key*: removing alone does not help, because the device knows your key. If
+you log out, the browser forgets its keys and what it had decrypted.
+
+**What is different in an encrypted conversation:**
+
+| Topic | What happens |
+| --- | --- |
+| Other IRC clients | see `[Encrypted message: this client cannot show it]`. What they write is readable for the server and marked with an open lock |
+| New devices, new members | see nothing from before |
+| Search | finds what this browser has decrypted, not what is only on the server |
+| Notifications | direct messages: that there is one, without its text. Mentions in channels: only while the app is open |
+| Plugins and filters | see the text above instead of the message |
+| Offline | direct messages to an account with encryption keys wait in the history; devices that are away for more than 30 days miss messages |
+| Size | up to 80 devices; more is refused |
+
+**Require it**: `[e2ee] policy = "required"` for the whole server, or channel mode
+[`+E`](/reference/modes#channel-modes). The server then refuses messages that are not
+encrypted (`404` in a channel, `FAIL PRIVMSG ENCRYPTION_REQUIRED` otherwise), and guests and other clients
+cannot write there. The server recognizes ciphertext by its form; it cannot
+check that a client encrypts properly.
+
+::: warning What it does not protect from
+The server still sees who writes to whom and when, names, topics and typing
+notices. And it delivers the web client: an operator who attacks their own users
+could deliver a changed one. Nobody independent has reviewed the design yet.
+All of this is in the [threat model](/internals/message-encryption#threat-model).
+:::
 
 ## What the operator can see
 
@@ -161,8 +192,8 @@ work. A server operator can see, and in part stores:
   verification, certificate fingerprints, passkey public keys, profiles;
 - **social graph:** channel memberships, who sends direct messages to whom
   and when, invites, `MONITOR` lists;
-- **content:** all channel and direct messages, their history and search
-  index, topics, `METADATA` values, upload links (and thus upload keys);
+- **content:** all channel and direct messages that are not end-to-end
+  encrypted, their history and search index, topics, `METADATA` values, upload links (and thus upload keys);
 - **calls:** who calls whom, when and for how long, participants of channel
   calls, signalling (including ICE candidates with IP addresses unless
   `relay_only` is used);
@@ -195,7 +226,7 @@ account; neither ever sends messages, names, addresses of users or channels:
 
 | Part | Status | Why |
 | --- | --- | --- |
-| `ferrix.chat/e2ee` key directory | Experimental | no first-party client; wire format may change with IRCv3 |
+| End-to-end encrypted messages (`ferrix.chat/e2ee`) | Experimental | the design has not been reviewed independently; the format may change with IRCv3 |
 | End-to-end encrypted call media | Beta | browser support varies; key authenticity relies on a manually compared safety code |
 | Web Push | Beta | `draft/webpush` follows an unmerged upstream proposal |
 | Encrypted uploads | Beta | the format (`FXE1`) is documented and versioned |

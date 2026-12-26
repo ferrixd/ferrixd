@@ -490,40 +490,70 @@ Calls work across [linked servers](/guide/federation):
 ```toml
 [e2ee]
 enabled = true
-max_devices = 10          # devices per account
-max_prekeys = 100         # one-time prekeys per device
-fetches_per_minute = 30   # bundle fetches per user
+policy = "optional"        # or "required": only encrypted messages
+max_devices = 10           # devices per account
+max_prekeys = 100          # one-time prekeys per device
+fetches_per_minute = 120   # bundle fetches and handshakes sent, per user
 ```
 
-Each logged-in account publishes, per device, its public identity key, a
-signed prekey with its signature, and one-time prekeys. Keys are opaque
-base64/base64url strings (≤ 2048 characters) — the server never interprets
-them.
+The directory and the mailbox are what [encrypted messages](/guide/encryption#end-to-end-encryption-of-messages)
+need from the server. The web client uses them since 1.17. The server never
+interprets keys or handshakes; [Message Encryption](/internals/message-encryption)
+specifies them.
+
+Each logged-in account publishes, per device, its public identity key, a signed
+prekey with its signature, and one-time prekeys. Keys are opaque base64 or
+base64url strings of at most 8192 characters.
 
 | Command | Reply |
 | --- | --- |
 | `KEYS PUBLISH <device> :<json>` | `KEYS PUBLISHED <device> <prekeys>` — json: `{"identity_key","signed_prekey","signature","prekeys":[…]}`; replaces the device |
-| `KEYS PREKEYS <device> <key> [<key>…]` | `KEYS PUBLISHED <device> <prekeys>` — top up one-time prekeys |
-| `KEYS DEVICES <account>` | `KEYS DEVICE <account> <device> <identity_key> <prekeys-left>` each, then `KEYS ENDDEVICES <account>` |
+| `KEYS PREKEYS <device> <key> [<key>…]` | `KEYS PUBLISHED <device> <prekeys>` — adds one-time prekeys |
+| `KEYS DEVICES <account> [<account>…]` | `KEYS DEVICE <account> <device> <identity_key> <prekeys-left>` each, then `KEYS ENDDEVICES <account>`. From then on `KEYS CHANGED <account>` reports changes of the devices (with `ferrix.chat/e2ee` negotiated) |
 | `KEYS FETCH <account> <device>` | `KEYS BUNDLE <account> <device> :<json>` with **at most one** one-time prekey, which is consumed |
 | `KEYS REMOVE <device>` | `KEYS REMOVED <device>` |
 
-Errors are `FAIL KEYS <code>`: `ACCOUNT_REQUIRED`, `INVALID_BUNDLE`,
-`TOO_MANY_DEVICES`, `TOO_MANY_PREKEYS`, `NO_SUCH_DEVICE`, `RATE_LIMITED`,
-`INVALID_PARAMS`. Publishing, removing and listing need no channel
-membership; anyone may fetch a bundle (rate-limited), as in Signal.
+**Long values** <Maturity since="1.17" /> do not fit a line. They go in pieces of
+up to 4000 characters, as base64url in a tag:
 
-Encrypted messages are ordinary `PRIVMSG`s whose text starts with
-`ferrix-e2ee:`. History keeps them for offline devices (still encrypted);
-the [search index](/guide/history#searching-history) never returns them.
+- To the server: `KEYS DATA` starts anew, `@+ferrix.chat/data=<piece> KEYS DATA` adds a
+  piece. `KEYS PUBLISH <device> @` and `KEYS PREKEYS <device> @` then use the pieces
+  (the latter: keys separated by spaces). At most 384 KiB. A line with a piece counts 0.1 in the
+  flood limit.
+- To the client: `@ferrix.chat/data=<piece> KEYS BUNDLE <account> <device> <n>/<m>`.
 
-The directory is persisted with `[persistence]` and synced network-wide over
-S2S (`SKEY`, last writer wins). A removed device leaves a tombstone, so a
-stale copy from a server that missed the removal (e.g. across a netsplit)
-cannot bring it back. Dropping an account removes its devices.
+**The mailbox** <Maturity since="1.17" /> keeps handshakes for devices that are away:
+
+| Command | Reply |
+| --- | --- |
+| `KEYS TO <account>/<device> …` | none; names receivers (at most 200, over several lines) |
+| `KEYS SEND` | `KEYS SENT`: the pieces of `KEYS DATA` are on their way to them. `KEYS WAITING <device>` tells the receiving account |
+| `KEYS MAIL <device>` | `@ferrix.chat/data=<piece> KEYS LETTER <device> <id> <sender> <n>/<m>` each, then `KEYS ENDMAIL <device> <+\|.> <prekeys-left>`; `+`: ask again after acknowledging, there is more |
+| `KEYS ACK <device> <id> [<id>…]` | none; the server deletes these letters |
+
+A letter is deleted after 30 days, or as the oldest when more than 256 wait for a
+device.
+
+Errors are `FAIL KEYS <code>`: `ACCOUNT_REQUIRED`, `INVALID_BUNDLE`, `INVALID_DATA`,
+`TOO_MANY_DEVICES`, `TOO_MANY_PREKEYS`, `TOO_MANY_RECIPIENTS`, `NOTHING_TO_SEND`, `NO_SUCH_DEVICE`,
+`RATE_LIMITED`, `INVALID_PARAMS`. Publishing, removing and listing need no channel membership;
+anyone may fetch a bundle (rate-limited), as in Signal.
+
+`ISUPPORT ferrix.chat/E2EE=optional` or `required` tells the client the policy.
+
+**Messages** carry their ciphertext in the tag `+ferrix.chat/e2ee`. The server replaces their
+text with `[Encrypted message: this client cannot show it]` and removes tags that say
+something about the content. The [search index](/guide/history#searching-history) never contains them, and
+neither the older form, a text that starts with `ferrix-e2ee:`. Only clients that negotiated
+`ferrix.chat/e2ee` get the ciphertext. An encrypted direct message to an account that is not
+logged in, but has published keys, is kept in the history for it.
+
+The directory is persisted with `[persistence]`, as is the mailbox, and synced network-wide
+over S2S. A removed device leaves a tombstone, so a stale copy from a server that missed the
+removal (e.g. across a netsplit) cannot bring it back. Dropping an account removes its
+devices. Other servers hand out only the signed prekey, not one-time prekeys.
 
 ::: warning Experimental
-The `ferrix.chat/e2ee` wire format may change to follow the IRCv3 end-to-end
-encryption work once that stabilises. The server is a *blind* broker: key
-verification (safety numbers) and the ratchet are entirely the clients' job.
+The wire format may change to follow the IRCv3 end-to-end encryption work once that
+stabilises.
 :::

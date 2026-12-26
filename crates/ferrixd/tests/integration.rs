@@ -5478,6 +5478,30 @@ async fn an_encrypted_message_waits_for_an_account_that_is_away() {
     guest.send("CAP END").await;
     guest.register("guest").await;
 
+    ctx.server
+        .webpush
+        .set_config(ferrixd::config::WebPushConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    ctx.server.ensure_vapid();
+    b.send("CAP REQ :soju.im/webpush").await;
+    b.expect("ACK").await;
+    let point = {
+        use base64::Engine as _;
+        let rng = ring::rand::SystemRandom::new();
+        let key = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+            .unwrap()
+            .compute_public_key()
+            .unwrap();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.as_ref())
+    };
+    b.send(&format!(
+        "WEBPUSH REGISTER https://127.0.0.1:9/b p256dh={point};auth=BQUFBQUFBQUFBQUFBQUFBQ"
+    ))
+    .await;
+    b.expect("WEBPUSH REGISTER https://127.0.0.1:9/b").await;
+
     // Under another nick: still the same account.
     b.send("NICK robert").await;
     b.expect("NICK").await;
@@ -5489,12 +5513,16 @@ async fn an_encrypted_message_waits_for_an_account_that_is_away() {
     b.expect("ERROR").await;
     a.send("PING :gone").await;
     a.expect("PONG").await;
+    // (A loopback address is refused, which counts as failed.)
+    let pushes = || ctx.server.metrics.labelled.get("webpush_total", "failed");
+    wait_for("the push", || pushes() == 1).await;
 
     let two = ciphertext("two");
     a.send(&format!("@+ferrix.chat/e2ee={two} PRIVMSG Bob :x"))
         .await;
     let echo = a.expect(&two).await;
     assert!(!echo.contains(" 401 "), "{echo}");
+    wait_for("the push", || pushes() == 2).await;
     // Only that: no plaintext, nothing from a guest, nothing for a name
     // that is no account.
     a.send("PRIVMSG bob :plain").await;
