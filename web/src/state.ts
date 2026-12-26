@@ -1029,6 +1029,7 @@ export class Chat {
         buffer.add([this.line(msg, 'quit', p[0] ?? '')], false);
       }
     }
+    this.bots.forget(nick);
   }
 
   /** Somebody changed their nick. */
@@ -1038,6 +1039,7 @@ export class Chat {
     const to = p[0] ?? '';
     const folded = this.client.fold(from);
     this.ignored.renamed(from, to, msg.tags.account);
+    this.bots.renamed(from, to);
     for (const buffer of this.buffers.peek()) {
       const member = buffer.members.peek().get(folded);
       if (member) {
@@ -1125,6 +1127,8 @@ export class Chat {
     const line = this.line(msg, msg.command === 'KICK' ? 'kick' : 'part', reason);
     if (msg.command === 'KICK') line.text = kickText(gone, reason);
     buffer.add([line], false);
+    // Whoever is out of sight can hand on the nick without us knowing.
+    this.bots.keep((nick) => this.buffers.peek().some((b) => b.members.peek().has(nick)));
   }
 
   /** The reactions of a renamed user in one conversation follow the nick. */

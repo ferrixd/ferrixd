@@ -95,6 +95,22 @@ describe('commands of bots', () => {
     expect(labels(chat, chat.find('#d')!, '/wea')).toEqual([]);
   });
 
+  it('go with the bot, not with its nick', () => {
+    const { chat, channel, feed } = setup(WEATHER);
+    const here = () => labels(chat, channel, '/wea').length;
+    feed(':helper!b@h NICK wetter');
+    expect(completionsAt(chat, channel, '/wea', 4)?.items[0]?.hint).toContain('bot wetter');
+    feed(':other!b@h NICK helper', ':wetter!b@h QUIT :bye', ':wetter!x@y JOIN #c');
+    expect(here()).toBe(0);
+    // In no channel with us any more.
+    feed(`@bot;+draft/bot-cmds=${list(WEATHER)} :wetter!b@h TAGMSG me`, ':me!u@h JOIN #d', ':s 353 me = #d :@me wetter', ':s 366 me #d :End');
+    expect(here()).toBe(1);
+    feed(':wetter!b@h PART #c', ':wetter!b@h JOIN #c');
+    expect(here()).toBe(1);
+    feed(':wetter!b@h PART #c', ':me!u@h PART #d', ':wetter!x@y JOIN #c');
+    expect(here()).toBe(0);
+  });
+
   it('come in several messages, too', () => {
     const { chat, channel, feed } = setup();
     const value = list(WEATHER);

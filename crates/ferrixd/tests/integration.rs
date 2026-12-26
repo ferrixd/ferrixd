@@ -4399,6 +4399,19 @@ async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
     };
     assert_eq!(json["commands"][0]["name"], "weather");
 
+    // Who asked a moment ago may ask again when there are other commands.
+    let other = r#"{"commands":[{"name":"other","description":"d","contexts":["pm"]}]}"#;
+    let parse = |json: &str| ferrixd::botcmds::List::parse(json).unwrap();
+    ctx.server.bots.describe("weather", parse(other));
+    alice.expect("+draft/bot-cmds-changed").await;
+    alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
+    let list = alice.expect("+draft/bot-cmds=").await;
+    assert!(!list.contains(value), "{list}");
+    ctx.server
+        .bots
+        .describe("weather", parse(&json.to_string()));
+    alice.expect("+draft/bot-cmds-changed").await;
+
     // A call that fits reaches the plugin, with what the server knows.
     let call = b64(r#"{"name":"weather","options":{"city":"Berlin"}}"#);
     alice
@@ -4506,6 +4519,42 @@ async fn a_long_list_of_commands_arrives_in_one_batch() {
     send_commands(&mut abot, "plain", &["aaaa", "bbbb"]).await;
     abot.send("PRIVMSG plain :done").await;
     let got = plain.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+}
+
+/// The nick may change hands while the list is on its way.
+#[tokio::test]
+async fn a_list_of_commands_goes_to_the_user_it_was_opened_for() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9976, "abot", BOT_CMDS, &["#t"]).await;
+    let mut bob = client(&ctx, 9977, "bob", BOT_CMDS, &["#t"]).await;
+    let mut eve = client(&ctx, 9978, "eve", BOT_CMDS, &["#t"]).await;
+    abot.expect("eve!").await;
+    let piece = "@batch=l;+draft/bot-cmds=aaaa TAGMSG bob";
+    for step in ["renamed", "gone"] {
+        let open = if step == "gone" { "robert" } else { "bob" };
+        abot.send(&format!("BATCH +l draft/bot-cmds {open}")).await;
+        abot.send(&piece.replace("bob", open)).await;
+        abot.sync().await;
+        if step == "renamed" {
+            bob.send("NICK robert").await;
+            abot.expect("NICK").await;
+            eve.send("NICK bob").await;
+            abot.expect("NICK").await;
+            abot.send("BATCH -l").await;
+            let got = bob.expect("BATCH -").await;
+            assert!(got.contains(" TAGMSG robert\r\n"), "{got}");
+        } else {
+            bob.send("QUIT").await;
+            abot.expect("QUIT").await;
+            eve.send("NICK robert").await;
+            abot.expect("NICK").await;
+            abot.send("BATCH -l").await;
+            abot.expect(" 401 abot robert ").await;
+        }
+    }
+    abot.send("PRIVMSG robert :done").await;
+    let got = eve.expect(":done").await;
     assert!(!got.contains("bot-cmds"), "{got}");
 }
 

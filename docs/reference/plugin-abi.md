@@ -221,7 +221,7 @@ optional):
     {
       "name": "weather",
       "description": "Look up the weather",
-      "contexts": ["public", "private", "pm"],
+      "contexts": ["public", "private"],
       "options": [
         { "name": "city", "type": "string", "required": true, "description": "Which one?" },
         { "name": "unit", "type": "string", "choices": ["celsius", "kelvin"] }
@@ -232,7 +232,9 @@ optional):
 }
 ```
 
-Types are `string`, `int`, `bool`, `user` and `channel`. A rank is `voice` or `op`.
+Contexts are `public`, `private` (about a channel, to the bot alone) and `pm`. Types
+are `string`, `int`, `bool`, `user` and `channel`. A rank is `voice` or `op`; such a
+command cannot have the context `pm`, where nobody has a rank.
 There are at most 64 commands with 16 options each, 64 choices for an option,
 200 characters in a description, and 24 KiB in total. Users call the commands with
 [bot commands](/guide/bot-commands). The server checks the name, the options, the

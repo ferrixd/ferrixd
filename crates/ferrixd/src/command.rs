@@ -2254,9 +2254,22 @@ impl Session {
                 return;
             }
             let tags = |piece: &String| format!("{}={piece}", crate::botcmds::LIST_TAG);
+            // The user it was opened for, under the nick it has now: not
+            // whoever took the old one.
+            let recipient = match &batch.bound {
+                Some(crate::session::BoundTarget::User(user)) => this.dm_recipient_nick(user),
+                _ => None,
+            };
+            let Some(target) = recipient.as_deref() else {
+                this.numeric(
+                    ERR_NOSUCHNICK,
+                    &[&batch.target],
+                    Some("No such nick/channel"),
+                );
+                return;
+            };
             // All or nothing: half a list helps nobody.
             let nick = this.entry.nick();
-            let target = batch.target.as_str();
             if !pieces
                 .iter()
                 .all(|piece| this.plugins_pass_tags(&nick, target, target, &tags(piece), true))

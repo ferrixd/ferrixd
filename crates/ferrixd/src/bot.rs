@@ -242,6 +242,10 @@ async fn bot_task(
             }
             command = commands.recv() => {
                 let Some(command) = command else { break "Plugin unloaded".to_owned() };
+                if matches!(command, BotCommand::CommandsChanged) {
+                    // Who was told that the list changed may ask at once.
+                    asked.clear();
+                }
                 execute(&mut session, command);
             }
             line = mailbox.recv() => {

@@ -220,7 +220,7 @@ export class Bots {
   constructor(private readonly client: IrcClient) {}
 
   private get on(): boolean {
-    return this.client.has(BOT_CMDS) && this.client.has('batch');
+    return ['message-tags', 'batch', BOT_CMDS].every((cap) => this.client.has(cap));
   }
 
   /** Somebody starts to type a command in `place`: ask what there is. */
@@ -250,6 +250,19 @@ export class Bots {
     const known = new Map(this.known.peek());
     known.delete(key);
     this.known.value = known;
+  }
+
+  /** `from` is `to` now, with the same commands. */
+  renamed(from: string, to: string): void {
+    const bot = this.known.peek().get(this.client.fold(from));
+    this.forget(from);
+    this.forget(to);
+    if (bot) this.known.value = new Map([...this.known.peek(), [this.client.fold(to), { ...bot, nick: to }]]);
+  }
+
+  /** Forget the bots whose (folded) nick is not `here`. */
+  keep(here: (nick: string) => boolean): void {
+    for (const nick of [...this.known.peek().keys()]) if (!here(nick)) this.forget(nick);
   }
 
   /** A bot came to `channel`: ask it, if the channel was asked before. */
