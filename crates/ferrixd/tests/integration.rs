@@ -4399,6 +4399,19 @@ async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
     };
     assert_eq!(json["commands"][0]["name"], "weather");
 
+    // Who asked a moment ago may ask again when there are other commands.
+    let other = r#"{"commands":[{"name":"other","description":"d","contexts":["pm"]}]}"#;
+    let parse = |json: &str| ferrixd::botcmds::List::parse(json).unwrap();
+    ctx.server.bots.describe("weather", parse(other));
+    alice.expect("+draft/bot-cmds-changed").await;
+    alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
+    let list = alice.expect("+draft/bot-cmds=").await;
+    assert!(!list.contains(value), "{list}");
+    ctx.server
+        .bots
+        .describe("weather", parse(&json.to_string()));
+    alice.expect("+draft/bot-cmds-changed").await;
+
     // A call that fits reaches the plugin, with what the server knows.
     let call = b64(r#"{"name":"weather","options":{"city":"Berlin"}}"#);
     alice
@@ -4506,6 +4519,42 @@ async fn a_long_list_of_commands_arrives_in_one_batch() {
     send_commands(&mut abot, "plain", &["aaaa", "bbbb"]).await;
     abot.send("PRIVMSG plain :done").await;
     let got = plain.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+}
+
+/// The nick may change hands while the list is on its way.
+#[tokio::test]
+async fn a_list_of_commands_goes_to_the_user_it_was_opened_for() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9976, "abot", BOT_CMDS, &["#t"]).await;
+    let mut bob = client(&ctx, 9977, "bob", BOT_CMDS, &["#t"]).await;
+    let mut eve = client(&ctx, 9978, "eve", BOT_CMDS, &["#t"]).await;
+    abot.expect("eve!").await;
+    let piece = "@batch=l;+draft/bot-cmds=aaaa TAGMSG bob";
+    for step in ["renamed", "gone"] {
+        let open = if step == "gone" { "robert" } else { "bob" };
+        abot.send(&format!("BATCH +l draft/bot-cmds {open}")).await;
+        abot.send(&piece.replace("bob", open)).await;
+        abot.sync().await;
+        if step == "renamed" {
+            bob.send("NICK robert").await;
+            abot.expect("NICK").await;
+            eve.send("NICK bob").await;
+            abot.expect("NICK").await;
+            abot.send("BATCH -l").await;
+            let got = bob.expect("BATCH -").await;
+            assert!(got.contains(" TAGMSG robert\r\n"), "{got}");
+        } else {
+            bob.send("QUIT").await;
+            abot.expect("QUIT").await;
+            eve.send("NICK robert").await;
+            abot.expect("NICK").await;
+            abot.send("BATCH -l").await;
+            abot.expect(" 401 abot robert ").await;
+        }
+    }
+    abot.send("PRIVMSG robert :done").await;
+    let got = eve.expect(":done").await;
     assert!(!got.contains("bot-cmds"), "{got}");
 }
 
@@ -4718,6 +4767,18 @@ async fn a_batch_of_steps_is_checked() {
         abot.send("BATCH -s").await;
         abot.expect("FAIL BATCH BOT_TOOLS_INVALID").await;
     }
+    // Not for the channel that took the name of the one it was for.
+    let mut eve = client(&ctx, 9986, "eve", BOT_TOOLS, &[]).await;
+    abot.send("JOIN #old").await;
+    abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+    abot.send("@batch=s;+draft/bot-tools=aaaa TAGMSG #old")
+        .await;
+    abot.send("PART #old").await;
+    abot.expect("PART #old").await;
+    eve.send("JOIN #old").await;
+    eve.expect(" 366 ").await;
+    abot.send("BATCH -s").await;
+    abot.expect(" 401 abot #old ").await;
     // A call cannot hide in it from the rules for calls.
     abot.send("BATCH +s draft/bot-tools-workflow w1").await;
     abot.send("@batch=s;+draft/bot-tools=cccc;+ferrix.chat/call=x TAGMSG bob")
@@ -4729,14 +4790,14 @@ async fn a_batch_of_steps_is_checked() {
     assert!(!got.contains("ferrix.chat/call"), "{got}");
 }
 
-/// A server whose bot `helper` in #help works in steps. Told anything, it
+/// Give a server a bot `helper` in #help that works in steps. Told anything, it
 /// starts the workflow `w` for that message, with a step that needs approval.
 /// Its plugin sends alice every signal it gets; it obeys `cancel`, and answers
-/// "sunny" to `input`.
-async fn working_bot() -> ConnContext {
+/// "sunny" to `input`. If it is `strict`, the server blocks that answer.
+async fn working_bot(ctx: &ConnContext, strict: bool) {
     use std::collections::HashMap;
     let esc = |s: &str| s.replace('"', "\\\"");
-    let start = r##"{"workflow":"w","state":"start","target":"#help","features":["interactive"],"trigger":"##;
+    let start = r##"{"workflow":"w","state":"start","target":"#help","features":["interactive","approval"],"trigger":"##;
     let step = r#"{"workflow":"w","step":"s1","type":"tool-call","tool":"shell","state":"pending-approval","content":{"cmd":"ls"}}"#;
     let stop = r#"{"workflow":"w","state":"cancelled"}"#;
     let say = r##"{"target":"#help","text":"sunny\nwarm","reply_to":"m1","workflow":"w"}"##;
@@ -4791,7 +4852,6 @@ async fn working_bot() -> ConnContext {
         stop.len(),
         say.len(),
     );
-    let ctx = test_context();
     let mut host = ferrixd::plugin::PluginHost::new(5_000_000);
     host.set_grants(&HashMap::from([(
         "steps".to_owned(),
@@ -4799,6 +4859,18 @@ async fn working_bot() -> ConnContext {
     )]));
     host.load_bytes("steps", &wat::parse_str(&wat).unwrap())
         .unwrap();
+    if strict {
+        // Blocks what begins with "s" or "w".
+        let wat = r#"(module
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "ferrix_on_message") (param $p i32) (param $n i32) (result i32)
+            (i32.or
+              (i32.eq (i32.load8_u (local.get $p)) (i32.const 115))
+              (i32.eq (i32.load8_u (local.get $p)) (i32.const 119)))))"#;
+        host.load_bytes("strict", &wat::parse_str(wat).unwrap())
+            .unwrap();
+    }
     ctx.server.attach_plugins(host);
     ferrixd::bot::spawn(
         &ctx.server,
@@ -4811,7 +4883,6 @@ async fn working_bot() -> ConnContext {
         },
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
-    ctx
 }
 
 /// The last value of `+draft/bot-tools` in `got`.
@@ -4827,7 +4898,8 @@ fn last_step(got: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn a_plugin_s_bot_shows_its_steps_and_obeys_those_who_may() {
-    let ctx = working_bot().await;
+    let ctx = test_context();
+    working_bot(&ctx, false).await;
     let mut op = client(&ctx, 9982, "op", BOT_TOOLS, &[]).await;
     // (The bot was in the channel first and is its operator.)
     let channel = ctx.server.find_channel("#help").unwrap();
@@ -4837,11 +4909,7 @@ async fn a_plugin_s_bot_shows_its_steps_and_obeys_those_who_may() {
     channel.data.lock().members.get_mut(&id).unwrap().prefix.op = true;
     let mut alice = client(&ctx, 9983, "alice", BOT_TOOLS, &["#help"]).await;
     let mut bob = client(&ctx, 9984, "bob", BOT_TOOLS, &["#help"]).await;
-    let signal = |action: &str, target: &serde_json::Value| {
-        let json =
-            serde_json::json!({"msg":"action","action":action,"target":target,"content":"go"});
-        format!("@+draft/bot-tools={} TAGMSG helper", b64(&json.to_string()))
-    };
+    let signal = signal_to_helper;
 
     alice.send("PRIVMSG #help :helper: do it").await;
     let got = alice.expect(" TAGMSG #help").await;
@@ -4898,6 +4966,49 @@ async fn a_plugin_s_bot_shows_its_steps_and_obeys_those_who_may() {
     op.send(&signal("cancel", &next["id"])).await;
     let got = bob.expect(&b64_end(&next["id"])).await;
     assert_eq!(last_step(&got)["cancelled-by"], "op");
+}
+
+/// A signal to the bot `helper`.
+fn signal_to_helper(action: &str, target: &serde_json::Value) -> String {
+    let json = serde_json::json!({"msg":"action","action":action,"target":target,"content":"go"});
+    format!("@+draft/bot-tools={} TAGMSG helper", b64(&json.to_string()))
+}
+
+#[tokio::test]
+async fn an_answer_that_is_blocked_ends_the_workflow_too() {
+    let ctx = test_context();
+    working_bot(&ctx, true).await;
+    let mut alice = client(&ctx, 9985, "alice", BOT_TOOLS, &["#help"]).await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    alice.expect(" TAGMSG #help").await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" TAGMSG #help").await;
+    let end = last_step(&got);
+    assert_eq!(
+        (&end["id"], &end["state"]),
+        (&start["id"], &"failed".into())
+    );
+    assert!(!got.contains("sunny"), "{got}");
+}
+
+#[tokio::test]
+async fn who_asks_a_bot_from_a_linked_server_steers_it() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botsteps").await;
+    working_bot(&hub_ctx, false).await;
+    let mut alice = client(&leaf_ctx, 13430, "alice", BOT_TOOLS, &["#help"]).await;
+    let mut bob = client(&leaf_ctx, 13431, "bob", BOT_TOOLS, &["#help"]).await;
+    let mut here = client(&hub_ctx, 13432, "here", BOT_TOOLS, &["#help"]).await;
+    alice.expect("here!").await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    bob.send(&signal_to_helper("cancel", &start["id"])).await;
+    bob.sync().await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = here.expect(" :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    // What tells the bot who it was is for nobody else.
+    assert!(!got.contains("ferrix.chat/sender"), "{got}");
 }
 
 /// The value of the tag that ends the workflow `id`, cancelled by op.

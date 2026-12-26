@@ -90,6 +90,15 @@ describe('the steps of a bot', () => {
     field.form!.requestSubmit();
     expect(told(sent).action).toMatchObject({ action: 'input', target: 'w1', content: 'use the other one' });
     expect(field.value).toBe('');
+    // The server counts bytes.
+    const [sentBefore, long] = [sent.length, 'ä'.repeat(501)];
+    field.value = long;
+    field.form!.requestSubmit();
+    expect(sent).toHaveLength(sentBefore);
+    expect(field.value).toBe(long);
+    field.value = long.slice(1);
+    field.form!.requestSubmit();
+    expect(sent).toHaveLength(sentBefore + 1);
     // Decided: there is nothing to decide any more.
     says({ ...step, state: 'running' });
     expect(button(el, 'Allow')).toBeUndefined();

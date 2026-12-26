@@ -369,8 +369,7 @@ impl List {
             if requires.account && !account {
                 return Err(Refusal::new("NOT_PERMITTED", "Log in to use this command"));
             }
-            // A direct message has no channel to have a rank in.
-            if context != Context::Pm && requires.min_channel_rank > rank {
+            if requires.min_channel_rank > rank {
                 return Err(Refusal::new(
                     "NOT_PERMITTED",
                     "You may not use this command in this channel",
@@ -427,6 +426,15 @@ impl Spec {
         }
         if self.contexts.is_empty() {
             return Err("needs a context".to_owned());
+        }
+        // A direct message has no channel to have a rank in: anybody could
+        // call it there.
+        let ranked = self
+            .requires
+            .as_ref()
+            .is_some_and(|r| r.min_channel_rank.is_some());
+        if ranked && self.contexts.contains(&Context::Pm) {
+            return Err("a command with min-channel-rank cannot have the context pm".to_owned());
         }
         if self.options.len() > MAX_OPTIONS {
             return Err(format!("has more than {MAX_OPTIONS} options"));
@@ -549,6 +557,7 @@ mod tests {
             r#","options":[{"name":"x","type":"int","choices":["one"]}]"#,
             r#","options":[{"name":"x","type":"int"},{"name":"x","type":"int"}]"#,
             r#","requires":{"min-channel-rank":"owner"}"#,
+            r#","requires":{"min-channel-rank":"op"}"#,
         ] {
             assert!(one(bad).is_err(), "{bad}");
         }

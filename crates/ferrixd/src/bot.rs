@@ -28,7 +28,9 @@ use tracing::{info, warn};
 
 use crate::botcmds::{self, Call, Context, List, Rank, Refusal};
 use crate::bottools::{self, Out, Person, Report, Signal, Workflows};
+use crate::cap::Cap;
 use crate::config::BotConfig;
+use crate::deliver::SENDER_TAG;
 use crate::session::Session;
 use crate::state::{ClientEntry, Outbound, Server};
 
@@ -210,7 +212,7 @@ async fn bot_task(
     let mut session = Session::new(server.clone(), entry.clone(), peer, None);
     run(
         &mut session,
-        "CAP REQ :message-tags server-time batch draft/bot-cmds draft/bot-tools",
+        "CAP REQ :message-tags server-time account-tag batch draft/bot-cmds draft/bot-tools",
     );
     let mut nick = config.nick.clone();
     for _ in 0..4 {
@@ -221,6 +223,10 @@ async fn bot_task(
         nick.push('_');
     }
     run(&mut session, &format!("USER bot 0 * :{}", config.realname));
+    // Only here: a client cannot ask for it.
+    let mut caps = entry.own_caps();
+    caps.insert(Cap::SenderId);
+    entry.set_caps(caps);
     run(&mut session, "CAP END");
     if !session.registered {
         let reason = session
@@ -255,6 +261,10 @@ async fn bot_task(
             }
             command = commands.recv() => {
                 let Some(command) = command else { break "Plugin unloaded".to_owned() };
+                if matches!(command, BotCommand::CommandsChanged) {
+                    // Who was told that the list changed may ask at once.
+                    asked.clear();
+                }
                 execute(&mut session, plugin, &mut workflows, command);
             }
             _ = tidy.tick() => {
@@ -273,15 +283,13 @@ async fn bot_task(
                         server.apply_plugin_actions(outcome.actions);
                     }
                 }
-                for payload in calls(&mut session, plugin, &bytes, &mut asked) {
-                    remember(server, &mut workflows, &payload);
+                for payload in calls(&mut session, plugin, &bytes, &mut asked, &mut workflows) {
                     if let Some(plugins) = server.plugins() {
                         let outcome = plugins.on_bot_command(plugin, &payload);
                         server.apply_plugin_actions(outcome.actions);
                     }
                 }
-                for payload in addressed_payloads(&bytes, &entry.nick()) {
-                    remember(server, &mut workflows, &payload);
+                for payload in addressed_payloads(&bytes, &entry.nick(), &mut workflows) {
                     if let Some(plugins) = server.plugins() {
                         let outcome = plugins.on_bot_message(plugin, &payload);
                         server.apply_plugin_actions(outcome.actions);
@@ -326,16 +334,30 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
             let ends = workflow
                 .filter(|_| !lines.is_empty())
                 .and_then(|(id, failed)| workflows.answered(&id, &target, failed));
-            let mut first = ends.map(|value| {
-                let ours = format!("{}={value}", bottools::TAG);
-                match tag.trim_end().strip_prefix('@') {
-                    Some(tags) => format!("@{ours};{tags} "),
-                    None => format!("@{ours} "),
-                }
-            });
+            let (mut first, mut lost) = ends.unzip();
             for line in lines {
-                let tag = first.take().unwrap_or_else(|| tag.clone());
+                let tag = match &first {
+                    None => tag.clone(),
+                    Some(value) => {
+                        let ours = format!("{}={value}", bottools::TAG);
+                        match tag.trim_end().strip_prefix('@') {
+                            Some(tags) => format!("@{ours};{tags} "),
+                            None => format!("@{ours} "),
+                        }
+                    }
+                };
+                let before = session.messages_accepted;
                 run(session, &format!("{tag}{verb} {target} :{line}"));
+                if session.messages_accepted != before {
+                    (first, lost) = (None, None);
+                }
+            }
+            // No line got through: the workflow is over all the same.
+            if let Some(value) = lost {
+                run(
+                    session,
+                    &format!("@{}={value} TAGMSG {target}", bottools::TAG),
+                );
             }
         }
         BotCommand::Workflow(report) => {
@@ -389,6 +411,7 @@ fn calls(
     plugin: &str,
     bytes: &[u8],
     asked: &mut HashMap<String, Instant>,
+    workflows: &mut Workflows,
 ) -> Vec<String> {
     let server = session.server.clone();
     let Some(list) = server.bots.lists.get(plugin).map(|l| l.value().clone()) else {
@@ -414,9 +437,16 @@ fn calls(
         if !verb.eq_ignore_ascii_case("TAGMSG") || server.fold(source.name) == server.fold(&nick) {
             continue;
         }
+        // Whoever it was may have another nick by now. (Nobody can be told
+        // anything in an anonymous channel.)
+        let Some(person) = sender(&message) else {
+            continue;
+        };
         if message.tag(botcmds::QUERY_TAG).is_some() {
-            if may_ask(asked, server.fold(source.name)) {
-                send_list(session, &list, source.name);
+            if let Some(nick) = server.nick_of_uid(&person.uid)
+                && may_ask(asked, person.uid)
+            {
+                send_list(session, &list, &nick);
             }
             continue;
         }
@@ -445,30 +475,38 @@ fn calls(
                 None => (Context::Pm, None),
             }
         };
-        let caller = Caller::find(&server, source.name, channel, session.entry.id);
+        let caller = Caller::find(&server, &person, channel, session.entry.id);
         let checked = if channel.is_some() && caller.channel.is_none() {
             Err(Refusal {
                 code: "BAD_CONTEXT",
                 text: "You and the bot have to be in that channel".to_owned(),
             })
         } else {
-            list.check(&call, context, caller.rank, caller.account.is_some())
+            list.check(&call, context, caller.rank, person.account.is_some())
         };
         let msgid = message.tag("msgid").flatten().map(|v| v.to_string());
         match checked {
-            Ok(options) => events.push(
-                json!({
-                    "source": source.name,
-                    "account": caller.account,
-                    "context": context.name(),
-                    "channel": caller.channel,
-                    "command": call.name.to_ascii_lowercase(),
-                    "options": options,
-                    "msgid": msgid,
-                })
-                .to_string(),
-            ),
+            Ok(options) => {
+                events.push(
+                    json!({
+                        "source": source.name,
+                        "account": person.account,
+                        "context": context.name(),
+                        "channel": caller.channel,
+                        "command": call.name.to_ascii_lowercase(),
+                        "options": options,
+                        "msgid": msgid,
+                    })
+                    .to_string(),
+                );
+                if let Some(msgid) = msgid {
+                    workflows.asked(&msgid, person);
+                }
+            }
             Err(refusal) => {
+                let Some(nick) = server.nick_of_uid(&person.uid) else {
+                    continue;
+                };
                 let tags = answer_tags(msgid.as_deref(), caller.channel.as_deref());
                 let tags = tags.trim_start_matches('@').trim_end();
                 run(
@@ -477,7 +515,7 @@ fn calls(
                         "@{}={};{tags} NOTICE {} :{}",
                         botcmds::ERROR_TAG,
                         refusal.code,
-                        source.name,
+                        nick,
                         refusal.text
                     ),
                 );
@@ -513,17 +551,15 @@ fn send_batched(session: &mut Session, name: &str, tag: &str, values: &[String],
     run(session, &format!("BATCH -{name}"));
 }
 
-/// Who sent the message of an event for the plugin: a workflow it triggers is
-/// theirs.
-fn remember(server: &Server, workflows: &mut Workflows, payload: &str) {
-    let Ok(event) = serde_json::from_str::<serde_json::Value>(payload) else {
-        return;
-    };
-    if let (Some(msgid), Some(source)) = (event["msgid"].as_str(), event["source"].as_str())
-        && let Some(person) = Caller::find(server, source, None, 0).person
-    {
-        workflows.asked(msgid, person);
-    }
+/// Who sent `message`, as the server knew it then: by the time the bot reads
+/// it, the nick can be somebody else's. `None` for a server, a service, or an
+/// anonymous channel.
+fn sender(message: &Message<'_>) -> Option<Person> {
+    let tag = |name| message.tag(name).flatten().map(|v| v.to_string());
+    Some(Person {
+        uid: tag(SENDER_TAG)?,
+        account: tag("account"),
+    })
 }
 
 /// Look for signals to this bot in a queue entry: events for the plugin of
@@ -559,11 +595,12 @@ fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<St
             continue;
         };
         let place = crate::command::split_status(server, place).1.to_owned();
-        let caller = Caller::find(server, source.name, Some(&place), session.entry.id);
+        let Some(person) = sender(&message) else {
+            continue;
+        };
+        let caller = Caller::find(server, &person, Some(&place), session.entry.id);
         let operator = caller.rank == Some(Rank::Op);
-        if let Some(person) = &caller.person
-            && let Some(event) = workflows.signal(&signal, source.name, person, operator)
-        {
+        if let Some(event) = workflows.signal(&signal, source.name, &person, operator) {
             events.push(event.to_string());
         }
     }
@@ -594,47 +631,25 @@ fn send_list(session: &mut Session, list: &List, nick: &str) {
     send_batched(session, "list", tag, &pieces, nick);
 }
 
-/// Who calls a command. The server knows, so nothing is taken from tags.
+/// Where somebody is when they call a command or steer a workflow.
 #[derive(Debug, Default)]
 struct Caller {
-    /// `None` for a service, or somebody who is gone.
-    person: Option<Person>,
-    account: Option<String>,
     /// The channel's name, if both the caller and the bot are in it.
     channel: Option<String>,
     rank: Option<Rank>,
 }
 
 impl Caller {
-    fn find(server: &Server, nick: &str, channel: Option<&str>, bot: u64) -> Self {
-        let folded = server.fold(nick);
-        let local = server.find_client(&folded);
-        let person = match &local {
-            Some(client) => Some(Person {
-                uid: server.local_uid(client.id),
-                account: client.data.lock().account.clone(),
-            }),
-            None => server.find_remote_user(&folded).map(|u| Person {
-                uid: u.uid,
-                account: u.account,
-            }),
-        };
-        let mut caller = Caller {
-            account: person.as_ref().and_then(|p| p.account.clone()),
-            person,
-            ..Caller::default()
-        };
+    fn find(server: &Server, person: &Person, channel: Option<&str>, bot: u64) -> Self {
+        let mut caller = Caller::default();
         let Some(channel) = channel.and_then(|name| server.find_channel(&server.fold(name))) else {
             return caller;
         };
+        let local = server.client_by_uid(&person.uid);
         let data = channel.data.lock();
         let prefix = match &local {
             Some(client) => data.members.get(&client.id).map(|m| m.prefix),
-            None => data
-                .remote_members
-                .values()
-                .find(|m| server.fold(&m.nick) == folded)
-                .map(|m| m.prefix),
+            None => data.remote_members.get(&person.uid).map(|m| m.prefix),
         };
         if let Some(prefix) = prefix.filter(|_| data.members.contains_key(&bot)) {
             caller.channel = Some(data.name.clone());
@@ -676,11 +691,24 @@ fn split_lines(text: &str) -> Vec<String> {
 /// The payloads of the lines in a queue entry addressed to the bot `nick`
 /// (see [`addressed_to_bot`]). An entry can hold several lines: a multiline
 /// message from a linked server comes as one.
-fn addressed_payloads(bytes: &[u8], nick: &str) -> Vec<String> {
-    bytes
-        .split_inclusive(|b| *b == b'\n')
-        .filter_map(|line| addressed_to_bot(line, nick))
-        .collect()
+///
+/// A workflow the plugin starts for one of them is of who sent it.
+fn addressed_payloads(bytes: &[u8], nick: &str, workflows: &mut Workflows) -> Vec<String> {
+    let mut payloads = Vec::new();
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let Some(payload) = addressed_to_bot(line, nick) else {
+            continue;
+        };
+        payloads.push(payload);
+        let line = line.strip_suffix(b"\r\n").unwrap_or(line);
+        if let Ok(message) = Message::parse(line)
+            && let Some(msgid) = message.tag("msgid").flatten()
+            && let Some(person) = sender(&message)
+        {
+            workflows.asked(msgid.as_ref(), person);
+        }
+    }
+    payloads
 }
 
 /// If a line the server sent the bot is a message *to* it — private, or a
@@ -771,12 +799,42 @@ mod tests {
         assert!(addressed_to_bot(b":irc.test NOTICE helper :hi", "helper").is_none());
     }
 
+    /// Eve may have the nick by the time the bot reads the message.
+    #[test]
+    fn a_workflow_is_of_who_sent_the_message_not_of_who_has_the_nick() {
+        let mut all = Workflows::default();
+        let asked =
+            b"@ferrix.chat/sender=1AB7;msgid=m1;account=alice :alice!a@h PRIVMSG helper :go\r\n\
+            @msgid=m2 :services!s@h PRIVMSG helper :go\r\n";
+        assert_eq!(addressed_payloads(asked, "helper", &mut all).len(), 2);
+        for (id, trigger) in [("w1", "m1"), ("w2", "m2")] {
+            let start = json!({"workflow":id,"state":"start","target":"#c","trigger":trigger,"features":["interactive"]});
+            let start = Report::parse(&start.to_string()).unwrap();
+            all.report(&start, || id.to_owned()).unwrap();
+        }
+        let person = |uid: &str, account: Option<&str>| Person {
+            uid: uid.to_owned(),
+            account: account.map(str::to_owned),
+        };
+        let mut may = |id: &str, who: &Person| {
+            use base64::Engine;
+            let json = json!({"msg":"action","action":"cancel","target":id}).to_string();
+            let value = base64::engine::general_purpose::STANDARD.encode(json);
+            let signal = Signal::decode(&value).unwrap();
+            all.signal(&signal, "alice", who, false).is_some()
+        };
+        assert!(!may("w1", &person("1AB9", Some("eve"))));
+        assert!(may("w1", &person("1AB7", None)));
+        assert!(may("w1", &person("1AB8", Some("alice"))));
+        assert!(!may("w2", &person("1AB7", Some("alice"))));
+    }
+
     #[test]
     fn each_line_of_a_queue_entry_reaches_the_plugin() {
         let entry = b":alice!a@h PRIVMSG helper :one\r\n\
             :alice!a@h PRIVMSG #help :unrelated\r\n\
             :alice!a@h PRIVMSG helper :two\r\n";
-        let texts: Vec<String> = addressed_payloads(entry, "helper")
+        let texts: Vec<String> = addressed_payloads(entry, "helper", &mut Workflows::default())
             .iter()
             .map(|p| {
                 let v: serde_json::Value = serde_json::from_str(p).unwrap();

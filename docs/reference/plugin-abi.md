@@ -223,7 +223,7 @@ optional):
     {
       "name": "weather",
       "description": "Look up the weather",
-      "contexts": ["public", "private", "pm"],
+      "contexts": ["public", "private"],
       "options": [
         { "name": "city", "type": "string", "required": true, "description": "Which one?" },
         { "name": "unit", "type": "string", "choices": ["celsius", "kelvin"] }
@@ -234,7 +234,9 @@ optional):
 }
 ```
 
-Types are `string`, `int`, `bool`, `user` and `channel`. A rank is `voice` or `op`.
+Contexts are `public`, `private` (about a channel, to the bot alone) and `pm`. Types
+are `string`, `int`, `bool`, `user` and `channel`. A rank is `voice` or `op`; such a
+command cannot have the context `pm`, where nobody has a rank.
 There are at most 64 commands with 16 options each, 64 choices for an option,
 200 characters in a description, and 24 KiB in total. Users call the commands with
 [bot commands](/guide/bot-commands). The server checks the name, the options, the
@@ -263,13 +265,13 @@ call of `bot_workflow`:
 | --- | --- |
 | `workflow`, `step` | IDs of your choice: 1 to 64 of `a-z`, `A-Z`, `0-9`, `-`, `_`, `.`, `~`, `+`. Clients see others, which never come twice |
 | `state` of a workflow | `start`, `reasoning`, `running`, and at the end `complete`, `failed` or `cancelled` |
-| `state` of a step | `start`, `running`, `pending-approval`, `complete`, `failed`, `cancelled` |
+| `state` of a step | `start`, `running`, `pending-approval` (needs the feature `approval`), `complete`, `failed`, `cancelled` |
 | `type` of a step | `reasoning`, `tool-call` (needs `tool`), `tool-result`, `text` |
 | `content` | an object for `tool-call`, a string for the others. A string is added to what the step had before |
 | `target`, `name`, `trigger`, `features` | only at the start. `target` is a channel or a nick |
 
 End a workflow with `"workflow": "w1"` in `bot_say`, or with a last report if there is
-no answer. The server ends one with `failed` after ten minutes without a report or a
+no answer. An answer that the server refuses or blocks ends it with `failed`. The server ends one with `failed` after ten minutes without a report or a
 decision.
 
 Decisions of users come to `ferrix_on_bot_action`:

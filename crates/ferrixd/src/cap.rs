@@ -78,6 +78,10 @@ pub enum Cap {
     BotCmds,
     /// `draft/bot-tools` — the steps of bots at work (see [`crate::bottools`]).
     BotTools,
+    /// Not on the wire: the bots of plugins, which run in this process, learn
+    /// the ID of who sent a message ([`crate::deliver::SENDER_TAG`]). It is
+    /// not in [`Cap::ALL`], so nobody can ask for it.
+    SenderId,
 }
 
 impl Cap {
@@ -169,6 +173,7 @@ impl Cap {
             Cap::OperTag => "draft/oper-tag",
             Cap::BotCmds => "draft/bot-cmds",
             Cap::BotTools => "draft/bot-tools",
+            Cap::SenderId => "",
         }
     }
 

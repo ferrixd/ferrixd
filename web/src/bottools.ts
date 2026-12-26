@@ -20,7 +20,8 @@ const MAX_WORKFLOWS = 100;
 const MAX_STEPS = 100;
 /** Characters of one step's text. */
 const MAX_CONTENT = 20_000;
-export const MAX_INPUT = 500;
+/** Bytes a server takes. */
+export const MAX_INPUT = 1000;
 /** A bot that says nothing for so long does not work any more. */
 const SILENT_MS = 10 * 60 * 1000;
 

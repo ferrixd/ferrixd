@@ -155,6 +155,9 @@ pub fn with_net_batch<R>(batch: &Arc<NetBatch>, f: impl FnOnce() -> R) -> R {
     result
 }
 
+/// The tag with the network-wide ID of the sender (see [`Cap::SenderId`]).
+pub const SENDER_TAG: &str = "ferrix.chat/sender";
+
 /// A message whose leading tags — and optionally a body suffix — depend on the
 /// recipient's capabilities.
 #[derive(Debug, Clone)]
@@ -166,6 +169,9 @@ pub struct Event {
     /// `account-tag` value (the source's account), attached for recipients with
     /// that cap.
     account: Option<String>,
+    /// The network-wide ID of the user it is from, for the bots of plugins
+    /// ([`Cap::SenderId`]).
+    sender: Option<String>,
     /// `msgid` value, attached for recipients with `message-tags`.
     msgid: Option<String>,
     /// Client-only tags to forward verbatim (already `key=value;key2` form, no
@@ -222,6 +228,7 @@ impl Event {
             body,
             time: None,
             account: None,
+            sender: None,
             msgid: None,
             client_tags: None,
             suffix: None,
@@ -328,6 +335,14 @@ impl Event {
         self
     }
 
+    /// Say who sent it: the network-wide ID of a user. Unlike the nick in the
+    /// source, it is nobody else's by the time a bot of a plugin reads it.
+    #[must_use]
+    pub fn with_sender(mut self, uid: Option<String>) -> Self {
+        self.sender = uid;
+        self
+    }
+
     /// Append `suffix` to the body for recipients that have `cap`.
     #[must_use]
     pub fn with_suffix(mut self, cap: Cap, suffix: String) -> Self {
@@ -353,6 +368,9 @@ impl Event {
         }
         if self.account.is_some() {
             mask |= Cap::AccountTag.bit();
+        }
+        if self.sender.is_some() {
+            mask |= Cap::SenderId.bit();
         }
         if self.msgid.is_some()
             || self.client_tags.is_some()
@@ -387,6 +405,15 @@ impl Event {
             out.push(if *wrote { ';' } else { '@' });
             *wrote = true;
         };
+        // First, so that nothing a client or a peer sent comes before it.
+        if let Some(uid) = &self.sender
+            && caps.has(Cap::SenderId)
+        {
+            sep(&mut out, &mut wrote_tag);
+            out.push_str(SENDER_TAG);
+            out.push('=');
+            out.push_str(uid);
+        }
         // A line of a batch: recipients with the batch's capability see the
         // batch tag and the line's own tags (the msgid is on the batch start);
         // the others get it as a plain message with the fallback tags.
@@ -646,6 +673,7 @@ pub fn filter_tags(line: &Bytes, caps: CapSet) -> Bytes {
         match key {
             b"time" => caps.has(Cap::ServerTime),
             b"account" => caps.has(Cap::AccountTag),
+            _ if key == SENDER_TAG.as_bytes() => caps.has(Cap::SenderId),
             b"batch" => caps.has(Cap::Batch),
             b"label" => caps.has(Cap::LabeledResponse),
             b"draft/oper" => caps.has(Cap::OperTag),
