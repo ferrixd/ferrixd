@@ -12,7 +12,7 @@
 import { fromBase64Url, toBase64Url } from '../filecrypt';
 import { type AccountKey, type Credential, accountKey, approvalCode, approvalMac, certify, codeMatches, newAccountKey, newApprovalSecret, publishedKey, readCode, readPublishedKey, safetyNumber } from './identity';
 import { MAX_MESSAGES, type Member, type Mls } from './mls';
-import { type Change, type Store, alone } from './store';
+import { type Change, type Store, StoreError, alone } from './store';
 import { type Content, type Note, type Place, type Shared, decodeContent, decodeLetter, decodeNote, encodeContent, encodeLetter, encodeNote, fromTagValue, placeKey, samePlace, tagValue } from './wire';
 
 /** A device as the directory lists it. */
@@ -164,6 +164,10 @@ export const MAX_DEVICES = 80;
 const MAX_KEPT = 20_000;
 /** Wrong approvals before a new device shows another code. */
 const MAX_WRONG = 3;
+/** How long a logout waits for the server to take the device away. */
+const LEAVE_MS = 5000;
+/** A handshake that could not be asked for again is not tried sooner. */
+const ASK_AGAIN_MS = 60_000;
 /** Bundles fetched at the same time. */
 const PARALLEL = 8;
 
@@ -184,7 +188,8 @@ export class Engine {
   private readonly now: () => number;
   private receiving: Promise<void> | null = null;
   private again = false;
-  private readonly renewed = new Set<string>();
+  /** Until when these groups are not asked for again. */
+  private readonly renewed = new Map<string, number>();
 
   constructor(
     readonly mls: Mls,
@@ -350,11 +355,16 @@ export class Engine {
     await this.start();
   }
 
-  /** Take this device off the account and forget everything here. */
-  async leave(): Promise<void> {
-    const me = await this.store.get<Me>('me');
-    if (me?.published && this.status !== 'removed') await this.directory.remove(me.device).catch(() => undefined);
-    await this.store.destroy();
+  /** Forget everything here, and take this device off the account unless
+   * that is gone (`remote`). What is here goes whatever the server does. */
+  async leave(remote = true): Promise<void> {
+    const me = await this.store.get<Me>('me').catch(() => undefined);
+    const removed = remote && me?.published && this.status !== 'removed' ? this.directory.remove(me.device).catch(() => undefined) : undefined;
+    try {
+      await this.store.destroy();
+    } finally {
+      if (removed) await Promise.race([removed, new Promise((resolve) => setTimeout(resolve, LEAVE_MS))]);
+    }
   }
 
   // ----- the account's devices ----------------------------------------------
@@ -381,7 +391,7 @@ export class Engine {
       const member = await this.member(me.account, device, null);
       if (!member?.credential.pending || !(await codeMatches(code, member.credential.key))) return false;
       const note: Note = { note: 'approve', key: me.key.secret, mac: await approvalMac(code, me.key.pub, member.credential.key), sync: await this.shared() };
-      await this.direct(me, [member], note);
+      if (!(await this.direct(me, [member], note))) throw new SealError('nobody', me.account);
       return true;
     });
   }
@@ -432,12 +442,14 @@ export class Engine {
 
   // ----- letters between devices --------------------------------------------
 
-  /** Send `note` to these devices, in a group used once. */
-  private async direct(me: Me, members: readonly Member[], note: Note): Promise<void> {
+  /** Send `note` to these devices, in a group used once. False if none of
+   * them can get it. */
+  private async direct(me: Me, members: readonly Member[], note: Note): Promise<boolean> {
     const group = await this.mls.createGroup(this.credential(me), this.deviceKey(me), members);
-    if (!group.welcome) return;
+    if (!group.welcome) return false;
     const { message } = await this.mls.seal(group.state, encodeNote(note));
     await this.directory.send(group.admitted.map(nameOf), encodeLetter(group.welcome, message));
+    return true;
   }
 
   /** Fetch what waits for this device. Calls while one runs share a next. */
@@ -463,28 +475,41 @@ export class Engine {
     const before = this.status;
     const joined: string[] = [];
     let changed = false;
-    for (;;) {
-      const { device } = await this.me();
-      const { letters, more, prekeys } = await this.directory.mail(device);
-      for (const letter of letters) {
-        try {
-          const result = await this.alone(() => this.letter(letter));
-          if (typeof result === 'string') joined.push(result);
-          else changed ||= result;
-        } catch (err) {
-          // One that cannot be read now cannot be later.
-          console.warn('An encryption handshake was not usable', err);
+    try {
+      for (;;) {
+        const { device } = await this.me();
+        const { letters, more, prekeys } = await this.directory.mail(device);
+        const done: string[] = [];
+        let broken: StoreError | undefined;
+        for (const letter of letters) {
+          try {
+            const result = await this.alone(() => this.letter(letter));
+            if (typeof result === 'string') joined.push(result);
+            else changed ||= result;
+          } catch (err) {
+            if (err instanceof StoreError) {
+              // The server keeps it: the store may work again later.
+              broken = err;
+              break;
+            }
+            // One that cannot be read now cannot be later.
+            console.warn('An encryption handshake was not usable', err);
+          }
+          done.push(letter.id);
+        }
+        if (done.length) await this.directory.acknowledge(device, done);
+        if (broken) throw broken;
+        // (Another tab may have become another device meanwhile.)
+        if (!more || !letters.length) {
+          await this.alone(() => this.maintain(prekeys));
+          break;
         }
       }
-      if (letters.length) await this.directory.acknowledge(device, letters.map((l) => l.id));
-      // (Another tab may have become another device meanwhile.)
-      if (!more || !letters.length) {
-        await this.alone(() => this.maintain(prekeys));
-        break;
-      }
+    } finally {
+      // Also when something failed later: these are not told again.
+      if (joined.length) this.options.joined?.(joined);
+      if (changed || this.status !== before) this.options.changed?.();
     }
-    if (joined.length) this.options.joined?.(joined);
-    if (changed || this.status !== before) this.options.changed?.();
   }
 
   /** One letter: the group it lets this device into, or whether something
@@ -508,9 +533,16 @@ export class Engine {
       return false;
     }
     if (read.message) {
-      await this.store.write(used);
-      const note = decodeNote((await this.mls.open(state, read.message)).plaintext);
-      return note ? this.note(me, sender, note) : false;
+      try {
+        const note = decodeNote((await this.mls.open(state, read.message)).plaintext);
+        const changed = note ? await this.note(me, sender, note) : false;
+        await this.store.write(used);
+        return changed;
+      } catch (err) {
+        // (Its key stays while the note is to be read again.)
+        if (!(err instanceof StoreError)) await this.store.write(used);
+        throw err;
+      }
     }
     await this.store.write([...used, [`s/${group}`, state], [`g/${group}`, { account: sender.account, device: sender.device, key: sender.key, made: this.now() } satisfies GroupMeta]]);
     return group;
@@ -751,16 +783,22 @@ export class Engine {
   }
 
   /** Ask the devices of `account` to start `group` anew: this device has no
-   * keys for it. Once per group. */
+   * keys for it. Once per group, or again after a while if nobody was
+   * reached. */
   async askAgain(account: string, group: string): Promise<void> {
-    if (this.renewed.has(group) || this.status !== 'ready') return;
-    this.renewed.add(group);
-    await this.alone(async () => {
-      const me = await this.me();
-      const { members } = await this.roster(me, [account]);
-      const theirs = await this.packages(members.filter((m) => m.account === account));
-      if (theirs.length) await this.direct(me, theirs, { note: 'renew', group });
-    });
+    if ((this.renewed.get(group) ?? 0) > this.now() || this.status !== 'ready') return;
+    this.renewed.set(group, Infinity);
+    let sent = false;
+    try {
+      sent = await this.alone(async () => {
+        const me = await this.me();
+        const { members } = await this.roster(me, [account]);
+        const theirs = await this.packages(members.filter((m) => m.account === account));
+        return theirs.length > 0 && this.direct(me, theirs, { note: 'renew', group });
+      });
+    } finally {
+      if (!sent) this.renewed.set(group, this.now() + ASK_AGAIN_MS);
+    }
   }
 
   // ----- what was decrypted here -----------------------------------------------

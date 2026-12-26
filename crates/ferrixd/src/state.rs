@@ -728,26 +728,43 @@ pub const LINK_LINE_LIMIT: usize = 16_384;
 /// The longest piece of an encryption handshake in one `SKDATA` line.
 const LINK_KEY_PIECE: usize = 12_000;
 
+/// The recipients of an encryption handshake in one `SKMAIL` line, in bytes.
+const LINK_KEY_RECIPIENTS: usize = 12_000;
+
 /// Encryption handshakes sent in a burst, in bytes: a client whose device
 /// misses an older one asks the sender to start again.
 const MAX_BURST_KEY_MAIL: usize = 8 * 1024 * 1024;
 
-/// A mailbox entry as link lines: `SKMAIL`, then its content in pieces.
+/// A mailbox entry as link lines: `SKMAIL` (several if its recipients do not
+/// fit one), then its content in pieces.
 fn key_mail_lines(
     mail: &crate::mailbox::Mail,
     recipients: &[crate::mailbox::Device],
 ) -> Vec<Bytes> {
     use crate::s2s::LinkMessage;
-    let names: Vec<String> = recipients.iter().map(crate::mailbox::device_name).collect();
-    let mut lines = vec![
-        LinkMessage::KeyMail {
-            id: mail.id.clone(),
-            time_ms: mail.time_ms,
-            sender: mail.sender.clone(),
-            recipients: names.join(" "),
+    let mut lists = vec![String::new()];
+    for name in recipients.iter().map(crate::mailbox::device_name) {
+        match lists.last_mut() {
+            Some(list) if list.is_empty() => *list = name,
+            Some(list) if list.len() + 1 + name.len() <= LINK_KEY_RECIPIENTS => {
+                list.push(' ');
+                list.push_str(&name);
+            }
+            _ => lists.push(name),
         }
-        .to_line(),
-    ];
+    }
+    let mut lines: Vec<Bytes> = lists
+        .into_iter()
+        .map(|recipients| {
+            LinkMessage::KeyMail {
+                id: mail.id.clone(),
+                time_ms: mail.time_ms,
+                sender: mail.sender.clone(),
+                recipients,
+            }
+            .to_line()
+        })
+        .collect();
     let mut rest: &str = &mail.content;
     loop {
         // The content is base64url: any cut is a character boundary.
@@ -1589,6 +1606,9 @@ pub struct Server {
     /// order their snapshots were taken, and none can bring back an account
     /// dropped after its snapshot.
     account_io: parking_lot::Mutex<()>,
+    /// Held from a change of the mailbox until it is in the database: an
+    /// acknowledgement must not be overtaken by the save of what it deletes.
+    key_mail_io: parking_lot::Mutex<()>,
     /// Network account drops this server applied but could not delete from
     /// its store yet (folded name → the dropped registration's creation
     /// time): retried by housekeeping, and only ever for that registration.
@@ -1761,6 +1781,7 @@ impl Server {
             last_registration: AtomicU64::new(0),
             chanreg: OnceLock::new(),
             account_io: parking_lot::Mutex::new(()),
+            key_mail_io: parking_lot::Mutex::new(()),
             pending_account_deletes: DashMap::new(),
             history_move: RwLock::new(()),
             plugins: OnceLock::new(),
@@ -2315,19 +2336,22 @@ impl Server {
         let id = mail.id.clone();
         let lines = key_mail_lines(&mail, &recipients);
         // Stored first: a link that comes up now gets it with the burst.
+        let io = self.key_mail_io.lock();
         let stored = self.mailbox.store(mail, recipients);
+        self.save_key_mail(&id, &stored);
+        drop(io);
         if !self.links.is_empty() {
             for line in &lines {
                 self.propagate_to_links(line);
             }
         }
-        let count = stored.recipients.len();
-        self.key_mail_stored(&id, &stored);
-        (id, count)
+        self.announce_key_mail(&stored);
+        (id, stored.recipients.len())
     }
 
-    /// Write a new mailbox entry to the database and tell its recipients.
-    fn key_mail_stored(&self, id: &str, stored: &crate::mailbox::Stored) {
+    /// Write a new mailbox entry to the database. The caller holds
+    /// `key_mail_io` since it stored the entry.
+    fn save_key_mail(&self, id: &str, stored: &crate::mailbox::Stored) {
         if let Some(store) = self.chanreg.get() {
             for (dropped, device) in &stored.dropped {
                 store.delete_key_mail(dropped, device.as_ref());
@@ -2336,6 +2360,10 @@ impl Server {
                 store.save_key_mail(&mail, &waiting);
             }
         }
+    }
+
+    /// Tell the recipients of a new mailbox entry.
+    fn announce_key_mail(&self, stored: &crate::mailbox::Stored) {
         for device in &stored.recipients {
             let listeners = self.mailbox.listeners(device);
             // A user that logged in to another account since is not told.
@@ -2356,12 +2384,14 @@ impl Server {
 
     /// `device` has fetched these mailbox entries.
     pub fn acknowledge_key_mail(&self, device: &crate::mailbox::Device, ids: &[&str]) -> usize {
+        let io = self.key_mail_io.lock();
         let done = self.mailbox.acknowledge(device, ids);
         if let Some(store) = self.chanreg.get() {
             for id in &done {
                 store.delete_key_mail(id, Some(device));
             }
         }
+        drop(io);
         if !done.is_empty() && !self.links.is_empty() {
             self.propagate_to_links(&key_ack_line(device, &done));
         }
@@ -2374,6 +2404,7 @@ impl Server {
             return false;
         };
         let ids: Vec<&str> = ids.split(' ').collect();
+        let _io = self.key_mail_io.lock();
         let done = self.mailbox.acknowledge(&device, &ids);
         if let Some(store) = self.chanreg.get() {
             for id in &done {
@@ -2417,21 +2448,25 @@ impl Server {
     /// stored, then passed on: never in part, or a link that comes up in the
     /// middle would miss its start.
     pub fn remote_key_mail_piece(&self, peer_sid: &str, id: &str, last: bool, piece: &str) {
+        let io = self.key_mail_io.lock();
         let Some(stored) = self.mailbox.piece(peer_sid, id, piece, last) else {
             return;
         };
+        self.save_key_mail(id, &stored);
+        drop(io);
         if let Some((mail, waiting)) = self.mailbox.get(id) {
             for line in key_mail_lines(&mail, &waiting) {
                 self.forward_to_links(peer_sid, &line);
             }
         }
-        self.key_mail_stored(id, &stored);
+        self.announce_key_mail(&stored);
     }
 
     /// Delete the mail of a removed device. The other servers do the same
     /// when they hear of the removal.
     fn forget_device_mail(&self, account: &str, device: &str) {
         let device = (account.to_owned(), device.to_owned());
+        let _io = self.key_mail_io.lock();
         let ids = self.mailbox.forget_device(&device);
         if let Some(store) = self.chanreg.get() {
             for id in ids {
@@ -2442,6 +2477,7 @@ impl Server {
 
     /// Delete mailbox entries nobody fetched in time (housekeeping).
     pub fn expire_key_mail(&self) {
+        let _io = self.key_mail_io.lock();
         let old = self.mailbox.expire(now_millis());
         if let Some(store) = self.chanreg.get() {
             for id in old {
@@ -12377,6 +12413,35 @@ mod tests {
             cloak_key: None,
             sts: None,
         })
+    }
+
+    #[test]
+    fn an_acknowledged_handshake_stays_deleted_in_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, records) =
+            ChanRegStore::open(&dir.path().join("chanreg.sqlite3").display().to_string()).unwrap();
+        let server = test_server();
+        server.attach_chanreg(store, records).unwrap();
+        let phone = ("bob".to_owned(), "phone".to_owned());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The other side fetches as fast as it can.
+                while !done.load(std::sync::atomic::Ordering::Relaxed)
+                    || !server.mailbox.waiting(&phone, 1).0.is_empty()
+                {
+                    let (mail, _) = server.mailbox.waiting(&phone, usize::MAX);
+                    let ids: Vec<&str> = mail.iter().map(|m| m.id.as_str()).collect();
+                    server.acknowledge_key_mail(&phone, &ids);
+                }
+            });
+            for _ in 0..200 {
+                server.send_key_mail("alice", "AAAA", vec![phone.clone()]);
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let left = server.chanreg.get().unwrap().load_key_mail();
+        assert!(left.is_empty(), "{} came back", left.len());
     }
 
     fn remote(sid: &str, uid: &str, nick: &str) -> RemoteUser {

@@ -15,6 +15,8 @@ const PIECE = 4000;
 /** Bytes of names in one line. */
 const NAMES = 380;
 const TIMEOUT_MS = 30_000;
+/** How long an answer that did not come in time is still awaited. */
+const LATE_MS = 120_000;
 /** Over the server's limit of key requests: it counts the last minute. */
 const LIMITED_WAIT_MS = 5000;
 const LIMITED_TRIES = 14;
@@ -99,7 +101,13 @@ export class ServerDirectory implements Directory {
           reject(err);
         },
       };
-      const timer = setTimeout(() => question.fail(new KeysRefused('TIMEOUT', 'The server did not answer')), TIMEOUT_MS);
+      // Answers come in the order of the questions. One that is late is
+      // still awaited for a while, or the next question would take it for its
+      // own.
+      let timer = setTimeout(() => {
+        reject(new KeysRefused('TIMEOUT', 'The server did not answer'));
+        timer = setTimeout(end, LATE_MS);
+      }, TIMEOUT_MS);
       this.questions.add(question);
       if (!send()) question.fail(new KeysRefused('CLOSED', 'Not connected'));
     });
@@ -226,7 +234,7 @@ export class ServerDirectory implements Directory {
         done();
         return true;
       },
-      ([sub, d]) => sub === 'REMOVE' && d === device,
+      ([sub, d = device]) => sub === 'REMOVE' && d === device,
     ).catch((err: unknown) => {
       if (!(err instanceof KeysRefused) || err.code !== 'NO_SUCH_DEVICE') throw err;
     });
@@ -267,7 +275,7 @@ export class ServerDirectory implements Directory {
         if (isLast(part)) letters.push(current);
         return true;
       },
-      ([sub, d]) => sub === 'MAIL' && d === device,
+      ([sub, d = device]) => sub === 'MAIL' && d === device,
     );
   }
 

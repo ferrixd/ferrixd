@@ -53,7 +53,7 @@ export function encryptionNote(scope: Scope, chat: Chat, buffer: Buffer): HTMLEl
     if (!encryption.encrypts(buffer)) return;
     const stranger = encryption.stranger(buffer);
     if (status === 'pending' || status === 'removed') say(t(`crypt.not.${status}`), t('crypt.look'), () => encryption.onSettings?.());
-    else if (status === 'guest' || status === 'off' || status === 'failed') say(t(`crypt.not.${status}`));
+    else if (status === 'guest' || status === 'off' || status === 'failed' || status === 'closed') say(t(`crypt.not.${status}`));
     else if (stranger) say(t('crypt.stranger', { nick: buffer.name.peek(), account: stranger }), t('crypt.look'), () => openEncryption(chat, buffer, scope));
     else if (status === 'ready') {
       // (Not for every single one of many who join.)

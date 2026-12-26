@@ -5423,6 +5423,7 @@ async fn a_channel_that_requires_encryption_refuses_plaintext() {
         "PRIVMSG #room :plain",
         "@+draft/react=x;+draft/reply=id TAGMSG #room",
         "@+ferrix.chat/e2ee=1:cGxhaW4 PRIVMSG #room :plain",
+        "@+draft/persist;+ferrix.chat/e2ee=plain TAGMSG #room",
     ] {
         b.send(line).await;
         b.expect("404 bob #room").await;
@@ -5440,6 +5441,20 @@ async fn a_channel_that_requires_encryption_refuses_plaintext() {
         .await;
     let got = a.expect("PRIVMSG #room").await;
     assert!(got.contains(&sealed) && !got.contains("plain"), "{got}");
+    // What an encrypted reaction belongs to is for its readers only.
+    for target in ["#room", "alice"] {
+        b.send(&format!(
+            "@+draft/persist;+draft/reply=m1;+ferrix.chat/e2ee={sealed} TAGMSG {target}"
+        ))
+        .await;
+        let got = a.expect(&format!("TAGMSG {target}")).await;
+        assert!(got.contains(&sealed) && !got.contains("m1"), "{got}");
+    }
+    a.send("CHATHISTORY LATEST #room * 10").await;
+    a.expect(" BATCH +").await;
+    let got = a.expect(" BATCH -").await;
+    assert_eq!(got.matches("TAGMSG #room").count(), 1, "{got}");
+    assert!(got.contains(&sealed) && !got.contains("m1"), "{got}");
 
     // Encryption required everywhere: private messages too.
     let mut config = ctx.server.keys.config();
@@ -5642,6 +5657,25 @@ async fn the_mailbox_keeps_handshakes_for_devices_that_are_away() {
     b.send("KEYS MAIL phone").await;
     let got = b.expect("KEYS ENDMAIL phone").await;
     assert!(!got.contains("LETTER"), "{got}");
+
+    // What was uploaded in one login is not sent in the next one's name.
+    a.send("KEYS TO bob/phone").await;
+    upload(&mut a, &welcome).await;
+    let login = |name: &str| {
+        base64::engine::general_purpose::STANDARD.encode(format!("\0{name}\0{}", pw("pw")))
+    };
+    a.send("CAP REQ :sasl").await;
+    a.expect("ACK").await;
+    a.send("AUTHENTICATE PLAIN").await;
+    a.expect("AUTHENTICATE +").await;
+    a.send(&format!("AUTHENTICATE {}", login("bob"))).await;
+    a.expect(" 903 ").await;
+    a.send("KEYS SEND").await;
+    a.expect("FAIL KEYS NOTHING_TO_SEND").await;
+    a.send("AUTHENTICATE PLAIN").await;
+    a.expect("AUTHENTICATE +").await;
+    a.send(&format!("AUTHENTICATE {}", login("alice"))).await;
+    a.expect(" 903 ").await;
 
     // Nobody reads the mail of another account's device.
     a.send("KEYS REMOVE phone").await;

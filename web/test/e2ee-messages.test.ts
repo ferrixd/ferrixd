@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type Bundle, Engine, SealError } from '../src/e2ee/engine';
 import { certify, newAccountKey, readCode, readCredential, encodeCredential, safetyNumber } from '../src/e2ee/identity';
 import { MAX_MESSAGES } from '../src/e2ee/mls';
+import { MemoryStore, StoreError } from '../src/e2ee/store';
 import { cutText, decodeContent, decodeLetter, encodeContent, encodeLetter, fromTagValue, tagValue } from '../src/e2ee/wire';
 import { fromBase64Url, toBase64Url } from '../src/filecrypt';
 import { AB, Network, approved, at, device, idOf, say } from './e2ee-network';
@@ -417,5 +418,109 @@ describe('the wire format', () => {
     const b = { account: 'bob', key: newAccountKey().pub };
     expect(await safetyNumber(a, b)).toBe(await safetyNumber(b, a));
     expect(await safetyNumber(a, b)).not.toBe(await safetyNumber(a, { ...b, account: 'carol' }));
+  });
+});
+
+/** A store that can refuse to write. */
+class ShakyStore extends MemoryStore {
+  full = false;
+  override write(changes: Parameters<MemoryStore['write']>[0]): Promise<void> {
+    return this.full ? Promise.reject(new StoreError('full')) : super.write(changes);
+  }
+}
+
+describe('when something fails', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('a handshake that could not be stored is fetched again', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const store = new ShakyStore();
+    const bob = await device(net, 'bob', {}, store);
+    const value = await say(alice, AB, 'halt fest', ['bob']);
+    store.full = true;
+    await expect(bob.receive()).rejects.toBeInstanceOf(StoreError);
+    store.full = false;
+    await bob.receive();
+    expect(await bob.open(value, at('alice', AB))).toMatchObject({ ok: true });
+  });
+
+  it('so is an approval', async () => {
+    const net = new Network();
+    const first = await device(net, 'alice');
+    const store = new ShakyStore();
+    const second = await device(net, 'alice', {}, store);
+    expect(await first.approve((await idOf(second)).device, await second.code())).toBe(true);
+    store.full = true;
+    await expect(second.receive()).rejects.toBeInstanceOf(StoreError);
+    store.full = false;
+    await second.receive();
+    expect(second.status).toBe('ready');
+  });
+
+  it('one that cannot be read does not come again', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    await say(alice, AB, 'x', ['bob']);
+    const [[name, [letter]]] = [...net.mailbox] as unknown as [[string, [{ data: string }]]];
+    const read = decodeLetter(letter.data)!;
+    read.welcome[read.welcome.length - 1]! ^= 1;
+    letter.data = encodeLetter(read.welcome);
+    await bob.receive();
+    expect(net.mailbox.get(name)).toEqual([]);
+  });
+
+  it('joined groups are told of, also when looking after the keys fails', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const joined = vi.fn();
+    const bob = await device(net, 'bob', { joined });
+    await say(alice, AB, 'x', ['bob']);
+    later(2 * DAY);
+    const directory = (bob as unknown as { directory: { publish: () => Promise<void> } }).directory;
+    vi.spyOn(directory, 'publish').mockRejectedValue(new Error('no answer'));
+    await expect(bob.receive()).rejects.toThrow('no answer');
+    expect(joined).toHaveBeenCalledTimes(1);
+  });
+
+  it('an approval that reaches no device says so', async () => {
+    const net = new Network();
+    const first = await device(net, 'alice');
+    const second = await device(net, 'alice');
+    const id = (await idOf(second)).device;
+    const [, record] = net.of('alice').find(([name]) => name.endsWith(id))!;
+    const bad = fromBase64Url(record.signed_prekey);
+    bad[bad.length - 1]! ^= 1;
+    Object.assign(record, { prekeys: [], signed_prekey: toBase64Url(bad) });
+    await expect(first.approve(id, await second.code())).rejects.toBeInstanceOf(SealError);
+  });
+
+  it('a new handshake is asked for again later', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const net = new Network();
+    await device(net, 'alice');
+    const bob = await device(net, 'bob');
+    const directory = (bob as unknown as { directory: { send: () => Promise<void> } }).directory;
+    const send = vi.spyOn(directory, 'send').mockRejectedValueOnce(new Error('no answer'));
+    await expect(bob.askAgain('alice', 'G')).rejects.toThrow('no answer');
+    await bob.askAgain('alice', 'G');
+    expect(send).toHaveBeenCalledTimes(1);
+    later(61_000);
+    await bob.askAgain('alice', 'G');
+    later(61_000);
+    await bob.askAgain('alice', 'G');
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('a logout deletes the keys here without waiting for the server', async () => {
+    const net = new Network();
+    const alice = await device(net, 'alice');
+    const directory = (alice as unknown as { directory: { remove: () => Promise<void> } }).directory;
+    vi.spyOn(directory, 'remove').mockReturnValue(new Promise(() => undefined));
+    void alice.leave();
+    await vi.waitFor(async () => expect(await alice.store.list('')).toEqual([]), { timeout: 1000 });
   });
 });

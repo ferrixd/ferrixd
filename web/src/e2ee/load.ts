@@ -11,8 +11,8 @@ export interface Loaded {
   directory: Pick<ServerDirectory, 'devices' | 'dispose'>;
 }
 
-export async function loadEngine(client: IrcClient, name: string, options: EngineOptions & { devices: (account: string) => void }): Promise<Loaded> {
-  const [mls, store] = await Promise.all([Mls.load(), BrowserStore.open(name)]);
+export async function loadEngine(client: IrcClient, name: string, options: EngineOptions & { devices: (account: string) => void; closed: () => void }): Promise<Loaded> {
+  const [mls, store] = await Promise.all([Mls.load(), BrowserStore.open(name, options.closed)]);
   let engine: Engine | null = null;
   const directory = new ServerDirectory(client, {
     changed: options.devices,

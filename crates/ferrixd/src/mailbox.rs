@@ -104,6 +104,12 @@ pub struct Mailbox {
 }
 
 impl State {
+    /// Whether an entry was here before. `seen` alone is not enough: it is
+    /// bounded, and an entry can wait longer than its id is in there.
+    fn knows(&self, id: &str) -> bool {
+        self.seen.contains(id) || self.entries.contains_key(id)
+    }
+
     fn note_seen(&mut self, id: &str) {
         if self.seen.insert(id.to_owned()) {
             self.seen_order.push_back(id.to_owned());
@@ -284,19 +290,32 @@ impl Mailbox {
         old
     }
 
-    /// An entry begins to arrive from link `origin`. `false` if it is known
-    /// here already, or too much is arriving: its pieces are then ignored.
+    /// An entry begins to arrive from link `origin`; called again before its
+    /// first piece, it has more recipients. `false` if it is known here
+    /// already, or too much is arriving: its pieces are then ignored.
     pub fn begin(&self, origin: &str, mail: Mail, recipients: Vec<Device>, now_ms: u64) -> bool {
         let mut state = self.state.lock();
-        if state.seen.contains(&mail.id)
-            || state.partial.len() >= MAX_PARTIAL
-            || recipients.is_empty()
-            || recipients.len() > MAX_RECIPIENTS
+        if state.knows(&mail.id) || recipients.is_empty() || recipients.len() > MAX_RECIPIENTS {
+            return false;
+        }
+        let key = (origin.to_owned(), mail.id.clone());
+        if let Some(partial) = state.partial.get_mut(&key)
+            && partial.content.is_empty()
         {
+            for device in recipients {
+                if partial.recipients.len() < MAX_RECIPIENTS
+                    && !partial.recipients.contains(&device)
+                {
+                    partial.recipients.push(device);
+                }
+            }
+            return true;
+        }
+        if state.partial.len() >= MAX_PARTIAL {
             return false;
         }
         state.partial.insert(
-            (origin.to_owned(), mail.id.clone()),
+            key,
             Partial {
                 started_ms: now_ms,
                 mail,
@@ -324,7 +343,7 @@ impl Mailbox {
             return None;
         }
         let partial = state.partial.remove(&key)?;
-        if state.seen.contains(id) {
+        if state.knows(id) {
             return None;
         }
         let mail = Mail {
@@ -510,5 +529,29 @@ mod tests {
         assert_eq!(&*mailbox.waiting(&phone, 100).0[0].content, "AABB");
         mailbox.acknowledge(&phone, &["m"]);
         assert!(!mailbox.begin("2BB", mail("m", "a", 1, ""), vec![phone], 0));
+    }
+
+    #[test]
+    fn recipients_arrive_in_several_parts() {
+        let mailbox = Mailbox::default();
+        let (phone, laptop) = (device("bob/phone"), device("bob/laptop"));
+        for to in [&phone, &laptop, &phone] {
+            assert!(mailbox.begin("2BB", mail("m", "a", 1, ""), vec![to.clone()], 0));
+        }
+        let stored = mailbox.piece("2BB", "m", "AA", true).unwrap();
+        assert_eq!(stored.recipients, [laptop, phone]);
+    }
+
+    #[test]
+    fn a_waiting_entry_is_known_however_many_came_after_it() {
+        let mailbox = Mailbox::default();
+        let phone = device("bob/phone");
+        mailbox.store(mail("m", "a", 1, "AA"), vec![phone.clone()]);
+        for i in 0..MAX_SEEN {
+            mailbox.state.lock().note_seen(&format!("other{i}"));
+        }
+        assert!(!mailbox.state.lock().seen.contains("m"));
+        assert!(!mailbox.begin("2BB", mail("m", "a", 1, ""), vec![phone], 0));
+        assert_eq!(mailbox.state.lock().bytes, 2);
     }
 }

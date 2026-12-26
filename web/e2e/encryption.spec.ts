@@ -138,6 +138,34 @@ test('what was read stays readable, can be found, and reactions are secret', asy
   await expect(bob.getByText('No messages found')).toBeVisible();
 });
 
+/** The databases with encryption keys in this browser. */
+const keyStores = (page: Page) => page.evaluate(async () => (await indexedDB.databases()).filter((d) => d.name?.startsWith('ferrix-e2ee')).length);
+
+test('a logout and a deleted account leave no keys in the browser', async ({ browser, server }) => {
+  const a = unique('alice');
+  const alice = await person(browser, server, a);
+  // Also not when another tab still has them open.
+  const tab = await alice.context().newPage();
+  await login(tab, server, a);
+  await expect.poll(() => keyStores(alice)).toBe(1);
+  await alice.getByRole('button', { name: 'Settings', exact: true }).click();
+  await alice.getByRole('button', { name: 'Log out' }).click();
+  await expect(alice.locator('#login-panel')).toBeVisible();
+  await expect.poll(() => keyStores(alice)).toBe(0);
+  await tab.close();
+
+  await login(alice, server, a);
+  await expect.poll(() => keyStores(alice)).toBe(1);
+  await securitySettings(alice);
+  alice.on('dialog', (d) => void d.accept());
+  await alice.locator('details', { has: alice.locator('#account-drop') }).locator('summary').click();
+  await alice.locator('#account-drop').fill(PASSWORD);
+  await alice.getByRole('button', { name: 'Delete account' }).click();
+  await expect(alice.locator('#login-panel')).toBeVisible();
+  expect(await keyStores(alice)).toBe(0);
+  await expect(alice.locator('.shell')).toHaveCount(0);
+});
+
 test('a second device reads after its approval', async ({ browser, server }) => {
   const [a, b] = [unique('alice'), unique('bob')];
   const [alice, bob] = [await person(browser, server, a), await person(browser, server, b)];

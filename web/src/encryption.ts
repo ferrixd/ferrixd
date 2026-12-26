@@ -11,6 +11,7 @@
 
 import { effect, signal } from '@bquery/bquery/reactive';
 
+import { dropDatabase } from './e2ee/drop';
 import type { Engine, Kept, Opened, Reader, SealError, Status, Trust } from './e2ee/engine';
 import type { Loaded } from './e2ee/load';
 import { type Content, type Place, dmPlace, placeKey, samePlace } from './e2ee/wire';
@@ -21,8 +22,9 @@ import type { Buffer, Line } from './state';
 
 /** - `off`: the server does not carry encrypted messages;
  * - `guest`: for people with an account only;
- * - `failed`: this browser cannot (see `problem`). */
-export type EncryptionStatus = 'off' | 'guest' | 'failed' | Status;
+ * - `failed`: this browser cannot (see `problem`);
+ * - `closed`: another tab logged out, and the keys are gone. */
+export type EncryptionStatus = 'off' | 'guest' | 'failed' | 'closed' | Status;
 
 /** What a line knows about its encryption. */
 export interface Crypt {
@@ -50,6 +52,8 @@ const CAP = 'ferrix.chat/e2ee';
 const POLICY = 'ferrix.chat/E2EE';
 /** How long to wait for a device that is starting before giving up. */
 const START_MS = 45_000;
+/** How long a logout waits for a browser whose storage hangs. */
+const LEAVE_MS = 10_000;
 /** Renewed handshakes are not asked for messages older than this. */
 const FRESH_MS = 10 * 60_000;
 
@@ -83,6 +87,8 @@ export class Encryption {
   onSettings: (() => void) | null = null;
   engine: Engine | null = null;
   private loaded: Loaded | null = null;
+  /** The keys of this device are gone or going: no new ones are made. */
+  private ended = false;
   private account = '';
   private readonly lookups = new Map<string, Promise<string | undefined>>();
   private readonly looked = new Map<string, string | undefined>();
@@ -132,6 +138,10 @@ export class Encryption {
 
   private start(account: string): Promise<void> {
     if (this.starting) return this.starting;
+    if (this.ended) {
+      this.status.value = 'closed';
+      return Promise.resolve();
+    }
     this.starting = (async () => {
       try {
         if (this.account !== account || !this.engine) {
@@ -145,8 +155,10 @@ export class Encryption {
             changed: () => this.changed(),
             joined: (groups) => this.host.unlock(groups),
             devices: (who) => this.devicesChanged(who),
+            closed: () => this.closed(),
           });
           this.engine = this.loaded.engine;
+          if (this.ended) return; // A logout waits for it.
         }
         await this.engine.start();
         this.problem.value = '';
@@ -156,7 +168,7 @@ export class Encryption {
       } catch (err) {
         console.warn('Message encryption is not available', err);
         // A lost connection starts it again; what else stopped it stays.
-        if (this.client.state.peek() !== 'connected') return;
+        if (this.client.state.peek() !== 'connected' || this.ended) return;
         this.problem.value = err instanceof Error ? err.message : String(err);
         this.status.value = 'failed';
       } finally {
@@ -164,6 +176,15 @@ export class Encryption {
       }
     })();
     return this.starting;
+  }
+
+  /** Another tab logged out and deletes the keys. */
+  private closed(): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.loaded?.directory.dispose();
+    this.engine = null;
+    this.status.value = 'closed';
   }
 
   private storeName(account: string): string {
@@ -208,14 +229,25 @@ export class Encryption {
     return this.client.fold(this.account || this.client.account.peek() || this.client.credentials?.account || '');
   }
 
+  /** The same for this page: what is encrypted stays so when the browser
+   * keeps nothing, or another tab logs out and forgets it. */
+  private readonly known = new Map<string, Partial<Memory>>();
+  /** What is `known` could not be stored. */
+  private unsaved = false;
+
   private memory(): Memory {
-    const all = read(KEY) as Record<string, Partial<Memory>> | undefined;
-    const mine = all && typeof all === 'object' && Object.hasOwn(all, this.owner()) ? all[this.owner()] : undefined;
+    const owner = this.owner();
+    const all = this.unsaved ? undefined : (read(KEY) as Record<string, Partial<Memory>> | undefined);
+    const stored = all && typeof all === 'object' && Object.hasOwn(all, owner) ? all[owner] : undefined;
+    if (stored) this.known.set(owner, stored);
+    const mine = stored ?? this.known.get(owner);
     return { places: { ...mine?.places }, peers: { ...mine?.peers }, names: { ...mine?.names } };
   }
 
   private remember(memory: Memory): void {
-    write(KEY, { ...(read(KEY) as object | undefined), [this.owner()]: memory });
+    this.known.set(this.owner(), memory);
+    this.unsaved = !write(KEY, { ...(read(KEY) as object | undefined), [this.owner()]: memory });
+    if (this.unsaved) console.warn('This browser does not store which conversations are encrypted');
     this.version.value++;
   }
 
@@ -223,7 +255,7 @@ export class Encryption {
 
   /** Whether this conversation can be encrypted here. */
   available(buffer: Buffer): boolean {
-    return buffer.kind !== 'server' && this.policy.value !== 'off' && !['off', 'guest', 'failed'].includes(this.status.value);
+    return buffer.kind !== 'server' && this.policy.value !== 'off' && !['off', 'guest', 'failed', 'closed'].includes(this.status.value);
   }
 
   /** Whether the server takes nothing else here. */
@@ -276,6 +308,11 @@ export class Encryption {
     if (this.required(buffer)) return true;
     const place = this.place(buffer);
     return place ? this.memory().places[placeKey(place)] === true : this.early.has(buffer);
+  }
+
+  /** Whether any conversation is encrypted. */
+  anywhere(): boolean {
+    return this.policy.peek() === 'required' || Object.values(this.memory().places).includes(true);
   }
 
   /** What to do with a message for this conversation: with `ask`, whom it
@@ -445,7 +482,8 @@ export class Encryption {
     return this.queue(async () => {
       try {
         const engine = await this.running();
-        if (!this.available(buffer)) throw new Unsendable(t(`crypt.not.${this.status.peek() === 'guest' ? 'guest' : this.status.peek() === 'failed' ? 'failed' : 'off'}`));
+        const status = this.status.peek();
+        if (!this.available(buffer)) throw new Unsendable(t(`crypt.not.${status === 'guest' || status === 'failed' || status === 'closed' ? status : 'off'}`));
         if (!engine) throw new Unsendable(t('crypt.not.starting'));
         if (engine.status !== 'ready') throw new Unsendable(t(`crypt.not.${engine.status}`));
         await this.settle(buffer);
@@ -518,22 +556,39 @@ export class Encryption {
     return this.host.buffers.peek().find((b) => b.kind === 'query' && this.peerOf(b) === other)?.name.peek() ?? other;
   }
 
-  /** The message `id` was deleted. */
+  /** The message `id` was deleted. (In its turn: it may only now be
+   * decrypted, and kept.) */
   forget(id: string): void {
-    void this.engine?.forget(id).catch(() => undefined);
+    void this.queue(async () => (await this.running())?.forget(id)).catch(() => undefined);
   }
 
-  /** Take this device off the account and delete its keys (logout). */
-  async leave(): Promise<void> {
+  /** Delete the keys of this device, and what it decrypted (logout). It is
+   * taken off the account, too, unless that is gone (`remote`). False if the
+   * browser did not delete them. */
+  async leave(remote = true): Promise<boolean> {
+    this.ended = true;
     const { engine } = this;
+    const account = this.owner();
     this.engine = null;
-    if (!engine) return;
-    await Promise.race([engine.leave(), new Promise((resolve) => setTimeout(resolve, 5000))]).catch(() => undefined);
+    const gone = async () => {
+      // (One that is loaded only now would make its store anew.)
+      if (!engine) await this.starting;
+      const running = engine ?? this.engine;
+      this.engine = null;
+      if (running) await running.leave(remote);
+      else if (account) await dropDatabase(this.storeName(account));
+      return true;
+    };
+    const late = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), LEAVE_MS));
+    return Promise.race([gone(), late]).catch((err: unknown) => {
+      console.warn('The encryption keys were not deleted', err);
+      return false;
+    });
   }
 }
 
 /** Forget what conversations are encrypted (logout). */
-export const forgetEncryption = (): void => write(KEY, undefined);
+export const forgetEncryption = (): boolean => write(KEY, undefined);
 
 /** Whether a line may be shown as a message of its sender. */
 export const readable = (line: Line): boolean => !line.crypt || line.crypt.state === 'open';

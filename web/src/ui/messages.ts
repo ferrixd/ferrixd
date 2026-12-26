@@ -581,7 +581,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
 
   /** The row of `line`: the one there is, unless it would look different. */
   const rowFor = (line: Line, continuation: boolean, look: Look): HTMLElement => {
-    const sig = `${continuation}|${look.markdown}|${look.external}|${look.moderating}|${look.encrypted}`;
+    // (What it answers may be decrypted only later.)
+    const quoted = line.replyTo ? byMsgid(line.replyTo)?.crypt?.state : '';
+    const sig = `${continuation}|${look.markdown}|${look.external}|${look.moderating}|${look.encrypted}|${quoted}`;
     const cached = cache.get(line);
     if (cached?.sig === sig) return cached.el;
     cached?.scope.dispose();
@@ -1180,8 +1182,12 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
       if (arg) {
         const [cmd = '', ...params] = arg.split(' ');
         // Not even this way does a plain text get into an encrypted
-        // conversation by mistake.
-        const into = /^(privmsg|notice|tagmsg)$/i.test(cmd) && (params[0] ?? '').split(',').map((name) => chat.find(name)).find((b) => b && chat.encryption.encrypts(b));
+        // conversation by mistake: not with tags before the command, to the
+        // operators of a channel only, or to somebody whose conversation is
+        // closed either.
+        const words = arg.split(' ').filter(Boolean);
+        const [verb = '', targets = ''] = words.slice(words.findIndex((w) => !/^[@:]/.test(w)));
+        const into = /^(privmsg|notice|tagmsg)$/i.test(verb) && targets.split(',').filter(Boolean).map((name) => chat.conversation(chat.wholeChannel(name))).find((b) => chat.encryption.encrypts(b));
         if (into) throw new Error(t('crypt.raw', { target: into.name.peek() }));
         const trailing = arg.indexOf(' :');
         if (trailing !== -1) {

@@ -5,6 +5,12 @@
  * stop a script that runs on this page.
  */
 
+import { dropDatabase } from './drop';
+
+/** The store failed, not what was to be done with it: the same may succeed
+ * later. */
+export class StoreError extends Error {}
+
 /** Values: bytes, or anything JSON can hold. `undefined` deletes. */
 export type Change = [key: string, value: unknown];
 
@@ -64,17 +70,22 @@ export class MemoryStore implements Store {
   }
 }
 
+const failure = (cause: DOMException | null): StoreError => new StoreError(cause?.message || 'IndexedDB failed', { cause });
+
 const done = <T>(request: IDBRequest<T>): Promise<T> =>
   new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('IndexedDB failed'));
+    request.onerror = () => reject(failure(request.error));
   });
 
 const finished = (tx: IDBTransaction): Promise<void> =>
   new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onabort = tx.onerror = () => reject(tx.error ?? new Error('IndexedDB failed'));
+    tx.onabort = tx.onerror = () => reject(failure(tx.error));
   });
+
+/** How long to wait for another tab to let go of an emptied database. */
+const DROP_MS = 2000;
 
 interface Sealed {
   iv: Uint8Array<ArrayBuffer>;
@@ -88,7 +99,8 @@ export class BrowserStore implements Store {
     private readonly key: CryptoKey,
   ) {}
 
-  static async open(name: string): Promise<BrowserStore> {
+  /** `closed`: another tab logged out, and this store is of no use any more. */
+  static async open(name: string, closed: () => void = () => undefined): Promise<BrowserStore> {
     const request = indexedDB.open(name, 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore('meta');
@@ -96,7 +108,10 @@ export class BrowserStore implements Store {
     };
     const db = await done(request);
     // Another tab logs out: let go, so the database can be deleted.
-    db.onversionchange = () => db.close();
+    db.onversionchange = () => {
+      db.close();
+      closed();
+    };
     const fresh = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     // (The one that is there stays: two tabs may do this at once.)
     const tx = db.transaction('meta', 'readwrite', { durability: 'strict' });
@@ -116,13 +131,21 @@ export class BrowserStore implements Store {
     return unpack(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: utf8.encode(key) }, this.key, data)));
   }
 
+  private begin(stores: string | string[], mode: IDBTransactionMode = 'readonly'): IDBTransaction {
+    try {
+      return this.db.transaction(stores, mode, { durability: 'strict' });
+    } catch (err) {
+      throw failure(err as DOMException); // It is closed.
+    }
+  }
+
   async get<T>(key: string): Promise<T | undefined> {
-    const sealed = (await done(this.db.transaction('data').objectStore('data').get(key))) as Sealed | undefined;
+    const sealed = (await done(this.begin('data').objectStore('data').get(key))) as Sealed | undefined;
     return sealed && ((await this.open(key, sealed)) as T);
   }
 
   async list<T>(prefix: string): Promise<[string, T][]> {
-    const data = this.db.transaction('data').objectStore('data');
+    const data = this.begin('data').objectStore('data');
     const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
     const [keys, values] = await Promise.all([done(data.getAllKeys(range)), done(data.getAll(range) as IDBRequest<Sealed[]>)]);
     return Promise.all(values.map(async (sealed, i) => [String(keys[i]), (await this.open(String(keys[i]), sealed)) as T] as [string, T]));
@@ -131,7 +154,7 @@ export class BrowserStore implements Store {
   async write(changes: readonly Change[]): Promise<void> {
     // Encrypted first: a transaction ends when nothing is asked of it.
     const sealed = await Promise.all(changes.map(async ([key, value]) => [key, value === undefined ? undefined : await this.seal(key, value)] as const));
-    const tx = this.db.transaction('data', 'readwrite', { durability: 'strict' });
+    const tx = this.begin('data', 'readwrite');
     const data = tx.objectStore('data');
     for (const [key, value] of sealed) {
       if (value) data.put(value, key);
@@ -141,8 +164,20 @@ export class BrowserStore implements Store {
   }
 
   async destroy(): Promise<void> {
+    // Emptied first: another tab can hold up the deletion, but not this.
+    let emptied = true;
+    try {
+      const tx = this.begin(['meta', 'data'], 'readwrite');
+      tx.objectStore('meta').clear();
+      tx.objectStore('data').clear();
+      await finished(tx);
+    } catch {
+      emptied = false;
+    }
     this.db.close();
-    await done(indexedDB.deleteDatabase(this.name));
+    const dropped = dropDatabase(this.name);
+    if (emptied) await Promise.race([dropped.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, DROP_MS))]);
+    else await dropped;
   }
 }
 

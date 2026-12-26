@@ -153,7 +153,8 @@ them until you accept the new one.
 that you enter on a device that can already read (Settings → Security). There
 you also rename and remove devices. If a device was stolen, *start over with a
 new key*: removing alone does not help, because the device knows your key. If
-you log out, the browser forgets its keys and what it had decrypted.
+you log out or delete your account, the browser deletes its keys and what it had
+decrypted, also for other open tabs.
 
 **What is different in an encrypted conversation:**
 
@@ -161,7 +162,7 @@ you log out, the browser forgets its keys and what it had decrypted.
 | --- | --- |
 | Other IRC clients | see `[Encrypted message: this client cannot show it]`. What they write is readable for the server and marked with an open lock |
 | New devices, new members | see nothing from before |
-| Search | finds what this browser has decrypted, not what is only on the server |
+| Search | looks only at what this browser has decrypted. The server would learn your search words, so it is asked only when you click "Search on the server, too" |
 | Notifications | direct messages: that there is one, without its text. Mentions in channels: only while the app is open |
 | Plugins and filters | see the text above instead of the message |
 | Offline | direct messages to an account with encryption keys wait in the history; devices that are away for more than 30 days miss messages |

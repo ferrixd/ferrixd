@@ -19,13 +19,15 @@ export function read(key: string): unknown {
   }
 }
 
-/** Store `value`, or forget it when undefined. */
-export function write(key: string, value: unknown): void {
+/** Store `value`, or forget it when undefined. False if that failed. */
+export function write(key: string, value: unknown): boolean {
   try {
     if (value === undefined) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
     // Storage full or blocked: remembered for this page only.
+    return false;
   }
 }
 
@@ -38,11 +40,11 @@ function entries<T>(value: unknown, type: 'string' | 'number'): [string, T][] {
 }
 
 export const savedChannels = (): string[] => strings(read(CHANNELS));
-export const saveChannels = (names: readonly string[]): void => write(CHANNELS, names);
+export const saveChannels = (names: readonly string[]): boolean => write(CHANNELS, names);
 
 /** Channel keys by (folded) channel name. */
 export const savedKeys = (): Map<string, string> => new Map(entries<string>(read(KEYS), 'string'));
-export const saveKeys = (keys: ReadonlyMap<string, string>): void => write(KEYS, keys.size ? Object.fromEntries(keys) : undefined);
+export const saveKeys = (keys: ReadonlyMap<string, string>): boolean => write(KEYS, keys.size ? Object.fromEntries(keys) : undefined);
 
 /** The direct conversations of one account (or of guests: ''). */
 export interface SavedQueries {
@@ -63,7 +65,7 @@ export function savedQueries(account: string): SavedQueries {
   return { account, open: strings(saved.open), closed: new Map(entries<number>(saved.closed, 'number')), seen: typeof saved.seen === 'number' ? saved.seen : 0 };
 }
 
-export const saveQueries = (queries: SavedQueries): void => write(QUERIES, { ...queries, closed: Object.fromEntries(queries.closed) });
+export const saveQueries = (queries: SavedQueries): boolean => write(QUERIES, { ...queries, closed: Object.fromEntries(queries.closed) });
 
 /** A logout: what tells the next person at this browser about this one. */
 export function forgetPeople(): void {

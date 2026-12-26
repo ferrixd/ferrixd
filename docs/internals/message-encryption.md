@@ -109,7 +109,7 @@ with a new key, and everybody they write to is told.
 | `identity_key` | the account key, or `pending_…` |
 | `signed_prekey` | an MLS `KeyPackage` that may be used more than once ("last resort") |
 | `prekeys` | key packages for one use |
-| `signature` | Ed25519 signature by the device key over the last-resort package; the packages also carry MLS's own signatures, which are what a client relies on |
+| `signature` | the device's certificate, or its public key while it waits for approval. It shows the server that the device changed. It does not sign the packages: these carry MLS's own signatures, and the credential in them is what a client checks |
 
 - **Ciphersuite**: `MLS_256_XWING_AES256GCM_SHA512_Ed25519` only.
 - The sender makes the group, adds all readers with **one commit**, and never commits again.
@@ -133,6 +133,10 @@ a **note** between devices, a JSON object:
 | `approve` | `key` (the secret account key), `mac`, and `sync` |
 | `sync` | what an account's devices tell each other: accepted keys (`pins`), device names, encrypted conversations (`places`). Taken only from the own account |
 | `renew` | the sender could not open group `group`; its owner makes a new one |
+
+A letter can come more than once: the server keeps it until the device has acknowledged it, and a
+linked server that was away may bring it again. A reader ignores a letter whose key package is used
+up or whose group it knows. It acknowledges a letter only when the keys in it are stored.
 
 ### Test vectors
 

@@ -646,7 +646,7 @@ export class Chat {
   }
 
   /** `#chan` for a message to its operators (`@#chan`) only. */
-  private wholeChannel(target: string): string {
+  wholeChannel(target: string): string {
     const prefixes = this.client.isupport.get('STATUSMSG') ?? '';
     const channel = target.slice(1);
     return target && prefixes.includes(target[0]!) && this.client.isChannel(channel) ? channel : target;
@@ -852,10 +852,16 @@ export class Chat {
     return { ...line, crypt, text, kind: content.action ? 'action' : line.kind, highlight: !line.self && this.mentions(text), ...(reply ? { replyTo: reply } : {}), ...(voice ? { voice } : {}) };
   }
 
+  /** The conversation `name`, also when it is not open: what is remembered
+   * of its encryption counts then, too. */
+  conversation(name: string): Buffer {
+    return this.find(name) ?? new Buffer(name, this.client.isChannel(name) ? 'channel' : 'query');
+  }
+
   /** `lines` of the conversation `name`, decrypted where they can be. */
   async readable(name: string, lines: readonly Line[]): Promise<Line[]> {
     if (!lines.some((l) => l.crypt)) return [...lines];
-    const buffer = this.find(name) ?? new Buffer(name, this.client.isChannel(name) ? 'channel' : 'query');
+    const buffer = this.conversation(name);
     const sealed = await this.openLines(buffer, lines.filter((l) => l.crypt));
     return lines.map((l) => sealed.find((s) => s.key === l.key) ?? l);
   }

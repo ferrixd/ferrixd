@@ -4890,6 +4890,11 @@ impl Session {
         let Some(tagstr) = client_tag_string(msg) else {
             return; // no client tags to relay — nothing to do
         };
+        let tagstr = if self.server.cap_available(Cap::E2ee) {
+            crate::e2ee::without_plaintext(tagstr)
+        } else {
+            tagstr
+        };
         if self.call_policy(msg, target) == calls::CallVerdict::Done {
             return;
         }
@@ -9519,8 +9524,10 @@ impl Session {
     /// Tell co-members with `account-notify` that this client's login state
     /// changed: `:nick!user@host ACCOUNT <account|*>`.
     fn announce_account(&mut self, account: Option<&str>) {
-        // A passkey challenge belongs to the login that asked for it.
+        // A passkey challenge belongs to the login that asked for it, and so
+        // does what it uploaded for others.
         self.passkey_reg = None;
+        self.key_upload = crate::session::KeyUpload::default();
         self.account_created_ms =
             account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
         self.entry.data.lock().account_created_ms = self.account_created_ms;

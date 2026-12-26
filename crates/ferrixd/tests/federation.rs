@@ -670,6 +670,20 @@ async fn end_to_end_encryption_spans_the_network() {
     })
     .await;
 
+    // More recipients than fit a link line.
+    let many: Vec<_> = (0..200)
+        .map(|i| (format!("{i:020}"), "d".repeat(64)))
+        .collect();
+    let (id, count) = net.nodes[0]
+        .server
+        .send_key_mail("alice", "AAAA", many.clone());
+    assert_eq!(count, 200);
+    wait_for("the handshake to reach the last server", || {
+        net.nodes[2].server.mailbox.get(&id).is_some()
+    })
+    .await;
+    assert_eq!(net.nodes[2].server.mailbox.get(&id).unwrap().1, many);
+
     // Sent while bob's server is away, it comes with the burst; and what bob
     // acknowledged meanwhile does not come back.
     net.cut(1, 2).await;

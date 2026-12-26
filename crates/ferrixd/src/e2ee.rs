@@ -122,23 +122,39 @@ pub fn stored_tag(text: &str) -> Option<String> {
     valid_message(value).then(|| format!("{MESSAGE_TAG}={value}"))
 }
 
-/// Whether the tags of a `TAGMSG` say anything about the content of a
+/// Whether a client tag (`key=value`) says something about the content of a
 /// conversation: more than that somebody is typing, and not encrypted.
+fn is_plaintext_tag(tag: &str) -> bool {
+    let (key, value) = tag.split_once('=').unwrap_or((tag, ""));
+    match key {
+        MESSAGE_TAG => !valid_message(value),
+        "+typing"
+        | "+draft/typing"
+        | "+draft/persist"
+        | crate::calls::CALL_TAG
+        | crate::calls::CALL_ID_TAG
+        | crate::calls::REASON_TAG => false,
+        _ => true,
+    }
+}
+
+/// Whether the tags of a `TAGMSG` say anything about the content of a
+/// conversation.
 #[must_use]
 pub fn tags_are_plaintext(tags: &str) -> bool {
-    tags.split(';').any(|tag| {
-        let key = tag.split('=').next().unwrap_or(tag);
-        !matches!(
-            key,
-            MESSAGE_TAG
-                | "+typing"
-                | "+draft/typing"
-                | "+draft/persist"
-                | crate::calls::CALL_TAG
-                | crate::calls::CALL_ID_TAG
-                | crate::calls::REASON_TAG
-        )
-    })
+    tags.split(';').any(is_plaintext_tag)
+}
+
+/// The tags of an encrypted `TAGMSG` without those that would tell the server
+/// more than it must know, such as the message a reaction belongs to. Other
+/// tags stay as they are.
+#[must_use]
+pub fn without_plaintext(tags: String) -> String {
+    if sealed_value(&tags).is_none() || !tags_are_plaintext(&tags) {
+        return tags;
+    }
+    let kept: Vec<&str> = tags.split(';').filter(|t| !is_plaintext_tag(t)).collect();
+    kept.join(";")
 }
 
 /// One device's published public material.
@@ -169,9 +185,17 @@ impl DeviceRecord {
                 return Some(json);
             }
         }
+        self.bare_json()
+    }
+
+    /// The record without one-time keys.
+    fn bare_json(&self) -> Option<String> {
         let bare = Self {
+            identity_key: self.identity_key.clone(),
+            signed_prekey: self.signed_prekey.clone(),
+            signature: self.signature.clone(),
             prekeys: Vec::new(),
-            ..self.clone()
+            updated_ms: self.updated_ms,
         };
         serde_json::to_string(&bare).ok()
     }
@@ -300,6 +324,13 @@ impl KeyDirectory {
         }
         if record.len() > MAX_RECORD_LEN {
             return Err(PublishError::TooManyPrekeys);
+        }
+        // What other servers get at least must fit a link line.
+        if record
+            .bare_json()
+            .is_none_or(|j| j.len() > MAX_SYNCED_RECORD)
+        {
+            return Err(PublishError::Invalid);
         }
         let key = (account.to_owned(), device.to_owned());
         let others = self
@@ -733,6 +764,21 @@ mod tests {
         assert!(!tags_are_plaintext("+typing=active"));
         assert!(!tags_are_plaintext(&tags));
         assert!(tags_are_plaintext("+typing=active;+draft/react=x"));
+        assert!(tags_are_plaintext("+draft/persist;+ferrix.chat/e2ee=hello"));
+        let more = format!("+draft/reply=m1;{tags};{MESSAGE_TAG}=hello");
+        assert_eq!(without_plaintext(more), tags);
+        let open = "+draft/react=x;+draft/reply=m1".to_owned();
+        assert_eq!(without_plaintext(open.clone()), open);
+    }
+
+    #[test]
+    fn a_bundle_no_link_can_carry_is_refused() {
+        let dir = KeyDirectory::default();
+        let mut long = bundle(&[]);
+        long.identity_key = "A".repeat(MAX_KEY_LEN);
+        dir.publish("a", "d", long.clone()).unwrap();
+        long.signed_prekey = "A".repeat(MAX_KEY_LEN);
+        assert_eq!(dir.publish("a", "e", long), Err(PublishError::Invalid));
     }
 
     #[test]

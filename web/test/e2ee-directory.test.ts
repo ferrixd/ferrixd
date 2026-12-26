@@ -76,14 +76,39 @@ describe('the key directory', () => {
     const { directory, events, feed } = setup(({ params }) =>
       params[0] === 'MAIL'
         ? ['@ferrix.chat/data=ab :srv KEYS LETTER phone 1 Bob 1/2', '@ferrix.chat/data=cd :srv KEYS LETTER phone 1 Bob 2/2', '@ferrix.chat/data=ef :srv KEYS LETTER phone 2 carol 1/1', ':srv KEYS ENDMAIL phone + 7']
-        : params[0] === 'SEND'
-          ? [':srv FAIL KEYS TOO_MANY_RECIPIENTS SEND :Too many']
-          : undefined,
+        : params[0] === 'REMOVE'
+          ? [':srv FAIL KEYS ACCOUNT_REQUIRED REMOVE :Log in first']
+          : params[0] === 'SEND'
+            ? [':srv FAIL KEYS TOO_MANY_RECIPIENTS SEND :Too many']
+            : undefined,
     );
     feed(':srv KEYS WAITING phone');
     expect(events.mail).toHaveBeenCalledWith('phone');
     expect(await directory.mail('phone')).toEqual({ letters: [{ id: '1', sender: 'bob', data: 'abcd' }, { id: '2', sender: 'carol', data: 'ef' }], more: true, prekeys: 7 });
+    await expect(directory.remove('phone')).rejects.toMatchObject({ code: 'ACCOUNT_REQUIRED' });
     await expect(directory.send(['bob/phone'], 'x')).rejects.toMatchObject({ code: 'TOO_MANY_RECIPIENTS' });
+  });
+
+  test('a late answer is not taken for the next one', async () => {
+    vi.useFakeTimers();
+    try {
+      const { directory, feed } = setup();
+      const first = directory.send(['bob/phone'], 'one');
+      const failed = expect(first).rejects.toMatchObject({ code: 'TIMEOUT' });
+      await vi.advanceTimersByTimeAsync(31_000);
+      await failed;
+      let sent = false;
+      void directory.send(['bob/phone'], 'two').then(() => (sent = true));
+      await vi.advanceTimersByTimeAsync(1000);
+      feed(':srv KEYS SENT 1 1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent).toBe(false);
+      feed(':srv KEYS SENT 2 1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('an open question ends with the directory', async () => {
