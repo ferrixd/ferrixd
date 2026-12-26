@@ -8188,7 +8188,7 @@ impl Session {
 
     // ------------------------------------------------ server-info queries ---
 
-    fn cmd_version(&self) {
+    fn cmd_version(&mut self) {
         let info = &self.server.info;
         let v = format!("{} {}", info.version, info.name);
         self.numeric(
@@ -9594,6 +9594,70 @@ mod batch_recipient_tests {
         );
         session.registered = true;
         session
+    }
+
+    /// A `REHASH` that comes between reading a setting and telling it does
+    /// not leave the client with the old one.
+    #[test]
+    fn the_last_word_about_required_accounts_is_the_current_one() {
+        let set = |server: &Arc<Server>, required: bool| {
+            // As `Server::apply_config` does it.
+            server
+                .registration
+                .set_config(crate::config::RegistrationConfig {
+                    required,
+                    ..Default::default()
+                });
+            server.announce_isupport(crate::verify::account_required_change(required));
+        };
+        // Whether the last thing `text` says is that it is required.
+        let last = |text: &str| {
+            let at = text.rfind("draft/ACCOUNTREQUIRED")?;
+            Some(!text[..at].ends_with('-'))
+        };
+        for (point, changes) in [("list", 1), ("list", 2), ("read", 1), ("read", 2)] {
+            for required in [false, true] {
+                let server = server();
+                let (alice, mut rx) = client(&server, 1, "alice");
+                let mut session = session_for(&server, alice);
+                set(&server, required ^ (point == "read"));
+                session.send_isupport_once();
+                if point == "read" {
+                    // (Not announced: it is what the burst has to correct.)
+                    server
+                        .registration
+                        .set_config(crate::config::RegistrationConfig {
+                            required,
+                            ..Default::default()
+                        });
+                }
+                let _ = received(&mut rx);
+                let (hooked, mut left) = (Arc::downgrade(&server), changes);
+                *server.isupport_hook.0.lock() = Some(Box::new(move |at| {
+                    let Some(server) = hooked.upgrade() else {
+                        return;
+                    };
+                    if at == point && left > 0 {
+                        left -= 1;
+                        let now = server.registration.account_required();
+                        set(&server, !now);
+                    }
+                }));
+                if point == "read" {
+                    session.correct_account_required();
+                } else {
+                    session.send_isupport_once();
+                }
+                *server.isupport_hook.0.lock() = None;
+                let told = received(&mut rx);
+                let now = server.registration.account_required();
+                assert_eq!(
+                    last(&told),
+                    Some(now),
+                    "{point} {changes} {required}: {told}"
+                );
+            }
+        }
     }
 
     /// Bob becomes robert, and eve takes "bob".

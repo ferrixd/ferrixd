@@ -278,13 +278,15 @@ required = true
 - Whoever does not log in is refused with `FAIL * ACCOUNT_REQUIRED` when the
   connection would be complete.
 - **New accounts** can still be registered, and verified, before connecting. To
-  decide yourself who gets one, close the registration
-  (`ferrixd ctl set registration off`, or `before_connect = false`) and add
-  accounts as [`[[accounts]]`](/reference/config).
+  decide yourself who gets one, close the registration with
+  `ferrixd ctl set registration off` and add accounts as
+  [`[[accounts]]`](/reference/config). (`before_connect = false` is not enough
+  while guests from before are connected: they can still register.)
 - **Clients** learn it from `ISUPPORT draft/ACCOUNTREQUIRED`: with
   `draft/extended-isupport` before they register, and with `REHASH` when the
   setting changes. The [web client](/guide/web-client) then offers login and
-  registration only.
+  registration only. A code from the e-mail can also be entered later, from its
+  login screen.
 - **Who is connected already** without an account stays when you turn the
   setting on. Who loses their account later, because it is deleted, has to
   leave.

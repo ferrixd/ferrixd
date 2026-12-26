@@ -1653,13 +1653,10 @@ impl Session {
         // draft/extended-isupport may have already sent this during CAP
         // negotiation; the spec lets the registration burst skip it then.
         // What changed since then has not been announced to this connection.
-        let required = self.server.registration.account_required();
-        if !self.isupport_sent {
+        if self.isupport_sent {
+            self.correct_account_required();
+        } else {
             self.send_isupport_once();
-        } else if self.isupport_account_required != required {
-            self.isupport_account_required = required;
-            self.server
-                .send_isupport_token(&self.conn, crate::verify::account_required_change(required));
         }
         self.send_lusers();
         // draft/metadata: a client that negotiated the cap gets its own
@@ -1703,14 +1700,33 @@ impl Session {
 
     /// [`Self::send_isupport`], and note that the registration burst need not.
     pub(crate) fn send_isupport_once(&mut self) {
-        self.isupport_account_required = self.server.registration.account_required();
         self.send_isupport();
         self.isupport_sent = true;
     }
 
+    /// Tell the client what has changed about `draft/ACCOUNTREQUIRED` since
+    /// it was told. A `REHASH` can change it again, and announce that, before
+    /// this is sent: so look again until what was sent last is true.
+    pub(crate) fn correct_account_required(&mut self) {
+        loop {
+            let required = self.server.registration.account_required();
+            if self.isupport_account_required == required {
+                return;
+            }
+            self.isupport_account_required = required;
+            #[cfg(test)]
+            self.server.isupport_hook.call("read");
+            self.server
+                .send_isupport_token(&self.conn, crate::verify::account_required_change(required));
+        }
+    }
+
     /// Send `RPL_ISUPPORT` (005) with the tokens we advertise, split across as
     /// many lines as needed (each well under the 512-byte line limit).
-    pub(crate) fn send_isupport(&self) {
+    pub(crate) fn send_isupport(&mut self) {
+        self.isupport_account_required = self.server.registration.account_required();
+        #[cfg(test)]
+        self.server.isupport_hook.call("list");
         let info = &self.server.info;
         let max_ch = info.max_channels;
         // CHANMODES type groups: A=list (b,e,I), B=always-param (k), C=param-when-set
@@ -1779,7 +1795,7 @@ impl Session {
             ));
         }
         // draft/account-registration: nobody gets in without an account.
-        if self.server.registration.account_required() {
+        if self.isupport_account_required {
             tokens.push(crate::verify::ACCOUNT_REQUIRED_TOKEN.to_owned());
         }
         // What a line of a multiline batch costs in the inbound flood limit
@@ -1849,6 +1865,7 @@ impl Session {
                     .param(&format!("-{reference}")),
             );
         }
+        self.correct_account_required();
     }
 
     /// Send the LUSERS burst.

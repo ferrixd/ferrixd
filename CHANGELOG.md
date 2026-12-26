@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `FAIL VERIFY DELIVERY_FAILED` to clients with `standard-replies` (before, and
   still for others: a `NOTICE`). The web client says so instead of waiting for the code.
   A connection is not closed by `registration_timeout_secs` before that is known.
+  A code left for later can be entered from the login screen.
 
 ### Fixed
 

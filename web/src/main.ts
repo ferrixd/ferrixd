@@ -219,7 +219,7 @@ async function main(): Promise<void> {
     const retry = retryLogin;
     retryLogin = null;
     show((scope) =>
-      loginView(scope, config, fields, () => loginError, (result) => (result.register && config.accountRequired ? void registerFirst(result) : start(result)), retry ? () => {
+      loginView(scope, config, fields, () => loginError, (result) => (result.register && config.accountRequired.has(result.url) ? void registerFirst(result) : start(result)), retry ? () => {
         // The token another tab saved meanwhile, if any, is the one to use.
         const token = savedTokenFor(retry.url, retry.account);
         start(token ? { ...retry, password: token, retried: false } : retry);
@@ -707,7 +707,7 @@ async function main(): Promise<void> {
         if (usingToken && !client.authRejected && savedTokenFor(login.url, login.account)) retryLogin = login;
         if (client.accountRequired) {
           // Learned only now (no `config.json` of this server, or a change).
-          config.accountRequired = true;
+          config.accountRequired.add(login.url);
           if (login.register && !welcomed) return void registerFirst(login);
         }
         loginError = error;
@@ -754,7 +754,7 @@ async function main(): Promise<void> {
     showLogin('account');
   } else if (saved.url && saved.nick && secret && saved.account) {
     start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true, fromToken: Boolean(saved.token) });
-  } else if (saved.url && saved.nick && saved.autoConnect && !saved.account && !config.accountRequired) {
+  } else if (saved.url && saved.nick && saved.autoConnect && !saved.account && !config.accountRequired.has(saved.url)) {
     // Without an account, asked to come back with the same nick.
     start({ url: saved.url, nick: saved.nick, remember: true, autoConnect: true });
   } else {

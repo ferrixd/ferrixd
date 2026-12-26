@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 import { connect, expect, open, register, say, test, unique } from './fixtures.ts';
 import { Ferrixd } from './server.ts';
@@ -120,6 +120,35 @@ for (const [what, required] of [['before connecting', true], ['while connected',
     }
   });
 }
+
+test('takes a code that was left for later from the login screen', async ({ page, server }, info) => {
+  const mail = info.outputPath('mail');
+  const closed = new Ferrixd(server.port + 5, '', `required = true\nverification = "command"\ncommand = ["/bin/sh", "-c", "echo $FERRIXD_CODE > '${mail}'"]`);
+  await closed.start();
+  try {
+    const account = unique('eli');
+    await page.goto(closed.url);
+    await page.getByRole('tab', { name: 'Create an account' }).click();
+    await page.locator('#login-account').fill(account);
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-email').fill('eli@example.org');
+    await page.locator('#login-panel button[type=submit]').click();
+    await page.getByRole('button', { name: 'Verify later' }).click();
+    await expect.poll(() => existsSync(mail) && readFileSync(mail, 'utf8').trim()).toBeTruthy();
+    // Also after a reload, when nothing is known of it any more.
+    await page.reload();
+    await page.locator('#login-nick').fill(account);
+    await page.locator('#login-account').fill(account);
+    await page.getByRole('button', { name: 'Enter the code from the e-mail' }).click();
+    await page.locator('#verify-code').fill(readFileSync(mail, 'utf8').trim());
+    await page.getByRole('button', { name: 'Verify', exact: true }).click();
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-panel button[type=submit]').click();
+    await expect(page.locator('.sidebar')).toContainText(account);
+  } finally {
+    await closed.destroy();
+  }
+});
 
 test('nothing keeps moving while nothing happens', async ({ page, server }) => {
   // Endless decoration costs battery (the login screen once kept WebKit at

@@ -141,7 +141,7 @@ describe('a forgotten password', () => {
       line === 'ACCOUNT RESET alice' ? ':srv NOTE ACCOUNT RESET_REQUESTED alice :sent' : line === 'ACCOUNT RESET alice 4711 new-password' ? ':srv NOTE ACCOUNT PASSWORD_CHANGED alice :ok' : line.startsWith('ACCOUNT') ? ':srv FAIL ACCOUNT INVALID_CODE alice :Invalid' : undefined;
     const scope = new Scope();
     // (The test DOM does not take `wss:` for an address.)
-    const config = { registration: true, calls: false, e2ee: false, websocketUrl: 'https://x/irc', minPasswordLength: 8, passwordReset: true };
+    const config = { registration: true, calls: false, e2ee: false, websocketUrl: 'https://x/irc', minPasswordLength: 8, passwordReset: true, accountRequired: new Set<string>() };
     document.body.append(loginView(scope, config, { account: 'alice' }, () => null, (_result: LoginResult) => undefined));
     const submit = async () => {
       document.querySelector('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
@@ -166,7 +166,7 @@ describe('a forgotten password', () => {
 
   it('is only offered where the server can send e-mail', () => {
     const scope = new Scope();
-    document.body.append(loginView(scope, { registration: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false }, { account: 'alice' }, () => null, () => undefined));
+    document.body.append(loginView(scope, { registration: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false, accountRequired: new Set() }, { account: 'alice' }, () => null, () => undefined));
     expect(document.querySelector<HTMLElement>('.forgot')?.hidden).toBe(true);
     scope.dispose();
   });
@@ -291,16 +291,107 @@ describe('a forgotten password', () => {
 });
 
 describe('a server that requires an account', () => {
-  const config = { registration: true, accountRequired: true, calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false };
+  // (The test DOM does not take `wss:` for an address.)
+  const here = 'https://x/irc';
+  const config = { registration: true, accountRequired: new Set([here]), calls: false, e2ee: false, minPasswordLength: 1, passwordReset: false };
+  const tabs = () => [...document.querySelectorAll<HTMLElement>('[role=tab]')].filter((x) => !x.hidden).map((x) => x.textContent);
+  const selected = () => document.querySelector('[aria-selected=true]')?.textContent;
+  const type = (id: string, value: string) => {
+    const input = document.getElementById(id) as HTMLInputElement;
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+  };
 
   it('offers login and registration, but no guest session', () => {
     const scope = new Scope();
-    document.body.append(loginView(scope, config, {}, () => null, () => undefined));
-    const tabs = [...document.querySelectorAll('[role=tab]')].map((x) => x.textContent);
-    expect(tabs).toEqual(['Log in with an account', 'Create an account']);
-    expect(document.querySelector('[aria-selected=true]')?.textContent).toBe('Log in with an account');
+    document.body.append(loginView(scope, { ...config, websocketUrl: here }, {}, () => null, () => undefined));
+    expect(tabs()).toEqual(['Log in with an account', 'Create an account']);
+    expect(selected()).toBe('Log in with an account');
     expect(document.body.textContent).toContain('only be used with an account');
+    // The arrow keys do not lead there either.
+    const list = document.querySelector('[role=tablist]')!;
+    for (const left of ['Create an account', 'Log in with an account']) {
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }));
+      expect(selected()).toBe(left);
+    }
     scope.dispose();
+  });
+
+  it('is no reason to ask for an account on another one', () => {
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, { url: here }, () => null, () => undefined));
+    const hint = [...document.querySelectorAll<HTMLElement>('.login-hint')].find((x) => x.textContent?.includes('only be used'))!;
+    expect([tabs().length, hint.hidden]).toEqual([2, false]);
+    type('login-url', 'https://y/irc');
+    expect([tabs().length, hint.hidden]).toEqual([3, true]);
+    document.querySelector<HTMLElement>('#login-tab-nick')!.click();
+    expect(selected()).toBe('Connect without an account');
+    // And back, with a blank typed along: not left on the hidden tab.
+    type('login-url', ` ${here} `);
+    expect([tabs().length, hint.hidden, selected()]).toEqual([2, false, 'Log in with an account']);
+    scope.dispose();
+  });
+
+  it('lets a code left for later be entered from the login screen', async () => {
+    const lines: string[] = [];
+    vi.stubGlobal('WebSocket', class {
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      constructor() {
+        queueMicrotask(() => this.onopen?.());
+      }
+      send(line: string) {
+        lines.push(line.trim());
+        if (line.startsWith('VERIFY')) queueMicrotask(() => this.onmessage?.({ data: line.includes(' 4711') ? ':srv VERIFY SUCCESS alice :ok' : ':srv FAIL VERIFY INVALID_CODE alice :Invalid' }));
+      }
+      close() {}
+    });
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, { url: here }, () => null, () => undefined));
+    const link = document.querySelector<HTMLButtonElement>('.enter-code')!;
+    // Whose code it is has to be known.
+    link.click();
+    expect(document.querySelector('#verify-code')).toBeNull();
+    type('login-account', 'alice');
+    link.click();
+    const submit = async (code: string) => {
+      type('verify-code', code);
+      document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+      await settled();
+      await settled();
+    };
+    await submit('1');
+    expect(document.querySelector('[role=alert]')!.textContent).toBe('The code is wrong or has expired.');
+    await submit('4711');
+    expect(lines.filter((l) => l.startsWith('VERIFY'))).toEqual(['VERIFY alice 1', 'VERIFY alice 4711']);
+    // Back at the login, where only the password is missing.
+    expect((document.getElementById('login-account') as HTMLInputElement).value).toBe('alice');
+    expect(document.activeElement?.id).toBe('login-password');
+    // It can be left again, too.
+    link.click();
+    [...document.querySelectorAll('button')].find((b) => b.textContent === 'Verify later')!.click();
+    expect(document.activeElement).toBe(link);
+    scope.dispose();
+    vi.unstubAllGlobals();
+  });
+
+  it('is offered to enter a code only where there are codes', () => {
+    const hidden = (more: object, url = here) => {
+      const scope = new Scope();
+      document.body.replaceChildren(loginView(scope, { ...config, ...more }, { url, account: 'alice' }, () => null, () => undefined));
+      const link = document.querySelector<HTMLElement>('.enter-code')!;
+      const onAccount = link.hidden;
+      document.querySelector<HTMLElement>('#login-tab-register')!.click();
+      expect(link.hidden).toBe(true);
+      scope.dispose();
+      return onAccount;
+    };
+    // Also without the reset of passwords, and where guests are welcome.
+    expect(hidden({ emailVerification: true, passwordReset: false }, 'https://y/irc')).toBe(false);
+    expect(hidden({ emailVerification: false })).toBe(true);
+    // Not known: only where one is stuck without it.
+    expect(hidden({})).toBe(false);
+    expect(hidden({}, 'https://y/irc')).toBe(true);
   });
 
   it('is recognised when it refuses the connection', () => {

@@ -838,16 +838,16 @@ impl Credentials {
 }
 
 #[cfg(test)]
-type SendHookFn = Box<dyn FnMut(&str) + Send>;
+pub(crate) type SendHookFn = Box<dyn FnMut(&str) + Send>;
 
 /// A test hook into [`LinkHandle::send`] (see its `send_hook` field).
 #[cfg(test)]
 #[derive(Clone, Default)]
-struct SendHook(Arc<Mutex<Option<SendHookFn>>>);
+pub(crate) struct SendHook(pub(crate) Arc<Mutex<Option<SendHookFn>>>);
 
 #[cfg(test)]
 impl SendHook {
-    fn call(&self, point: &str) {
+    pub(crate) fn call(&self, point: &str) {
         if let Some(hook) = self.0.lock().as_mut() {
             hook(point);
         }
@@ -1474,6 +1474,11 @@ pub struct Server {
     /// `"registration"` once it has read it.
     #[cfg(test)]
     open_hook: SendHook,
+    /// Test hook into telling a client about `draft/ACCOUNTREQUIRED`, once
+    /// the setting is read: `"list"` for the whole `ISUPPORT` list,
+    /// `"read"` for a correction.
+    #[cfg(test)]
+    pub(crate) isupport_hook: SendHook,
     /// Which directly-connected peer each network SID is reachable through
     /// (`sid` → `peer_sid`). Populated as servers announce themselves; used to
     /// reject a peer that tries to speak for a SID it does not route (S2S
@@ -1689,6 +1694,8 @@ impl Server {
             relay_waits: AtomicUsize::new(0),
             #[cfg(test)]
             open_hook: SendHook::default(),
+            #[cfg(test)]
+            isupport_hook: SendHook::default(),
             remote_routes: DashMap::new(),
             net_joins: DashMap::new(),
             remote_servers: DashMap::new(),
@@ -2022,7 +2029,7 @@ impl Server {
 
     /// Tell registered connections that one `ISUPPORT` token appeared or
     /// changed, or (with a `-` in front) went away.
-    fn announce_isupport(&self, token: &str) {
+    pub(crate) fn announce_isupport(&self, token: &str) {
         for user in self.clients_snapshot() {
             for conn in user.connections() {
                 // A connection still registering gets the current state

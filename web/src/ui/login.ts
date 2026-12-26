@@ -7,7 +7,7 @@ import { signal } from '@bquery/bquery/reactive';
 
 import { t } from '../i18n';
 import type { ServerConfig } from '../config';
-import { resetPassword } from '../account';
+import { resetPassword, verifyBefore } from '../account';
 import { passkeySupported } from '../passkey';
 import { newPassword } from './account-settings';
 import { Scope, h, icon } from './dom';
@@ -66,7 +66,6 @@ export function loginView(
   /** Where the login screen opens: the account tab for "Log in" from a
    * session without an account. */
   if (initialMode) mode.value = initialMode;
-  if (config.accountRequired && mode.value === 'nick') mode.value = 'account';
   const id = (name: string) => `login-${name}`;
 
   const field = (name: string, label: string, input: HTMLInputElement) =>
@@ -79,6 +78,13 @@ export function loginView(
     value: saved.url ?? config.websocketUrl ?? '',
     placeholder: 'wss://irc.example.org/irc',
     autocomplete: 'url',
+  });
+  // What a server requires counts for its address only.
+  const address = signal(url.value.trim());
+  url.addEventListener('input', () => (address.value = url.value.trim()));
+  const accountOnly = () => config.accountRequired.has(address.value);
+  scope.effect(() => {
+    if (accountOnly() && mode.peek() === 'nick') mode.value = 'account';
   });
   const nick = h('input', {
     id: id('nick'),
@@ -122,7 +128,7 @@ export function loginView(
   const nickField = field('nick', t('login.nick'), nick);
   nickField.append(nickHint);
   const noAccountHint = h('p', { class: 'hint login-hint' }, icon('user'), h('span', {}, t('login.noAccountHint')));
-  const accountHint = config.accountRequired ? h('p', { class: 'hint login-hint' }, icon('user'), h('span', {}, t('login.accountRequired'))) : null;
+  const accountHint = h('p', { class: 'hint login-hint' }, icon('user'), h('span', {}, t('login.accountRequired')));
   const accountField = field('account', t('login.account'), account);
   const passwordField = field('password', t('login.password'), password);
   const emailField = field('email', t('login.email'), email);
@@ -138,6 +144,26 @@ export function loginView(
     view.replaceWith(reset);
     reset.querySelector('input')?.focus();
   } }, t('account.forgot'));
+  // For whoever left the screen for it: an account cannot log in before.
+  const enterCode = h('button', { type: 'button', class: 'link forgot enter-code', onclick: () => {
+    if (!url.reportValidity() || !account.reportValidity()) return;
+    const [server, name] = [url.value.trim(), account.value.trim()];
+    const leave = (field: HTMLElement) => {
+      step.view.replaceWith(view);
+      field.focus();
+    };
+    const step = verifyView(
+      name,
+      async (code) => {
+        const { refused } = await verifyBefore(server, name, code);
+        if (refused === undefined) leave(password);
+        else step.fail(refused);
+      },
+      () => leave(enterCode),
+    );
+    view.replaceWith(step.view);
+    step.view.querySelector('input')?.focus();
+  } }, t('login.enterCode'));
 
   scope.effect(() => {
     const m = mode.value;
@@ -154,6 +180,8 @@ export function loginView(
     password.minLength = m === 'register' ? config.minPasswordLength : 0;
     passwordField.firstElementChild!.textContent = m === 'register' && config.minPasswordLength > 1 ? t('account.passwordMin', { min: config.minPasswordLength }) : t('login.password');
     forgot.hidden = m !== 'account' || !config.passwordReset;
+    enterCode.hidden = m !== 'account' || !(config.emailVerification ?? accountOnly());
+    accountHint.hidden = !accountOnly();
     password.autocomplete = m === 'register' ? 'new-password' : 'current-password';
     noAccountHint.hidden = m !== 'nick';
     rememberLabel.textContent = m === 'nick' ? t('login.autoConnect') : t('login.remember');
@@ -204,14 +232,18 @@ export function loginView(
     scope.attr(b, 'tabindex', () => (mode.value === m ? '0' : '-1'));
     return b;
   };
-  const tabs = h('div', { class: 'tabs', role: 'tablist' }, config.accountRequired ? null : tab('nick', t('login.noAccount')), tab('account', t('login.useAccount')));
+  const guest = tab('nick', t('login.noAccount'));
+  scope.effect(() => {
+    guest.hidden = accountOnly();
+  });
+  const tabs = h('div', { class: 'tabs', role: 'tablist' }, guest, tab('account', t('login.useAccount')));
   if (config.registration) tabs.append(tab('register', t('login.register')));
   // Arrow keys move between the tabs (the ARIA tabs pattern).
   tabs.addEventListener('keydown', (e) => {
     const step = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
     if (!step) return;
     e.preventDefault();
-    const all = [...tabs.querySelectorAll<HTMLButtonElement>('[role=tab]')];
+    const all = [...tabs.querySelectorAll<HTMLButtonElement>('[role=tab]:not([hidden])')];
     const next = all[(all.findIndex((b) => b.getAttribute('aria-selected') === 'true') + step + all.length) % all.length];
     next?.click();
     next?.focus();
@@ -248,6 +280,7 @@ export function loginView(
     accountField,
     passwordField,
     forgot,
+    enterCode,
     emailField,
     h('div', { class: 'field inline' }, remember, rememberLabel),
     errorBox,
