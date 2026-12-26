@@ -67,6 +67,34 @@ describe('the devices', () => {
     expect(shown({ chat } as ReturnType<typeof fakeChat>)).not.toContain('home.example');
   });
 
+  it('are asked for each time they are looked at', async () => {
+    const fake = loggedIn(() => undefined);
+    (fake.chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response').add('obby.world/whois');
+    const { view, end } = settings(fake);
+    const asked = () => fake.sent.filter((l) => l.includes('WHOIS')).length;
+    const part = view.querySelector<HTMLDetailsElement>('#account-devices')!;
+    expect(asked()).toBe(0);
+    for (const [open, times] of [[true, 1], [false, 1], [true, 2]] as const) {
+      part.open = open;
+      await new Promise((r) => setTimeout(r, 10));
+      expect(asked()).toBe(times);
+    }
+    end();
+  });
+
+  it('come from an answer about several users, too', async () => {
+    const { chat, feed, sent } = loggedIn(() => undefined);
+    (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response').add('obby.world/whois');
+    const answer = chat.client.request('WHOIS', ['me,bob']);
+    const label = /label=(\w+)/.exec(sent.at(-1) ?? '')?.[1];
+    feed(
+      `@label=${label} :srv BATCH +l labeled-response`,
+      ...['me', 'bob'].flatMap((nick) => [`@batch=l :srv BATCH +${nick} obby.world/whois ${nick}`, `@batch=${nick} :srv 311 me ${nick} ~u h * :${nick}`, `@batch=l :srv BATCH -${nick}`]),
+      ':srv BATCH -l',
+    );
+    expect((await answer).map((m) => m.params[1])).toEqual(['me', 'bob']);
+  });
+
   it('are not shown by a server that does not tell', () => {
     const fake = loggedIn(() => undefined);
     const { view, end } = settings(fake);

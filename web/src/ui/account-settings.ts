@@ -132,7 +132,8 @@ export function accountSettings(scope: Scope, chat: Chat, events: AccountEvents)
   const devices = h('ul', { class: 'device-list', 'aria-label': t('account.connected') });
   devices.hidden = true;
   const when = (time: number) => new Date(time).toLocaleString(i18n.$locale.peek(), { dateStyle: 'medium', timeStyle: 'short' });
-  if (client.has('obby.world/whois')) {
+  const showDevices = () => {
+    if (!client.has('obby.world/whois')) return;
     void ownDevices(client).then((list) => {
       if (!alive) return;
       devices.hidden = !list.length;
@@ -152,7 +153,7 @@ export function accountSettings(scope: Scope, chat: Chat, events: AccountEvents)
         ),
       );
     });
-  }
+  };
   const logins = requestForm([h('p', { class: 'muted' }, t('account.devicesHelp'))], h('button', { type: 'submit' }, icon('logout'), t('account.endLogins')), () => endLogins(client), () => {
     events.loginsEnded();
     return t('account.loginsEnded');
@@ -171,13 +172,18 @@ export function accountSettings(scope: Scope, chat: Chat, events: AccountEvents)
   );
 
   const part = (id: string, title: string, ...content: HTMLElement[]) => h('details', { class: 'account-part', id }, h('summary', {}, title), ...content);
+  const devicesPart = part('account-devices', t('account.devices'), devices, logins);
+  // Asked for on each opening: devices come and go.
+  devicesPart.addEventListener('toggle', () => {
+    if ((devicesPart as HTMLDetailsElement).open) showDevices();
+  });
   return h(
     'section',
     { class: 'settings-section', 'aria-labelledby': 'account-heading' },
     h('h3', { id: 'account-heading', tabindex: '-1' }, icon('user'), t('account.heading')),
     part('account-password', t('account.changePassword'), passwordForm),
     part('account-mail', t('account.changeEmail'), now, emailForm, codeForm),
-    part('account-devices', t('account.devices'), devices, logins),
+    devicesPart,
     part('account-delete', t('account.delete'), drop),
   );
 }

@@ -1040,6 +1040,8 @@ export class IrcClient {
     if (parent && batch.type === WHOIS_SESSION) parent.messages.push(...batch.messages.map((m) => ({ ...m, tags: { ...batch.tags, ...m.tags, [WHOIS_SESSION]: batch.params[0] ?? '' } })));
     if (parent) {
       if (whole) parent.messages.push(whole);
+      // (An answer about several users: a batch for each in that of the label.)
+      else if (batch.type === 'obby.world/whois') parent.messages.push(...batch.messages);
       return;
     }
     const answer = batch.type === 'labeled-response' || batch.type === 'obby.world/whois';

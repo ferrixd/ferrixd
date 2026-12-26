@@ -517,8 +517,10 @@ function connectionSection(scope: Scope, options: SettingsOptions): HTMLElement 
   scope.onCleanup(() => (alive = false));
   void client.request('WHOIS', [client.nick.peek()]).then((reply) => {
     if (!alive) return;
-    // (Without such a list, one line for the whole user.)
-    const mine = whoisSessions(reply).find(isHere) ?? reply;
+    // (Without such a list, one line for the whole user. With one, but this
+    // connection not in it, what another one has says nothing about this.)
+    const sessions = whoisSessions(reply);
+    const mine = sessions.length ? (sessions.find(isHere) ?? []) : reply;
     const secure = mine.find((m) => m.command === '671');
     const text = secure?.params.at(-1) ?? '';
     const group = /post-quantum key exchange (\S+)/.exec(text)?.[1];
