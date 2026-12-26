@@ -1831,27 +1831,57 @@ impl Server {
         *self.multiclient.write() = policy;
     }
 
-    /// The local user a connection logged in to `account` should attach to
+    /// The local user the logged-in connection `conn` should attach to
     /// (multiclient), if any: a registered user on this server logged in to
     /// the same account, with room for another connection.
     #[must_use]
-    pub fn multiclient_target(&self, account: &str, conn_id: u64) -> Option<Arc<ClientEntry>> {
+    pub fn multiclient_target(&self, conn: &ClientEntry) -> Option<Arc<ClientEntry>> {
         let policy = self.multiclient.read().clone();
         if !policy.enabled {
             return None;
         }
-        let folded = self.fold(account);
+        let login = conn.data.lock().login()?;
         self.clients.iter().find_map(|entry| {
-            if entry.id == conn_id || entry.has_ended() {
+            if entry.id == conn.id || entry.has_ended() {
                 return None;
             }
             let d = entry.data.lock();
-            let same = d.registered
-                && !d.service
-                && d.account.as_deref().is_some_and(|a| self.fold(a) == folded);
+            let same = d.registered && !d.service && self.same_account(&d, &login);
             drop(d);
             (same && entry.live_connections() < policy.max_connections).then(|| entry.clone())
         })
+    }
+
+    /// Whether `user` is logged in to the very account that `login` was to,
+    /// not to another one that had or has its name, and both logins count.
+    fn same_account(&self, user: &ClientData, login: &Login) -> bool {
+        user.login().is_some_and(|theirs| {
+            theirs.created_ms == login.created_ms
+                && self.fold(&theirs.account) == self.fold(&login.account)
+                && !self.login_ended(&theirs)
+                && !self.login_ended(login)
+        })
+    }
+
+    /// Whether the account that `login` was to is there no more.
+    pub(crate) fn login_ended(&self, login: &Login) -> bool {
+        self.config_login_ended(&login.account, login.created_ms, login.began)
+            || self.registered_login_ended(&login.account, login.created_ms)
+    }
+
+    /// Attach `conn` to `user` ([`Self::multiclient_target`] chose them), if
+    /// they are still logged in to the account that `conn` is: one step, so
+    /// that `conn` gets nothing that is for somebody else.
+    pub(crate) fn attach_device(&self, user: &ClientEntry, conn: &Arc<ClientEntry>) -> bool {
+        let Some(login) = conn.data.lock().login() else {
+            return false;
+        };
+        let data = user.data.lock();
+        let same = self.same_account(&data, &login);
+        if same {
+            user.attach(conn.clone());
+        }
+        same
     }
 
     /// Forget a connection entry's own nick claim and id index (it became an
@@ -11121,6 +11151,27 @@ impl crate::plugin::WorldView for Server {
                 })
                 .collect(),
         )
+    }
+}
+
+/// A login as it was made ([`ClientData::login`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Login {
+    account: String,
+    /// When the account was created: which one of that name it is.
+    created_ms: Option<u64>,
+    /// [`Server::config_removals`] when it began.
+    began: u64,
+}
+
+impl ClientData {
+    /// The login to the current account, if any.
+    pub(crate) fn login(&self) -> Option<Login> {
+        Some(Login {
+            account: self.account.clone()?,
+            created_ms: self.account_created_ms,
+            began: self.login_began,
+        })
     }
 }
 

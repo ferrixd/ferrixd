@@ -1051,14 +1051,22 @@ mod race_tests {
     /// theirs: that one is told nothing any more, and must not stay.
     #[tokio::test]
     async fn no_device_joins_a_user_that_is_leaving() {
+        for logged_out in [true, false] {
+            joining_a_user_that_is_leaving(logged_out).await;
+        }
+    }
+
+    async fn joining_a_user_that_is_leaving(logged_out: bool) {
         let config = format!("{}[multiclient]\nenabled = true\n", required(true));
         let server = server(&["bob"], &config);
         let mut phone = Client::connected(&server, "bob", "").await;
         let mut laptop = Client::login(&server, "bob", "", false).await;
-        let came = at(&server, "attach", |server| {
-            // What `Session::leave_without_account` does.
+        let came = at(&server, "attach", move |server| {
+            // What `Session::leave_without_account` does, or a `KILL`.
             let bob = server.find_client("bob").unwrap();
-            bob.data.lock().account = None;
+            if logged_out {
+                bob.data.lock().account = None;
+            }
             bob.request_kill("Account required");
         });
         laptop.send(&["CAP END", "PING :there"]).await;
@@ -1074,6 +1082,58 @@ mod race_tests {
         assert_eq!(bob.live_connections(), 1);
         assert_eq!(bob.data.lock().account.as_deref(), Some("bob"));
         assert_eq!(server.client_count(), 1);
+    }
+
+    /// The account is deleted and somebody else registers it. A device that
+    /// logged in to the old one is none of its new owner's, nor is a new one
+    /// of the old owner's, whenever that happens.
+    #[tokio::test]
+    async fn a_device_joins_only_a_user_of_the_very_same_account() {
+        let config = format!("{}[multiclient]\nenabled = true\n", required(false));
+        let register = |server: &Arc<Server>| {
+            let accounts = &server.accounts;
+            accounts.register("bob", "bob", None, None).unwrap();
+        };
+        // The old owner's device comes while the new owner is there: they
+        // are by the time it chooses, or once it has.
+        for point in ["register", "attach"] {
+            let server = server(&[], &config);
+            register(&server);
+            let _online = Client::connected(&server, "bob", "").await;
+            let mut old = Client::login(&server, "bob", "", false).await;
+            let bob = server.find_client("bob").unwrap();
+            let came = at(&server, point, move |server| {
+                assert!(server.drop_account("bob", None, true));
+                std::thread::sleep(Duration::from_millis(5));
+                register(server);
+                // The user is the new owner's by now.
+                let user = server.find_client("bob").unwrap();
+                assert!(user.take_forced_logout());
+                let created = server.accounts.info("bob").map(|i| i.created_ms);
+                user.data.lock().account_created_ms = created;
+            });
+            old.send(&["CAP END", "PING :there"]).await;
+            let got = old.until("PONG").await;
+            assert!(came.load(Ordering::SeqCst), "{point}");
+            assert!(!got.contains(" 001 "), "{point}: {got}");
+            assert_eq!(bob.live_connections(), 1, "{point}");
+        }
+        // The new owner's device comes while the old owner is still there.
+        let server = server(&[], &config);
+        register(&server);
+        let _online = Client::connected(&server, "bob", "").await;
+        let bob = server.find_client("bob").unwrap();
+        bob.data.lock().account_created_ms = Some(1);
+        let mut new = Client::login(&server, "bob", "", false).await;
+        new.send(&["CAP END", "PING :there"]).await;
+        let got = new.until("PONG").await;
+        assert!(!got.contains(" 001 "), "{got}");
+        assert_eq!(bob.live_connections(), 1);
+        // One of the same account still joins.
+        let created = server.accounts.info("bob").map(|i| i.created_ms);
+        bob.data.lock().account_created_ms = created;
+        let _second = Client::connected(&server, "bob", "").await;
+        assert_eq!(bob.live_connections(), 2);
     }
 
     /// Who has to leave because the account is gone does not get to run the

@@ -42,6 +42,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   login could still succeed.
 - **A login counts only while its account is there.** Whoever logged in before connecting
   stayed logged in if the account was deleted before the connection was registered.
+- **A device joins a user only if both are logged in to the very same account.** With
+  `[multiclient]`, an account that was registered again under the name of a deleted one
+  counted as the same.
 - **A user kept online by `always_on` ends with the account.** Without a connection, the
   user stayed after the account was deleted.
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,

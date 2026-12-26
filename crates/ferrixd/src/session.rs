@@ -1454,14 +1454,8 @@ impl Session {
 
     /// Whether this login was to an account that is there no more.
     pub(crate) fn login_ended(&self) -> bool {
-        let (account, created_ms, began) = {
-            let d = self.entry.data.lock();
-            (d.account.clone(), d.account_created_ms, d.login_began)
-        };
-        account.is_some_and(|a| {
-            self.server.config_login_ended(&a, created_ms, began)
-                || self.server.registered_login_ended(&a, created_ms)
-        })
+        let login = self.entry.data.lock().login();
+        login.is_some_and(|l| self.server.login_ended(&l))
     }
 
     /// Emit the post-registration burst (001–005, LUSERS, MOTD) and flip state.
@@ -1510,9 +1504,7 @@ impl Session {
 
         // Multiclient: a connection logged in to an account that is already
         // online here becomes another device of that user.
-        let account = self.entry.data.lock().account.clone();
-        if let Some(account) = &account
-            && let Some(user) = self.server.multiclient_target(account, self.conn.id)
+        if let Some(user) = self.server.multiclient_target(&self.conn)
             && self.attach_to(user)
         {
             return;
@@ -1592,12 +1584,15 @@ impl Session {
     /// drop this connection's own identity, take the user's, and replay its
     /// state — welcome burst, then every channel as a JOIN with topic and
     /// names — so the new device looks exactly like the others. `false`, and
-    /// nothing has changed, if the user ends just now.
+    /// nothing has changed, if the user ends just now or is not one of the
+    /// same account any more.
     fn attach_to(&mut self, user: Arc<ClientEntry>) -> bool {
         let reattached = user.live_connections() == 0;
         #[cfg(test)]
         self.server.race_hook.call("attach");
-        user.attach(self.conn.clone());
+        if !self.server.attach_device(&user, &self.conn) {
+            return false;
+        }
         // Whoever ended the user before this told its connections, and this
         // was none of them; from here on it is.
         if user.has_ended() {

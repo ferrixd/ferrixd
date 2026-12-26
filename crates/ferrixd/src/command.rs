@@ -3467,10 +3467,9 @@ impl Session {
             // the account whose user holds this nick is about to attach to
             // that user — let it name the nick it will share.
             if !self.registered
-                && let Some(account) = self.account()
                 && self
                     .server
-                    .multiclient_target(&account, self.conn.id)
+                    .multiclient_target(&self.conn)
                     .is_some_and(|user| self.server.fold(&user.nick()) == folded)
             {
                 self.entry.data.lock().nick = nick.to_owned();
