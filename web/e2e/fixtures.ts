@@ -60,6 +60,8 @@ export async function connect(page: Page, server: Ferrixd, nick: string): Promis
   await expect(page.getByRole('heading', { name: /^Welcome to/ })).toBeVisible();
 }
 
+/** Create an account and enter with it. With `remember`, a reload or another
+ * tab finds the login from here on. */
 export async function register(page: Page, server: Ferrixd, account: string, password: string, remember = false): Promise<void> {
   await page.goto(server.url);
   await page.getByRole('tab', { name: 'Create an account' }).click();
@@ -68,6 +70,9 @@ export async function register(page: Page, server: Ferrixd, account: string, pas
   if (remember) await page.locator('#login-remember').check();
   await page.locator('#login-panel button[type=submit]').click();
   await expect(page.locator('.shell')).toBeVisible();
+  // The app shows before the server has answered `REGISTER`. The login token
+  // (`LOGIN_TOKEN_PREFIX` in `src/irc/client.ts`) is asked for and saved after.
+  if (remember) await expect.poll(() => page.evaluate(() => localStorage.getItem('ferrix.login'))).toContain('fxlt1.');
 }
 
 /** Open (and join) a channel, or a conversation with someone, with the switcher. */
