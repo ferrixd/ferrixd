@@ -74,6 +74,8 @@ pub enum Cap {
     OperTag,
     /// `draft/metadata-3` — metadata on users and channels.
     Metadata3,
+    /// `obsidianirc/cmdslist` — which commands the client can use.
+    CmdsList,
 }
 
 impl Cap {
@@ -114,6 +116,7 @@ impl Cap {
         Cap::E2ee,
         Cap::WebPush,
         Cap::OperTag,
+        Cap::CmdsList,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -161,6 +164,7 @@ impl Cap {
             Cap::E2ee => "ferrix.chat/e2ee",
             Cap::WebPush => "draft/webpush",
             Cap::OperTag => "draft/oper-tag",
+            Cap::CmdsList => "obsidianirc/cmdslist",
         }
     }
 

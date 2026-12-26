@@ -12385,3 +12385,115 @@ async fn a_multiline_batch_of_a_bot_is_tagged_on_linked_servers() {
         }
     }
 }
+
+/// The changes in the next `obsidianirc/cmdslist` batch.
+async fn command_changes(conn: &mut Conn) -> Vec<String> {
+    let opened = conn.expect(" obsidianirc/cmdslist").await;
+    let opener = opened.lines().last().unwrap();
+    let (_, reference) = opener.split_once("BATCH +").unwrap();
+    let reference = reference.split(' ').next().unwrap().to_owned();
+    let batch = conn.expect(&format!("BATCH -{reference}")).await;
+    let tagged = format!("@batch={reference} :irc.test CMDSLIST ");
+    batch
+        .lines()
+        .take_while(|line| !line.contains("BATCH -"))
+        .flat_map(|line| {
+            assert!(line.len() <= 510, "{line}");
+            let list = line.strip_prefix(&tagged);
+            list.unwrap_or_else(|| panic!("{line}")).split(' ')
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_client_learns_which_commands_it_can_use() {
+    let ctx = context_with_config(
+        "[[operator_classes]]\nname = \"helper\"\nprivileges = [\"kill\", \"kline\"]\n\
+         [[operators]]\nname = \"root\"\npassword = \"pw\"\nclass = \"helper\"\n",
+    );
+    let mut c = Conn::spawn(ctx.clone(), 13501);
+    c.send("CAP REQ :batch obsidianirc/cmdslist labeled-response")
+        .await;
+    c.send("NICK cmds").await;
+    c.send("USER c 0 * :c").await;
+    c.send("CAP END").await;
+    let burst = c.expect(" 422 ").await;
+    assert!(!burst.contains("CMDSLIST"), "after the welcome: {burst}");
+    let all = command_changes(&mut c).await;
+    for name in ["+join", "+privmsg", "+oper", "+register", "+chathistory"] {
+        assert!(all.iter().any(|c| c == name), "{name} in {all:?}");
+    }
+    for name in [
+        "kill", "kline", "rehash", "call", "webpush", "pass", "users", "search",
+    ] {
+        assert!(!all.contains(&format!("+{name}")), "{name} in {all:?}");
+    }
+
+    // The commands of the class appear and go away with the status. The
+    // answer to a labeled command does not contain them.
+    c.send("@label=up OPER root pw").await;
+    let answer = c.expect(" obsidianirc/cmdslist").await;
+    assert!(answer.contains("label=up"), "{answer}");
+    assert_eq!(
+        c.expect("CMDSLIST")
+            .await
+            .trim_end()
+            .split_once("CMDSLIST ")
+            .unwrap()
+            .1,
+        "+kill +kline +unkline"
+    );
+    c.send("MODE cmds -o").await;
+    assert_eq!(
+        command_changes(&mut c).await,
+        ["-kill", "-kline", "-unkline"]
+    );
+
+    // A runtime switch, and a reload of the configuration.
+    ctx.server.set_setting("calls", "on").unwrap();
+    assert_eq!(command_changes(&mut c).await, ["+call"]);
+    ctx.server.set_setting("registration", "off").unwrap();
+    assert_eq!(command_changes(&mut c).await, ["-register"]);
+    let more = parse_config("[e2ee]\nenabled = true\n").unwrap();
+    ctx.server.apply_config(&more).unwrap();
+    assert_eq!(command_changes(&mut c).await, ["+keys"]);
+    ctx.server.apply_config(&more).unwrap();
+    assert!(!c.sync().await.contains("CMDSLIST"), "nothing changed");
+
+    // Taken again after registration, the list starts anew.
+    reply(&mut c, "CAP REQ :-obsidianirc/cmdslist").await;
+    ctx.server.set_setting("calls", "off").unwrap();
+    assert!(!c.sync().await.contains("CMDSLIST"));
+    c.send("CAP REQ :obsidianirc/cmdslist").await;
+    let again = command_changes(&mut c).await;
+    assert!(again.contains(&"+join".to_owned()), "{again:?}");
+    assert!(!again.contains(&"+call".to_owned()), "{again:?}");
+
+    // Not without `batch`, which frames it.
+    let mut bare = Conn::spawn(ctx.clone(), 13502);
+    bare.register_caps("bare", "obsidianirc/cmdslist").await;
+    bare.expect(" 422 ").await;
+    assert!(!bare.sync().await.contains("CMDSLIST"));
+}
+
+#[tokio::test]
+async fn every_device_learns_about_an_operator_status() {
+    let ctx = context_with_config(
+        "[multiclient]\nenabled = true\n[[accounts]]\nname = \"ann\"\npassword = \"pw\"\n\
+         [[operators]]\nname = \"root\"\npassword = \"pw\"\n",
+    );
+    let caps = "batch obsidianirc/cmdslist";
+    let mut one = Conn::spawn(ctx.clone(), 13503);
+    sasl_register_caps(&mut one, "ann", "pw", caps).await;
+    command_changes(&mut one).await;
+    let mut two = Conn::spawn(ctx.clone(), 13504);
+    sasl_register_caps(&mut two, "ann", "pw", caps).await;
+    let all = command_changes(&mut two).await;
+    assert!(all.contains(&"+join".to_owned()), "{all:?}");
+    one.send("OPER root pw").await;
+    for conn in [&mut one, &mut two] {
+        let changes = command_changes(conn).await;
+        assert!(changes.contains(&"+die".to_owned()), "{changes:?}");
+    }
+}

@@ -2136,6 +2136,7 @@ impl Server {
         }
         self.apply_toggles();
         self.announce_cap_changes(&before);
+        self.sync_all_commands();
         if let Some(path) = self.overrides_path.read().clone() {
             // The change is already live; say so rather than suggest it failed.
             self.overrides
@@ -6691,6 +6692,7 @@ impl Server {
         };
         self.apply_toggles();
         self.announce_cap_changes(&offered_before);
+        self.sync_all_commands();
 
         // Self-registered accounts survive a REHASH: re-apply the persisted set
         // on top of the config seed (config-defined names win on collision).
@@ -10455,6 +10457,9 @@ pub struct ClientEntry {
     pub nudge: Notify,
     forced_nick: Mutex<Option<ForcedNick>>,
     forced_logout: AtomicBool,
+    /// Which commands this connection was told it can use (see
+    /// [`Server::sync_commands`]); `None` before the first list.
+    pub(crate) commands_told: Mutex<Option<u128>>,
     /// Orders the user's identity against its multiline messages: held by
     /// a nick change and by a batch from its first line to its relay, so
     /// linked servers get the batch under the source they still know.
@@ -10503,6 +10508,7 @@ impl ClientEntry {
             nudge: Notify::new(),
             forced_nick: Mutex::new(None),
             forced_logout: AtomicBool::new(false),
+            commands_told: Mutex::new(None),
             data: Mutex::new(ClientData::new(host)),
         });
         (entry, rx)
