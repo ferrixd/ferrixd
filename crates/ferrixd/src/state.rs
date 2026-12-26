@@ -9355,6 +9355,32 @@ impl Server {
         crate::history::pair_key(&self.dm_identity(nick), &self.dm_identity_lookup(target))
     }
 
+    /// The users here to tell, besides the sender, that the direct messages
+    /// `removed` to `target` were redacted: the one with that nick. Encrypted
+    /// ones are for an account: all its users, who may have them under
+    /// another nick (see [`Self::keep_sealed`]), or from the history.
+    pub(crate) fn redaction_recipients(
+        &self,
+        target: &str,
+        removed: &[Arc<crate::history::StoredMessage>],
+    ) -> Vec<Arc<ClientEntry>> {
+        let named = self.find_client(&self.fold(target));
+        let mut users: Vec<_> = named.into_iter().collect();
+        let sealed =
+            |m: &Arc<crate::history::StoredMessage>| crate::e2ee::stored_tag(&m.text).is_some();
+        if removed.iter().any(sealed)
+            && let Some(account) = self.dm_identity_lookup(target).strip_prefix("a:")
+        {
+            for user in self.local_users_of_account(account) {
+                if users.iter().all(|known| known.id != user.id) {
+                    users.push(user);
+                }
+            }
+        }
+        users.retain(|user| user.caps().has(crate::cap::Cap::MessageRedaction));
+        users
+    }
+
     /// Apply a message redaction arriving over a link: delete the message from
     /// local history and tell capable local clients (draft/message-redaction).
     pub fn remote_redact(&self, source: &str, target: &str, msgid: &str, reason: &str) {
@@ -9525,12 +9551,19 @@ impl Server {
             // A DM redaction: the pair key is symmetric between the author and
             // the local target.
             let pair = self.redacted_dm_key(&mask, target);
-            let ids = shown(self.history.redact_all(&pair, msgid));
-            if let Some(dest) = self.find_client(&self.fold(target))
-                && dest.caps().has(crate::cap::Cap::MessageRedaction)
-            {
+            let removed = self.history.redact_all(&pair, msgid);
+            let named = self.fold(target);
+            let users = self.redaction_recipients(target, &removed);
+            let ids = shown(removed);
+            for user in users {
+                let nick = user.nick();
+                let to = if self.fold(&nick) == named {
+                    target
+                } else {
+                    &nick
+                };
                 for id in &ids {
-                    crate::deliver::to_client(&dest, &build(target, id));
+                    crate::deliver::to_client(&user, &build(to, id));
                 }
             }
         }

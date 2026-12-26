@@ -5611,6 +5611,76 @@ async fn an_encrypted_message_waits_for_an_account_that_is_away() {
     assert!(!got.contains("plain") && !got.contains(&three), "{got}");
 }
 
+/// An encrypted message is for an account, whatever nicks its users have, and
+/// so is its deletion.
+#[tokio::test]
+async fn the_deletion_of_an_encrypted_message_reaches_every_user_of_the_account() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    a.send("CAP REQ :draft/message-redaction").await;
+    a.expect("ACK").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("QUIT").await;
+    b.expect("ERROR").await;
+    let mut users = Vec::new();
+    for (port, nick, caps) in [
+        (9997, "robert", "message-tags draft/message-redaction"),
+        (9998, "rob", "message-tags draft/message-redaction"),
+        (9999, "bert", "message-tags"),
+    ] {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        c.send(&format!("CAP REQ :{caps}")).await;
+        c.expect("ACK").await;
+        sasl_register(&mut c, "bob", pw("pw"), nick).await;
+        users.push((nick, c));
+    }
+    let id_of = |line: &str| {
+        let id = line.split("msgid=").last().unwrap();
+        id.split([';', ' ']).next().unwrap().to_owned()
+    };
+    let redacted = async |c: &mut Conn| {
+        c.send("PING :there").await;
+        let got = c.expect("PONG").await;
+        let lines = got.lines().filter(|l| l.contains(" REDACT "));
+        lines
+            .map(|l| l.split(" REDACT ").nth(1).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // Nobody has the nick "bob"; then somebody of the account has it.
+    for (mark, present) in [("one", false), ("two", true)] {
+        if present {
+            users[1].1.send("NICK bob").await;
+            users[1].1.expect("NICK").await;
+            users[1].0 = "bob";
+        }
+        let sealed = ciphertext(mark);
+        a.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG bob :x"))
+            .await;
+        let id = id_of(&a.expect(&sealed).await);
+        a.send(&format!("REDACT bob {id} :oops")).await;
+        a.expect(&format!("REDACT bob {id}")).await;
+        for (nick, c) in &mut users {
+            let want = match *nick {
+                "bert" => Vec::new(),
+                nick => vec![format!("{nick} {id} :oops")],
+            };
+            assert_eq!(redacted(c).await, want, "{mark} {nick}");
+        }
+    }
+    // What is not encrypted went to the nick only.
+    a.send("PRIVMSG bob :plain").await;
+    let id = id_of(&a.expect("PRIVMSG bob :plain").await);
+    a.send(&format!("REDACT bob {id}")).await;
+    a.expect(&format!("REDACT bob {id}")).await;
+    for (nick, c) in &mut users {
+        let want = match *nick {
+            "bob" => vec![format!("bob {id}")],
+            _ => Vec::new(),
+        };
+        assert_eq!(redacted(c).await, want, "{nick}");
+    }
+}
+
 /// The value of the `ferrix.chat/data` tags of the `KEYS <verb>` lines in
 /// `text`, put together.
 fn key_pieces(text: &str, verb: &str) -> String {

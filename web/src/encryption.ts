@@ -534,11 +534,12 @@ export class Encryption {
   }
 
   /** The server's history of `buffer` has the messages `ids` and no others
-   * after `from` up to `until`. */
+   * after `from` up to `until`. That says nothing about messages of other
+   * conversations; of an unknown one, no message is known to be missing. */
   forgetOthers(buffer: Buffer, ids: ReadonlySet<string>, from: number, until: number): void {
     void this.queue(async () => {
       const engine = await this.running();
-      await engine?.forgetOthers((kept) => this.fits(buffer, kept)(kept.content.to), ids, from, until);
+      await engine?.forgetOthers(({ content }) => this.holds(buffer, content.to), ids, from, until);
     }).catch((err: unknown) => console.warn('Could not look for deleted messages', err));
   }
 
@@ -557,6 +558,13 @@ export class Encryption {
     if (buffer.kind !== 'query' || this.client.fold(nick) !== this.client.fold(buffer.name.peek())) return false;
     const known = this.memory().peers[this.client.fold(nick)];
     return known !== undefined && known !== this.client.fold(account);
+  }
+
+  /** Whether `to` is this very conversation, whoever wrote. */
+  private holds(buffer: Buffer, to: Place): boolean {
+    if (buffer.kind === 'channel') return this.fits(buffer, {})(to);
+    const place = this.place(buffer);
+    return place !== null && samePlace(to, place);
   }
 
   /** Whether a message that names `to` belongs into this conversation. */

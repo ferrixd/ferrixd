@@ -911,6 +911,94 @@ test('a message deleted while the page was closed is not found any more', async 
   expect(reaction).toMatchObject({ ok: true, content: { react: '🎉' } });
 });
 
+test('what is missing in the history of one is not deleted from that of another', async () => {
+  const network = new Network();
+  const [bob, carol] = [await device(network, 'bob'), await device(network, 'carol')];
+  const first = await setup(network, { online: { bob: 'bob', carol: 'carol' } });
+  const line = async (from: Engine, name: string, id: string, n: number) => {
+    const value = await from.seal({ to: name === 'bob' ? ME_BOB : dmPlace('me', name), text: `${id} treasure` }, ['me'], true);
+    return `time=${new Date(Date.UTC(2026, 0, n)).toISOString()};msgid=${id};account=${name};${MESSAGE_TAG}=${value} :${name}!u@h PRIVMSG me :${FALLBACK_TEXT}`;
+  };
+  const all = [await line(bob, 'bob', 'b1', 1), await line(carol, 'carol', 'c2', 2), await line(bob, 'bob', 'b3', 3), await line(bob, 'bob', 'b4', 4)];
+  first.feed(...all.map((l) => `@${l}`));
+  await vi.waitFor(() => expect([first.texts('bob'), first.texts('carol')].map((t) => t.length)).toEqual([3, 1]));
+  const found = async () => (await first.mine.search(['treasure'], {}, 10)).map((k) => k.id).sort();
+  await first.chat.encryption.idle();
+  expect(await found()).toEqual(['b1', 'b3', 'b4', 'c2']);
+
+  const { chat, feed } = await setup(network, { online: {} }, first.mine);
+  query(chat, 'bob');
+  feed(':srv BATCH +h chathistory bob', `@batch=h;${all[0]!}`, `@batch=h;${all[3]!}`, ':srv BATCH -h');
+  await chat.encryption.idle();
+  await settled();
+  await chat.encryption.idle();
+  // Bob's third is gone, Carol's is not.
+  expect(await found()).toEqual(['b1', 'b4', 'c2']);
+});
+
+test('nothing is taken for deleted while it is unknown who a conversation is with', async () => {
+  const network = new Network();
+  await device(network, 'bob');
+  await device(network, 'carol');
+  const first = await setup(network, { online: { bob: 'bob', carol: 'carol' } });
+  const own = async (id: string, n: number, to: string) => {
+    const value = await first.mine.seal({ to: dmPlace('me', to), text: `${id} treasure` }, [to], true);
+    return `time=${new Date(Date.UTC(2026, 0, n)).toISOString()};msgid=${id};account=me;${MESSAGE_TAG}=${value} :me!u@h PRIVMSG ${to} :${FALLBACK_TEXT}`;
+  };
+  const all = [await own('b1', 1, 'bob'), await own('c2', 2, 'carol'), await own('b3', 3, 'bob')];
+  first.feed(...all.map((l) => `@${l}`));
+  await vi.waitFor(() => expect([first.texts('bob'), first.texts('carol')].map((t) => t.length)).toEqual([2, 1]));
+  await first.chat.encryption.idle();
+  const found = async () => (await first.mine.search(['treasure'], {}, 10)).map((k) => k.id).sort();
+  expect(await found()).toEqual(['b1', 'b3', 'c2']);
+
+  // As on another device, which does not know Bob's account yet.
+  forgetEncryption();
+  localStorage.clear();
+  const { chat, feed } = await setup(network, { online: {} }, first.mine);
+  expect(chat.encryption.peerOf(query(chat, 'bob'))).toBeUndefined();
+  feed(':srv BATCH +h chathistory bob', `@batch=h;${all[0]!}`, `@batch=h;${all[2]!}`, ':srv BATCH -h');
+  await chat.encryption.idle();
+  await settled();
+  await chat.encryption.idle();
+  expect(await found()).toEqual(['b1', 'b3', 'c2']);
+});
+
+test('a message of the same time as the last one of a page is not taken for deleted', async () => {
+  const network = new Network();
+  const bob = await device(network, 'bob');
+  const first = await setup(network);
+  const line = async (id: string, n: number) => {
+    const value = await bob.seal({ to: ME_BOB, text: `${id} treasure` }, ['me'], true);
+    return `time=${new Date(Date.UTC(2026, 0, n)).toISOString()};msgid=${id};account=bob;${MESSAGE_TAG}=${value} :bob!u@h PRIVMSG me :${FALLBACK_TEXT}`;
+  };
+  // The page ends between the two of the third.
+  const all = [await line('m1', 1), await line('m2', 2), await line('m3', 3), await line('m4', 3)];
+  first.feed(...all.map((l) => `@${l}`));
+  await vi.waitFor(() => expect(first.texts('bob')).toHaveLength(4));
+  const found = async () => (await first.mine.search(['treasure'], {}, 10)).map((k) => k.id).sort();
+  const page = [':srv BATCH +h chathistory bob', `@batch=h;${all[0]!}`, `@batch=h;${all[2]!}`, ':srv BATCH -h'];
+  const done = async (chat: Chat) => {
+    await chat.encryption.idle();
+    await settled();
+    await chat.encryption.idle();
+  };
+
+  // Not shown, as after a reload: what is kept decrypted stays.
+  const second = await setup(network, {}, first.mine);
+  query(second.chat, 'bob');
+  second.feed(...page);
+  await done(second.chat);
+  expect(await found()).toEqual(['m1', 'm3', 'm4']);
+
+  // Shown: it stays on the screen as well.
+  first.feed(...page);
+  await done(first.chat);
+  expect(await found()).toEqual(['m1', 'm3', 'm4']);
+  const redacted = first.chat.find('bob')!.lines.value.filter((l) => l.redacted).map((l) => l.msgid);
+  expect(redacted).toEqual(['m2']);
+});
+
 test('a message deleted while one was away is forgotten here, too', async () => {
   const network = new Network();
   const bob = await device(network, 'bob');

@@ -844,6 +844,24 @@ async fn an_encrypted_message_waits_wherever_the_account_logs_in() {
         (0..3).all(|n| kept(n).iter().map(|m| &m.msgid).eq([&ids[1]]))
     })
     .await;
+
+    // Taken back from one who is there under another nick, two servers away.
+    let mut bob = net.sasl_client(2, "bob", pw("secret-pass-1")).await;
+    bob.run(caps).await;
+    bob.run("NICK robert").await;
+    net.converged().await;
+    alice
+        .send(&format!(
+            "@+ferrix.chat/e2ee={} PRIVMSG bob :hidden",
+            sealed("three")
+        ))
+        .await;
+    alice.expect(&sealed("three")).await;
+    let got = bob.expect(&sealed("three")).await;
+    let id = got.split("msgid=").last().unwrap();
+    let id = id.split([';', ' ']).next().unwrap().to_owned();
+    alice.run(&format!("REDACT bob {id}")).await;
+    bob.expect(&format!("REDACT robert {id}")).await;
 }
 
 /// Log a registered connection in to `account`.

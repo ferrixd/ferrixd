@@ -1498,7 +1498,8 @@ export class Chat {
     buffer.gap = null;
     buffer.request = null;
     const known = new Set(buffer.lines.peek().map((l) => l.msgid));
-    const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0);
+    // (More messages of the page's last millisecond may be on the next one.)
+    const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0) - 1;
     batch(() => {
       for (const id of deletedIn(buffer.lines.peek(), page, until)) {
         buffer.update(id, redacted);

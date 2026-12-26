@@ -9237,20 +9237,26 @@ impl Session {
                 // Removed meanwhile by another REDACT: still named.
                 removed.push(stored);
             }
+            let recipients = self.server.redaction_recipients(target, &removed);
             for shown in removed.iter().map(|m| m.msgid.as_str()) {
-                let mut line = Line::user(&nick, &user, &host)
-                    .command("REDACT")
-                    .param(target)
-                    .param(shown);
-                if !reason.is_empty() {
-                    line = line.trailing(reason);
-                }
-                let event = self.event(line.body());
-                if let Some(dest) = self.server.find_client(&folded_target)
-                    && dest.id != self.entry.id
-                    && dest.caps().has(Cap::MessageRedaction)
-                {
-                    deliver::to_client(&dest, &event);
+                let event_to = |to: &str| {
+                    let mut line = Line::user(&nick, &user, &host)
+                        .command("REDACT")
+                        .param(to)
+                        .param(shown);
+                    if !reason.is_empty() {
+                        line = line.trailing(reason);
+                    }
+                    self.event(line.body())
+                };
+                let event = event_to(target);
+                for dest in recipients.iter().filter(|d| d.id != self.entry.id) {
+                    let to = dest.nick();
+                    if self.server.fold(&to) == folded_target {
+                        deliver::to_client(dest, &event);
+                    } else {
+                        deliver::to_client(dest, &event_to(&to));
+                    }
                 }
                 if self.caps().has(Cap::MessageRedaction) {
                     self.deliver_self(&event);
