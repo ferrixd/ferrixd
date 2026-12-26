@@ -2257,6 +2257,7 @@ async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
         "#private",
         std::sync::Arc::new(ferrixd::history::StoredMessage {
             withheld_from: None,
+            bot: false,
             msgid: "reloaded".to_owned(),
             time_ms: 1,
             source: "alice!a@h".to_owned(),
@@ -12082,4 +12083,122 @@ async fn an_invite_outlasts_a_join_a_plugin_refused() {
     // Once only.
     reply(&mut bob, "PART #c").await;
     assert!(reply(&mut bob, "JOIN #c").await.contains(" 473 "));
+}
+
+/// The names of the tags on the first line of `text` that has `needle`,
+/// without the `batch` a line of a batch is in.
+fn tag_names(text: &str, needle: &str) -> std::collections::BTreeSet<String> {
+    let line = text
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle:?} in:\n{text}"));
+    let tags = line.strip_prefix('@').unwrap_or_else(|| panic!("{line}"));
+    let (tags, _) = tags.split_once(' ').unwrap();
+    tags.split(';')
+        .map(|tag| tag.split('=').next().unwrap_or(tag).to_owned())
+        .filter(|name| name != "batch")
+        .collect()
+}
+
+/// Send `target` one message of a line and one of two lines.
+async fn single_and_multiline(from: &mut Conn, target: &str) -> String {
+    from.sync().await;
+    from.send(&format!("PRIVMSG {target} :single")).await;
+    from.send(&format!("BATCH +m draft/multiline {target}"))
+        .await;
+    from.send(&format!("@batch=m PRIVMSG {target} :one")).await;
+    from.send(&format!("@batch=m PRIVMSG {target} :two")).await;
+    from.send("BATCH -m").await;
+    from.sync().await
+}
+
+const BOT_CAPS: &str = "batch draft/multiline message-tags server-time account-tag echo-message \
+                        draft/chathistory";
+
+#[tokio::test]
+async fn a_multiline_batch_of_a_bot_is_tagged_like_a_single_message() {
+    let dir = empty_dir("bot-multiline");
+    let db = dir.path().join("ferrixd.db");
+    let start = || {
+        let ctx = persistent_context(&db);
+        for account in ["abot", "bob"] {
+            ctx.server.accounts.set_password(account, pw("pw")).unwrap();
+        }
+        ctx
+    };
+    let ctx = start();
+    let mut abot = Conn::spawn(ctx.clone(), 13400);
+    sasl_register_caps(&mut abot, "abot", pw("pw"), BOT_CAPS).await;
+    let mut bob = Conn::spawn(ctx.clone(), 13401);
+    sasl_register_caps(&mut bob, "bob", pw("pw"), BOT_CAPS).await;
+    abot.send("MODE abot +B").await;
+    for conn in [&mut abot, &mut bob] {
+        conn.send("JOIN #t,&anon").await;
+        conn.expect("&anon :End of /NAMES").await;
+    }
+    let all = ["account", "bot", "msgid", "time"];
+    for target in ["#t", "bob"] {
+        let echo = single_and_multiline(&mut abot, target).await;
+        let live = bob.sync().await;
+        let replay = reply(&mut bob, &format!("CHATHISTORY LATEST {target} * 10")).await;
+        let replay = if target == "bob" {
+            // A conversation is named by the other side.
+            reply(&mut bob, "CHATHISTORY LATEST abot * 10").await
+        } else {
+            replay
+        };
+        for (what, got) in [("echo", &echo), ("live", &live), ("history", &replay)] {
+            let single = tag_names(got, ":single");
+            assert!(single.iter().eq(all), "{what} {target}: {got}");
+            assert_eq!(
+                tag_names(got, "draft/multiline"),
+                single,
+                "{what} {target}: {got}"
+            );
+        }
+    }
+
+    // A channel that hides who speaks does not say that it was a bot.
+    abot.send("MODE &anon +a").await;
+    let echo = single_and_multiline(&mut abot, "&anon").await;
+    let live = bob.sync().await;
+    let replay = reply(&mut bob, "CHATHISTORY LATEST &anon * 10").await;
+    for got in [&echo, &live, &replay] {
+        for needle in [":single", "draft/multiline"] {
+            assert!(tag_names(got, needle).iter().eq(["msgid", "time"]), "{got}");
+        }
+    }
+
+    // What was said before `-B` stays a bot's, also after a restart.
+    abot.send("MODE abot -B").await;
+    let echo = single_and_multiline(&mut abot, "#t").await;
+    assert!(!echo.contains(";bot"), "{echo}");
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    let mut bob = Conn::spawn(start(), 13402);
+    sasl_register_caps(&mut bob, "bob", pw("pw"), BOT_CAPS).await;
+    bob.send("JOIN #t").await;
+    let replay = reply(&mut bob, "CHATHISTORY LATEST abot * 10").await;
+    for needle in [":single", "draft/multiline"] {
+        assert!(tag_names(&replay, needle).iter().eq(all), "{replay}");
+    }
+}
+
+#[tokio::test]
+async fn a_multiline_batch_of_a_bot_is_tagged_on_linked_servers() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botml").await;
+    let mut abot = client(&hub_ctx, 13410, "abot", BOT_CAPS, &["#t"]).await;
+    abot.send("MODE abot +B").await;
+    let mut bob = client(&leaf_ctx, 13411, "bob", BOT_CAPS, &["#t"]).await;
+    abot.expect("bob!").await;
+    for target in ["#t", "bob"] {
+        single_and_multiline(&mut abot, target).await;
+        let live = bob.expect("BATCH -").await;
+        let other = if target == "bob" { "abot" } else { target };
+        let replay = reply(&mut bob, &format!("CHATHISTORY LATEST {other} * 10")).await;
+        for got in [&live, &replay] {
+            let single = tag_names(got, ":single");
+            assert!(single.iter().eq(["bot", "msgid", "time"]), "{got}");
+            assert_eq!(tag_names(got, "draft/multiline"), single, "{got}");
+        }
+    }
 }
