@@ -92,6 +92,9 @@ later than the page ends. Each one is a `TAGMSG` with the tag
 ::: tip For client authors
 Do not use a message with `draft/chathistory-context` as the selector for the next
 page. It can be newer than messages you have not loaded yet.
+
+Live messages can arrive between the lines of a long answer. They are newer than the
+answer: a reaction taken back live stays away, even if the answer still has it.
 :::
 
 `SEARCH` answers have no context messages.

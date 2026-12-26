@@ -10826,6 +10826,37 @@ fn page_of(answer: &str) -> Vec<String> {
         .collect()
 }
 
+/// What `SEARCH` finds is a message, as it was delivered: without what
+/// `CHATHISTORY` sends along with it.
+#[tokio::test]
+async fn a_search_finds_messages_without_their_reactions() {
+    let dir = empty_dir("search-context");
+    let ctx = persistent_context(&dir.path().join("ferrixd.db"));
+    let caps = "message-tags draft/chathistory batch echo-message soju.im/search";
+    let mut abot = client(&ctx, 13040, "abot", caps, &["#r"]).await;
+    reply(&mut abot, "MODE abot +B").await;
+    let first = msgid_in(&reply(&mut abot, "PRIVMSG #r :needle one").await, "needle");
+    reply(&mut abot, "MODE abot -B").await;
+    reply(&mut abot, "PRIVMSG #r :needle two").await;
+    let react = format!("@+draft/react=needle;+draft/reply={first} TAGMSG #r");
+    reply(&mut abot, &react).await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // The reaction is there, but not for a search.
+    let page = reply(&mut abot, "CHATHISTORY LATEST #r * 10").await;
+    assert_eq!(page_of(&page), ["needle one", "*[+needle]", "needle two"]);
+    for query in ["text=needle", "in=#r", "in=#r;text=needle"] {
+        let found = reply(&mut abot, &format!("SEARCH {query}")).await;
+        assert!(!found.contains("TAGMSG"), "{query}: {found}");
+        assert!(!found.contains("chathistory-context"), "{query}: {found}");
+        for (text, bot) in [("needle one", true), ("needle two", false)] {
+            let line = found.lines().find(|l| l.ends_with(text)).expect(text);
+            let tags = line.trim_start_matches('@').split(' ').next().unwrap();
+            assert_eq!(tags.split(';').any(|t| t == "bot"), bot, "{query}: {line}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn reactions_come_with_their_message_in_the_history() {
     let ctx = test_context();

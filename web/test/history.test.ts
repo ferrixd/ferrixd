@@ -92,6 +92,75 @@ describe('a long history', () => {
     expect(sent.at(-1)).toContain('AFTER #c msgid=m99');
   });
 
+  describe('a reaction taken back while a page with it is still coming', () => {
+    const said = (i: number) => `@batch=h;msgid=m${i};time=${formatTime(START + i * 1000)} :bob!b@h PRIVMSG #c :line ${i}`;
+    const change = (id: string, tag: string, more = '') => `@${more}msgid=${id};time=${formatTime(START + 5_000_000)};${tag};+draft/reply=m1 :bob!b@h TAGMSG #c`;
+    const stored = (id: string, tag: string) => change(id, tag, 'draft/chathistory-context;batch=h;');
+    const reactions = (c: Buffer) => c.lines.peek().find((l) => l.msgid === 'm1')?.reactions;
+    const ask = (chat: Chat, c: Buffer, request: object) => (chat as unknown as { askHistory: (b: Buffer, r: unknown) => void }).askHistory(c, request);
+    const open = () => {
+      const { chat, feed } = fakeChat();
+      feed(':srv 001 me :Welcome', ':me!u@h JOIN #c');
+      chat.select('#c');
+      return { chat, feed, c: chat.find('#c')! };
+    };
+
+    it('stays away where the message is not loaded yet', () => {
+      const { feed, c } = open();
+      feed(':srv BATCH +h chathistory #c', said(1), stored('r1', '+draft/react=x'), change('r2', '+draft/unreact=x'), ':srv BATCH -h');
+      expect(reactions(c)).toEqual({});
+    });
+
+    it('stays away where the message is loaded', () => {
+      const { chat, feed, c } = open();
+      feed(':srv BATCH +h chathistory #c', said(1), said(2), ':srv BATCH -h');
+      ask(chat, c, { kind: 'latest', from: null, gap: null });
+      feed(':srv BATCH +h chathistory #c', said(1), stored('r1', '+draft/react=x'), change('r2', '+draft/unreact=x'), said(2), ':srv BATCH -h');
+      expect(reactions(c)).toEqual({});
+    });
+
+    it('stays away where the page replaces what is loaded', () => {
+      const { chat, feed, c } = open();
+      feed(':srv BATCH +h chathistory #c', said(1), said(2), ':srv BATCH -h');
+      ask(chat, c, { kind: 'restart', from: null, gap: null });
+      feed(':srv BATCH +h chathistory #c', said(1), stored('r1', '+draft/react=x'), change('r2', '+draft/unreact=x'), said(2), ':srv BATCH -h');
+      expect(reactions(c)).toEqual({});
+    });
+
+    it('counts as the last word also when it changes more than once', () => {
+      for (const [last, shown] of [['+draft/react=x', { x: ['bob'] }], ['+draft/unreact=x', {}]] as const) {
+        const { chat, feed, c } = open();
+        feed(':srv BATCH +h chathistory #c', said(1), ':srv BATCH -h');
+        ask(chat, c, { kind: 'latest', from: null, gap: null });
+        const other = last === '+draft/react=x' ? '+draft/unreact=x' : '+draft/react=x';
+        // Before the answer begins, and within it.
+        feed(change('r2', last), change('r3', other), ':srv BATCH +h chathistory #c', said(1), stored('r1', '+draft/react=x'), change('r4', last), ':srv BATCH -h');
+        expect(reactions(c)).toEqual(shown);
+      }
+    });
+
+    it('leaves the reactions of others, and what only the page knows', () => {
+      const { chat, feed, c } = open();
+      feed(':srv BATCH +h chathistory #c', said(1), ':srv BATCH -h');
+      ask(chat, c, { kind: 'latest', from: null, gap: null });
+      const carol = stored('r5', '+draft/react=x').replace(':bob!b@h', ':carol!c@h');
+      feed(':srv BATCH +h chathistory #c', said(1), stored('r1', '+draft/react=x'), carol, stored('r6', '+draft/react=y'), change('r2', '+draft/unreact=x'), ':srv BATCH -h');
+      expect(reactions(c)).toEqual({ x: ['carol'], y: ['bob'] });
+    });
+
+    it('does not come back under an old nick, nor with a later page', () => {
+      const { chat, feed, c } = open();
+      feed(':bob!b@h JOIN #c', ':srv BATCH +h chathistory #c', said(1), ':srv BATCH -h');
+      ask(chat, c, { kind: 'latest', from: null, gap: null });
+      feed(change('r2', '+draft/react=z'), ':bob!b@h NICK rob', ':srv BATCH +h chathistory #c', said(1), ':srv BATCH -h');
+      expect(reactions(c)).toEqual({ z: ['rob'] });
+      // What was answered before says nothing about the next page.
+      ask(chat, c, { kind: 'latest', from: null, gap: null });
+      feed(':srv BATCH +h chathistory #c', said(1), stored('r7', '+draft/react=z'), ':srv BATCH -h');
+      expect(c.meanwhile).toEqual([]);
+    });
+  });
+
   it('is not asked for the log of the server, which goes on while it is read', () => {
     const { chat, feed } = withHistory(0);
     const { server } = chat;

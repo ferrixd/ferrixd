@@ -164,6 +164,9 @@ export class Buffer {
   gap: Gap | null = null;
   /** The history request that is out or failed. */
   request: HistoryRequest | null = null;
+  /** The reactions set and taken back since that request: newer than those
+   * in its answer, which can come after them (it is sent as it is read). */
+  meanwhile: Reaction[] = [];
   /** The ends of the window where they are not a line (a page can start with
    * a reaction, say). */
   start: Cursor | null = null;
@@ -1138,7 +1141,10 @@ export class Chat {
       else this.ownReacts.delete(ownKey);
     }
     if (react) this.noteReaction(bufferKey, target, react, nick);
-    if (buffer.loose.first(msg.tags.msgid)) this.reacted(buffer, { target, emoji, nick, on: Boolean(react) });
+    if (!buffer.loose.first(msg.tags.msgid)) return;
+    const reaction = { target, emoji, nick, on: Boolean(react) };
+    if (buffer.request) buffer.meanwhile.push(reaction);
+    this.reacted(buffer, reaction);
   }
 
   /** Show a reaction with its message, or keep it until that is loaded. */
@@ -1285,12 +1291,17 @@ export class Chat {
       if (loose) lines[at] = { ...lines[at]!, reactions: loose.reactions };
       return loose ? [[at, loose.later] as const] : [];
     });
-    for (const reaction of reactions) {
+    const apply = (reaction: Reaction) => {
       const at = loaded.get(reaction.target);
       if (at === undefined) this.reacted(buffer, reaction);
       else change(at, reaction);
-    }
+    };
+    reactions.forEach(apply);
     for (const [at, later] of known) for (const reaction of later) change(at, reaction);
+    // (Only what the page changed: a nick can be another one by now.)
+    const id = (r: Reaction) => JSON.stringify([r.target, r.emoji, this.client.fold(r.nick)]);
+    const touched = new Set(reactions.map(id));
+    for (const reaction of buffer.meanwhile.splice(0)) if (touched.has(id(reaction))) apply(reaction);
     return lines;
   }
 
@@ -1460,6 +1471,7 @@ export class Chat {
     const { kind, from, gap } = request;
     buffer.gap = gap;
     buffer.request = request;
+    buffer.meanwhile = [];
     buffer.setLoading(true);
     const [sub, at] = kind === 'before' || kind === 'after' ? [kind.toUpperCase(), from ? selector(from) : '*'] : ['LATEST', '*'];
     // Not sent: there will be no answer to wait for.
