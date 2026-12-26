@@ -249,6 +249,9 @@ async function main(): Promise<void> {
       return;
     }
     if (outcome.done !== 'VERIFICATION_REQUIRED') return start(login);
+    // Also if it was not so when the page was loaded (`REHASH`): the login
+    // screen has to take a code that is left for later.
+    config.emailVerification = true;
     show((scope) => {
       scope.onCleanup(() => done.abort());
       const step = verifyView(

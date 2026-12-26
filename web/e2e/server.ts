@@ -96,9 +96,15 @@ export class Ferrixd {
   readonly port: number;
 
   /** `registration`: more settings for `[account_registration]`. */
-  constructor(port: number, extra = '', registration = '') {
+  constructor(port: number, private readonly extra = '', registration = '') {
     this.port = port;
     writeFileSync(this.file, config(this.dir, port, extra, registration));
+  }
+
+  /** Other settings for `[account_registration]`, without a restart. */
+  reload(registration: string): void {
+    writeFileSync(this.file, config(this.dir, this.port, this.extra, registration));
+    this.process?.kill('SIGHUP');
   }
 
   /** Browsers treat `localhost` as a secure context: microphone, passkeys,

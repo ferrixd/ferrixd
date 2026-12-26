@@ -153,6 +153,38 @@ for (const [what, required] of [['before connecting', true], ['while connected',
   });
 }
 
+test('takes a code left for later also if codes are new to the server', async ({ page, server }, info) => {
+  const mail = info.outputPath('mail');
+  const changed = new Ferrixd(server.port + 5, '', 'required = true');
+  await changed.start();
+  try {
+    const account = unique('fay');
+    await page.goto(changed.url);
+    const enter = page.getByRole('button', { name: 'Enter the code from the e-mail' });
+    await expect(page.locator('#login-password')).toBeVisible();
+    await expect(enter).toBeHidden();
+    changed.reload(`required = true\nverification = "command"\ncommand = ["/bin/sh", "-c", "echo $FERRIXD_CODE > '${mail}'"]`);
+    await expect.poll(async () => (await (await page.request.get(`${changed.url}config.json`)).json()) as object).toMatchObject({ email_verification: true });
+    // The page still knows what it was told when it was loaded.
+    await page.getByRole('tab', { name: 'Create an account' }).click();
+    await page.locator('#login-account').fill(account);
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-email').fill('fay@example.org');
+    await page.locator('#login-panel button[type=submit]').click();
+    await page.getByRole('button', { name: 'Verify later' }).click();
+    await expect.poll(() => existsSync(mail) && readFileSync(mail, 'utf8').trim()).toBeTruthy();
+    await enter.click();
+    await page.locator('#verify-code').fill(readFileSync(mail, 'utf8').trim());
+    await page.getByRole('button', { name: 'Verify', exact: true }).click();
+    await page.locator('#login-nick').fill(account);
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-panel button[type=submit]').click();
+    await expect(page.locator('.sidebar')).toContainText(account);
+  } finally {
+    await changed.destroy();
+  }
+});
+
 test('takes a code that was left for later from the login screen', async ({ page, server }, info) => {
   const mail = info.outputPath('mail');
   const closed = new Ferrixd(server.port + 5, '', `required = true\nverification = "command"\ncommand = ["/bin/sh", "-c", "echo $FERRIXD_CODE > '${mail}'"]`);
