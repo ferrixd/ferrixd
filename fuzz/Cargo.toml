@@ -67,5 +67,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "bot_cmds"
+path = "fuzz_targets/bot_cmds.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

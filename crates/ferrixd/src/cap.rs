@@ -74,6 +74,8 @@ pub enum Cap {
     OperTag,
     /// `draft/metadata-3` — metadata on users and channels.
     Metadata3,
+    /// `draft/bot-cmds` — commands of bots (see [`crate::botcmds`]).
+    BotCmds,
 }
 
 impl Cap {
@@ -114,6 +116,7 @@ impl Cap {
         Cap::E2ee,
         Cap::WebPush,
         Cap::OperTag,
+        Cap::BotCmds,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -161,6 +164,7 @@ impl Cap {
             Cap::E2ee => "ferrix.chat/e2ee",
             Cap::WebPush => "draft/webpush",
             Cap::OperTag => "draft/oper-tag",
+            Cap::BotCmds => "draft/bot-cmds",
         }
     }
 
@@ -255,10 +259,16 @@ impl CapSet {
     /// Can a client with this set take what `cap` gates? Like [`Self::has`],
     /// but `draft/multiline` framing also needs `batch`: a client that
     /// negotiated only the former cannot read a `BATCH` line, so it is
-    /// treated as one without either and gets the lines one by one.
+    /// treated as one without either and gets the lines one by one. A batch of
+    /// `draft/bot-cmds` consists of tags, so it needs `message-tags` as well.
     #[must_use]
     pub const fn admits(self, cap: Cap) -> bool {
-        self.has(cap) && (!matches!(cap, Cap::Multiline) || self.has(Cap::Batch))
+        self.has(cap)
+            && match cap {
+                Cap::Multiline => self.has(Cap::Batch),
+                Cap::BotCmds => self.has(Cap::Batch) && self.has(Cap::MessageTags),
+                _ => true,
+            }
     }
 
     /// Does this client get metadata, in either version's format?
@@ -703,8 +713,17 @@ mod tests {
             "the matrix needs exactly one `sts` row"
         );
 
+        // Names with the prefix that are not from IRCv3 have to say so.
+        let tracked = include_str!("../../../ci/ircv3-drafts.toml");
+        let from_elsewhere = |name: &str| {
+            tracked
+                .split("[[spec]]")
+                .any(|s| s.contains(&format!("name = \"{name}\"\n")) && s.contains("\nrepo = "))
+        };
         for (name, status, spec) in &matrix {
-            let expected: &[&str] = if name.starts_with("draft/") {
+            let expected: &[&str] = if from_elsewhere(name) {
+                &["vendor"]
+            } else if name.starts_with("draft/") {
                 &["draft", "proposed"]
             } else if name.contains('/') {
                 &["vendor"]

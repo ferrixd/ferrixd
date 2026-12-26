@@ -18,7 +18,8 @@
 #
 # kind: cap | isupport | tag | batch | framework
 # status: draft | ratified | proposed (implemented from an open upstream pull
-# request; the watcher reports when its file lands upstream)
+# request; the watcher reports when its file lands upstream) | vendor (a
+# `draft/` name that is not from IRCv3: `repo` says where its text is)
 
 [[spec]]
 name = "draft/chathistory"
@@ -171,6 +172,14 @@ kind = "tag"
 path = "extensions/chathistory.md"
 status = "draft"
 pinned = "9f65105eda718666dbc6cf4409d2c68f2dd9c73f"
+
+[[spec]]
+name = "draft/bot-cmds"
+kind = "cap"
+repo = "obbyworld/extensions"
+path = "bot-tools-and-workflow.md"
+status = "vendor"
+pinned = "3881001943935b961d40026ee5304b1edf1e443b"
 
 [[spec]]
 name = "draft/ACCOUNTREQUIRED"

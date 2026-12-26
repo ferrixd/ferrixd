@@ -2,8 +2,8 @@
 """Check ferrixd's tracked IRCv3 draft specs against upstream.
 
 Reads ci/ircv3-drafts.toml and, for every entry, asks the GitHub API for the
-latest commit touching its file in ircv3/ircv3-specifications, then reads the
-file at that commit. Reports entries whose file
+latest commit touching its file in ircv3/ircv3-specifications (or in the
+repository its `repo` names), then reads the file at that commit. Reports entries whose file
 
   * changed since the pinned commit (or was never pinned),
   * no longer exists, or
@@ -51,17 +51,17 @@ def fetch(url: str, accept: str = "application/vnd.github+json") -> bytes | None
         raise
 
 
-def latest_commit(path: str) -> tuple[str, str] | None:
+def latest_commit(repo: str, path: str) -> tuple[str, str] | None:
     query = urllib.parse.urlencode({"path": path, "per_page": 1})
-    body = fetch(f"https://api.github.com/repos/{REPO}/commits?{query}")
+    body = fetch(f"https://api.github.com/repos/{repo}/commits?{query}")
     commits = json.loads(body or b"[]")
     if not commits:
         return None
     return commits[0]["sha"], commits[0]["commit"]["committer"]["date"]
 
 
-def spec_text(sha: str, path: str) -> str | None:
-    body = fetch(f"https://raw.githubusercontent.com/{REPO}/{sha}/{path}", accept="text/plain")
+def spec_text(repo: str, sha: str, path: str) -> str | None:
+    body = fetch(f"https://raw.githubusercontent.com/{repo}/{sha}/{path}", accept="text/plain")
     return body.decode("utf-8", "replace") if body is not None else None
 
 
@@ -82,18 +82,19 @@ def main() -> int:
     table_text = TABLE.read_text()
     specs = tomllib.loads(table_text)["spec"]
     findings: list[str] = []
-    cache: dict[str, tuple[str, str] | None] = {}
+    cache: dict[tuple[str, str], tuple[str, str] | None] = {}
 
     for spec in specs:
         name, path, pinned = spec["name"], spec["path"], spec.get("pinned", "")
-        if path not in cache:
-            cache[path] = latest_commit(path)
-        latest = cache[path]
+        repo = spec.get("repo", REPO)
+        if (repo, path) not in cache:
+            cache[repo, path] = latest_commit(repo, path)
+        latest = cache[repo, path]
         if spec.get("status") == "proposed":
             # Implemented from an open upstream pull request: nothing to
             # compare until the spec lands in the repository. (Its file may
             # exist already, with the version before.)
-            if latest is not None and not args.update and name in (spec_text(latest[0], path) or ""):
+            if latest is not None and not args.update and name in (spec_text(repo, latest[0], path) or ""):
                 findings.append(
                     f"- **{name}**: `{path}` is now upstream — review it against the implementation,"
                     ' set `status = "draft"` and pin it'
@@ -105,13 +106,13 @@ def main() -> int:
         sha, date = latest
         if args.update:
             continue
-        link = f"https://github.com/{REPO}/blob/{sha}/{path}"
+        link = f"https://github.com/{repo}/blob/{sha}/{path}"
         if not pinned:
             findings.append(f"- **{name}**: not pinned yet; upstream is [`{sha[:10]}`]({link}) ({date})")
         elif pinned != sha:
-            compare = f"https://github.com/{REPO}/compare/{pinned}...{sha}"
+            compare = f"https://github.com/{repo}/compare/{pinned}...{sha}"
             findings.append(f"- **{name}**: [`{path}`]({link}) changed since the pin ([diff]({compare}), {date})")
-        text = spec_text(sha, path)
+        text = spec_text(repo, sha, path)
         if text is not None and spec.get("status") == "draft":
             bare = ratified_hint(name, text)
             if bare:
@@ -120,7 +121,7 @@ def main() -> int:
     if args.update:
         out = table_text
         for spec in specs:
-            latest = cache.get(spec["path"])
+            latest = cache.get((spec.get("repo", REPO), spec["path"]))
             if latest is None:
                 continue
             pattern = re.compile(

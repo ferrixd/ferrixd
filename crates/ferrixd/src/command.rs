@@ -2117,7 +2117,8 @@ impl Session {
             let caps = self.caps();
             let multiline_ok =
                 kind == "draft/multiline" && caps.has(Cap::Multiline) && caps.has(Cap::Batch);
-            if !multiline_ok {
+            let bot_cmds = kind == crate::botcmds::BATCH_TYPE && caps.admits(Cap::BotCmds);
+            if !multiline_ok && !bot_cmds {
                 // The type is echoed only as a single valid token.
                 let shown = if !kind.is_empty()
                     && !kind.starts_with(':')
@@ -2172,6 +2173,16 @@ impl Session {
                 self.ignore_batch(name);
                 return;
             };
+            if bot_cmds && self.server.is_channel(split_status(&self.server, target).1) {
+                self.fail(
+                    "BATCH",
+                    "BOT_CMDS_INVALID",
+                    &[],
+                    "A list of commands goes to a user",
+                );
+                self.ignore_batch(name);
+                return;
+            }
             let bound = self.bind_batch_target(target);
             self.multiline = Some(MultilineBatch {
                 reference: name.to_owned(),
@@ -2187,6 +2198,7 @@ impl Session {
                 opened: std::time::Instant::now(),
                 closed_at: None,
                 bound,
+                bot_cmds: bot_cmds.then(Vec::new),
             });
         } else if let Some(name) = reference.strip_prefix('-') {
             match self.multiline.take() {
@@ -2215,7 +2227,11 @@ impl Session {
                         }
                         return;
                     }
-                    self.flush_multiline(batch);
+                    if batch.bot_cmds.is_some() {
+                        self.flush_bot_cmds(batch);
+                    } else {
+                        self.flush_multiline(batch);
+                    }
                 }
                 other => {
                     // Not the open batch: a refused one ends here (a
@@ -2225,6 +2241,53 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Deliver a completed batch of `draft/bot-cmds` to its target, in a batch
+    /// again: connections that cannot read one get nothing, because a piece
+    /// of a list is of no use.
+    fn flush_bot_cmds(&mut self, batch: MultilineBatch) {
+        let pieces = batch.bot_cmds.unwrap_or_default();
+        self.under_label(batch.label, |this| {
+            if pieces.is_empty() {
+                this.fail("BATCH", "BOT_CMDS_INVALID", &[], "The batch is empty");
+                return;
+            }
+            let tags = |piece: &String| format!("{}={piece}", crate::botcmds::LIST_TAG);
+            // The user it was opened for, under the nick it has now: not
+            // whoever took the old one.
+            let recipient = match &batch.bound {
+                Some(crate::session::BoundTarget::User(user)) => this.dm_recipient_nick(user),
+                _ => None,
+            };
+            let Some(target) = recipient.as_deref() else {
+                this.numeric(
+                    ERR_NOSUCHNICK,
+                    &[&batch.target],
+                    Some("No such nick/channel"),
+                );
+                return;
+            };
+            // All or nothing: half a list helps nobody.
+            let nick = this.entry.nick();
+            if !pieces
+                .iter()
+                .all(|piece| this.plugins_pass_tags(&nick, target, target, &tags(piece), true))
+            {
+                return;
+            }
+            let reference = this.server.history.next_msgid();
+            for (index, piece) in pieces.iter().enumerate() {
+                let part = crate::botcmds::Part {
+                    reference: reference.clone(),
+                    index,
+                    count: pieces.len(),
+                };
+                if !this.send_tags(target, tags(piece), Some(&part)) {
+                    return;
+                }
+            }
+        });
     }
 
     /// Record a message for `CHATHISTORY`. A line of the multiline batch
@@ -4758,6 +4821,17 @@ impl Session {
         if self.call_policy(msg, target) == calls::CallVerdict::Done {
             return;
         }
+        self.send_tags(target, tagstr, None);
+    }
+
+    /// Send `tagstr` to `target`, as a `part` of a batch if it is one (which
+    /// the plugins have seen then). Says whether the target was there.
+    fn send_tags(
+        &mut self,
+        target: &str,
+        tagstr: String,
+        part: Option<&crate::botcmds::Part>,
+    ) -> bool {
         let (nick, user, host) = self.identity();
         let source_mask = format!("{nick}!{user}@{host}");
         let echo = self.caps().has(Cap::EchoMessage);
@@ -4770,25 +4844,20 @@ impl Session {
         // TAGMSGs meant to last (`+draft/persist`, reactions, and taking a
         // reaction back with `+draft/unreact`) are kept in history and
         // replayed to event-playback clients.
-        let persist = tagstr.split(';').any(|t| {
-            matches!(
-                t.split('=').next(),
-                Some("+draft/persist" | "+draft/react" | "+draft/unreact")
-            )
-        });
+        let persist = crate::history::tags_are_kept(&tagstr);
 
         let (status, channel_name) = split_status(&self.server, target);
         if self.server.is_channel(channel_name) {
             let folded = self.server.fold(channel_name);
             let Some(channel) = self.server.find_channel(&folded) else {
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
-                return;
+                return false;
             };
             // The same rules as for PRIVMSG: tags are shown to the channel
             // and hold text, so whoever may not speak may not send them.
             if let Some((display, reason)) = self.channel_send_refusal(&channel, false) {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
-                return;
+                return false;
             }
             let (display, anonymous) = {
                 let d = channel.data.lock();
@@ -4796,7 +4865,7 @@ impl Session {
             };
             let wire_target = status_target(status, &display);
             if !self.plugins_pass_tags(&nick, &display, target, &tagstr, false) {
-                return;
+                return false;
             }
             // RFC 2811 `+a`: typing notices and reactions must not unmask the
             // sender either.
@@ -4851,8 +4920,8 @@ impl Session {
                 Some((msgid.as_str(), now_ms)),
             );
         } else {
-            if !self.plugins_pass_tags(&nick, target, target, &tagstr, true) {
-                return;
+            if part.is_none() && !self.plugins_pass_tags(&nick, target, target, &tagstr, true) {
+                return false;
             }
             let folded = self.server.fold(target);
             let Some(dest) = self.server.find_client(&folded) else {
@@ -4880,7 +4949,7 @@ impl Session {
                         &remote.server_sid,
                         &source_mask,
                         &remote.nick,
-                        &tagstr,
+                        &part.map_or_else(|| tagstr.clone(), |part| part.mark(&tagstr)),
                         Some((msgid.as_str(), now_ms)),
                     );
                     if echo && self.caps().has(Cap::MessageTags) {
@@ -4891,12 +4960,12 @@ impl Session {
                             .with_account(self.account())
                             .with_bot(is_bot)
                             .with_oper(is_oper);
-                        self.deliver_self(&event);
+                        self.echo_tags(event, part);
                     }
-                    return;
+                    return true;
                 }
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
-                return;
+                return false;
             };
             let event = Event::new(format!(":{source_mask} TAGMSG {}", dest.nick()))
                 .with_client_tags(tagstr.clone())
@@ -4926,10 +4995,26 @@ impl Session {
             // To oneself as to anyone: the delivered copy, plus the (labeled)
             // echo with echo-message — like PRIVMSG to oneself.
             if !silenced && dest.caps().has(Cap::MessageTags) {
-                deliver::to_client(&dest, &event);
+                match part {
+                    Some(part) => deliver::to_client_in_batch(&dest, &event, part),
+                    None => deliver::to_client(&dest, &event),
+                }
             }
             if echo && self.caps().has(Cap::MessageTags) {
-                self.deliver_self(&event);
+                self.echo_tags(event, part);
+            }
+        }
+        true
+    }
+
+    /// The echo of tags the client sent, in a batch if they are `part` of one.
+    fn echo_tags(&self, event: Event, part: Option<&crate::botcmds::Part>) {
+        match part {
+            None => self.deliver_self(&event),
+            Some(part) => {
+                for event in event.in_batch(part) {
+                    self.deliver_own_capped(&event, true, Cap::BotCmds);
+                }
             }
         }
     }
@@ -9633,6 +9718,7 @@ mod batch_recipient_tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: session.bind_batch_target(target),
+            bot_cmds: None,
         });
     }
 
