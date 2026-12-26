@@ -519,7 +519,8 @@ up to 4000 characters, as base64url in a tag:
 - To the server: `KEYS DATA` starts anew, `@+ferrix.chat/data=<piece> KEYS DATA` adds a
   piece. `KEYS PUBLISH <device> @` and `KEYS PREKEYS <device> @` then use the pieces
   (the latter: keys separated by spaces). At most 384 KiB. A line with a piece counts 0.1 in the
-  flood limit.
+  flood limit. If a piece or a `TO` is refused, `FAIL` comes for it at once. The command that uses
+  them has one answer of its own: with `labeled-response` a client knows which one, also when it is late.
 - To the client: `@ferrix.chat/data=<piece> KEYS BUNDLE <account> <device> <n>/<m>`.
 
 **The mailbox** <Maturity since="1.17" /> keeps handshakes for devices that are away:

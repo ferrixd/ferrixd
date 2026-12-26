@@ -5621,6 +5621,56 @@ async fn long_keys_travel_in_pieces_and_device_changes_are_announced() {
     b.expect("FAIL KEYS INVALID_DATA").await;
 }
 
+/// A client tells by the label which upload an answer is for: each has
+/// exactly one line with it, also where the same login hears of the change.
+#[tokio::test]
+async fn an_upload_is_answered_under_its_label() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let _b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    a.send("CAP REQ :labeled-response").await;
+    a.expect("ACK").await;
+    a.send("KEYS DEVICES alice").await;
+    a.expect("KEYS ENDDEVICES alice").await;
+
+    let json = r#"{"identity_key":"SWQ","signed_prekey":"U1BL","signature":"U2ln"}"#;
+    upload(&mut a, &B64.encode(json)).await;
+    a.send("@label=p1 KEYS PUBLISH laptop @").await;
+    let got = a.sync().await;
+    let labelled: Vec<_> = got.lines().filter(|l| l.contains("label=")).collect();
+    assert_eq!(labelled.len(), 1, "{got}");
+    assert!(
+        labelled[0].contains("label=p1") && labelled[0].contains("KEYS PUBLISHED laptop"),
+        "{got}"
+    );
+
+    upload(&mut a, "V2VsY29tZQ").await;
+    a.send("KEYS TO bob/phone").await;
+    a.send("@label=s1 KEYS SEND").await;
+    a.send("@label=s2 KEYS SEND").await;
+    let got = a.sync().await;
+    let labelled: Vec<_> = got.lines().filter(|l| l.contains("label=")).collect();
+    assert_eq!(labelled.len(), 2, "{got}");
+    assert!(
+        labelled[0].contains("label=s1") && labelled[0].contains("KEYS SENT"),
+        "{got}"
+    );
+    assert!(
+        labelled[1].contains("label=s2") && labelled[1].contains("NOTHING_TO_SEND"),
+        "{got}"
+    );
+
+    // What is wrong with a piece has no label: it is not the answer.
+    a.send("@+ferrix.chat/data=no*base64 KEYS DATA").await;
+    a.send("@label=s3 KEYS SEND").await;
+    let got = a.sync().await;
+    let bad = got.lines().find(|l| l.contains("INVALID_DATA")).unwrap();
+    assert!(!bad.contains("label="), "{got}");
+    assert_eq!(got.matches("label=s3").count(), 1, "{got}");
+}
+
 #[tokio::test]
 async fn the_mailbox_keeps_handshakes_for_devices_that_are_away() {
     let ctx = calls_context(60);

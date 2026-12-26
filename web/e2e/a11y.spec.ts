@@ -156,11 +156,12 @@ for (const scheme of ['light', 'dark'] as const) {
     try {
       const [a, b] = [unique('alice'), unique('bob')];
       const pages: Page[] = [];
+      let keys = '';
       for (const account of [a, b]) {
         const page = await (await browser.newContext({ colorScheme: scheme })).newPage();
         await register(page, server, account, 'correct horse battery');
         await expect(page.getByText('Account registered and logged in')).toBeVisible();
-        await keysPublished(server, account);
+        keys = await keysPublished(server, account);
         pages.push(page);
       }
       const [alice, bob] = pages as [Page, Page];
@@ -185,6 +186,7 @@ for (const scheme of ['light', 'dark'] as const) {
       await expect(bob.locator('.crypt-device')).toHaveCount(1);
       await audit(bob, 'encryption settings');
       await bob.getByRole('button', { name: 'Start over with a new key' }).click();
+      await keysPublished(server, b, keys);
       await expect(alice.locator('.crypt-note')).toBeVisible();
       await audit(alice, 'a changed key');
     } finally {

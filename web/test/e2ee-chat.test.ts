@@ -1,14 +1,16 @@
 /** Encrypted conversations in the chat: what goes out, and what never does. */
 
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { Engine } from '../src/e2ee/engine';
 import { FALLBACK_TEXT, MESSAGE_TAG, type Place, dmPlace } from '../src/e2ee/wire';
+import { dropDatabase, dropLater, finishDrops } from '../src/e2ee/drop';
 import { forgetEncryption } from '../src/encryption';
 import type { Message } from '../src/irc/message';
 import type { Chat } from '../src/state';
 import { Scope } from '../src/ui/dom';
 import { command, messagePane } from '../src/ui/messages';
+import { encryptionNote } from '../src/ui/encryption';
 import { openSearch } from '../src/ui/search';
 import { Network, device } from './e2ee-network';
 import { fakeChat, serve, settled } from './helpers';
@@ -39,7 +41,7 @@ async function setup(network: Network, { policy = 'optional', online = { bob: 'b
   const { chat, feed, sent } = fake;
   chats.push(chat);
   const raw = chat.client as unknown as { caps: Set<string> };
-  raw.caps.add('ferrix.chat/e2ee').add('account-tag');
+  raw.caps.add('ferrix.chat/e2ee').add('account-tag').add('labeled-response');
   const mine = own ?? (await device(network, 'me'));
   let closed = () => undefined as void;
   (chat.encryption as unknown as { load: unknown }).load = (_client: unknown, _name: string, options: { closed: () => void }) => ((closed = options.closed), engine === 'broken' ? Promise.reject(new Error('no storage')) : Promise.resolve({ engine: mine, directory: { ...network.directory('me'), dispose: () => undefined } }));
@@ -356,6 +358,179 @@ test('the server is asked for encrypted words only when the user says so', async
   await vi.waitFor(() => expect(asked()).toHaveLength(1));
   scope.dispose();
   document.body.replaceChildren();
+});
+
+test('nor for what was encrypted before it was turned off', async () => {
+  const network = new Network();
+  const bob = await device(network, 'bob');
+  const { chat, feed, hear, sent, texts } = await setup(network);
+  (chat.client as unknown as { caps: Set<string> }).caps.add('soju.im/search');
+  const { encryption } = chat;
+  expect(encryption.secrets()).toBe(false);
+  await hear(bob, 'bob', ME_BOB, 'the treasure map');
+  await vi.waitFor(() => expect(texts('bob')).toEqual(['open: the treasure map']));
+  const buffer = chat.find('bob')!;
+  await encryption.turn(buffer, false);
+  expect(encryption.encrypts(buffer)).toBe(false);
+  const scope = new Scope();
+  for (const from of [buffer, chat.server]) {
+    openSearch(chat, from, scope, 'treasure');
+    await vi.waitFor(() => expect(document.querySelectorAll('.search-results .result')).toHaveLength(1));
+    document.querySelector<HTMLDialogElement>('dialog')!.remove();
+  }
+  expect(sent.filter((l) => l.includes('SEARCH '))).toEqual([]);
+  // One that never was is searched on the server.
+  feed(':me!u@h JOIN #open');
+  openSearch(chat, chat.find('#open')!, scope, 'treasure in:#open');
+  await vi.waitFor(() => expect(sent.filter((l) => l.includes('SEARCH '))).toHaveLength(1));
+  scope.dispose();
+  document.body.replaceChildren();
+});
+
+test('a channel that demands encryption counts, also when it was turned off here', async () => {
+  const network = new Network();
+  const { chat, feed } = await setup(network);
+  const { encryption } = chat;
+  feed(':me!u@h JOIN #room', ':me!u@h JOIN #other');
+  const [room, other] = [chat.find('#room')!, chat.find('#other')!];
+  expect(encryption.secrets()).toBe(false);
+  // Nobody has turned it on or written there.
+  feed(':op!u@h MODE #room +E');
+  expect([encryption.secrets(), encryption.secrets(room), encryption.secrets(other)]).toEqual([true, true, false]);
+  feed(':op!u@h MODE #room -E');
+  expect(encryption.secrets()).toBe(false);
+  await encryption.turn(room, true);
+  await encryption.turn(room, false);
+  expect([encryption.secrets(), encryption.secrets(room), encryption.secrets(other)]).toEqual([true, true, false]);
+});
+
+describe('keys that are not deleted in time', () => {
+  /** An IndexedDB that deletes only when told to. */
+  const slow = () => {
+    const asked: { name: string; done: (err?: Error) => void }[] = [];
+    vi.stubGlobal('indexedDB', {
+      deleteDatabase: (name: string) => {
+        const request: { onsuccess?: () => void; onerror?: () => void; error?: Error } = {};
+        asked.push({ name, done: (err) => (err ? ((request.error = err), request.onerror?.()) : request.onsuccess?.()) });
+        return request;
+      },
+    });
+    return asked;
+  };
+  const left = () => JSON.parse(localStorage.getItem('ferrix.e2ee.drop') ?? '[]') as string[];
+  beforeEach(() => void vi.spyOn(console, 'warn').mockImplementation(() => undefined));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  test('are deleted by the next page', async () => {
+    const { chat, mine } = await setup(new Network());
+    vi.spyOn(mine.store, 'destroy').mockReturnValue(new Promise(() => undefined));
+    vi.useFakeTimers();
+    const gone = chat.encryption.leave(false);
+    // Noted before anything else: the page may end at any time.
+    expect(left()).toEqual([expect.stringContaining('ferrix-e2ee')]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await gone).toBe(false);
+    forgetEncryption();
+    const [name] = left();
+    expect(name).toMatch(/ me$/);
+    // The next page.
+    const asked = slow();
+    const finished = finishDrops();
+    expect(asked.map((a) => a.name)).toEqual([name]);
+    expect(left()).toEqual([name]);
+    asked[0]!.done();
+    await finished;
+    expect(left()).toEqual([]);
+    await finishDrops();
+    expect(asked).toHaveLength(1);
+  });
+
+  test('stay noted while that fails, each for itself', async () => {
+    dropLater('one');
+    dropLater('two');
+    dropLater('one');
+    expect(left()).toEqual(['one', 'two']);
+    const asked = slow();
+    const finished = finishDrops();
+    asked[0]!.done(new Error('no'));
+    asked[1]!.done();
+    await finished;
+    expect(left()).toEqual(['one']);
+  });
+
+  test('are not noted after a logout that worked, nor once in use again', async () => {
+    const network = new Network();
+    const first = await setup(network);
+    const name = `ferrix-e2ee ${first.chat.client.url} me`;
+    vi.spyOn(first.mine.store, 'destroy').mockImplementation(() => dropDatabase(name));
+    expect(await first.chat.encryption.leave(false)).toBe(true);
+    expect(left()).toEqual([]);
+    // Logged in again while an old deletion is still noted.
+    dropLater(name);
+    dropLater('of somebody else');
+    await setup(network);
+    expect(left()).toEqual(['of somebody else']);
+  });
+
+  test('nonsense in the storage is not deleted', async () => {
+    const asked = slow();
+    for (const stored of ['7', '{"a":1}', '[1,null]', 'x{']) {
+      localStorage.setItem('ferrix.e2ee.drop', stored);
+      await finishDrops();
+    }
+    expect(asked).toEqual([]);
+  });
+});
+
+test('without labels the server cannot be told what it answers: no encryption', async () => {
+  const { chat } = fakeChat('me');
+  chats.push(chat);
+  const { caps } = chat.client as unknown as { caps: Set<string> };
+  caps.add('ferrix.chat/e2ee');
+  chat.client.isupport.set('ferrix.chat/E2EE', 'optional');
+  chat.encryption.policy.value = 'optional';
+  chat.client.account.value = 'me';
+  chat.client.state.value = 'connected';
+  await settled();
+  expect(chat.encryption.status.value).toBe('off');
+});
+
+test('a changed key is noticed also when the server did not answer at first', async () => {
+  const network = new Network();
+  const bob = await device(network, 'bob');
+  const { chat, hear, texts, mine } = await setup(network);
+  await hear(bob, 'bob', ME_BOB, 'psst');
+  await vi.waitFor(() => expect(texts('bob')).toEqual(['open: psst']));
+  await bob.reset();
+  const readers = vi.spyOn(mine, 'readers').mockRejectedValueOnce(new Error('no answer')).mockRejectedValueOnce(new Error('no answer'));
+  vi.useFakeTimers();
+  const scope = new Scope();
+  try {
+    const note = encryptionNote(scope, chat, chat.find('bob')!);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(note.hidden).toBe(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.waitFor(() => expect(note.hidden).toBe(false));
+    expect(note.textContent).toContain('has changed');
+    expect(readers).toHaveBeenCalledTimes(3);
+    // Answered: not asked again, nor once the conversation is closed.
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect(readers).toHaveBeenCalledTimes(3);
+    readers.mockRejectedValue(new Error('no answer'));
+    encryptionNote(scope, chat, chat.find('bob')!);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(readers).toHaveBeenCalledTimes(4);
+    scope.dispose();
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect(readers).toHaveBeenCalledTimes(4);
+  } finally {
+    scope.dispose();
+    vi.useRealTimers();
+  }
 });
 
 test('a logout deletes the keys also while the encryption is starting', async () => {

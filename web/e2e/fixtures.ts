@@ -78,17 +78,22 @@ export async function open(page: Page, name: string): Promise<void> {
   await expect(composer(page, name)).toBeVisible();
 }
 
-/** Until a browser of `account` has published its encryption keys. What is
- * written before that is not for it. */
-export async function keysPublished(server: Ferrixd, account: string): Promise<void> {
+/** Until a browser of `account` has published its encryption keys, others
+ * than `before` (which it gives back). What is written before that is not
+ * for it. */
+export async function keysPublished(server: Ferrixd, account: string, before?: string): Promise<string> {
   const user = await IrcUser.connect(server.ircPort, unique('keys'));
   try {
+    let keys = '';
     await expect
       .poll(() => {
         user.send(`KEYS DEVICES ${account}`);
-        return user.lines.some((l) => l.includes('KEYS DEVICE '));
-      })
+        // `KEYS DEVICE <account> <device> <identity key> <prekeys left>`
+        keys = user.lines.findLast((l) => l.includes('KEYS DEVICE '))?.split('KEYS DEVICE ')[1]?.split(' ')[2] ?? '';
+        return keys !== '' && keys !== before;
+      }, { message: `keys of ${account}` })
       .toBe(true);
+    return keys;
   } finally {
     user.close();
   }

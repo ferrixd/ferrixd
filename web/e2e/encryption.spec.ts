@@ -166,6 +166,42 @@ test('a logout and a deleted account leave no keys in the browser', async ({ bro
   await expect(alice.locator('.shell')).toHaveCount(0);
 });
 
+test('keys a logout could not delete are deleted by the next page', async ({ browser, server }) => {
+  const a = unique('alice');
+  const alice = await person(browser, server, a);
+  const tab = await alice.context().newPage();
+  // A tab that holds the keys and does not let go of them.
+  await tab.goto(new URL('config.json', server.url).href);
+  const hold = () =>
+    tab.evaluate(async () => {
+      const name = (await indexedDB.databases()).find((d) => d.name?.startsWith('ferrix-e2ee'))!.name!;
+      await new Promise((resolve) => {
+        const request = indexedDB.open(name);
+        request.onsuccess = () => resolve(((window as unknown as { held: IDBDatabase }).held = request.result));
+      });
+    });
+  await hold();
+  await alice.getByRole('button', { name: 'Settings', exact: true }).click();
+  await alice.getByRole('button', { name: 'Log out' }).click();
+  await expect(alice.locator('#login-panel')).toBeVisible();
+  // Nothing is in it any more, but it is there, and to be deleted.
+  expect(await tab.evaluate(() => {
+    const { held } = window as unknown as { held: IDBDatabase };
+    return Promise.all(['meta', 'data'].map((store) => new Promise((resolve) => {
+      const request = held.transaction(store).objectStore(store).count();
+      request.onsuccess = () => resolve(request.result);
+    })));
+  })).toEqual([0, 0]);
+  await tab.close();
+  await alice.reload();
+  await expect.poll(() => keyStores(alice)).toBe(0);
+  await expect.poll(() => alice.evaluate(() => localStorage.getItem('ferrix.e2ee.drop'))).toBeNull();
+  // And the account works here as before.
+  await login(alice, server, a);
+  await keysPublished(server, a);
+  await expect.poll(() => keyStores(alice)).toBe(1);
+});
+
 test('a second device reads after its approval', async ({ browser, server }) => {
   const [a, b] = [unique('alice'), unique('bob')];
   const [alice, bob] = [await person(browser, server, a), await person(browser, server, b)];

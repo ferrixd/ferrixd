@@ -9,6 +9,7 @@ import { effect, signal } from '@bquery/bquery/reactive';
 import './styles.css';
 import { loadConfig } from './config';
 import { clearDrafts } from './drafts';
+import { finishDrops } from './e2ee/drop';
 import { forgetEncryption } from './encryption';
 import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
@@ -192,6 +193,8 @@ async function main(): Promise<void> {
   applyTheme(theme.peek());
   document.documentElement.lang = i18n.$locale.peek();
   trackViewport();
+  // What a logout before this page had no time for.
+  void finishDrops();
   const config = await loadConfig();
   setTrustedOrigins(config.filehost);
   const network = config.network ?? 'IRC';

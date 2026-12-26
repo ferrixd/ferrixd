@@ -292,8 +292,9 @@ export class Engine {
   /** Replace old keys, and add one-time keys when few are left. */
   private async maintain(left: number): Promise<void> {
     const me = await this.me();
-    if (this.now() - (me.rotated ?? 0) >= KEY_AGE) {
+    if (!me.published || this.now() - (me.rotated ?? 0) >= KEY_AGE) {
       await this.publish(me);
+      if (me.key) this.status = 'ready';
       await this.prune();
     } else if (left < FEW_KEYS) {
       const { keys, changes } = await this.newPackages(me, ONE_TIME_KEYS - left, true);
@@ -425,7 +426,7 @@ export class Engine {
     if (found.length) await this.direct(me, found, { note: 'sync', sync: await this.shared() });
   }
 
-  private async merge(sync: Shared): Promise<void> {
+  private async merge(sync: Shared): Promise<Change[]> {
     const changes: Change[] = [];
     for (const [account, pin] of Object.entries(sync?.pins ?? {})) {
       const mine = await this.store.get<Pin>(`pin/${account}`);
@@ -437,7 +438,7 @@ export class Engine {
     for (const [device, name] of Object.entries(sync?.names ?? {})) if (typeof name === 'string') changes.push([`name/${device}`, name.slice(0, 60)]);
     // Encryption is only ever turned on this way.
     for (const [place, on] of Object.entries(sync?.places ?? {})) if (on === true && (await this.store.get(`place/${place}`)) === undefined) changes.push([`place/${place}`, true]);
-    await this.store.write(changes);
+    return changes;
   }
 
   // ----- letters between devices --------------------------------------------
@@ -552,7 +553,7 @@ export class Engine {
     const own = sender.account === me.account;
     if (note.note === 'approve' && own && !me.key) return this.approved(me, sender, note);
     if (note.note === 'sync' && own && sender.key === me.key?.pub) {
-      await this.merge(note.sync);
+      await this.store.write(await this.merge(note.sync));
       return true;
     }
     if (note.note === 'renew') {
@@ -563,7 +564,8 @@ export class Engine {
     return false;
   }
 
-  /** Another device gave this one the account key. */
+  /** Another device gave this one the account key. (It is published by
+   * `maintain`, which comes next, or when the connection is back.) */
   private async approved(me: Me, sender: Credential, note: Note & { note: 'approve' }): Promise<boolean> {
     const key = accountKey(note.key);
     const code = await approvalCode(me.pub, fromBase64Url(me.secret ?? ''));
@@ -574,10 +576,8 @@ export class Engine {
     }
     const { secret: _, wrongCodes: _w, ...rest } = me;
     const now: Me = { ...rest, key, cert: certify(key, me.account, me.device, fromBase64Url(me.pub)), published: false };
-    await this.store.write([['me', now]]);
-    await this.merge(note.sync);
-    await this.publish(now);
-    this.status = 'ready';
+    // Together: a letter read again finds all of it done, or nothing.
+    await this.store.write([['me', now], ...(await this.merge(note.sync))]);
     return true;
   }
 

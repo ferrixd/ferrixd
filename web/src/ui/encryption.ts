@@ -56,15 +56,17 @@ export function encryptionNote(scope: Scope, chat: Chat, buffer: Buffer): HTMLEl
     else if (status === 'guest' || status === 'off' || status === 'failed' || status === 'closed') say(t(`crypt.not.${status}`));
     else if (stranger) say(t('crypt.stranger', { nick: buffer.name.peek(), account: stranger }), t('crypt.look'), () => openEncryption(chat, buffer, scope));
     else if (status === 'ready') {
-      // (Not for every single one of many who join.)
-      setTimeout(() => {
+      // (Not for every single one of many who join. What the server did not
+      // answer is asked again: a changed key must not go unnoticed.)
+      const look = (after: number, again: number) => void setTimeout(() => {
         if (mine !== run || !scope.alive) return;
         void encryption.readers(buffer).then(({ readers }) => {
           if (mine !== run || !scope.alive) return;
           const changed = readers.filter((r) => r.trust === 'changed').map((r) => r.account);
           if (changed.length) say(t(buffer.kind === 'query' ? 'crypt.changed' : 'crypt.changedSome', { account: changed.join(', ') }), t('crypt.look'), () => openEncryption(chat, buffer, scope));
-        }).catch(() => undefined);
-      }, 300);
+        }).catch(() => look(again, Math.min(again * 2, 60_000)));
+      }, after);
+      look(300, 5000);
     }
   });
   return note;

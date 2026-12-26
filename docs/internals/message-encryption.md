@@ -109,7 +109,7 @@ with a new key, and everybody they write to is told.
 | `identity_key` | the account key, or `pending_…` |
 | `signed_prekey` | an MLS `KeyPackage` that may be used more than once ("last resort") |
 | `prekeys` | key packages for one use |
-| `signature` | the device's certificate, or its public key while it waits for approval. It shows the server that the device changed. It does not sign the packages: these carry MLS's own signatures, and the credential in them is what a client checks |
+| `signature` | the device's certificate, or its public key while it waits for approval. It shows the server that the device changed. It does not sign the packages: these carry MLS's own signatures. A client **must** check these signatures and the credential in each package before it uses one |
 
 - **Ciphersuite**: `MLS_256_XWING_AES256GCM_SHA512_Ed25519` only.
 - The sender makes the group, adds all readers with **one commit**, and never commits again.

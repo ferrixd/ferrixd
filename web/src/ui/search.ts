@@ -109,7 +109,7 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       status.textContent = t('search.loading');
       const where = query.in ? chat.conversation(query.in) : undefined;
       // What one looks for tells what encrypted messages are about.
-      const spared = !remote && !!query.text && searchAvailable(client) && (where ? chat.encryption.encrypts(where) : chat.encryption.anywhere());
+      const spared = !remote && !!query.text && searchAvailable(client) && chat.encryption.secrets(where);
       let lost = false;
       const answer: Message[] = searchAvailable(client) && !spared ? await client.request('SEARCH', [searchAttributes(query)], {}, { quiet: true, lost: () => (lost = true) }) : [];
       if (mine !== run || !scope.alive) return;

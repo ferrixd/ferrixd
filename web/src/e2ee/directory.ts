@@ -1,7 +1,8 @@
 /**
  * The server's key directory and mailbox (`KEYS`, see the command's
  * reference), as the engine wants them. Answers are told apart by what they
- * name, not by labels: they come in many lines.
+ * name: most come in many lines. Those to an upload name nothing that is
+ * its own, but are one line each: they are told apart by their label.
  */
 
 import type { IrcClient } from '../irc/client';
@@ -31,6 +32,9 @@ export class KeysRefused extends Error {
   }
 }
 
+/** Why, in the server's words. */
+const refused = (msg: Message): KeysRefused => new KeysRefused(msg.params[1] ?? '', msg.params.at(-1) ?? '');
+
 /** One question to the server. `take` gets each line that may answer it and
  * returns whether that is all. */
 interface Question {
@@ -44,6 +48,8 @@ export class ServerDirectory implements Directory {
   private readonly lists = new Map<string, Promise<Listed[]>>();
   /** Uploads go one after the other: the server collects one at a time. */
   private uploads: Promise<unknown> = Promise.resolve();
+  /** What was wrong with a piece of the upload under way. */
+  private trouble: KeysRefused | null = null;
   private readonly off: (() => void)[];
 
   /** `changed`: an account's devices did; `mail`: something came for one of
@@ -75,10 +81,12 @@ export class ServerDirectory implements Directory {
       this.lists.delete(this.client.fold(name));
       this.events.changed(this.client.fold(name));
     } else if (verb === 'WAITING') this.events.mail(name);
+    else if (refusal && !msg.tags.label && (msg.params[2] === 'DATA' || msg.params[2] === 'TO')) this.trouble ??= refused(msg);
     else for (const question of [...this.questions]) if (question.take(msg)) break;
   }
 
-  private ask<T>(send: () => boolean, read: (msg: Message, done: (value: T) => void) => boolean, refused: (context: readonly string[]) => boolean): Promise<T> {
+  /** `send` calls `sent` when the question goes out. */
+  private ask<T>(send: (hooks: { sent: () => void }) => boolean, read: (msg: Message, done: (value: T) => void) => boolean, isMine: (context: readonly string[]) => boolean): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const end = () => {
         clearTimeout(timer);
@@ -87,8 +95,8 @@ export class ServerDirectory implements Directory {
       const question: Question = {
         take: (msg) => {
           if (msg.command === 'FAIL') {
-            if (!refused(msg.params.slice(2, -1))) return false;
-            question.fail(new KeysRefused(msg.params[1] ?? '', msg.params.at(-1) ?? ''));
+            if (!isMine(msg.params.slice(2, -1))) return false;
+            question.fail(refused(msg));
             return true;
           }
           return read(msg, (value) => {
@@ -104,12 +112,15 @@ export class ServerDirectory implements Directory {
       // Answers come in the order of the questions. One that is late is
       // still awaited for a while, or the next question would take it for its
       // own.
-      let timer = setTimeout(() => {
-        reject(new KeysRefused('TIMEOUT', 'The server did not answer'));
-        timer = setTimeout(end, LATE_MS);
-      }, TIMEOUT_MS);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const sent = () => {
+        timer = setTimeout(() => {
+          reject(new KeysRefused('TIMEOUT', 'The server did not answer'));
+          timer = setTimeout(end, LATE_MS);
+        }, TIMEOUT_MS);
+      };
       this.questions.add(question);
-      if (!send()) question.fail(new KeysRefused('CLOSED', 'Not connected'));
+      if (!send({ sent })) question.fail(new KeysRefused('CLOSED', 'Not connected'));
     });
   }
 
@@ -125,8 +136,8 @@ export class ServerDirectory implements Directory {
     }
   }
 
-  private keys(...params: string[]): boolean {
-    return this.client.send('KEYS', params);
+  private keys(params: string[], hooks: { sent?: () => void } = {}): boolean {
+    return this.client.send('KEYS', params, {}, hooks);
   }
 
   async devices(accounts: readonly string[]): Promise<Map<string, Listed[]>> {
@@ -142,7 +153,7 @@ export class ServerDirectory implements Directory {
       const found = new Map(some.map((a) => [a, [] as Listed[]]));
       let left = some.length;
       this.ask<void>(
-        () => this.keys('DEVICES', ...some),
+        (hooks) => this.keys(['DEVICES', ...some], hooks),
         (msg, done) => {
           const [verb, account = '', device = '', key = ''] = msg.params;
           const list = found.get(account);
@@ -168,7 +179,7 @@ export class ServerDirectory implements Directory {
       return await this.patiently(() => {
         data = '';
         return this.ask<Bundle>(
-          () => this.keys('FETCH', account, device),
+          (hooks) => this.keys(['FETCH', account, device], hooks),
           (msg, done) => {
             const [verb, a, d, last = ''] = msg.params;
             if (verb !== 'BUNDLE' || a !== account || d !== device) return false;
@@ -189,33 +200,35 @@ export class ServerDirectory implements Directory {
     }
   }
 
-  /** Run `task` when no other upload is under way. */
-  private upload<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.uploads.then(() => this.patiently(task));
+  /** Upload `data` when no other upload is under way, `then` say what it
+   * is for: the answer to the last of these lines is the one that counts. */
+  private upload(data: string, answer: string, ...then: string[][]): Promise<void> {
+    const run = this.uploads.then(() => this.patiently(() => this.uploadNow(data, answer, then)));
     this.uploads = run.catch(() => undefined);
     return run;
   }
 
-  private pieces(data: string): void {
-    this.keys('DATA');
+  private async uploadNow(data: string, answer: string, then: string[][]): Promise<void> {
+    this.trouble = null;
+    // (The first one forgets what an upload that failed left behind.)
+    this.keys(['DATA']);
     for (let at = 0; at < data.length; at += PIECE) this.client.send('KEYS', ['DATA'], { [UPLOAD_TAG]: data.slice(at, at + PIECE) });
+    for (const line of then.slice(0, -1)) this.keys(line);
+    let question: Question | undefined;
+    const closed = new Promise<never>((_, reject) => this.questions.add((question = { take: () => false, fail: reject })));
+    try {
+      const answers = await Promise.race([closed, this.client.request('KEYS', then.at(-1), {}, { quiet: true, timeoutMs: TIMEOUT_MS })]);
+      const msg = answers.find((m) => m.command === 'FAIL' || (m.command === 'KEYS' && m.params[0] === answer));
+      if (!msg) throw new KeysRefused('TIMEOUT', 'The server did not answer');
+      if (this.trouble) throw this.trouble;
+      if (msg.command === 'FAIL') throw refused(msg);
+    } finally {
+      if (question) this.questions.delete(question);
+    }
   }
 
   private put(sub: 'PUBLISH' | 'PREKEYS', device: string, value: string): Promise<void> {
-    return this.upload(() =>
-      this.ask<void>(
-        () => {
-          this.pieces(toBase64Url(new TextEncoder().encode(value)));
-          return this.keys(sub, device, '@');
-        },
-        (msg, done) => {
-          if (msg.params[0] !== 'PUBLISHED' || msg.params[1] !== device) return false;
-          done();
-          return true;
-        },
-        ([verb]) => verb === sub || verb === 'DATA',
-      ),
-    );
+    return this.upload(toBase64Url(new TextEncoder().encode(value)), 'PUBLISHED', [sub, device, '@']);
   }
 
   async publish(device: string, bundle: Bundle): Promise<void> {
@@ -228,7 +241,7 @@ export class ServerDirectory implements Directory {
 
   async remove(device: string): Promise<void> {
     await this.ask<void>(
-      () => this.keys('REMOVE', device),
+      (hooks) => this.keys(['REMOVE', device], hooks),
       (msg, done) => {
         if (msg.params[0] !== 'REMOVED' || msg.params[1] !== device) return false;
         done();
@@ -241,28 +254,14 @@ export class ServerDirectory implements Directory {
   }
 
   async send(to: readonly string[], letter: string): Promise<void> {
-    await this.upload(() =>
-      this.ask<void>(
-        () => {
-          this.pieces(letter);
-          for (const some of inLines(to, Infinity)) this.keys('TO', some.join(' '));
-          return this.keys('SEND');
-        },
-        (msg, done) => {
-          if (msg.params[0] !== 'SENT') return false;
-          done();
-          return true;
-        },
-        ([sub]) => sub === 'SEND' || sub === 'TO' || sub === 'DATA',
-      ),
-    );
+    await this.upload(letter, 'SENT', ...inLines(to, Infinity).map((some) => ['TO', some.join(' ')]), ['SEND']);
   }
 
   async mail(device: string): Promise<{ letters: Letter[]; more: boolean; prekeys: number }> {
     const letters: Letter[] = [];
     let current: Letter | null = null;
     return this.ask(
-      () => this.keys('MAIL', device),
+      (hooks) => this.keys(['MAIL', device], hooks),
       (msg, done) => {
         const [verb, d, id = '', sender = '', part = ''] = msg.params;
         if (d !== device || (verb !== 'LETTER' && verb !== 'ENDMAIL')) return false;
@@ -280,7 +279,7 @@ export class ServerDirectory implements Directory {
   }
 
   acknowledge(device: string, ids: readonly string[]): Promise<void> {
-    for (const some of inLines(ids, 12)) this.keys('ACK', device, ...some);
+    for (const some of inLines(ids, 12)) this.keys(['ACK', device, ...some]);
     return Promise.resolve();
   }
 }

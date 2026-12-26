@@ -187,7 +187,15 @@ const chains = new Map<string, Promise<unknown>>();
  * share the store. */
 export function alone<T>(name: string, task: () => Promise<T>): Promise<T> {
   const { locks } = globalThis.navigator ?? {};
-  if (locks) return locks.request(name, task) as Promise<T>;
+  if (locks) {
+    return locks.request(name, () => {
+      const run = task();
+      // The lock passes a failure on, but not while the page ends: Firefox
+      // then reports it as one nobody handles.
+      run.catch(() => undefined);
+      return run;
+    }) as Promise<T>;
+  }
   const run = (chains.get(name) ?? Promise.resolve()).then(task, task);
   chains.set(name, run.catch(() => undefined));
   return run;

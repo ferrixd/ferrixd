@@ -11,7 +11,7 @@
 
 import { effect, signal } from '@bquery/bquery/reactive';
 
-import { dropDatabase } from './e2ee/drop';
+import { dropDatabase, dropLater, dropSettled } from './e2ee/drop';
 import type { Engine, Kept, Opened, Reader, SealError, Status, Trust } from './e2ee/engine';
 import type { Loaded } from './e2ee/load';
 import { type Content, type Place, dmPlace, placeKey, samePlace } from './e2ee/wire';
@@ -118,7 +118,7 @@ export class Encryption {
       const account = client.account.value;
       const offered = this.policy.value !== 'off';
       if (!connected) return;
-      if (!offered || !client.has(CAP) || !client.has('echo-message')) this.status.value = 'off';
+      if (!offered || !client.has(CAP) || !client.has('echo-message') || !client.has('labeled-response')) this.status.value = 'off';
       else if (!account) this.status.value = 'guest';
       else void this.start(client.fold(account));
     });
@@ -159,6 +159,7 @@ export class Encryption {
           });
           this.engine = this.loaded.engine;
           if (this.ended) return; // A logout waits for it.
+          dropSettled(this.storeName(account));
         }
         await this.engine.start();
         this.problem.value = '';
@@ -310,9 +311,13 @@ export class Encryption {
     return place ? this.memory().places[placeKey(place)] === true : this.early.has(buffer);
   }
 
-  /** Whether any conversation is encrypted. */
-  anywhere(): boolean {
-    return this.policy.peek() === 'required' || Object.values(this.memory().places).includes(true);
+  /** Whether something in this conversation (or in any) is encrypted, or
+   * was: turned off, it still has the messages from before. */
+  secrets(buffer?: Buffer): boolean {
+    const { places } = this.memory();
+    if (!buffer) return this.policy.peek() === 'required' || Object.keys(places).length > 0 || this.host.buffers.peek().some((b) => this.encrypts(b));
+    const place = this.place(buffer);
+    return this.encrypts(buffer) || (!!place && places[placeKey(place)] !== undefined);
   }
 
   /** What to do with a message for this conversation: with `ask`, whom it
@@ -564,19 +569,21 @@ export class Encryption {
 
   /** Delete the keys of this device, and what it decrypted (logout). It is
    * taken off the account, too, unless that is gone (`remote`). False if the
-   * browser did not delete them. */
+   * browser did not delete them (yet): the next page goes on with it. */
   async leave(remote = true): Promise<boolean> {
     this.ended = true;
     const { engine } = this;
     const account = this.owner();
     this.engine = null;
+    const name = account && this.storeName(account);
+    if (name) dropLater(name);
     const gone = async () => {
       // (One that is loaded only now would make its store anew.)
       if (!engine) await this.starting;
       const running = engine ?? this.engine;
       this.engine = null;
       if (running) await running.leave(remote);
-      else if (account) await dropDatabase(this.storeName(account));
+      else if (name) await dropDatabase(name);
       return true;
     };
     const late = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), LEAVE_MS));

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type Bundle, Engine, SealError } from '../src/e2ee/engine';
 import { certify, newAccountKey, readCode, readCredential, encodeCredential, safetyNumber } from '../src/e2ee/identity';
 import { MAX_MESSAGES } from '../src/e2ee/mls';
-import { MemoryStore, StoreError } from '../src/e2ee/store';
+import { MemoryStore, StoreError, alone } from '../src/e2ee/store';
 import { cutText, decodeContent, decodeLetter, encodeContent, encodeLetter, fromTagValue, tagValue } from '../src/e2ee/wire';
 import { fromBase64Url, toBase64Url } from '../src/filecrypt';
 import { AB, Network, approved, at, device, idOf, say } from './e2ee-network';
@@ -424,8 +424,10 @@ describe('the wire format', () => {
 /** A store that can refuse to write. */
 class ShakyStore extends MemoryStore {
   full = false;
+  /** How many more changes still work. */
+  left = Infinity;
   override write(changes: Parameters<MemoryStore['write']>[0]): Promise<void> {
-    return this.full ? Promise.reject(new StoreError('full')) : super.write(changes);
+    return this.full || this.left-- <= 0 ? Promise.reject(new StoreError('full')) : super.write(changes);
   }
 }
 
@@ -456,6 +458,50 @@ describe('when something fails', () => {
     store.full = false;
     await second.receive();
     expect(second.status).toBe('ready');
+  });
+
+  it('an approval is all there or not at all, wherever the store fails', async () => {
+    // Fails at the first change, the second one, … until none is left.
+    let steps = 0;
+    for (let failed = true; failed; steps++) {
+      const net = new Network();
+      const first = await device(net, 'alice');
+      await device(net, 'bob');
+      const { key } = (await first.safetyNumber('bob'))!;
+      await first.trust('bob', key, true);
+      const store = new ShakyStore();
+      const second = await device(net, 'alice', {}, store);
+      const { device: id } = await idOf(second);
+      await first.approve(id, await second.code());
+      store.left = steps;
+      failed = await second.receive().then(() => false, (err: unknown) => {
+        expect(err).toBeInstanceOf(StoreError);
+        return true;
+      });
+      store.left = Infinity;
+      await second.receive();
+      expect(second.status, `after ${steps} changes`).toBe('ready');
+      expect(net.of('alice').find(([name]) => name.endsWith(id))![1].identity_key).toBe((await idOf(first)).key.pub);
+      expect(await second.pinned('bob')).toMatchObject({ key, verified: true });
+      expect(net.mailbox.get(`alice/${id}`) ?? []).toEqual([]);
+    }
+    expect(steps).toBeGreaterThan(2);
+  });
+
+  it('an approved device that could not publish its keys does so later', async () => {
+    const net = new Network();
+    const first = await device(net, 'alice');
+    const second = await device(net, 'alice');
+    await first.approve((await idOf(second)).device, await second.code());
+    const directory = (second as unknown as { directory: { publish: () => Promise<void> } }).directory;
+    vi.spyOn(directory, 'publish').mockRejectedValueOnce(new Error('no answer'));
+    await expect(second.receive()).rejects.toThrow('no answer');
+    expect(second.status).toBe('pending');
+    await second.receive();
+    expect(second.status).toBe('ready');
+    const bob = await device(net, 'bob');
+    await say(bob, AB, 'an beide', ['alice']);
+    expect((await second.ownDevices()).map((d) => d.state).sort()).toEqual(['approved', 'this']);
   });
 
   it('one that cannot be read does not come again', async () => {
@@ -522,5 +568,25 @@ describe('when something fails', () => {
     vi.spyOn(directory, 'remove').mockReturnValue(new Promise(() => undefined));
     void alice.leave();
     await vi.waitFor(async () => expect(await alice.store.list('')).toEqual([]), { timeout: 1000 });
+  });
+
+  it('nothing is left unhandled when the page ends in the middle', async () => {
+    // A browser that lets go of the lock without passing the failure on.
+    vi.stubGlobal('navigator', { locks: { request: (_name: string, task: () => Promise<unknown>) => (void task(), new Promise(() => undefined)) } });
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      void alone('x', () => Promise.reject(new Error('Not connected')));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('a task that fails says so, and lets the next one in', async () => {
+    await expect(alone('y', () => Promise.reject(new Error('no')))).rejects.toThrow('no');
+    await expect(alone('y', () => Promise.resolve(1))).resolves.toBe(1);
   });
 });
