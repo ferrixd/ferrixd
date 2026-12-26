@@ -85,6 +85,7 @@ pub fn attach_persistence(server: &Arc<Server>, persistence: &PersistenceConfig)
 
     // Self-registered accounts share the same database.
     let restored = server.restore_persisted_accounts();
+    server.forget_channels_of_gone_accounts();
     info!(path = %path, restored, "account registration enabled");
     Ok(())
 }

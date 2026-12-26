@@ -93,6 +93,7 @@ it came back.
 | 1.16.0 | `NAMES` and `WHO` showed `+i` users of linked servers | `federation::remote_users_are_as_visible_as_local_ones` |
 | 1.16.1 | A client that requested both versions of `draft/metadata` was refused all its capabilities | `integration::both_metadata_versions_at_once_mean_version_3` |
 | 1.17.0 | The start of a bot's multiline batch, and its messages in history, had no `bot` tag | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
+| 1.17.0 | With `[multiclient] rejoin`, whoever registered the name of a deleted account was put into its channels | `integration::rejoin_does_not_hand_the_channels_of_a_deleted_account_to_its_successor`, `integration::a_user_of_a_deleted_account_leaves_no_channels_to_its_successor`, `integration::rejoin_forgets_accounts_taken_out_of_the_configuration`, `integration::rejoin_goes_on_with_what_an_earlier_version_stored`, `state::deleting_an_account_spares_the_channels_of_the_next_one`, `account::no_two_accounts_are_created_at_the_same_time` |
 
 ## Keeping it current
 

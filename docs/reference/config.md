@@ -319,7 +319,7 @@ Several connections per account. `REHASH`-reloadable. See
 | `always_on` | bool | `false` | the user stays (auto-away) when its last connection leaves |
 | `always_on_expiry_secs` | int | `604800` | an always-on user without connections quits after this |
 | `auto_away_message` | string | `"Disconnected"` | away message while no device is connected |
-| `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`) |
+| `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`, deleted with the account) |
 
 ## `[web]` — optional {#web-optional}
 
