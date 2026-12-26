@@ -147,7 +147,10 @@ SASL seed accounts. See [Accounts & SASL](/guide/accounts).
 | `fingerprints` | array of string | `[]` | permitted TLS client-cert SHA-256 fingerprints (lowercase hex) for SASL EXTERNAL |
 
 `REHASH`-reloadable. Self-registered accounts (via `REGISTER`) are stored
-in `[persistence]` and merged on top.
+in `[persistence]` and merged on top. Whoever is logged in to an account that
+you take out is logged out, and disconnected where an account is
+[required](/guide/accounts#only-with-an-account). A new password counts for the
+next login only.
 
 ## `[[operators]]` — optional, repeatable {#operators-optional-repeatable}
 

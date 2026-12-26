@@ -32,9 +32,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to that message. Other reactions keep their place.
 - A client with `draft/event-playback` but without `message-tags` no longer gets
   `TAGMSG` lines without their tags in the history.
+- **An account taken out of `[[accounts]]` ends its logins with `REHASH`**, like a
+  deleted one: the user is logged out, and disconnected where an account is required.
 
 ### Fixed
 
+- **A user kept online by `always_on` ends with the account.** Without a connection, the
+  user stayed after the account was deleted.
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,
   but the start of the batch, which carries the tags of the whole message, did
   not. The same went for messages from linked servers.

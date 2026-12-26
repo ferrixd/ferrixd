@@ -1343,6 +1343,14 @@ pub enum RenameError {
 /// The reason of an `SBAN -` that ends only its setter's G-Line on the mask.
 pub const GLINE_BY_SETTER: &str = "by-setter";
 
+/// The names (folded) of the `[[accounts]]`.
+#[derive(Debug, Default)]
+struct ConfigAccounts {
+    now: HashSet<String>,
+    /// Taken out since the start, and not back.
+    removed: HashSet<String>,
+}
+
 /// The whole mutable server: the two registries plus identity.
 #[derive(Debug)]
 pub struct Server {
@@ -1353,6 +1361,8 @@ pub struct Server {
     pub info: ServerInfo,
     /// Authentication material for SASL.
     pub accounts: AccountStore,
+    /// Which accounts the configuration has, and had.
+    config_accounts: RwLock<ConfigAccounts>,
     /// IRC-operator credentials (name → Argon2 password), verified by `OPER`.
     pub opers: AccountStore,
     /// Server-side message history for `chathistory`.
@@ -1642,6 +1652,7 @@ impl Server {
             self_ref: weak.clone(),
             info,
             accounts,
+            config_accounts: RwLock::default(),
             opers,
             history,
             metrics: Metrics::default(),
@@ -1854,7 +1865,8 @@ impl Server {
         }
         let policy = self.multiclient.read().clone();
         let has_account = user.data.lock().account.is_some();
-        if policy.always_on && has_account && !user.was_killed() {
+        // (With a logout on its way, the account is as good as gone.)
+        if policy.always_on && has_account && !user.was_killed() && !user.logout_pending() {
             user.mark_detached();
             if user.data.lock().away.is_none() {
                 self.set_away(user, Some(&policy.auto_away_message));
@@ -6717,7 +6729,47 @@ impl Server {
         // Self-registered accounts survive a REHASH: re-apply the persisted set
         // on top of the config seed (config-defined names win on collision).
         self.restore_persisted_accounts();
+        self.note_config_accounts(config.accounts.iter().map(|a| self.fold(&a.name)).collect());
         Ok(())
+    }
+
+    /// The configuration has the accounts `now` (folded): log out whoever is
+    /// logged in to one it no longer has.
+    fn note_config_accounts(&self, now: HashSet<String>) {
+        let gone: Vec<String> = {
+            let mut known = self.config_accounts.write();
+            let gone: Vec<String> = known.now.difference(&now).cloned().collect();
+            known.removed.extend(gone.iter().cloned());
+            known.removed.retain(|a| !now.contains(a));
+            known.now = now;
+            gone
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for account in &gone {
+            tracing::info!(event = "account.removed", %account, "account is no longer in the configuration");
+            self.revoke_web_tokens(account);
+        }
+        self.logout_local_users(|d| {
+            d.account
+                .as_deref()
+                .is_some_and(|a| self.config_login_ended(a, d.account_created_ms))
+        });
+    }
+
+    /// Whether a login to `account` was one to an account that has been
+    /// taken out of the configuration since. `created_ms`: of the account
+    /// logged in to, which tells it from a registered one of the same name.
+    pub(crate) fn config_login_ended(&self, account: &str, created_ms: Option<u64>) -> bool {
+        self.config_accounts
+            .read()
+            .removed
+            .contains(&self.fold(account))
+            && self
+                .accounts
+                .info(account)
+                .is_none_or(|i| Some(i.created_ms) != created_ms)
     }
 
     /// Load persisted self-registered accounts into the live store (no-op
@@ -7188,15 +7240,24 @@ impl Server {
     /// connection task, through the ordinary account-change path).
     pub fn logout_local_sessions(&self, account: &str) {
         let folded = self.fold(account);
-        for entry in self.by_id.iter() {
-            let logged_in = entry
-                .data
-                .lock()
-                .account
-                .as_deref()
-                .is_some_and(|a| self.fold(a) == folded);
-            if logged_in {
-                entry.force_logout();
+        self.logout_local_users(|d| d.account.as_deref().is_some_and(|a| self.fold(a) == folded));
+    }
+
+    /// Log out every local user whose data `ended` picks. An always-on user
+    /// without a connection has no task to do it, and is there for the
+    /// account only: that session ends.
+    fn logout_local_users(&self, ended: impl Fn(&ClientData) -> bool) {
+        // (Collected first: ending a session takes it out of the map.)
+        let users: Vec<Arc<ClientEntry>> = self
+            .by_id
+            .iter()
+            .filter(|e| ended(&e.data.lock()))
+            .map(|e| e.clone())
+            .collect();
+        for user in users {
+            user.force_logout();
+            if user.live_connections() == 0 && user.detached_since().is_some() {
+                self.teardown_user(&user, "Logged out");
             }
         }
     }
@@ -13150,6 +13211,52 @@ mod tests {
             LinkHandle::new(sid.to_owned(), name.to_owned(), "d".to_owned(), tx),
             rx,
         )
+    }
+
+    /// A configured account hides a registered one of the same name. When it
+    /// goes, its login is not one to the registered account.
+    #[test]
+    fn a_login_to_a_removed_account_is_not_one_to_its_namesake() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, records) =
+            ChanRegStore::open(&dir.path().join("chanreg.sqlite3").display().to_string()).unwrap();
+        let server = test_server();
+        server.attach_chanreg(store, records).unwrap();
+        server
+            .accounts
+            .register("Bob", "registered", None, None)
+            .unwrap();
+        assert!(server.persist_account("bob"));
+        let registered = server.accounts.info("bob").unwrap().created_ms;
+        let config = |names: &[&str]| {
+            let accounts: String = names
+                .iter()
+                .map(|n| format!("[[accounts]]\nname = \"{n}\"\npassword = \"configured\"\n"))
+                .collect();
+            Config::from_toml(&format!(
+                "[server]\nname = \"irc.a\"\nnetwork = \"N\"\ntls_bind = \"127.0.0.1:0\"\n\
+                 [tls]\nself_signed_dev = true\n\
+                 [persistence]\npath = \"{}\"\n{accounts}",
+                dir.path().join("ferrixd.db").display()
+            ))
+            .unwrap()
+        };
+        server.apply_config(&config(&["bob"])).unwrap();
+        let configured = server.accounts.info("bob").unwrap().created_ms;
+        assert_ne!(configured, registered);
+        assert!(!server.config_login_ended("bob", Some(configured)));
+        // One that was checked while the accounts were read again is fine.
+        assert!(!server.config_login_ended("bob", None));
+
+        server.apply_config(&config(&[])).unwrap();
+        assert_eq!(server.accounts.info("bob").unwrap().created_ms, registered);
+        assert!(server.config_login_ended("BOB", Some(configured)));
+        assert!(server.config_login_ended("bob", None));
+        assert!(!server.config_login_ended("bob", Some(registered)));
+        assert!(!server.config_login_ended("alice", Some(configured)));
+
+        server.apply_config(&config(&["bob"])).unwrap();
+        assert!(!server.config_login_ended("bob", Some(configured)));
     }
 
     #[test]

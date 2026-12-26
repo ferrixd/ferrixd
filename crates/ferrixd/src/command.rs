@@ -9390,6 +9390,10 @@ impl Session {
         self.account_created_ms =
             account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
         self.entry.data.lock().account_created_ms = self.account_created_ms;
+        if self.login_ended() {
+            // Taken out of the configuration while the login was checked.
+            self.entry.force_logout();
+        }
         match account {
             Some(account) => self.load_profile(account),
             None => self.unload_profile(),

@@ -1411,8 +1411,19 @@ impl Session {
         }
     }
 
+    /// Whether this login was to an account that the configuration no longer
+    /// has.
+    pub(crate) fn login_ended(&self) -> bool {
+        self.account()
+            .is_some_and(|a| self.server.config_login_ended(&a, self.account_created_ms))
+    }
+
     /// Emit the post-registration burst (001–005, LUSERS, MOTD) and flip state.
     fn complete_registration(&mut self) {
+        // Nobody knew of this connection yet when the account went.
+        if self.login_ended() {
+            self.apply_forced_logout();
+        }
         // A configured connection password must have been supplied via PASS.
         if !self.server.client_password_ok(self.pass.as_deref()) {
             self.numeric(ERR_PASSWDMISMATCH, &[], Some("Password incorrect"));
@@ -1473,6 +1484,11 @@ impl Session {
             );
             self.entry.data.lock().nick = "*".to_owned();
             return;
+        }
+        // Known from here on: what ended before is seen here, what ends later
+        // reaches it.
+        if self.login_ended() {
+            self.entry.force_logout();
         }
 
         self.apply_cloak();

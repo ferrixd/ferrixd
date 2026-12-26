@@ -288,8 +288,9 @@ required = true
   registration only. A code from the e-mail can also be entered later, from its
   login screen.
 - **Who is connected already** without an account stays when you turn the
-  setting on. Who loses their account later, because it is deleted, has to
-  leave.
+  setting on. Who loses their account later has to leave, on every device:
+  because it is deleted, or because you took it out of `[[accounts]]` and
+  reloaded the configuration with [`REHASH`](/guide/operators#rehash).
 - **Services, plugin bots and linked servers** need no account. The setting
   counts for one server: users of a linked server without it can still talk to
   yours, so set it on all of them.

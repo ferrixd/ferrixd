@@ -12631,6 +12631,150 @@ async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() 
     late.register("late").await;
 }
 
+/// `[[accounts]]` with these names, each with the password `<name>-secret`.
+fn accounts_in_config(required: bool, names: &[&str]) -> ferrixd::config::Config {
+    let mut text = String::new();
+    for name in names {
+        let password = format!("{}-secret", name.to_ascii_lowercase());
+        text.push_str(&format!(
+            "[[accounts]]\nname = \"{name}\"\npassword = \"{password}\"\n"
+        ));
+    }
+    text.push_str(&format!(
+        "[account_registration]\nmin_password_length = 1\nrequired = {required}\n"
+    ));
+    parse_config(&text).unwrap()
+}
+
+/// Who is logged in to an account that is taken out of the configuration
+/// has to leave like with a deleted one; nobody else notices.
+#[tokio::test]
+async fn an_account_taken_out_of_the_configuration_ends_its_logins() {
+    let ctx = test_context();
+    let set = |required: bool, names: &[&str]| {
+        let config = accounts_in_config(required, names);
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(true, &["alice", "bob"]);
+    let mut alice = Conn::spawn(ctx.clone(), 13530);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    let mut bob = Conn::spawn(ctx.clone(), 13531);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    // Logged in, but not connected yet.
+    let mut early = Conn::spawn(ctx.clone(), 13532);
+    early.send("CAP REQ :sasl").await;
+    early.expect("ACK").await;
+    early.send("AUTHENTICATE PLAIN").await;
+    early.expect("AUTHENTICATE +").await;
+    let login = plain_payload("bob", "bob-secret");
+    early.send(&format!("AUTHENTICATE {login}")).await;
+    early.expect(" 903 ").await;
+
+    // The same accounts, also in another spelling: nothing happens.
+    set(true, &["Alice", "BOB"]);
+    assert!(!bob.sync().await.contains(" 901 "));
+    set(true, &["alice"]);
+    let got = until_closed(&mut bob).await;
+    assert!(
+        got.contains(" 901 bob ") && got.contains("FAIL * ACCOUNT_REQUIRED"),
+        "{got}"
+    );
+    early.send("NICK early").await;
+    early.send("USER early 0 * :Early").await;
+    early.send("CAP END").await;
+    let got = until_closed(&mut early).await;
+    assert!(
+        got.contains("FAIL * ACCOUNT_REQUIRED") && !got.contains(" 001 "),
+        "{got}"
+    );
+    assert!(!alice.sync().await.contains(" 901 "));
+
+    // It can come back, and stays then.
+    set(true, &["alice", "bob"]);
+    let mut bob = Conn::spawn(ctx.clone(), 13533);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    set(true, &["alice", "bob"]);
+    assert!(!bob.sync().await.contains(" 901 "));
+
+    // Where guests are welcome, the user becomes one.
+    set(false, &["alice", "bob"]);
+    set(false, &["alice"]);
+    bob.expect(" 901 bob ").await;
+    assert!(!reply(&mut bob, "WHOIS bob").await.contains(" 330 "));
+    assert!(reply(&mut alice, "WHOIS alice").await.contains(" 330 "));
+    // The name is free, and its new owner has nothing to do with the old.
+    bob.send("REGISTER bob * other-secret").await;
+    bob.expect("REGISTER SUCCESS bob").await;
+    assert!(!bob.sync().await.contains(" 901 "));
+    assert!(reply(&mut bob, "WHOIS bob").await.contains(" 330 "));
+}
+
+/// Every device leaves, and so does a user who is only there because of
+/// `always_on`: nobody is connected who could be told.
+#[tokio::test]
+async fn an_account_that_ends_takes_all_devices_and_always_on_users_along() {
+    for (always_on, from_config) in [(false, true), (true, true), (true, false)] {
+        let ctx = test_context();
+        ctx.server
+            .apply_config(&accounts_in_config(true, &["alice", "bob"]))
+            .unwrap();
+        ctx.server
+            .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+                enabled: true,
+                always_on,
+                ..Default::default()
+            });
+        let mut alice = Conn::spawn(ctx.clone(), 13540);
+        sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+        alice.send("JOIN #room").await;
+        alice.expect(" 366 ").await;
+        let name = if from_config { "bob" } else { "carol" };
+        let mut phone = Conn::spawn(ctx.clone(), 13541);
+        if from_config {
+            sasl_register_caps(&mut phone, "bob", "bob-secret", "").await;
+        } else {
+            phone.send("CAP LS 302").await;
+            phone.send("NICK carol").await;
+            phone.send("USER carol 0 * :Carol").await;
+            phone.send("REGISTER carol * carol-secret").await;
+            phone.expect("REGISTER SUCCESS carol").await;
+            phone.send("CAP END").await;
+            phone.expect(" 001 carol ").await;
+        }
+        phone.send("JOIN #room").await;
+        phone.expect(" 366 ").await;
+        let mut laptop = Conn::spawn(ctx.clone(), 13542);
+        sasl_register_caps(&mut laptop, name, &format!("{name}-secret"), "").await;
+        laptop.expect(" 366 ").await;
+        if always_on {
+            for conn in [&mut phone, &mut laptop] {
+                conn.send("QUIT").await;
+                until_closed(conn).await;
+            }
+            assert!(
+                reply(&mut alice, &format!("ISON {name}"))
+                    .await
+                    .contains(&format!(":{name}"))
+            );
+        }
+        if from_config {
+            let mut config = accounts_in_config(true, &["alice"]);
+            config.multiclient = ctx.server.multiclient_policy();
+            ctx.server.apply_config(&config).unwrap();
+        } else {
+            ctx.server.drop_account(name, None, true);
+        }
+        if !always_on {
+            for conn in [&mut phone, &mut laptop] {
+                let got = until_closed(conn).await;
+                assert!(got.contains("Account required"), "{got}");
+            }
+        }
+        alice.expect(&format!(":{name}!")).await;
+        wait_for("the user to be gone", || ctx.server.client_count() == 1).await;
+    }
+}
+
 /// A client that fetched `ISUPPORT` early gets no second list when it is
 /// connected, but what changed in between.
 #[tokio::test]
