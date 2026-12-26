@@ -24,6 +24,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`[e2ee] fetches_per_minute`** is 120 by default instead of 30, and also counts
   handshakes sent.
+  
+### Fixed
+
+- **The `bot` tag was missing on multiline messages** (#293): the lines had it,
+  but the start of the batch, which carries the tags of the whole message, did
+  not. The same went for messages from linked servers.
+- **History keeps the `bot` tag.** `CHATHISTORY` and `SEARCH` return a bot's
+  messages with it, as they were delivered. Messages stored before this version
+  stay without it. The database gets a new column by itself, and an older server
+  can go on with it.
+- **Web client: a conversation opened while still connecting is loaded.** The chat
+  shows before the login is done. A conversation opened that early stayed at
+  "Loading messages…" with several `You have not registered` errors, or looked empty.
+  Its history and read marker are now requested once connected, also after a lost
+  connection, and only registration commands go out before that.
 
 ## [1.16.1] — 2026-12-24
 
