@@ -127,6 +127,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `UTF8ONLY` | — | the server expects UTF-8 |
 | `BOT` | `B` | user mode letter that marks a bot (IRCv3 bot-mode) |
 | `soju.im/FILEHOST` | URL | where to [upload files](/guide/uploads), with `[filehost]` |
+| `obby.world/FILEHOST` | URL | the same address, for [Obby](/guide/uploads#obby) |
 | `ferrix.chat/FILEHOST-E2EE` | `required` \| `optional` | whether uploads must be end-to-end encrypted |
 | `ferrix.chat/MULTILINE-COST` | `0.1` | what a line of a `draft/multiline` batch counts in the inbound flood limit (a command counts 1) |
 | `VAPID` | public key | the key pushes are signed with, with `[webpush]` |

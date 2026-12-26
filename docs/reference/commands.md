@@ -159,6 +159,7 @@ differs with the old one:
 | `ACCOUNT LOGINTOKEN [REVOKE <token\|*>]` | | a 30-day "stay logged in" token, used as the SASL `PLAIN` password — [details](/guide/accounts#staying-logged-in-account-logintoken) |
 | `ACCOUNT RESET <account> [<code> <new password>]` | ○ | forgotten password: have a code sent to the account's address, then set a new password with it — [details](/guide/accounts#forgotten-password) |
 | `ACCOUNT TOKEN` | | a 12-hour bearer token for the HTTP endpoints (uploads) for sessions logged in without a password — [details](/guide/accounts#upload-tokens-account-token) |
+| `TOKEN GENERATE FILEHOST` | | a 15-minute bearer token for uploads only, for clients such as Obby — [details](/guide/uploads#obby) |
 | `OPER <name> <password>` | | authenticate as an IRC operator; the block's optional `hosts` list gates by hostmask/IP (491), then the password is checked (464/381). An unknown name answers 464, too |
 
 *(Both spellings of `REGISTER` — channel and account — are distinguished by
@@ -197,7 +198,7 @@ arrive as `FAIL <command> <code> [context] :<description>`; without the
 cap, the same content falls back to a server `NOTICE`. Commands whose
 specification requires standard replies (`BATCH`, `CHATHISTORY`,
 `MARKREAD`, `METADATA`, `REDACT`, `REGISTER`, `RENAME`, `SEARCH`,
-`VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. So does any
+`TOKEN`, `VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. So does any
 command that is not valid UTF-8 (`INVALID_UTF8`). The other codes ferrixd emits:
 
 | Command | Codes |
@@ -218,6 +219,7 @@ command that is not valid UTF-8 (`INVALID_UTF8`). The other codes ferrixd emits:
 | `REGISTER` | `NEED_MORE_PARAMS`, `COMPLETE_CONNECTION_REQUIRED`, `BAD_ACCOUNT_NAME`, `WEAK_PASSWORD`, `ACCOUNT_EXISTS`, `ALREADY_AUTHENTICATED`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
 | `VERIFY` | `NEED_MORE_PARAMS`, `INVALID_CODE`, `TEMPORARILY_UNAVAILABLE` |
 | `SEARCH` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `INTERNAL_ERROR` |
+| `TOKEN` | `UNKNOWN_COMMAND`, `UNKNOWN_SERVICE`, `ACCOUNT_REQUIRED`, `INTERNAL_ERROR` |
 | `TAGMSG` | `MSG_BLOCKED` (plugin veto); `INVALID_CALL`, `CALL_NOT_ALLOWED`, `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`, `ACCOUNT_REQUIRED`, `RATE_LIMITED` (call signalling) |
 | `CALL` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `NOT_ON_CHANNEL`, `NO_SUCH_CALL`, `CALL_NOT_ALLOWED`, `NOT_PERMITTED`, `ALREADY_ACTIVE`, `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`, `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`, `CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED`, `RELAY_UNAVAILABLE` (`ICE`, or a mesh `START`/`JOIN`, under `relay_only` without TURN) |
 | `WEBPUSH` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `MAX_REGISTRATIONS`, `INTERNAL_ERROR` |

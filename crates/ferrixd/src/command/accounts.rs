@@ -668,6 +668,80 @@ impl Session {
         }
     }
 
+    /// `TOKEN GENERATE FILEHOST [<scope>]`: a token for uploads only. This is
+    /// the part of the proposed `draft/authtoken` that Obby needs for
+    /// `obby.world/FILEHOST`, so the capability itself is not offered.
+    pub(super) fn cmd_token(&mut self, params: &[&str]) {
+        let Some(&sub) = params.first() else {
+            self.need_more_params("TOKEN");
+            return;
+        };
+        if !sub.eq_ignore_ascii_case("GENERATE") {
+            self.fail(
+                "TOKEN",
+                "UNKNOWN_COMMAND",
+                &[middle(sub)],
+                "No such subcommand",
+            );
+            return;
+        }
+        let Some(&service) = params.get(1) else {
+            self.need_more_params("TOKEN");
+            return;
+        };
+        let Some(host) = self
+            .server
+            .filehost
+            .get()
+            .filter(|_| service.eq_ignore_ascii_case("FILEHOST"))
+        else {
+            self.fail(
+                "TOKEN",
+                "UNKNOWN_SERVICE",
+                &[middle(service)],
+                "No such service",
+            );
+            return;
+        };
+        let url = host.upload_url();
+        // As for `ACCOUNT TOKEN`: only for the account this connection
+        // logged in to, not for a later one of the same name.
+        let login = self.account().zip(self.account_created_ms);
+        let Some((account, created_ms)) = login.filter(|(account, created_ms)| {
+            self.server
+                .accounts
+                .info(account)
+                .is_some_and(|i| i.verified && i.created_ms == *created_ms)
+        }) else {
+            self.fail(
+                "TOKEN",
+                "ACCOUNT_REQUIRED",
+                &[],
+                "You must be logged in to upload files",
+            );
+            return;
+        };
+        match self.server.web_tokens.issue_scoped(
+            &self.server.fold(&account),
+            created_ms,
+            state::now_millis(),
+            crate::passkey::TokenScope::Upload,
+        ) {
+            // The service as the client wrote it: Obby compares the case.
+            // Its address comes before the token, as Obby and ObbyIRCd have
+            // it; the proposal dropped that parameter later.
+            Ok((token, _)) => self.send(
+                Line::server(self.server_name())
+                    .command("TOKEN")
+                    .param("GENERATE")
+                    .param(service)
+                    .param(&url)
+                    .trailing(&token),
+            ),
+            Err(_) => self.fail("TOKEN", "INTERNAL_ERROR", &[], "Try again later"),
+        }
+    }
+
     /// `ACCOUNT LOGINTOKEN` issues a "stay logged in" token (valid 30 days,
     /// usable as the SASL `PLAIN` password); `ACCOUNT LOGINTOKEN REVOKE
     /// <token>` ends one, `ACCOUNT LOGINTOKEN REVOKE *` all of them.
