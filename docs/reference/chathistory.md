@@ -99,6 +99,9 @@ live counterpart.
   server on its path runs 1.9.1 or later and every hop is a native ferrix
   link (`SMULTI`, see the [S2S protocol](/reference/s2s-protocol)); a TS6
   hop passes the lines on one by one.
+- **Bots** — a message of a [bot](/reference/modes) (`+B` when it was sent)
+  is returned with the `bot` tag it was delivered with. Messages stored
+  before 1.17 have none.
 - **Redaction** — `REDACT` removes a message from memory and from the
   database (and so from the search index); a multiline message is removed
   whole, by its batch msgid.

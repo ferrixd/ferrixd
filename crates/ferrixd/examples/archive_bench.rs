@@ -161,6 +161,7 @@ fn message(n: u64, channels: u64, rng: &mut Rng, base_ms: u64) -> (String, Store
         target.clone(),
         StoredMessage {
             withheld_from: None,
+            bot: false,
             msgid: format!("BEN-{n:x}"),
             time_ms: base_ms + n * 10,
             source: format!("user{sender}!u{sender}@bench.example"),
