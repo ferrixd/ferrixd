@@ -6473,7 +6473,8 @@ impl Server {
                 .is_some_and(|now| Arc::ptr_eq(&now, &channel));
             // A message deleted meanwhile gets none.
             let deleted = was_stored && server.history.find(&folded, &msgid).is_none();
-            if unwanted || !live || deleted {
+            // Nor does one that was being read when previews were turned off.
+            if unwanted || !live || deleted || !server.previews.enabled() {
                 return;
             }
             let tags = server.previews.tags(&preview, &msgid);

@@ -468,22 +468,24 @@ pub fn first_link(text: &str) -> Option<String> {
     text.split(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`'))
         .find_map(|word| {
             let start = word.to_ascii_lowercase().find("https://")?;
-            let link = word.get(start..)?;
+            // (What ends the sentence can stand before a fragment, too.)
+            let link = word.get(start..)?.split('#').next()?;
             requestable(trim_link(link))
         })
 }
 
 /// `link` without the punctuation of the sentence around it.
 fn trim_link(mut link: &str) -> &str {
+    let count = |c| link.matches(c).count();
+    // Closing brackets that were never opened are the sentence's, too.
+    let mut round = count(')').saturating_sub(count('('));
+    let mut square = count(']').saturating_sub(count('['));
     while let Some(last) = link.chars().next_back() {
-        let extra = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' | '|' => true,
-            ')' => link.matches(')').count() > link.matches('(').count(),
-            ']' => link.matches(']').count() > link.matches('[').count(),
-            _ => false,
-        };
-        if !extra {
-            break;
+        match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' | '|' => {}
+            ')' if round > 0 => round -= 1,
+            ']' if square > 0 => square -= 1,
+            _ => break,
         }
         link = &link[..link.len() - last.len_utf8()];
     }
@@ -877,6 +879,8 @@ mod tests {
                 Some("https://a.example/a?b=c"),
             ),
             ("\x02https://a.example/\x02 b", Some("https://a.example/")),
+            ("https://a.example/a?#b", Some("https://a.example/a")),
+            ("([https://a.example/a]))).", Some("https://a.example/a")),
             (
                 "\x01ACTION reads https://a.example/z\x01",
                 Some("https://a.example/z"),

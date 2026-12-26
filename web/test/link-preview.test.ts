@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { showPreviews } from '../src/preview';
+import { previewedLink, showPreviews } from '../src/preview';
 import { setTrustedOrigins } from '../src/trust';
 import { Scope } from '../src/ui/dom';
 import { messagePane } from '../src/ui/messages';
@@ -39,6 +39,15 @@ describe('link previews', () => {
     showPreviews.value = false;
     await drawn();
     expect(pane.querySelector('.link-preview')).toBeNull();
+  });
+
+  it('are about the link the server read', () => {
+    // (The cases of `links_are_found_in_a_sentence` in preview.rs.)
+    expect(previewedLink('no https://a.test:8443/x but https://b.test/y.')).toBe('https://b.test/y');
+    expect(previewedLink(`https://a.test/${'x'.repeat(2048)} https://b.test/`)).toBe('https://b.test/');
+    expect(previewedLink('https://bücher.test/ (https://b.test/a_(b))')).toBe('https://b.test/a_(b)');
+    expect(previewedLink('https://b.test/x?#top')).toBe('https://b.test/x');
+    expect(previewedLink('http://b.test/')).toBeUndefined();
   });
 
   it('load no picture from another host', async () => {

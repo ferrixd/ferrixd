@@ -26,8 +26,28 @@ export function previewOf(msg: Message): { target: string; preview: LinkPreview 
   return { target, preview: { title, snippet: msg.tags['obsidianirc/link-preview-snippet'] ?? '', image: isTrustedUrl(image) ? image : '' } };
 }
 
-/** The link in `text` its preview is about: the first one. */
+/** The link in `text` its preview is about: the first one the server can
+ * have read (the same rules as `first_link` there). */
 export function previewedLink(text: string): string | undefined {
   // eslint-disable-next-line no-control-regex
-  return /https:\/\/[^\s<>"`\u0000-\u001f]+/i.exec(text)?.[0].replace(/[.,;:!?'*_|)\]]+$/, '');
+  for (const [found] of text.matchAll(/https:\/\/[^\s<>"`\u0000-\u001f]+/gi)) {
+    const link = trimLink(found.split('#')[0]!);
+    if (URL.canParse(link) && /^https:\/\/[\w.[\]:-]+(?=[/?]|$)/i.test(link)) {
+      const url = new URL(link);
+      if (!url.port && url.href.length <= 2048) return link;
+    }
+  }
+  return undefined;
+}
+
+/** `link` without the punctuation of the sentence around it. */
+function trimLink(link: string): string {
+  const spare = (close: string, open: string) => link.split(close).length - link.split(open).length;
+  const left: Record<string, number> = { ')': spare(')', '('), ']': spare(']', '[') };
+  let end = link.length;
+  for (; end; end--) {
+    const last = link[end - 1]!;
+    if (last in left ? left[last]!-- <= 0 : !".,;:!?'*_|".includes(last)) break;
+  }
+  return link.slice(0, end);
 }

@@ -12584,6 +12584,20 @@ async fn a_deleted_message_gets_no_preview() {
     assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
 }
 
+/// Previews were turned off (`REHASH`) while the page was being read.
+#[tokio::test]
+async fn no_preview_comes_after_they_were_turned_off() {
+    let ctx = preview_context("");
+    let asked = serve_site(&ctx, 400);
+    let mut alice = client(&ctx, 13722, "alice", TAGGED, &["#c"]).await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    alice.expect("site.test/plain").await;
+    ctx.server.previews.set_config(Default::default(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+    assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
+}
+
 #[tokio::test]
 async fn clients_cannot_make_previews() {
     let ctx = preview_context("");
