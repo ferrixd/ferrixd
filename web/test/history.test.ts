@@ -159,6 +159,65 @@ describe('a long history', () => {
       feed(':srv BATCH +h chathistory #c', said(1), stored('r7', '+draft/react=z'), ':srv BATCH -h');
       expect(c.meanwhile).toEqual([]);
     });
+
+    describe('by somebody who changes their nick', () => {
+      const as = (nick: string, line: string) => line.replace(':bob!b@h', `:${nick}!b@h`);
+      const nick = (from: string, to: string) => `@time=${formatTime(START + 6_000_000)} :${from}!b@h NICK ${to}`;
+      /** The reactions after an answer with bob's, and `live` while it was coming. */
+      const after = (live: string[], more: string[] = [], before: string[] = [':srv 353 me = #c :me bob carol', ':srv 366 me #c :End'], loaded = true) => {
+        const { chat, feed, c } = open();
+        feed(...before);
+        if (loaded) feed(':srv BATCH +h chathistory #c', said(1), ':srv BATCH -h');
+        ask(chat, c, { kind: 'latest', from: null, gap: null });
+        feed(...live, ':srv BATCH +h chathistory #c', said(1), stored('r1', '+draft/react=x'), ...more, ':srv BATCH -h');
+        expect([c.meanwhile, c.renames]).toEqual([[], []]);
+        return { feed, c };
+      };
+      const back = (who: string, id = 'r2') => as(who, change(id, '+draft/unreact=x'));
+
+      it('stays away, whichever comes first', () => {
+        for (const loaded of [true, false]) {
+          for (const live of [[nick('bob', 'rob'), back('rob')], [back('bob'), nick('bob', 'rob')], [nick('bob', 'rob'), nick('rob', 'rub'), back('rub')], [nick('bob', 'rob'), back('rob'), nick('rob', 'rub')], [nick('bob', 'BOB'), back('BOB')]]) {
+            expect(reactions(after(live, [], undefined, loaded).c)).toEqual({});
+          }
+        }
+      });
+
+      it('can be taken back later, too', () => {
+        const { feed, c } = after([nick('bob', 'rob')]);
+        expect(reactions(c)).toEqual({ x: ['rob'] });
+        feed(back('rob'));
+        expect(reactions(c)).toEqual({});
+      });
+
+      it('is not mixed up with whoever has the old nick now', () => {
+        // Carol is bob now: hers is newer than the change.
+        const hers = stored('r9', '+draft/react=y').replace(formatTime(START + 5_000_000), formatTime(START + 7_000_000));
+        const swap = [nick('bob', 'rob'), nick('carol', 'bob')];
+        expect(reactions(after(swap, [hers]).c)).toEqual({ x: ['rob'], y: ['bob'] });
+        // She takes back what she never set.
+        expect(reactions(after([...swap, back('bob')]).c)).toEqual({ x: ['rob'] });
+      });
+
+      it('leaves what somebody else did under that nick before', () => {
+        // This bob came later than we did, and has not reacted since.
+        expect(reactions(after([nick('bob', 'rob'), back('rob')], [], [':bob!b@h JOIN #c']).c)).toEqual({ x: ['bob'] });
+      });
+    });
+
+    it('is not kept without end for an answer that does not come', () => {
+      const { chat, feed, c } = open();
+      feed(':srv BATCH +h chathistory #c', said(1), ':srv BATCH -h');
+      ask(chat, c, { kind: 'latest', from: null, gap: null });
+      feed(':srv FAIL CHATHISTORY MESSAGE_ERROR LATEST #c :Failed');
+      expect(c.historyFailed.peek()).toBe(true);
+      for (let i = 0; i < 1100; i++) feed(change(`a${i}`, '+draft/react=x'), change(`b${i}`, '+draft/unreact=x'));
+      expect(c.meanwhile).toHaveLength(2000);
+      // The newest ones are kept: the answer can still come.
+      feed(':srv BATCH +h chathistory #c', said(1), stored('r1', '+draft/react=x'), ':srv BATCH -h');
+      expect(reactions(c)).toEqual({});
+      expect(c.meanwhile).toEqual([]);
+    });
   });
 
   it('is not asked for the log of the server, which goes on while it is read', () => {
