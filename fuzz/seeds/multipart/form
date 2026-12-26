@@ -1,0 +1,12 @@
+multipart/form-data; boundary=----Form7
+------Form7
+Content-Disposition: form-data; name="scope"
+
+user
+------Form7
+Content-Disposition: form-data; name="file"; filename="a.png"
+Content-Type: image/png
+
+‰PNG
+
+------Form7--
