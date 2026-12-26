@@ -12584,6 +12584,58 @@ async fn a_deleted_message_gets_no_preview() {
     assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
 }
 
+/// The message is gone before the page is even asked for, and its preview does
+/// not outlive it in the history.
+#[tokio::test]
+async fn neither_a_quick_nor_a_late_deletion_leaves_a_preview() {
+    let ctx = preview_context("");
+    serve_site(&ctx, 0);
+    let mut alice = client(&ctx, 13722, "alice", TAGGED, &["#c"]).await;
+    let channel = ctx.server.find_channel("#c").unwrap();
+    ctx.server.history.redact_all("#c", "quick");
+    ctx.server
+        .preview_link(&channel, "quick", "https://site.test/plain", "alice");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    let msgid = msgid_of(&alice.expect("site.test/plain").await, "site.test/plain");
+    alice.expect("link-preview-title").await;
+    let previews = || {
+        let stored = ctx.server.history.view("#c", true);
+        let previews = stored.iter().filter(|m| m.text.contains("link-preview"));
+        previews.count()
+    };
+    assert_eq!(previews(), 1);
+    reply(&mut alice, &format!("REDACT #c {msgid}")).await;
+    assert_eq!(previews(), 0);
+}
+
+/// Deleted on one server while the preview comes from another.
+#[tokio::test]
+async fn a_preview_from_another_server_does_not_follow_a_deletion() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("late-preview").await;
+    let mut alice = client(&hub_ctx, 13725, "alice", TAGGED, &["#c"]).await;
+    let mut dora = client(&leaf_ctx, 13726, "dora", TAGGED, &["#c"]).await;
+    alice.expect(":dora!").await;
+    leaf.server.history.redact_all("#c", "gone");
+    for msgid in ["gone", "kept"] {
+        let tags = format!("+reply={msgid};obsidianirc/link-preview-title=T{msgid}");
+        hub.server.relay_tagmsg(
+            "hub.test",
+            "#c",
+            &tags,
+            None,
+            Some((&format!("p-{msgid}"), 1)),
+        );
+    }
+    let seen = dora.expect("=Tkept").await;
+    assert!(!seen.contains("=Tgone"), "{seen}");
+    let stored = leaf.server.history.view("#c", true);
+    let has = |text: &str| stored.iter().any(|m| m.text.contains(text));
+    assert!(has("=Tkept") && !has("=Tgone"));
+}
+
 /// A deletion that has begun is done before the preview is decided on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preview_waits_for_a_deletion() {
@@ -12596,8 +12648,7 @@ async fn a_preview_waits_for_a_deletion() {
         let _order = ctx.server.history_order("#c");
         // The page is read meanwhile.
         std::thread::sleep(std::time::Duration::from_millis(800));
-        let latest = ferrixd::history::Selector::Latest;
-        let stored = ctx.server.history.latest("#c", &latest, 10, true);
+        let stored = ctx.server.history.view("#c", true);
         assert!(!stored.iter().any(|m| m.text.contains("link-preview")));
         ctx.server.history.redact("#c", &msgid).unwrap();
     }

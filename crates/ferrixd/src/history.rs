@@ -242,6 +242,18 @@ impl StoredMessage {
         self.withheld_from.as_deref() != Some(identity)
     }
 
+    /// Whether this is a link preview for the message `msgid`.
+    #[must_use]
+    pub fn previews(&self, msgid: &str) -> bool {
+        self.kind == MessageKind::Tagmsg
+            && crate::preview::is_preview(&self.text)
+            && self.text.split(';').any(|tag| {
+                tag.split_once('=').is_some_and(|(key, id)| {
+                    id == msgid && matches!(key, "+reply" | "+draft/reply")
+                })
+            })
+    }
+
     /// For a stored reaction, its withdrawal, or a link preview: the msgid of
     /// the message it belongs to, and the reaction or the title.
     #[must_use]
@@ -433,7 +445,13 @@ pub struct History {
     erasing: ErasePending,
     /// Sequence numbers for [`History::erase_target`].
     erase_seq: std::sync::atomic::AtomicU64,
+    /// The msgids deleted last ([`History::was_redacted`]).
+    redacted: Mutex<VecDeque<String>>,
 }
+
+/// How many deleted msgids are remembered. A link preview comes seconds after
+/// its message, if at all.
+const REDACTED_KEPT: usize = 4096;
 
 /// Where the msgid counter starts: at the clock, so that a server without
 /// persistence does not give the ids of its last run again. The low bits
@@ -456,6 +474,7 @@ impl History {
             persist: OnceLock::new(),
             erasing: ErasePending::default(),
             erase_seq: std::sync::atomic::AtomicU64::new(1),
+            redacted: Mutex::default(),
         }
     }
 
@@ -547,8 +566,16 @@ impl History {
     }
 
     /// [`History::redact`], returning every message removed: the one named
-    /// by `msgid` (first), and the stored lines of the batch it names.
+    /// by `msgid` (first), and the stored lines of the batch it names. Its
+    /// link preview goes, too; that is no message of its own to name.
     pub fn redact_all(&self, folded_target: &str, msgid: &str) -> Vec<Arc<StoredMessage>> {
+        {
+            let mut redacted = self.redacted.lock();
+            if redacted.len() == REDACTED_KEPT {
+                redacted.pop_front();
+            }
+            redacted.push_back(msgid.to_owned());
+        }
         // A target whose ring left memory may still have rows on disk.
         let removed: Vec<Arc<StoredMessage>> = match self.log.get(folded_target) {
             None => Vec::new(),
@@ -565,6 +592,9 @@ impl History {
                 // batch msgid itself).
                 let lines = format!("{msgid}/");
                 ring.retain(|m| {
+                    if m.previews(msgid) {
+                        return false;
+                    }
                     let line = m.msgid.starts_with(&lines)
                         && crate::s2s::parse_batch_line_msgid(&m.msgid)
                             .is_some_and(|(batch, _)| batch == msgid);
@@ -585,6 +615,12 @@ impl History {
             });
         }
         removed
+    }
+
+    /// Whether `msgid` was deleted here lately, also if it was not stored.
+    #[must_use]
+    pub fn was_redacted(&self, msgid: &str) -> bool {
+        self.redacted.lock().iter().any(|gone| gone == msgid)
     }
 
     /// Move a target's ring to a new key (draft/channel-rename) and re-key the

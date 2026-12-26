@@ -41,7 +41,8 @@ address and that somebody posted the link. If your server's address is a secret
   the connection goes to the address that was checked.
 - Never this server itself, also behind NAT or a reverse proxy: ferrixd looks up the
   addresses of its own names (`[server] name`, the address of `[web]` and the domains
-  of `[tls.acme]`) and asks nothing that has one of them.
+  of `[tls.acme]`) and asks nothing that has one of them. While the DNS does not
+  answer for one of its names and never did, there are no previews.
 - At most 1 MiB of a page and 5 MiB of a picture, 8 seconds per request and three
   redirects. Four previews are made at once, and 6 a minute for each user.
 - A link is read once an hour, however often it is posted. Its preview, or that there
@@ -107,4 +108,5 @@ of the Obby project. A preview is a `TAGMSG` from the server, for clients with
 - On linked servers, the server a message was sent on makes the preview. Its picture
   is on that server. The web client shows only pictures of its own server, the text
   always.
-- A deleted message gets no preview.
+- A deleted message gets no preview, and the one it has is deleted with it, on linked
+  servers too.

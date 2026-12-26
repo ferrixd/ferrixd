@@ -6323,6 +6323,18 @@ impl Server {
             if !self.relayed_tags_pass(source, &display, tags, false) {
                 return;
             }
+            // A link preview may cross the deletion of its message. In the
+            // history order: a deletion comes before this, or after it.
+            let preview = crate::preview::is_preview(tags);
+            let _order = preview.then(|| self.history_order(&folded));
+            let gone = |tag: &str| {
+                tag.split_once('=').is_some_and(|(key, msgid)| {
+                    matches!(key, "+reply" | "+draft/reply") && self.history.was_redacted(msgid)
+                })
+            };
+            if preview && tags.split(';').any(gone) {
+                return;
+            }
             // The origin's id and time where it sent them (a 1.8 server), so a
             // redaction of the event finds this copy too.
             let (msgid, now_ms) = origin
@@ -6347,7 +6359,6 @@ impl Server {
             // and `+draft/persist` replay to event-playback clients here too
             // (typing and other ephemeral tags do not).
             // So are link previews; a server's name gives no member away.
-            let preview = crate::preview::is_preview(tags);
             let persist = tags.split(';').any(|t| {
                 matches!(
                     t.split('=').next(),
@@ -6492,7 +6503,9 @@ impl Server {
         let live = self
             .find_channel(&folded)
             .is_some_and(|now| Arc::ptr_eq(&now, channel));
-        let deleted = was_stored && self.history.find(&folded, msgid).is_none();
+        // (A quick deletion may have come before `was_stored`.)
+        let deleted = self.history.was_redacted(msgid)
+            || (was_stored && self.history.find(&folded, msgid).is_none());
         // Nor is one sent that was being read when previews were turned off.
         if unwanted || !live || deleted || !self.previews.enabled() {
             return;

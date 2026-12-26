@@ -265,6 +265,32 @@ fn plain_name(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// What the DNS says about one of our names.
+enum Own {
+    Has(Vec<std::net::IpAddr>),
+    /// There is no such name, or it has no address.
+    Nothing,
+    /// It did not answer.
+    Unknown,
+}
+
+/// Whether a lookup failed because the name has no address. The standard
+/// library passes on only the text of `getaddrinfo`: glibc, musl, the BSDs with
+/// macOS, and Windows.
+fn no_such_name(error: &std::io::Error) -> bool {
+    let text = error.to_string();
+    [
+        "Name or service not known",
+        "No address associated with",
+        "Name does not resolve",
+        "Name has no usable address",
+        "nodename nor servname provided",
+        "No such host is known",
+    ]
+    .iter()
+    .any(|known| text.contains(known))
+}
+
 impl OffLimits {
     /// This server is called `own`, and `blocked` is not to be asked, either.
     #[must_use]
@@ -277,41 +303,46 @@ impl OffLimits {
         }
     }
 
-    /// The addresses our names have in the DNS.
-    async fn own_addresses(&self) -> Vec<std::net::IpAddr> {
+    /// The addresses our names have in the DNS; `None` if it did not answer
+    /// for one of them and never did before.
+    async fn own_addresses(&self) -> Option<Vec<std::net::IpAddr>> {
         let mut known = self.known.lock().await;
         if let Some((since, addresses)) = &*known
             && since.elapsed() < OWN_FOR
         {
-            return addresses.clone();
+            return Some(addresses.clone());
         }
         let mut lookups = tokio::task::JoinSet::new();
         for name in self.own.clone() {
             lookups.spawn(async move {
                 let lookup = tokio::net::lookup_host((name, 443));
                 let found = tokio::time::timeout(OWN_WAIT, lookup).await;
-                found.ok().and_then(Result::ok).map(|all| {
-                    all.map(|a| a.ip().to_canonical())
-                        .collect::<Vec<std::net::IpAddr>>()
-                })
+                match found {
+                    Ok(Ok(all)) => Own::Has(all.map(|a| a.ip().to_canonical()).collect()),
+                    Ok(Err(e)) if no_such_name(&e) => Own::Nothing,
+                    _ => Own::Unknown,
+                }
             });
         }
         let mut addresses = Vec::new();
-        let mut failed = false;
+        let (mut failed, mut unknown) = (false, false);
         while let Some(found) = lookups.join_next().await {
-            match found.ok().flatten() {
-                Some(found) => addresses.extend(found),
-                None => failed = true,
+            match found.unwrap_or(Own::Unknown) {
+                Own::Has(found) => addresses.extend(found),
+                Own::Nothing => failed = true,
+                Own::Unknown => (failed, unknown) = (true, true),
             }
         }
-        // What a name had before counts while the DNS does not answer.
-        if let Some((_, before)) = known.take().filter(|_| failed) {
-            addresses.extend(before);
+        match known.take() {
+            // What a name had before counts while the DNS does not answer.
+            Some((_, before)) if failed => addresses.extend(before),
+            None if unknown => return None,
+            _ => {}
         }
         addresses.sort();
         addresses.dedup();
         *known = Some((std::time::Instant::now(), addresses.clone()));
-        addresses
+        Some(addresses)
     }
 
     /// Whether `host`, which has the addresses `addrs`, is not to be asked.
@@ -327,8 +358,10 @@ impl OffLimits {
         if blocked || self.own.contains(&host) {
             return true;
         }
-        let own = self.own_addresses().await;
-        ips.any(|ip| own.contains(&ip.to_canonical()))
+        // Not knowing where this server is, nobody is asked.
+        self.own_addresses()
+            .await
+            .is_none_or(|own| ips.any(|ip| own.contains(&ip.to_canonical())))
     }
 }
 
@@ -630,9 +663,32 @@ mod tests {
     async fn own_addresses_outlast_a_failure_of_the_dns() {
         let ago = std::time::Instant::now().checked_sub(OWN_FOR);
         let before: std::net::IpAddr = "9.9.9.9".parse().unwrap();
-        let off = OffLimits::new(&["no name at all".to_owned()], &[]);
+        // No lookup of this name can succeed, and none says it has no address.
+        let off = OffLimits::new(&["no\0name".to_owned()], &[]);
         *off.known.lock().await = ago.map(|then| (then, vec![before]));
-        assert_eq!(off.own_addresses().await, [before]);
+        assert_eq!(off.own_addresses().await, Some(vec![before]));
+    }
+
+    #[tokio::test]
+    async fn nobody_is_asked_while_our_own_addresses_are_unknown() {
+        let other = ["9.9.9.9:443".parse().unwrap()];
+        let off = OffLimits::new(&["192.0.2.1".to_owned(), "no\0name".to_owned()], &[]);
+        assert!(off.refuses("a.example", &other).await);
+        assert!(off.known.lock().await.is_none(), "it is asked again");
+        let off = OffLimits::new(&["192.0.2.1".to_owned()], &[]);
+        assert!(!off.refuses("a.example", &other).await);
+    }
+
+    #[test]
+    fn a_name_without_an_address_is_told_from_a_silent_dns() {
+        let failed = |why: &str| {
+            let text = format!("failed to lookup address information: {why}");
+            no_such_name(&std::io::Error::other(text))
+        };
+        assert!(failed("Name or service not known"));
+        assert!(failed("nodename nor servname provided, or not known"));
+        assert!(!failed("Temporary failure in name resolution"));
+        assert!(!failed("Try again"));
     }
 
     #[tokio::test]
