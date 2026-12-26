@@ -221,8 +221,8 @@ test('takes a code that was sent before codes were turned off', async ({ page, s
     await enterCode(page, mail);
     await logIn(page, account);
     await expect(page.locator('.sidebar')).toContainText(account);
-    // Nobody is waited for any more.
-    expect(await config()).toMatchObject({ email_verification: false });
+    // Nobody is waited for any more. (The server looks once a second.)
+    await expect.poll(config).toMatchObject({ email_verification: false });
   } finally {
     await changed.destroy();
   }
