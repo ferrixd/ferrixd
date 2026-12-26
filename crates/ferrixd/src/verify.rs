@@ -202,7 +202,7 @@ struct ResetState {
 struct ResetCode {
     hash: String,
     /// The registration it is for: not a later one of the same name.
-    created_ms: u64,
+    key: crate::account::AccountKey,
     expires_ms: u64,
     /// Wrong codes given meanwhile, by source network.
     failures: HashMap<IpAddr, u32>,
@@ -241,8 +241,8 @@ impl Resets {
     }
 
     /// Make `code` the reset code of `account` (folded), registered at
-    /// `created_ms`. `false` if it was sent too many already.
-    pub fn issue(&self, account: &str, created_ms: u64, code: &str) -> bool {
+    /// `key`. `false` if it was sent too many already.
+    pub fn issue(&self, account: &str, key: crate::account::AccountKey, code: &str) -> bool {
         let now = crate::state::now_millis();
         let mut state = self.state.lock();
         let sent = state.sent.entry(account.to_owned()).or_default();
@@ -253,7 +253,7 @@ impl Resets {
             account.to_owned(),
             ResetCode {
                 hash: hash_code(code),
-                created_ms,
+                key,
                 expires_ms: now + Self::TTL_MS,
                 failures: HashMap::new(),
             },
@@ -263,7 +263,12 @@ impl Resets {
 
     /// Whether `code`, given from `ip`, is the one of `account`: the
     /// registration it is for.
-    pub fn check(&self, account: &str, code: &str, ip: IpAddr) -> Option<u64> {
+    pub fn check(
+        &self,
+        account: &str,
+        code: &str,
+        ip: IpAddr,
+    ) -> Option<crate::account::AccountKey> {
         let mut state = self.state.lock();
         let issued = state.codes.get_mut(account)?;
         let key = crate::authlimit::source_key(ip);
@@ -271,7 +276,7 @@ impl Resets {
             return None;
         }
         if issued.expires_ms > crate::state::now_millis() && code_matches(code, &issued.hash) {
-            return Some(issued.created_ms);
+            return Some(issued.key);
         }
         *issued.failures.entry(key).or_default() += 1;
         if issued.failures.values().sum::<u32>() >= Self::MAX_FAILURES_TOTAL {
@@ -522,12 +527,12 @@ mod tests {
     fn wrong_codes_do_not_void_the_code_for_its_owner() {
         let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
         let resets = Resets::default();
-        assert!(resets.issue("alice", 7, "THECODE1"));
+        assert!(resets.issue("alice", 7.into(), "THECODE1"));
         for _ in 0..Resets::MAX_FAILURES {
             assert_eq!(resets.check("alice", "WRONGONE", ip(1)), None);
         }
         assert_eq!(resets.check("alice", "THECODE1", ip(1)), None);
-        assert_eq!(resets.check("alice", "THECODE1", ip(2)), Some(7));
+        assert_eq!(resets.check("alice", "THECODE1", ip(2)), Some(7.into()));
         // Many sources together do not get to guess on.
         for n in 0..Resets::MAX_FAILURES_TOTAL {
             resets.check("alice", "WRONGONE", ip(10 + n as u8));

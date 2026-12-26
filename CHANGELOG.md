@@ -41,6 +41,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the account, and noted for that one account instead of for its name. The
   database gets a new column by itself, and an older server can go on with it. What an
   older version stored counts once more, as it does not say which account it is of.
+- **Two accounts of one name are never taken for the same one.** Servers told them apart
+  by the time they were registered. If two servers that were not linked registered a name
+  in the same millisecond, both accounts lived on, each server with its own password, and
+  a login to one counted as a login to the other. A new account now gets a random number
+  as well, and once the servers are linked, all of them keep the same one of the two.
+  Whoever is logged in to the other one is logged out; until now such a login went on,
+  with the rights of the account that took its place.
+  Accounts from before 1.17 have no such number, and an older server in the network does
+  not pass it on when it is linked: for those, the time decides as before.
 
 ## [1.16.1] — 2026-12-24
 

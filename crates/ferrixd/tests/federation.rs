@@ -626,7 +626,7 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
         ..Default::default()
     };
     net.nodes[0].server.registration.set_config(config);
-    let created = net.nodes[0].server.accounts.info("zoe").unwrap().created_ms;
+    let created = net.nodes[0].server.accounts.info("zoe").unwrap().key;
     let resets = &net.nodes[0].server.registration.resets;
     assert!(resets.issue("zoe", created, "THECODE1"));
 
@@ -662,6 +662,74 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
     assert!(there.run("WHOIS zoe").await.contains(" 330 "));
     net.link(0, 1).await;
     there.expect(" 901 ").await;
+}
+
+/// Two servers that are not linked have the same name registered at the very
+/// same time. Once they are linked, one of the two accounts has the name, the
+/// same one everywhere, and the other one is gone.
+#[tokio::test]
+async fn accounts_registered_at_the_same_time_become_one_on_every_server() {
+    let mut net = Net::new(3).await;
+    net.link(1, 2).await;
+    let passwords = [pw("the first one"), pw("the other one")];
+    let mut made = Vec::new();
+    for (node, password) in passwords.into_iter().enumerate() {
+        let server = &net.nodes[node].server;
+        server.set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            rejoin: true,
+            ..Default::default()
+        });
+        let accounts = &server.accounts;
+        accounts.register("zoe", password, None, None).unwrap();
+        let mut record = accounts.record("zoe").unwrap();
+        (record.created_ms, record.updated_ms) = (1_000, 1_000);
+        assert!(server.drop_account("zoe", None, false));
+        accounts.restore_record(record);
+        server.sync_account("zoe");
+        let key = accounts.info("zoe").unwrap().key;
+        server.remember_account_channels("zoe", key, vec![format!("#of-{node}")]);
+        made.push(accounts.record("zoe").unwrap());
+    }
+    net.converged().await;
+    let (winner, loser) = if made[0].id > made[1].id {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+
+    net.link(0, 1).await;
+    net.converged().await;
+    for node in &net.nodes {
+        let accounts = &node.server.accounts;
+        let record = accounts.record("zoe").unwrap();
+        assert_eq!(record.id, made[winner].id, "{}", node.server.info.name);
+        assert_eq!(record.password_hash, made[winner].password_hash);
+        let login = |i: usize| accounts.verify_password("zoe", passwords[i]).is_ok();
+        assert!(login(winner) && !login(loser), "{}", node.server.info.name);
+    }
+    // What was noted for the other one is gone, and not for this one.
+    let server = &net.nodes[loser].server;
+    let old = server.take_account_channels("zoe", made[loser].key());
+    assert!(old.is_empty(), "{old:?}");
+    let left = |node: usize| {
+        let server = &net.nodes[node].server;
+        let key = server.accounts.info("zoe").unwrap().key;
+        server.take_account_channels("zoe", key)
+    };
+    assert!(left(loser).is_empty());
+    assert_eq!(left(winner), [format!("#of-{winner}")]);
+    // Nor does a later change of it make it one of the other's logins.
+    let mine = made[loser].key();
+    let accounts = &net.nodes[winner].server.accounts;
+    accounts.update_managed("zoe", |r| r.email = Some("z@example.test".to_owned()));
+    net.nodes[winner].server.sync_account("zoe");
+    net.converged().await;
+    for node in &net.nodes {
+        let now = node.server.accounts.record("zoe").unwrap();
+        assert_eq!(now.email.as_deref(), Some("z@example.test"));
+        assert_ne!(now.key(), mine);
+    }
 }
 
 /// A profile comes and goes with its user on another server: at a join, a

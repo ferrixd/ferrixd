@@ -3907,11 +3907,7 @@ async fn a_forgotten_password_is_reset_by_e_mail() {
     let mut thief = client(&ctx, 13241, "thief", "sasl", &[]).await;
     sasl_as(&mut thief, "alice", pw("old password")).await;
     let token = accounts
-        .issue_login_token(
-            "alice",
-            accounts.info("alice").unwrap().created_ms,
-            3_600_000,
-        )
+        .issue_login_token("alice", accounts.info("alice").unwrap().key, 3_600_000)
         .unwrap()
         .token;
 
@@ -4541,8 +4537,6 @@ async fn rejoin_does_not_hand_the_channels_of_a_deleted_account_to_its_successor
     let db = dir.path().join("ferrixd.db");
     let mut ctx = rejoin_context(&db);
     let none: [&str; 0] = [];
-    // (Two accounts of one name are told apart by the time they were made.)
-    let later = || std::thread::sleep(Duration::from_millis(3));
     for restart in [false, true] {
         new_account(&ctx, "bob");
         leave_from(&ctx, "bob", "#secret").await;
@@ -4554,18 +4548,17 @@ async fn rejoin_does_not_hand_the_channels_of_a_deleted_account_to_its_successor
 
         leave_from(&ctx, "bob", "#secret").await;
         assert!(ctx.server.drop_account("bob", None, true));
-        later();
         new_account(&ctx, "bob");
         if restart {
             ctx = rejoin_context(&db);
         }
         assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: another one");
 
-        // Not dropped, but replaced: another server had it first.
+        // Not dropped, but replaced: another server had one of that name,
+        // registered at the very same time.
         leave_from(&ctx, "bob", "#secret").await;
         let mut other = ctx.server.accounts.record("bob").unwrap();
-        other.created_ms += 1_000;
-        other.updated_ms += 1_000;
+        other.id = Some(u64::MAX >> 1);
         let fields = other.encode_fields();
         let server = &ctx.server;
         assert!(server.apply_remote_account("bob", other.updated_ms, &fields));
@@ -4574,7 +4567,6 @@ async fn rejoin_does_not_hand_the_channels_of_a_deleted_account_to_its_successor
         }
         assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: replaced");
         assert!(ctx.server.drop_account("bob", None, true));
-        later();
     }
 }
 
@@ -4588,7 +4580,7 @@ async fn a_user_of_a_deleted_account_leaves_no_channels_to_its_successor() {
     let none: [&str; 0] = [];
     new_account(&ctx, "bob");
     let channels = |name: &str| vec![name.to_owned()];
-    let made = |ctx: &ConnContext| ctx.server.accounts.info("bob").unwrap().created_ms;
+    let made = |ctx: &ConnContext| ctx.server.accounts.info("bob").unwrap().key;
     let old = made(&ctx);
     // What it left before goes with the account.
     ctx.server
@@ -4598,7 +4590,6 @@ async fn a_user_of_a_deleted_account_leaves_no_channels_to_its_successor() {
     // It leaves while nobody has the name, ...
     ctx.server
         .remember_account_channels("bob", old, channels("#secret"));
-    std::thread::sleep(Duration::from_millis(3));
     new_account(&ctx, "bob");
     assert_eq!(rejoined(&ctx, "bob").await, none);
     // ... or once somebody else has: that one's channels stay, too.
@@ -4660,6 +4651,7 @@ async fn rejoin_goes_on_with_what_an_earlier_version_stored() {
     write("bob");
     let ctx = rejoin_context(&db);
     let mut other = ctx.server.accounts.record("bob").unwrap();
+    other.id = other.id.map(|id| id ^ 1);
     other.created_ms += 1_000;
     other.updated_ms += 1_000;
     let fields = other.encode_fields();
@@ -5666,16 +5658,16 @@ async fn filehost_uploads_over_http() {
 
     // A bearer token is good only for the account it was issued to: one
     // for a missing account, or for an earlier account of the same name
-    // (another creation time), is refused.
+    // (another key), is refused.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    for (account, created_ms, status) in [("alice", 0, 201), ("alice", 5, 401), ("ghost", 0, 401)] {
+    for (account, key, status) in [("alice", 0, 201), ("alice", 5, 401), ("ghost", 0, 401)] {
         let (token, _) = ctx
             .server
             .web_tokens
-            .issue(account, created_ms, now)
+            .issue(account, key.into(), now)
             .unwrap();
         let bearer = format!("Bearer {token}");
         let got = request(
@@ -8225,17 +8217,15 @@ async fn profile_saves_stay_on_the_registration_the_session_logged_in_to() {
     assert!(a.expect("761").await.contains("mine"));
 
     // A linked server dropped alice and registered her again: a newer
-    // record of another registration replaces ours while we stay logged in.
+    // record of another registration replaces ours while we are logged in.
     let mut other = ctx.server.accounts.record("alice").unwrap();
+    other.id = other.id.map(|id| id ^ 1);
     other.created_ms += 1_000;
     other.updated_ms += 1_000;
     other.profile = [("status".to_owned(), "theirs".to_owned())].into();
     other.verified = true;
-    // Through the SACCT receiver, as a linked server would deliver it.
-    assert!(
-        ctx.server
-            .apply_remote_account("alice", other.updated_ms, &other.encode_fields())
-    );
+    // Only the record: her logout is still on its way to the connection.
+    assert!(ctx.server.accounts.apply_record(other, true));
 
     a.send("METADATA * SET status :changed").await;
     let refused = a.expect("FAIL").await;
@@ -8493,7 +8483,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
             p256dh: ua.as_ref().to_vec(),
             auth: vec![5; 16],
             updated_ms: ferrixd::state::now_millis(),
-            account_created: 12_345,
+            account_created: 12_345.into(),
         },
     );
     bob.send("PRIVMSG alice :stale?").await;
@@ -8506,7 +8496,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         .accounts
         .register("dave", pw("pw"), None, None)
         .unwrap();
-    let created = ctx.server.accounts.info("dave").unwrap().created_ms;
+    let created = ctx.server.accounts.info("dave").unwrap().key;
     ctx.server.webpush.restore(
         "dave",
         ferrixd::webpush::Subscription {
@@ -8514,7 +8504,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
             p256dh: ua.as_ref().to_vec(),
             auth: vec![5; 16],
             updated_ms: ferrixd::state::now_millis(),
-            account_created: created.wrapping_sub(1),
+            account_created: (created.get() - 1).into(),
         },
     );
     let mut dave = Conn::spawn(ctx.clone(), 9934);
@@ -12623,4 +12613,49 @@ async fn a_multiline_batch_of_a_bot_is_tagged_on_linked_servers() {
             assert_eq!(tag_names(got, "draft/multiline"), single, "{got}");
         }
     }
+}
+
+/// Whoever is logged in to an account that another one takes the place of is
+/// logged out, and so has nothing of what goes by the name.
+#[tokio::test]
+async fn a_replaced_account_ends_its_logins_only() {
+    let ctx = test_context();
+    new_account(&ctx, "bob");
+    let mut old = Conn::spawn(ctx.clone(), 9777);
+    sasl_register_caps(&mut old, "bob", pw("pw"), "standard-replies").await;
+    let deliver = |record: &ferrixd::account::AccountRecord| {
+        let fields = record.encode_fields();
+        let server = &ctx.server;
+        assert!(server.apply_remote_account("bob", record.updated_ms, &fields));
+    };
+    // A change of the same account leaves the login alone.
+    let mut other = ctx.server.accounts.record("bob").unwrap();
+    other.updated_ms += 1;
+    deliver(&other);
+    // Another one of the name, registered at the very same time.
+    other.id = Some((u64::MAX >> 1) - 1);
+    deliver(&other);
+    old.expect(" 901 ").await;
+    let key = ctx.server.accounts.info("bob").unwrap().key;
+    let registered = ctx.server.register_channel_for("#other", ("bob", key));
+    assert_eq!(registered, Some(true));
+    let mut carol = Conn::spawn(ctx.clone(), 9778);
+    carol.register("carol").await;
+    carol.send("JOIN #other").await;
+    carol.expect(" 366 ").await;
+    old.send("JOIN #other").await;
+    let joined = old.expect(" 366 ").await;
+    assert!(!joined.contains("@bob"), "{joined}");
+    old.send("NICK guest").await;
+    old.expect("NICK").await;
+
+    // A login to the new one stays, also when its record comes once more.
+    let mut new = Conn::spawn(ctx.clone(), 9779);
+    sasl_register_caps(&mut new, "bob", pw("pw"), "standard-replies").await;
+    new.send("JOIN #other").await;
+    assert!(new.expect(" 366 ").await.contains("@bob"));
+    other.updated_ms += 1;
+    deliver(&other);
+    new.send("WHOIS bob").await;
+    assert!(new.expect(" 318 ").await.contains(" 330 "));
 }

@@ -131,9 +131,9 @@ pub use crate::account::AccountRecord;
 /// The channels an account was in when it left (`[multiclient] rejoin`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountChannels {
-    /// When the account was created: which one of its name it is. `None`:
+    /// Which account of its name it is. `None`:
     /// stored by a version that did not note it (before 1.17).
-    pub created_ms: Option<u64>,
+    pub account: Option<crate::account::AccountKey>,
     pub channels: Vec<String>,
 }
 
@@ -195,7 +195,7 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising the account channel table")?;
-        Self::add_column(&connection, "account_channels", "created_ms", "INTEGER")
+        Self::add_column(&connection, "account_channels", "account", "INTEGER")
             .context("migrating the account channel table")?;
         connection
             .execute_batch(
@@ -538,7 +538,7 @@ impl ChanRegStore {
     }
 
     /// Update the stored row of a registration that must still exist: the
-    /// same name and `created_ms`. Unlike [`Self::upsert_account`] this never
+    /// same name and key. Unlike [`Self::upsert_account`] this never
     /// inserts, so a snapshot taken before `ACCOUNT DROP` deleted the row
     /// cannot bring the account back. A row with a newer `updated_ms` is kept,
     /// and so is not this record: only a written row counts as stored.
@@ -556,14 +556,17 @@ impl ChanRegStore {
         };
         let pending = record.pending.as_ref();
         let connection = self.connection.lock();
+        if !matches!(Self::stored_key(&connection, folded), Ok(Some(key)) if key == record.key()) {
+            return false;
+        }
         let result = connection
             .execute(
                 "UPDATE accounts SET
                     display = ?2, password_hash = ?3, scram_salt = ?4,
                     scram_iterations = ?5, scram_stored_key = ?6, scram_server_key = ?7,
                     email = ?8, verified = ?9, fingerprints = ?10, pending_code = ?11,
-                    pending_expires = ?12, pending_email = ?13, updated_ms = ?15, extra = ?16
-                 WHERE folded = ?1 AND created_ms = ?14 AND updated_ms <= ?15",
+                    pending_expires = ?12, pending_email = ?13, updated_ms = ?14, extra = ?15
+                 WHERE folded = ?1 AND updated_ms <= ?14",
                 params![
                     folded,
                     record.display,
@@ -578,7 +581,6 @@ impl ChanRegStore {
                     pending.map(|p| p.code_hash.clone()),
                     pending.map(|p| p.expires_ms as i64),
                     pending.and_then(|p| p.new_email.clone()),
-                    record.created_ms as i64,
                     record.updated_ms as i64,
                     record.encode_extra(),
                 ],
@@ -603,12 +605,12 @@ impl ChanRegStore {
                 params![folded],
             ),
             Some(left) => connection.execute(
-                "INSERT OR REPLACE INTO account_channels (folded, channels, created_ms)
+                "INSERT OR REPLACE INTO account_channels (folded, channels, account)
                  VALUES (?1, ?2, ?3)",
                 params![
                     folded,
                     left.channels.join(","),
-                    left.created_ms.map(|t| t as i64)
+                    left.account.map(|k| k.get() as i64)
                 ],
             ),
         };
@@ -732,7 +734,7 @@ impl ChanRegStore {
                 sub.p256dh,
                 sub.auth,
                 sub.updated_ms as i64,
-                sub.account_created as i64
+                sub.account_created.get() as i64
             ],
         )?;
         tx.commit()
@@ -799,7 +801,7 @@ impl ChanRegStore {
                     p256dh: row.get(2)?,
                     auth: row.get(3)?,
                     updated_ms: row.get::<_, i64>(4)? as u64,
-                    account_created: row.get::<_, i64>(5)? as u64,
+                    account_created: (row.get::<_, i64>(5)? as u64).into(),
                 },
             ))
         })?;
@@ -835,7 +837,7 @@ impl ChanRegStore {
     pub fn load_account_channels(&self) -> Vec<(String, AccountChannels)> {
         let connection = self.connection.lock();
         let Ok(mut stmt) =
-            connection.prepare("SELECT folded, channels, created_ms FROM account_channels")
+            connection.prepare("SELECT folded, channels, account FROM account_channels")
         else {
             return Vec::new();
         };
@@ -845,7 +847,7 @@ impl ChanRegStore {
             Ok((
                 row.get::<_, String>(0)?,
                 AccountChannels {
-                    created_ms: row.get::<_, Option<i64>>(2)?.map(|t| t as u64),
+                    account: row.get::<_, Option<i64>>(2)?.map(|k| (k as u64).into()),
                     channels: channels.map(str::to_owned).collect(),
                 },
             ))
@@ -873,24 +875,51 @@ impl ChanRegStore {
             })
     }
 
-    /// Delete the account row of the registration created at `created_ms`
-    /// only (a row of a later registration of the name stays).
+    /// Delete the stored row of the account `key` only (that of another
+    /// account of the name stays).
     ///
     /// # Errors
     ///
     /// The delete failed.
-    pub fn delete_account_created(&self, folded: &str, created_ms: u64) -> anyhow::Result<()> {
-        self.connection
-            .lock()
-            .execute(
-                "DELETE FROM accounts WHERE folded = ?1 AND created_ms = ?2",
-                params![folded, created_ms as i64],
-            )
-            .map(|_| ())
+    pub fn delete_account_of(
+        &self,
+        folded: &str,
+        key: crate::account::AccountKey,
+    ) -> anyhow::Result<()> {
+        let connection = self.connection.lock();
+        Self::stored_key(&connection, folded)
+            .and_then(|stored| {
+                if stored == Some(key) {
+                    connection
+                        .execute("DELETE FROM accounts WHERE folded = ?1", params![folded])?;
+                }
+                Ok(())
+            })
             .map_err(|err| {
                 warn!(%err, account = %folded, "account deletion failed");
                 err.into()
             })
+    }
+
+    /// Which account the stored row of the name `folded` is of.
+    fn stored_key(
+        connection: &Connection,
+        folded: &str,
+    ) -> rusqlite::Result<Option<crate::account::AccountKey>> {
+        connection
+            .query_row(
+                "SELECT created_ms, extra FROM accounts WHERE folded = ?1",
+                params![folded],
+                |row| {
+                    let mut record = AccountRecord {
+                        created_ms: row.get::<_, i64>(0)? as u64,
+                        ..AccountRecord::default()
+                    };
+                    record.apply_extra(&row.get::<_, String>(1)?);
+                    Ok(record.key())
+                },
+            )
+            .optional()
     }
 
     /// All persisted self-registered accounts (malformed rows are skipped).
@@ -948,6 +977,8 @@ impl ChanRegStore {
                     .map(str::to_owned)
                     .collect(),
                 pending,
+                id: None,
+                local_key: None,
                 created_ms: row.get::<_, i64>(12)? as u64,
                 updated_ms: row.get::<_, i64>(13)? as u64,
                 passkeys: Vec::new(),
@@ -1055,6 +1086,8 @@ mod tests {
                 expires_ms: 99,
                 new_email: None,
             }),
+            id: Some((1 << 62) + 5),
+            local_key: Some(9.into()),
             created_ms: 1,
             updated_ms: 2,
             passkeys: vec![crate::passkey::Credential {
@@ -1117,6 +1150,7 @@ mod tests {
         assert!(!got.verified);
         assert_eq!(got.pending, record.pending);
         assert_eq!((got.created_ms, got.updated_ms), (1, 2));
+        assert_eq!((got.id, got.local_key), (record.id, record.local_key));
 
         // A newer row (here: the passkey removed) is not undone by an older
         // snapshot written after it; a newer write still replaces it.
@@ -1146,6 +1180,37 @@ mod tests {
         later.updated_ms = 5;
         assert!(!store.update_existing_account("alice", &later));
         assert!(store.load_accounts().is_empty());
+    }
+
+    #[test]
+    fn the_row_of_another_account_made_at_the_same_time_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sametime.db").display().to_string();
+        let (store, _) = ChanRegStore::open(&path).unwrap();
+        // (Of accounts from before 1.17, too, which have no id.)
+        for id in [Some((1 << 62) + 5), None] {
+            let ours = AccountRecord {
+                display: "Zoe".to_owned(),
+                id,
+                created_ms: 1_000,
+                updated_ms: 1_000,
+                ..AccountRecord::default()
+            };
+            let other = AccountRecord {
+                id: Some((1 << 62) + 6),
+                email: Some("other@example.test".to_owned()),
+                ..ours.clone()
+            };
+            assert!(!store.update_existing_account("zoe", &ours), "not there");
+            assert!(store.upsert_account("zoe", &ours));
+            assert!(!store.update_existing_account("zoe", &other));
+            store.delete_account_of("zoe", other.key()).unwrap();
+            assert_eq!(store.load_accounts()[0].email, None);
+            assert!(store.update_existing_account("zoe", &ours));
+            store.delete_account_of("zoe", ours.key()).unwrap();
+            assert!(store.load_accounts().is_empty());
+            store.delete_account_of("zoe", ours.key()).unwrap();
+        }
     }
 
     #[test]

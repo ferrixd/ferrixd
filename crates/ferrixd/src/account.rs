@@ -48,6 +48,10 @@ struct Account {
     verified: bool,
     /// An outstanding verification code.
     pending: Option<PendingVerification>,
+    /// See [`AccountRecord::id`].
+    id: Option<u64>,
+    /// See [`AccountRecord::local_key`].
+    local_key: Option<AccountKey>,
     /// Creation time (epoch ms).
     created_ms: u64,
     /// Last change (epoch ms) — the S2S sync's last-writer-wins clock.
@@ -94,6 +98,8 @@ impl Account {
             email: None,
             verified: true,
             pending: None,
+            id: None,
+            local_key: None,
             created_ms: 0,
             updated_ms: 0,
             passkeys: Vec::new(),
@@ -118,6 +124,8 @@ impl Account {
             email: self.email.clone(),
             verified: self.verified,
             pending: self.pending.clone(),
+            id: self.id,
+            local_key: self.local_key,
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
             passkeys: self.passkeys.clone(),
@@ -132,6 +140,10 @@ impl Account {
         }
     }
 
+    fn account_key(&self) -> AccountKey {
+        account_key(self.local_key, self.id, self.created_ms)
+    }
+
     fn from_record(record: AccountRecord) -> Self {
         Self {
             display: record.display,
@@ -142,6 +154,8 @@ impl Account {
             email: record.email,
             verified: record.verified,
             pending: record.pending,
+            id: record.id,
+            local_key: record.local_key,
             created_ms: record.created_ms,
             updated_ms: record.updated_ms,
             passkeys: record.passkeys,
@@ -156,6 +170,52 @@ impl Account {
             rev: next_rev(),
         }
     }
+}
+
+/// Which account of a name it is: another one that has the name before or
+/// after has another key. It stays the same for as long as the account is on
+/// this server; other servers may know the account by another one.
+///
+/// It is the account's [`AccountRecord::id`]. An account that has none (made
+/// before 1.17) has its creation time instead, one of the configuration 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AccountKey(u64);
+
+impl AccountKey {
+    /// The number behind it, to be stored.
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for AccountKey {
+    fn from(key: u64) -> Self {
+        Self(key)
+    }
+}
+
+fn account_key(local: Option<AccountKey>, id: Option<u64>, created_ms: u64) -> AccountKey {
+    local.unwrap_or(AccountKey(id.unwrap_or(created_ms)))
+}
+
+/// The lowest [`AccountRecord::id`]: above every time in milliseconds, so
+/// that the two are never the same key.
+const FIRST_ID: u64 = 1 << 62;
+
+/// A new [`AccountRecord::id`]: 62 random bits (the topmost one is not used,
+/// as the database knows signed numbers only).
+fn random_id() -> Result<u64, String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|e| format!("gathering entropy: {e}"))?;
+    Ok(u64::from_le_bytes(bytes) % FIRST_ID + FIRST_ID)
+}
+
+/// An [`AccountRecord::id`] as a linked server or the database has it.
+fn parse_id(text: &str) -> Option<u64> {
+    text.parse()
+        .ok()
+        .filter(|id| (FIRST_ID..2 * FIRST_ID).contains(id))
 }
 
 /// An outstanding e-mail verification (`VERIFY`).
@@ -188,6 +248,15 @@ pub struct AccountRecord {
     pub verified: bool,
     /// Outstanding verification.
     pub pending: Option<PendingVerification>,
+    /// A random number given to the account when it was registered, the same
+    /// on every server. It tells apart two accounts of one name that were
+    /// registered on different servers, even at the very same time. `None`
+    /// if it was registered with a version before 1.17, or if it came from
+    /// such a server.
+    pub id: Option<u64>,
+    /// [`Self::key`], where it is not the default for the other fields: this
+    /// server knew the account before it learned its `id`. Never sent.
+    pub local_key: Option<AccountKey>,
     /// Creation time (epoch ms).
     pub created_ms: u64,
     /// Last change (epoch ms).
@@ -596,9 +665,9 @@ pub fn fits_sync_line(record: &AccountRecord) -> bool {
         <= crate::state::LINK_LINE_LIMIT
 }
 
-/// Room for the `SACCT` source prefix, the frame's other parameters and the
-/// time of a password reset (`rs`).
-const SYNC_FRAME_OVERHEAD: usize = 128 + 24;
+/// Room for the `SACCT` source prefix, the frame's other parameters, the
+/// time of a password reset (`rs`) and the account's `id`.
+const SYNC_FRAME_OVERHEAD: usize = 128 + 24 + 23;
 
 /// Room [`MAX_LOGIN_TOKENS`] login tokens take in a `SACCT` line: per token
 /// a 64-digit hash, two `u64` times, its generation and four separators,
@@ -637,6 +706,23 @@ const EXTENSIONS_MARKER: &str = "x";
 const LOGIN_TOKENS_MARKER: &str = "x2";
 
 impl AccountRecord {
+    /// Which account of the name it is, on this server.
+    #[must_use]
+    pub fn key(&self) -> AccountKey {
+        account_key(self.local_key, self.id, self.created_ms)
+    }
+
+    /// Whether this, which a linked server may have sent, is a record of the
+    /// account of its name with that `id` and creation time.
+    #[must_use]
+    pub fn is_of(&self, id: Option<u64>, created_ms: u64) -> bool {
+        match (self.id, id) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            // One side does not know the id.
+            _ => self.created_ms == created_ms,
+        }
+    }
+
     /// Serialise everything but the name and clock as an IRCv3-tag-style
     /// `key=value;…` list (values escaped) — the `SACCT` payload. Unknown
     /// keys are ignored on decode, so the record can grow compatibly.
@@ -668,6 +754,9 @@ impl AccountRecord {
             }
         }
         push("cr", &self.created_ms.to_string());
+        if let Some(id) = self.id {
+            push("id", &id.to_string());
+        }
         if !self.passkeys.is_empty() {
             push("pk", &crate::passkey::encode_list(&self.passkeys));
         }
@@ -730,10 +819,12 @@ impl AccountRecord {
     /// (The extensions marker is left out: the column holds only these.)
     #[must_use]
     pub fn encode_extra(&self) -> String {
+        let local_key = self.local_key.map(|k| format!("lk={}", k.get()));
         self.encode_fields()
             .split(';')
             .filter(|p| {
-                p.starts_with("pk=")
+                p.starts_with("id=")
+                    || p.starts_with("pk=")
                     || p.starts_with("uh=")
                     || p.starts_with("pf=")
                     || p.starts_with("lt=")
@@ -743,6 +834,7 @@ impl AccountRecord {
                     || p.starts_with("lth=")
                     || p.starts_with("rs=")
             })
+            .chain(local_key.as_deref())
             .collect::<Vec<_>>()
             .join(";")
     }
@@ -759,6 +851,13 @@ impl AccountRecord {
             self.tokens_gen = parsed.tokens_gen;
             self.tokens_gen_seen = parsed.tokens_gen_seen;
             self.reset_ms = parsed.reset_ms;
+            self.id = parsed.id;
+            // (Not one of the fields that a linked server can send.)
+            self.local_key = extra
+                .split(';')
+                .find_map(|p| p.strip_prefix("lk="))
+                .and_then(|k| k.parse().ok())
+                .map(AccountKey);
         }
     }
 
@@ -774,6 +873,8 @@ impl AccountRecord {
             email: None,
             verified: true,
             pending: None,
+            id: None,
+            local_key: None,
             created_ms: 0,
             updated_ms,
             passkeys: Vec::new(),
@@ -806,6 +907,7 @@ impl AccountRecord {
                 "pe" => expires = value.parse().ok(),
                 "pn" => new_email = Some(value),
                 "cr" => record.created_ms = value.parse().unwrap_or(0),
+                "id" => record.id = parse_id(&value),
                 "pk" => record.passkeys = crate::passkey::decode_list(&value),
                 "uh" => record.user_handle = Some(value),
                 "pf" => record.profile = serde_json::from_str(&value).unwrap_or_default(),
@@ -846,6 +948,8 @@ pub struct AccountInfo {
     pub verified: bool,
     /// Registered certificate fingerprints.
     pub fingerprints: Vec<String>,
+    /// Which account of the name it is.
+    pub key: AccountKey,
     /// Creation time (epoch ms; 0 for config accounts).
     pub created_ms: u64,
 }
@@ -862,8 +966,6 @@ pub struct AccountStore {
     next_profile_rev: AtomicU64,
     /// Held across a local profile save (write, persist, undo on failure).
     profile_save: std::sync::Mutex<()>,
-    /// The `created_ms` of the last account registered here.
-    last_created_ms: parking_lot::Mutex<u64>,
 }
 
 /// One profile key written by [`AccountStore::update_profile`]: what it
@@ -900,7 +1002,6 @@ impl AccountStore {
             profile_revs: DashMap::new(),
             next_profile_rev: AtomicU64::new(0),
             profile_save: std::sync::Mutex::new(()),
-            last_created_ms: parking_lot::Mutex::new(0),
         }
     }
 
@@ -1027,14 +1128,6 @@ impl AccountStore {
             });
     }
 
-    /// The time to note for an account created now. It tells two accounts of
-    /// one name apart, so no two get the same one, whatever the clock says.
-    fn next_created_ms(&self) -> u64 {
-        let mut last = self.last_created_ms.lock();
-        *last = crate::state::now_millis().max(last.saturating_add(1));
-        *last
-    }
-
     /// Create a self-managed account (`REGISTER`). `pending` is the
     /// outstanding verification when the account must be verified first.
     ///
@@ -1051,7 +1144,8 @@ impl AccountStore {
         let started = crate::state::now_millis();
         let hash = Self::hash_password_random(password)?;
         let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
-        let now = self.next_created_ms();
+        let id = random_id()?;
+        let now = crate::state::now_millis();
         // A code's lifetime counts from the commit, not from before the
         // (slow) derivation.
         if let Some(pending) = pending.as_mut() {
@@ -1069,6 +1163,7 @@ impl AccountStore {
                     email,
                     verified: pending.is_none(),
                     pending,
+                    id: Some(id),
                     created_ms: now,
                     updated_ms: now,
                     ..Account::seeded(name)
@@ -1141,14 +1236,27 @@ impl AccountStore {
                 if !current.managed {
                     return false;
                 }
-                let same_account = current.created_ms == record.created_ms;
-                if current.updated_ms >= record.updated_ms {
+                let same_account = record.is_of(current.id, current.created_ms);
+                if same_account {
+                    let key = current.account_key();
+                    record.id = current.id.or(record.id);
+                    record.local_key = (record.key() != key).then_some(key);
+                }
+                // Of two accounts of one name the one changed last wins. If
+                // that was at the same time, every server has to choose the
+                // same one.
+                let ours_stays = current.updated_ms > record.updated_ms
+                    || current.updated_ms == record.updated_ms
+                        && (same_account
+                            || (current.created_ms, current.id) >= (record.created_ms, record.id));
+                if ours_stays {
                     // An older record still carries revocations this server
                     // may not have seen: they apply whatever the clocks say.
                     if !(login_tokens && same_account) {
                         return false;
                     }
                     let mut merged = current.to_record();
+                    (merged.id, merged.local_key) = (record.id, record.local_key);
                     // Expired ones go first (they are not revoked, and must
                     // not push live ones out of the cap).
                     merged.login_tokens.retain(|t| t.expires_ms > now);
@@ -1186,7 +1294,8 @@ impl AccountStore {
                         cap_login_tokens(&mut merged.login_tokens);
                     }
                     note_revocations(&before, &mut merged, now);
-                    if merged.login_tokens == current.login_tokens
+                    if merged.id == current.id
+                        && merged.login_tokens == current.login_tokens
                         && merged.revoked_tokens == current.revoked_tokens
                         && merged.tokens_floor_ms == current.tokens_floor_ms
                         && merged.tokens_gen == current.tokens_gen
@@ -1349,6 +1458,7 @@ impl AccountStore {
             email: a.email.clone(),
             verified: a.verified,
             fingerprints: a.fingerprints.clone(),
+            key: a.account_key(),
             created_ms: a.created_ms,
         })
     }
@@ -1488,7 +1598,7 @@ impl AccountStore {
     ) -> Result<CheckedPassword, String> {
         self.change_password_where(name, password, |r| {
             checked.is_none_or(|c| {
-                c.created_ms == r.created_ms && r.password_hash.as_deref() == Some(c.hash.as_str())
+                c.key == r.key() && r.password_hash.as_deref() == Some(c.hash.as_str())
             })
         })
     }
@@ -1514,7 +1624,7 @@ impl AccountStore {
                 return false;
             }
             set = Some(CheckedPassword {
-                created_ms: r.created_ms,
+                key: r.key(),
                 hash: hash.clone(),
             });
             r.password_hash = Some(hash);
@@ -1534,7 +1644,7 @@ impl AccountStore {
     }
 
     /// Issue a login token for the verified, self-managed account `name`
-    /// whose creation time is `created_ms` (checked under the account's lock,
+    /// that is `key` (checked under the account's lock,
     /// so a replacement registered under the same name never gets it). The
     /// oldest tokens give way beyond [`MAX_LOGIN_TOKENS`].
     ///
@@ -1545,7 +1655,7 @@ impl AccountStore {
     pub fn issue_login_token(
         &self,
         name: &str,
-        created_ms: u64,
+        key: AccountKey,
         now_ms: u64,
     ) -> Result<IssuedLoginToken, String> {
         use base64::Engine as _;
@@ -1565,7 +1675,7 @@ impl AccountStore {
         let mut too_big = false;
         let mut prior = (Vec::new(), Vec::new(), 0);
         let issued = self.update_tokens_inner(name, |r| {
-            if !r.verified || r.created_ms != created_ms {
+            if !r.verified || r.key() != key {
                 return false;
             }
             prior = (
@@ -1654,7 +1764,7 @@ impl AccountStore {
     }
 
     /// Revoke one login token of `name` (`Some`) or all of them (`None`),
-    /// for the registration created at `created_ms` only (checked under the
+    /// for the account `key` only (checked under the
     /// account's lock). `Ok(removed)`, or `Err(())` when the account is
     /// another registration (or gone).
     #[allow(clippy::result_unit_err)]
@@ -1662,13 +1772,13 @@ impl AccountStore {
         &self,
         name: &str,
         token: Option<&str>,
-        created_ms: u64,
+        key: AccountKey,
     ) -> Result<bool, ()> {
         let hash = token.map(token_hash);
         let (mut current, mut removed) = (false, false);
         let now = crate::state::now_millis();
         self.update_tokens_inner(name, |r| {
-            current = r.created_ms == created_ms;
+            current = r.key() == key;
             if !current {
                 return false;
             }
@@ -1823,8 +1933,8 @@ impl AccountStore {
         self.profile_revs.retain(|k, _| !k.starts_with(&prefix));
     }
 
-    /// Write profile keys (`None` removes one) on the registration created
-    /// at `created_ms` (any, for `None`). Returns `None` when the account is
+    /// Write profile keys (`None` removes one) on the account `account`
+    /// (any, for `None`). Returns `None` when the account is
     /// gone or was replaced by another registration of the same name;
     /// otherwise whether the change is clocked for the S2S sync (a
     /// self-managed account: persist and sync it; a config-defined account
@@ -1833,13 +1943,13 @@ impl AccountStore {
     pub fn update_profile(
         &self,
         name: &str,
-        created_ms: Option<u64>,
+        account: Option<AccountKey>,
         changes: &[(&str, Option<&str>)],
         max_keys: usize,
     ) -> Option<(bool, Vec<ProfileWrite>)> {
         let folded = self.casemapping.fold(name);
         let mut entry = self.accounts.get_mut(&folded)?;
-        if created_ms.is_some_and(|c| c != entry.created_ms) {
+        if account.is_some_and(|k| k != entry.account_key()) {
             return None;
         }
         let mut writes = Vec::with_capacity(changes.len());
@@ -1880,12 +1990,12 @@ impl AccountStore {
     /// is restored only while this write is still its latest (no later
     /// local write, even of the same value) and it still holds the written
     /// value (no linked server's update since), on the same registration.
-    pub fn revert_profile(&self, name: &str, created_ms: Option<u64>, writes: &[ProfileWrite]) {
+    pub fn revert_profile(&self, name: &str, account: Option<AccountKey>, writes: &[ProfileWrite]) {
         let folded = self.casemapping.fold(name);
         let Some(mut entry) = self.accounts.get_mut(&folded) else {
             return;
         };
-        if created_ms.is_some_and(|c| c != entry.created_ms) {
+        if account.is_some_and(|k| k != entry.account_key()) {
             return;
         }
         let revert = |p: &mut BTreeMap<String, String>| {
@@ -2005,8 +2115,8 @@ impl AccountStore {
             .accounts
             .get(&key)
             .filter(|a| a.verified)
-            .and_then(|a| Some((a.display.clone(), a.password_hash.clone()?, a.created_ms)));
-        let Some((display, hash, created_ms)) = found else {
+            .and_then(|a| Some((a.display.clone(), a.password_hash.clone()?, a.account_key())));
+        let Some((display, hash, key)) = found else {
             // An unknown account costs the same hashing work as a known one,
             // so the response time does not tell which accounts exist.
             if let Some(dummy) = dummy_hash() {
@@ -2018,7 +2128,7 @@ impl AccountStore {
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .map_err(|_| AuthError::InvalidCredentials)?;
-        Ok((display, CheckedPassword { created_ms, hash }))
+        Ok((display, CheckedPassword { key, hash }))
     }
 
     /// Verify a SASL EXTERNAL login by certificate fingerprint. If `name` is
@@ -2047,32 +2157,30 @@ impl AccountStore {
     }
 }
 
-/// The credential a password check verified: the registration (its creation
-/// time) and the password hash it was checked against. The check runs
+/// The credential a password check verified: the account and the password hash it was checked against. The check runs
 /// outside the account's lock, so what it admits is confirmed against the
 /// account afterwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedPassword {
-    created_ms: u64,
+    key: AccountKey,
     hash: String,
 }
 
 impl CheckedPassword {
-    /// The registration the password belongs to.
+    /// The account the password belongs to.
     #[must_use]
-    pub fn created_ms(&self) -> u64 {
-        self.created_ms
+    pub fn key(&self) -> AccountKey {
+        self.key
     }
 
     /// Whether `record` is that registration with that password.
     #[must_use]
     pub fn holds(&self, record: &AccountRecord) -> bool {
-        record.created_ms == self.created_ms
-            && record.password_hash.as_deref() == Some(self.hash.as_str())
+        record.key() == self.key && record.password_hash.as_deref() == Some(self.hash.as_str())
     }
 
     fn matches(&self, account: &Account) -> bool {
-        account.created_ms == self.created_ms
+        account.account_key() == self.key
             && account.password_hash.as_deref() == Some(self.hash.as_str())
     }
 }
@@ -2107,7 +2215,7 @@ mod tests {
     fn a_failed_profile_write_never_undoes_a_later_one() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("alice", pw("pw"), None, None).unwrap();
-        let created = store.info("alice").unwrap().created_ms;
+        let created = store.info("alice").unwrap().key;
         let (_, first) = store
             .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
             .unwrap();
@@ -2133,7 +2241,12 @@ mod tests {
         // Another registration of the name is not this login's to change.
         assert!(
             store
-                .update_profile("alice", Some(created + 1), &[("status", Some("x"))], 9)
+                .update_profile(
+                    "alice",
+                    Some(AccountKey(created.0 + 1)),
+                    &[("status", Some("x"))],
+                    9
+                )
                 .is_none()
         );
     }
@@ -2142,7 +2255,7 @@ mod tests {
     fn a_linked_servers_profile_outlives_a_failed_local_write() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("alice", pw("pw"), None, None).unwrap();
-        let created = store.info("alice").unwrap().created_ms;
+        let created = store.info("alice").unwrap().key;
         let (_, local) = store
             .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
             .unwrap();
@@ -2210,12 +2323,10 @@ mod tests {
         store.register("tess", pw("pw"), None, None).unwrap();
         let before = store.record("tess").unwrap();
         let now = crate::state::now_millis();
-        let issued = store
-            .issue_login_token("tess", before.created_ms, now)
-            .unwrap();
+        let issued = store.issue_login_token("tess", before.key(), now).unwrap();
         assert_eq!(store.record("tess").unwrap().updated_ms, before.updated_ms);
         store
-            .revoke_login_tokens("tess", Some(&issued.token), before.created_ms)
+            .revoke_login_tokens("tess", Some(&issued.token), before.key())
             .unwrap();
         assert_eq!(store.record("tess").unwrap().updated_ms, before.updated_ms);
         // A linked server's later email edit (made without these tokens)
@@ -2229,13 +2340,153 @@ mod tests {
         assert!(store.login_token_holder("tess", &issued.token).is_none());
     }
 
+    /// An account as a linked server sends it, or one that does not know
+    /// about ids (before 1.17).
+    fn received(record: &AccountRecord, with_id: bool) -> AccountRecord {
+        let fields = record.encode_fields();
+        let fields: Vec<&str> = fields
+            .split(';')
+            .filter(|p| with_id || !p.starts_with("id="))
+            .collect();
+        AccountRecord::decode_fields(&record.display, record.updated_ms, &fields.join(";")).unwrap()
+    }
+
+    fn stored(record: &AccountRecord) -> AccountRecord {
+        let mut loaded = AccountRecord {
+            created_ms: record.created_ms,
+            ..AccountRecord::default()
+        };
+        loaded.apply_extra(&record.encode_extra());
+        loaded
+    }
+
+    #[test]
+    fn servers_agree_on_one_of_two_accounts_registered_at_the_same_time() {
+        // (Which of them has the higher id is random.)
+        for later_ms in [0, 0, 0, 0, 1] {
+            let stores = [
+                AccountStore::new(CaseMapping::Ascii),
+                AccountStore::new(CaseMapping::Ascii),
+            ];
+            let secrets = [pw("one"), pw("two")];
+            let mut made = Vec::new();
+            for (i, store) in stores.iter().enumerate() {
+                store.register("zoe", secrets[i], None, None).unwrap();
+                let (_, mut record) = store.accounts.remove("zoe").unwrap();
+                record.created_ms = 1_000 + i as u64 * later_ms;
+                record.updated_ms = 1_001;
+                store.accounts.insert("zoe".to_owned(), record);
+                made.push(store.record("zoe").unwrap());
+            }
+            assert_ne!(made[0].key(), made[1].key());
+            let checked = |i: usize| {
+                let (_, checked) = stores[i]
+                    .verify_password_checked("zoe", secrets[i])
+                    .unwrap();
+                checked
+            };
+            let checks = [checked(0), checked(1)];
+            // Both send theirs at the same time, and once more.
+            for _ in 0..2 {
+                stores[0].apply_record(received(&made[1], true), true);
+                stores[1].apply_record(received(&made[0], true), true);
+            }
+            let winner = usize::from(later_ms == 1 || made[1].id > made[0].id);
+            for store in &stores {
+                let now = store.record("zoe").unwrap();
+                assert_eq!((now.id, now.key()), (made[winner].id, made[winner].key()));
+                assert!(checks[winner].holds(&now) && !checks[1 - winner].holds(&now));
+            }
+        }
+    }
+
+    #[test]
+    fn an_account_stays_the_same_with_servers_that_do_not_know_its_id() {
+        let ours = AccountStore::new(CaseMapping::Ascii);
+        ours.register("zoe", pw("pw"), None, None).unwrap();
+        let made = ours.record("zoe").unwrap();
+        assert_eq!(made.id, Some(made.key().get()));
+        // An older server changes it.
+        let mut edit = received(&made, false);
+        assert_eq!(edit.id, None);
+        edit.email = Some("z@example.test".to_owned());
+        edit.updated_ms += 1;
+        assert!(ours.apply_record(edit, true));
+        let now = ours.record("zoe").unwrap();
+        assert_eq!(now.email.as_deref(), Some("z@example.test"));
+        assert_eq!((now.id, now.key()), (made.id, made.key()));
+
+        // A server that got it from there learns the id later, with an
+        // older, the same or a newer record. Its logins go on.
+        for (edited, newer) in [(1, 0), (0, 0), (0, 1)] {
+            let theirs = AccountStore::new(CaseMapping::Ascii);
+            let mut first = received(&made, false);
+            first.updated_ms += edited;
+            assert!(theirs.apply_record(first, true));
+            let key = theirs.info("zoe").unwrap().key;
+            assert_eq!(key.get(), made.created_ms);
+            let mut next = received(&made, true);
+            next.updated_ms += newer;
+            assert!(theirs.apply_record(next.clone(), true));
+            assert!(!theirs.apply_record(next, true), "nothing new");
+            let now = theirs.record("zoe").unwrap();
+            assert_eq!((now.id, now.key()), (made.id, key));
+            // Also after a restart, but no other server is told.
+            let again = stored(&now);
+            assert_eq!((again.id, again.key()), (made.id, key));
+            assert_eq!(received(&now, true).key(), made.key());
+            // Now it, too, knows another account from this one.
+            let mut other = received(&made, true);
+            other.id = Some(FIRST_ID * 2 - 1);
+            other.updated_ms += 2;
+            assert!(theirs.apply_record(other.clone(), true));
+            assert_eq!(theirs.info("zoe").unwrap().key, other.key());
+        }
+    }
+
+    #[test]
+    fn a_linked_server_sets_no_key_that_is_not_an_id() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("zoe", pw("pw"), None, None).unwrap();
+        let made = store.record("zoe").unwrap();
+        let fields = received(&made, false).encode_fields();
+        let decode = |more: &str| {
+            AccountRecord::decode_fields("zoe", 1, &format!("{fields};{more}")).unwrap()
+        };
+        for bad in [
+            "id=",
+            "id=0",
+            "id=1000",
+            "id=x",
+            "id=-1",
+            "id=4611686018427387903",
+            "id=9223372036854775808",
+            "id=18446744073709551616",
+            "lk=5",
+        ] {
+            let got = decode(bad);
+            assert_eq!((got.id, got.local_key), (None, None), "{bad}");
+        }
+        for good in [FIRST_ID, FIRST_ID * 2 - 1] {
+            assert_eq!(decode(&format!("id={good}")).id, Some(good));
+        }
+        for _ in 0..1000 {
+            let id = random_id().unwrap();
+            assert_eq!(parse_id(&id.to_string()), Some(id));
+        }
+    }
+
     #[test]
     fn a_login_token_is_only_issued_to_the_account_it_was_asked_for() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("dave", pw("pw"), None, None).unwrap();
-        let created = store.info("dave").unwrap().created_ms;
+        let created = store.info("dave").unwrap().key;
         let now = crate::state::now_millis();
-        assert!(store.issue_login_token("dave", created + 1, now).is_err());
+        assert!(
+            store
+                .issue_login_token("dave", AccountKey(created.0 + 1), now)
+                .is_err()
+        );
         assert!(store.record("dave").unwrap().login_tokens.is_empty());
 
         // A withdrawn token takes back its place and restores what it evicted.
@@ -2258,7 +2509,7 @@ mod tests {
     fn login_tokens_sync_and_survive_peers_that_do_not_know_them() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("bob", pw("pw"), None, None).unwrap();
-        let created = store.info("bob").unwrap().created_ms;
+        let created = store.info("bob").unwrap().key;
         let token = store
             .issue_login_token("bob", created, crate::state::now_millis())
             .unwrap()
@@ -2336,12 +2587,12 @@ mod tests {
     fn a_local_revocation_is_remembered_for_the_sync() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("erin", pw("pw"), None, None).unwrap();
-        let created = store.info("erin").unwrap().created_ms;
+        let created = store.info("erin").unwrap().key;
         let now = crate::state::now_millis();
         let issued = store.issue_login_token("erin", created, now).unwrap();
         assert_eq!(store.revoke_login_tokens("erin", None, created), Ok(true));
         assert_eq!(
-            store.revoke_login_tokens("erin", None, created + 1),
+            store.revoke_login_tokens("erin", None, AccountKey(created.0 + 1)),
             Err(())
         );
         let record = store.record("erin").unwrap();
@@ -2363,7 +2614,7 @@ mod tests {
     fn a_revocation_that_no_longer_fits_still_voids_its_token() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("finn", pw("pw"), None, None).unwrap();
-        let created = store.info("finn").unwrap().created_ms;
+        let created = store.info("finn").unwrap().key;
         let now = crate::state::now_millis();
         let first = store.issue_login_token("finn", created, now).unwrap();
         // A peer still holding the first token, with a newer unrelated edit.
@@ -2399,7 +2650,7 @@ mod tests {
     fn a_credential_removal_on_a_peer_voids_tokens_it_never_saw() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("gwen", pw("pw"), None, None).unwrap();
-        let created = store.info("gwen").unwrap().created_ms;
+        let created = store.info("gwen").unwrap().key;
         let before = store.record("gwen").unwrap();
         // Issued here during a split; the peer never saw it.
         let token = store
@@ -2426,7 +2677,7 @@ mod tests {
     fn a_legacy_peer_removing_a_certificate_ends_the_tokens() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("kim", pw("pw"), None, None).unwrap();
-        let created = store.info("kim").unwrap().created_ms;
+        let created = store.info("kim").unwrap().key;
         assert!(store.update_managed("kim", |r| r.fingerprints = vec!["ab12".into()]));
         let token = store
             .issue_login_token("kim", created, crate::state::now_millis())
@@ -2451,7 +2702,7 @@ mod tests {
     fn an_older_record_still_brings_its_unseen_tokens() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("jo", pw("pw"), None, None).unwrap();
-        let created = store.info("jo").unwrap().created_ms;
+        let created = store.info("jo").unwrap().key;
         // The peer issued a token during a split...
         let peer = AccountStore::new(CaseMapping::Ascii);
         peer.apply_record(store.record("jo").unwrap(), true);
@@ -2477,7 +2728,7 @@ mod tests {
     fn a_revocation_ends_a_token_whose_issuer_clock_runs_ahead() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("ivy", pw("pw"), None, None).unwrap();
-        let created = store.info("ivy").unwrap().created_ms;
+        let created = store.info("ivy").unwrap().key;
         let before = store.record("ivy").unwrap();
         // Issued here with a clock a minute ahead of the peer's; the peer
         // then voids every token (its floor is behind this token's time).
@@ -2499,7 +2750,7 @@ mod tests {
     fn a_named_revocation_in_a_split_survives_a_later_floor_rise() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("lou", pw("pw"), None, None).unwrap();
-        let created = store.info("lou").unwrap().created_ms;
+        let created = store.info("lou").unwrap().key;
         // A peer whose clock runs a minute ahead issues a token during a
         // split...
         let peer = AccountStore::new(CaseMapping::Ascii);
@@ -2528,7 +2779,7 @@ mod tests {
     fn an_unheld_revocation_outlasts_a_floor_rise_from_overflow() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("pat", pw("pw"), None, None).unwrap();
-        let created = store.info("pat").unwrap().created_ms;
+        let created = store.info("pat").unwrap().key;
         let now = crate::state::now_millis();
         // The issuer's floor runs two days ahead (its own overflowed
         // revocations raised it): its token is stamped just above it.
@@ -2651,7 +2902,7 @@ mod tests {
     fn independent_revocations_in_a_split_end_tokens_issued_between_them() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("kim", pw("pw"), None, None).unwrap();
-        let created = store.info("kim").unwrap().created_ms;
+        let created = store.info("kim").unwrap().key;
         let base = store.record("kim").unwrap();
         // This side revokes everything, then issues a token with a clock
         // ahead of the peer's...
@@ -2681,7 +2932,7 @@ mod tests {
     fn a_revocation_in_a_split_ends_a_token_of_a_side_with_more_revocations() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("ada", pw("pw"), None, None).unwrap();
-        let created = store.info("ada").unwrap().created_ms;
+        let created = store.info("ada").unwrap().key;
         let base = store.record("ada").unwrap();
         // This side revokes everything twice (a higher counter), then issues
         // a token with a clock ahead of the peer's...
@@ -2757,7 +3008,7 @@ mod tests {
     fn void_tokens_do_not_push_a_valid_one_out_of_an_older_merge() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("max", pw("pw"), None, None).unwrap();
-        let created = store.info("max").unwrap().created_ms;
+        let created = store.info("max").unwrap().key;
         let older = store.record("max").unwrap();
         let now = crate::state::now_millis();
         for i in 0..MAX_LOGIN_TOKENS as u64 {
@@ -2784,7 +3035,7 @@ mod tests {
     fn a_withdrawn_issue_gives_back_the_evicted_token_and_the_floor() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("lee", pw("pw"), None, None).unwrap();
-        let created = store.info("lee").unwrap().created_ms;
+        let created = store.info("lee").unwrap().key;
         let now = crate::state::now_millis();
         // A full revocation list whose entries all outlast the tokens below.
         assert!(store.update_managed("lee", |r| {
@@ -2818,7 +3069,7 @@ mod tests {
     fn an_explicit_revoke_of_an_evicted_token_survives_a_failed_issue() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("hal", pw("pw"), None, None).unwrap();
-        let created = store.info("hal").unwrap().created_ms;
+        let created = store.info("hal").unwrap().key;
         let now = crate::state::now_millis();
         let oldest = store.issue_login_token("hal", created, now).unwrap();
         for i in 1..MAX_LOGIN_TOKENS as u64 {
@@ -2837,28 +3088,6 @@ mod tests {
         // ...so the failed issue's rollback must not bring it back.
         store.withdraw_login_token("hal", &issued);
         assert!(store.login_token_holder("hal", &oldest.token).is_none());
-    }
-
-    /// Not even if registered at the same moment, or when the clock was put
-    /// back since.
-    #[test]
-    fn no_two_accounts_are_created_at_the_same_time() {
-        let store = store();
-        let mut last = 0;
-        for _ in 0..10_000 {
-            let made = store.next_created_ms();
-            assert!(made > last, "{made} after {last}");
-            last = made;
-        }
-        let ahead = last + 3_600_000;
-        *store.last_created_ms.lock() = ahead;
-        let mut made = Vec::new();
-        for _ in 0..2 {
-            store.register("bob", pw("pw"), None, None).unwrap();
-            made.push(store.info("bob").unwrap().created_ms);
-            assert!(store.take_managed_if("bob", None, None).is_some());
-        }
-        assert_eq!(made, [ahead + 1, ahead + 2]);
     }
 
     fn store() -> AccountStore {

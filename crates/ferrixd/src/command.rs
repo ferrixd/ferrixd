@@ -3037,9 +3037,7 @@ impl Session {
             );
             return;
         }
-        let founder = self
-            .account_created_ms
-            .map(|created_ms| (account.as_str(), created_ms));
+        let founder = self.account_key.map(|key| (account.as_str(), key));
         let Some(registered) =
             founder.and_then(|founder| self.server.register_channel_for(&folded, founder))
         else {
@@ -7619,7 +7617,7 @@ impl Session {
                             .server
                             .accounts
                             .info(&account)
-                            .is_some_and(|i| Some(i.created_ms) == self.account_created_ms)
+                            .is_some_and(|i| Some(i.key) == self.account_key)
                     {
                         let stored = self.server.accounts.profile(&account);
                         apply_metadata(
@@ -7919,7 +7917,7 @@ impl Session {
         // it) is not this login's to change.
         // A login whose registration is unknown (the account vanished while
         // logging in) changes nothing.
-        let Some(login) = self.account_created_ms else {
+        let Some(login) = self.account_key else {
             return false;
         };
         {
@@ -7952,7 +7950,12 @@ impl Session {
     }
 
     /// Copy saved profile changes to this registration's other sessions.
-    fn mirror_profile(&self, account: &str, login: u64, changes: &[(&str, Option<&str>)]) {
+    fn mirror_profile(
+        &self,
+        account: &str,
+        login: crate::account::AccountKey,
+        changes: &[(&str, Option<&str>)],
+    ) {
         let folded = self.server.fold(account);
         for other in self.server.clients_snapshot() {
             if other.id == self.entry.id {
@@ -7964,7 +7967,7 @@ impl Session {
             // to another account meanwhile is never handed this profile.
             let changed: Vec<(&str, Option<&str>)> = {
                 let mut data = other.data.lock();
-                let same = data.account_created_ms == Some(login)
+                let same = data.account_key == Some(login)
                     && data
                         .account
                         .as_deref()
@@ -9390,9 +9393,8 @@ impl Session {
     fn announce_account(&mut self, account: Option<&str>) {
         // A passkey challenge belongs to the login that asked for it.
         self.passkey_reg = None;
-        self.account_created_ms =
-            account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
-        self.entry.data.lock().account_created_ms = self.account_created_ms;
+        self.account_key = account.and_then(|a| self.server.accounts.info(a).map(|i| i.key));
+        self.entry.data.lock().account_key = self.account_key;
         match account {
             Some(account) => self.load_profile(account),
             None => self.unload_profile(),

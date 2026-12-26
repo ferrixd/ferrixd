@@ -641,12 +641,12 @@ fn channel(server: &Server, args: &[String]) -> Result<Value, String> {
             if !server.is_channel(name) {
                 return Err(format!("{name} is not a channel name"));
             }
-            let Some(created_ms) = server.accounts.info(founder).map(|i| i.created_ms) else {
+            let Some(key) = server.accounts.info(founder).map(|i| i.key) else {
                 return Err(format!("no account named {founder}"));
             };
             // Checked again as the registration commits: an account dropped
             // (or re-created) meanwhile does not become the founder.
-            match server.register_channel_for(&server.fold(name), (founder, created_ms)) {
+            match server.register_channel_for(&server.fold(name), (founder, key)) {
                 Some(true) => Ok(json!({"registered": name, "founder": founder})),
                 Some(false) => Err(format!("{name} is already registered")),
                 None => Err(format!("no account named {founder}")),
