@@ -1311,6 +1311,10 @@ pub struct LinkPreviewConfig {
     /// Previews one user may cause per minute.
     #[serde(default = "default_previews_per_minute")]
     pub per_minute: u32,
+    /// What is never asked: addresses, ranges, and names of hosts (`*` and
+    /// `?` stand for any text and character). This server is not, anyway.
+    #[serde(default)]
+    pub blocked_hosts: Vec<String>,
     /// How long a preview is used again for the same link.
     #[serde(default = "default_preview_cache_minutes")]
     pub cache_minutes: u64,
@@ -1331,6 +1335,7 @@ impl Default for LinkPreviewConfig {
         Self {
             enabled: false,
             per_minute: default_previews_per_minute(),
+            blocked_hosts: Vec::new(),
             cache_minutes: default_preview_cache_minutes(),
             image_dir: None,
             image_quota_bytes: default_preview_image_quota(),
@@ -2971,6 +2976,17 @@ impl Config {
                 "[webpush] subject must be a mailto: or https:// URL".to_owned(),
             ));
         }
+        let no_host = |h: &&String| {
+            let named = h
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"/:@[]".contains(&b));
+            h.is_empty() || !(named || crate::mask::Cidr::parse(h).is_some())
+        };
+        if let Some(bad) = self.link_previews.blocked_hosts.iter().find(no_host) {
+            return Err(ConfigError::Invalid(format!(
+                "[link_previews] blocked_hosts: {bad:?} is not an address, a range or a host name"
+            )));
+        }
         if self.link_previews.image_dir.is_some() && self.web.is_none() {
             return Err(ConfigError::Invalid(
                 "[link_previews] image_dir needs a [web] listener".to_owned(),
@@ -3431,6 +3447,26 @@ mod tests {
             "x:99999",
         ] {
             assert!(HostPort::try_from(bad.to_owned()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn blocked_hosts_of_link_previews_are_checked() {
+        let with = |host: &str| {
+            let text = format!("{BASE}\n[link_previews]\nblocked_hosts = [{host:?}]");
+            Config::from_toml(&text)
+        };
+        for good in [
+            "203.0.113.0/24",
+            "2001:db8::/32",
+            "::1",
+            "*.intern.example.org",
+        ] {
+            assert!(with(good).is_ok(), "{good}: {:?}", with(good).err());
+        }
+        for bad in ["", "203.0.113.0/33", "https://a.b/", "a.b:443", "a b"] {
+            let err = with(bad).unwrap_err().to_string();
+            assert!(err.contains("blocked_hosts"), "{bad}: {err}");
         }
     }
 

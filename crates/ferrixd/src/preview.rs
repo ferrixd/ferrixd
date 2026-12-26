@@ -22,7 +22,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::LinkPreviewConfig;
-use crate::netclient::{self, Limits, Response, Url};
+use crate::netclient::{self, Limits, OffLimits, Response, Url};
 
 /// The page's title; in every preview.
 pub const TITLE_TAG: &str = "obsidianirc/link-preview-title";
@@ -88,17 +88,103 @@ pub type Fetcher = Arc<
         + Sync,
 >;
 
-fn public_fetcher() -> Fetcher {
-    Arc::new(|url, accept, max_body| {
+fn public_fetcher(off_limits: Arc<RwLock<Arc<OffLimits>>>) -> Fetcher {
+    Arc::new(move |url, accept, max_body| {
+        let off_limits = off_limits.read().clone();
         Box::pin(async move {
             let limits = Limits {
                 timeout: REQUEST_TIMEOUT,
                 max_body,
             };
             let headers = [("Accept", accept), ("User-Agent", USER_AGENT)];
-            netclient::fetch_public(&url, &headers, limits).await
+            netclient::fetch_public(&url, &headers, limits, &off_limits).await
         })
     })
+}
+
+/// The program that shrinks pictures. It is this one, so its file has to be the
+/// one that was there when we started.
+#[derive(Debug)]
+struct Program {
+    path: PathBuf,
+    /// What the file was like; `None` if the path leads to the running program
+    /// whatever happens to the file.
+    seen: Option<std::io::Result<FileMark>>,
+}
+
+/// What changes when a file is replaced or written to.
+#[derive(Debug, PartialEq, Eq)]
+struct FileMark {
+    size: u64,
+    written: SystemTime,
+    /// Device, inode, and time of the last change of either.
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl FileMark {
+    fn of(path: &Path) -> std::io::Result<Self> {
+        let refused = |what: &str| {
+            let kind = std::io::ErrorKind::PermissionDenied;
+            Err(std::io::Error::new(kind, what.to_owned()))
+        };
+        if !path.is_absolute() {
+            return refused("the path of the program is not known");
+        }
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return refused("the program is not a file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o002 != 0 {
+                return refused("everybody can write to the program");
+            }
+        }
+        Ok(Self {
+            size: meta.len(),
+            written: meta.modified()?,
+            #[cfg(unix)]
+            unix: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
+
+impl Program {
+    fn this() -> Self {
+        // The kernel's link to what is running, not to what has its name now.
+        let linked = Path::new("/proc/self/exe");
+        if linked.exists() {
+            return Self {
+                path: linked.to_owned(),
+                seen: None,
+            };
+        }
+        Self::at(std::env::current_exe().unwrap_or_default())
+    }
+
+    fn at(path: PathBuf) -> Self {
+        let seen = Some(FileMark::of(&path));
+        Self { path, seen }
+    }
+
+    /// The path, if the program is still the same.
+    fn checked(&self) -> std::io::Result<&Path> {
+        if let Some(seen) = &self.seen {
+            let now = FileMark::of(&self.path)?;
+            if !seen.as_ref().is_ok_and(|seen| *seen == now) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the program was replaced; pictures need a restart",
+                ));
+            }
+        }
+        Ok(&self.path)
+    }
 }
 
 /// The previews of links already read: when, and what came of it.
@@ -115,8 +201,10 @@ pub struct Previews {
     queue: Arc<Semaphore>,
     workers: Semaphore,
     fetcher: RwLock<Fetcher>,
+    /// What is never asked.
+    off_limits: Arc<RwLock<Arc<OffLimits>>>,
     /// The program that shrinks pictures: this one.
-    program: RwLock<PathBuf>,
+    program: RwLock<Program>,
 }
 
 impl std::fmt::Debug for Previews {
@@ -129,13 +217,7 @@ impl std::fmt::Debug for Previews {
 
 impl Default for Previews {
     fn default() -> Self {
-        // (The link works after the file was replaced by an update, too.)
-        let linked = Path::new("/proc/self/exe");
-        let program = if linked.exists() {
-            linked.to_owned()
-        } else {
-            std::env::current_exe().unwrap_or_default()
-        };
+        let off_limits: Arc<RwLock<Arc<OffLimits>>> = Arc::default();
         Self {
             config: RwLock::default(),
             base_url: RwLock::default(),
@@ -143,15 +225,24 @@ impl Default for Previews {
             asked: Mutex::default(),
             queue: Arc::new(Semaphore::new(QUEUE)),
             workers: Semaphore::new(WORKERS),
-            fetcher: RwLock::new(public_fetcher()),
-            program: RwLock::new(program),
+            fetcher: RwLock::new(public_fetcher(off_limits.clone())),
+            off_limits,
+            program: RwLock::new(Program::this()),
         }
     }
 }
 
 impl Previews {
-    /// Replace the configuration (start and `REHASH`).
-    pub fn set_config(&self, config: LinkPreviewConfig, base_url: Option<String>) {
+    /// Replace the configuration (start and `REHASH`). `names` are those of
+    /// this server, next to the one in `base_url`.
+    pub fn set_config(
+        &self,
+        config: LinkPreviewConfig,
+        base_url: Option<String>,
+        mut names: Vec<String>,
+    ) {
+        names.extend(base_url.as_deref().and_then(host_of));
+        *self.off_limits.write() = Arc::new(OffLimits::new(&names, &config.blocked_hosts));
         if *self.config.read() != config {
             self.cache.lock().clear();
         }
@@ -169,7 +260,7 @@ impl Previews {
     /// with `program` (tests).
     pub fn replace_backends(&self, fetcher: Fetcher, program: PathBuf) {
         *self.fetcher.write() = fetcher;
-        *self.program.write() = program;
+        *self.program.write() = Program::at(program);
     }
 
     /// The link in `text` a preview is to be made of, if there is one and
@@ -331,7 +422,11 @@ impl Previews {
     /// Run [`shrink_picture`] in a process of its own.
     async fn shrink(&self, picture: Vec<u8>) -> Option<Vec<u8>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut child = tokio::process::Command::new(&*self.program.read())
+        let program = self.program.read().checked().map(Path::to_owned);
+        let program = program
+            .inspect_err(|err| tracing::warn!(%err, "link preview: cannot check pictures"))
+            .ok()?;
+        let mut child = tokio::process::Command::new(program)
             .arg(SHRINK_COMMAND)
             .env_clear()
             .stdin(std::process::Stdio::piped())
@@ -869,6 +964,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_program_that_was_replaced_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ferrixd");
+        std::fs::write(&path, "one").unwrap();
+        let program = Program::at(path.clone());
+        assert_eq!(program.checked().unwrap(), path);
+        // Of the same size, and as old as the first.
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, "two").unwrap();
+        let file = std::fs::File::options().write(true).open(&other).unwrap();
+        file.set_modified(written).unwrap();
+        drop(file);
+        if cfg!(unix) {
+            std::fs::rename(&other, &path).unwrap();
+            assert!(program.checked().is_err());
+        }
+        std::fs::write(&path, "longer").unwrap();
+        assert!(program.checked().is_err());
+        assert!(Program::at(path.clone()).checked().is_ok());
+        std::fs::remove_file(&path).unwrap();
+        assert!(program.checked().is_err());
+        assert!(Program::at(PathBuf::new()).checked().is_err());
+        assert!(Program::at("ferrixd".into()).checked().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_everybody_can_change_does_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ferrixd");
+        std::fs::write(&path, "one").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(Program::at(path).checked().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_configuration_says_what_is_off_limits() {
+        let previews = Previews::default();
+        let config = LinkPreviewConfig {
+            enabled: true,
+            blocked_hosts: vec!["1.0.0.1".to_owned()],
+            ..Default::default()
+        };
+        // (Addresses for names: no test needs the DNS.)
+        let base = Some("https://9.9.9.9:8443".to_owned());
+        previews.set_config(config, base, vec!["9.9.9.10".to_owned()]);
+        let fetcher = previews.fetcher.read().clone();
+        for host in ["1.0.0.1", "9.9.9.9", "9.9.9.10"] {
+            let err = fetcher(format!("https://{host}/"), "text/html", 10).await;
+            let err = err.unwrap_err().to_string();
+            assert_eq!(err, "the host is off limits", "{host}");
+        }
+    }
+
+    #[test]
     fn links_are_found_in_a_sentence() {
         for (text, link) in [
             ("see https://a.example/x.", Some("https://a.example/x")),
@@ -921,7 +1073,7 @@ mod tests {
             per_minute: 1,
             ..Default::default()
         };
-        previews.set_config(config, None);
+        previews.set_config(config, None, Vec::new());
         let all = previews.queue.clone();
         let full = all.try_acquire_many_owned(QUEUE as u32).unwrap();
         assert!(previews.admit("bob", "https://a.example/").is_none());
@@ -1067,7 +1219,11 @@ mod tests {
             per_minute: 2,
             ..Default::default()
         };
-        previews.set_config(config, Some("https://chat.example:8080".to_owned()));
+        previews.set_config(
+            config,
+            Some("https://chat.example:8080".to_owned()),
+            Vec::new(),
+        );
         for _ in 0..2 {
             assert!(previews.admit("a", "https://x.example/").is_some());
             assert!(previews.admit("a", "no link").is_none());

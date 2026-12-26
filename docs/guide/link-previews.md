@@ -38,8 +38,10 @@ address and that somebody posted the link. If your server's address is a secret
 - Never links in direct messages, in messages to `@#channel`, or in messages marked
   as encrypted. Links to files on this server are not read either.
 - Only hosts whose addresses are all public. This is checked for every redirect, and
-  the connection goes to the address that was checked. The server does not ask
-  itself.
+  the connection goes to the address that was checked.
+- Never this server itself, also behind NAT or a reverse proxy: ferrixd looks up the
+  addresses of its own names (`[server] name`, the address of `[web]` and the domains
+  of `[tls.acme]`) and asks nothing that has one of them.
 - At most 1 MiB of a page and 5 MiB of a picture, 8 seconds per request and three
   redirects. Four previews are made at once, and 6 a minute for each user.
 - A link is read once an hour, however often it is posted. Its preview, or that there
@@ -47,14 +49,24 @@ address and that somebody posted the link. If your server's address is a secret
 
 A protected service that trusts requests from your server's address, on a **public**
 address of another machine, can be asked by any user who posts a link to it. ferrixd
-cannot tell such a service from a website. Use a password there, not only the address.
+cannot tell such a service from a website. Use a password there, not only the address,
+and tell ferrixd to stay away from it. The same goes for a public address of this
+server that none of its names has:
+
+```toml [ferrixd.toml]
+[link_previews]
+enabled = true
+blocked_hosts = ["203.0.113.0/24", "*.intern.example.org"]
+```
 
 ## Pictures
 
 JPEG, PNG and WebP pictures are decoded and written again as a small JPEG (at most
 640×640 pixels). Nothing else of the original file is kept, and other formats are
 refused. This happens in a process of its own, so a harmful file cannot stop the
-server.
+server. That process is ferrixd once more. Where there is no `/proc` (macOS, Windows,
+FreeBSD), it only runs if the program file is unchanged since the start: after an
+update, new previews have no picture until you restart the server.
 
 They are deleted after 30 days, or earlier if they need more than 256 MiB together.
 

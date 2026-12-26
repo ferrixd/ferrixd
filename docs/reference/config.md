@@ -317,6 +317,7 @@ Title, description and picture of links in channel messages. See
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | read the pages that messages link to; the sites see this server's address |
 | `per_minute` | int | `6` | previews one user may cause per minute |
+| `blocked_hosts` | list | `[]` | what the server never asks: addresses, ranges such as `203.0.113.0/24`, and host names such as `*.intern.example.org`. It never asks itself, anyway |
 | `cache_minutes` | int | `60` | how long a preview is used again for the same link |
 | `image_dir` | string | *unset* | where small copies of the pictures are kept; without it, previews have none. Needs `[web]` |
 | `image_quota_bytes` | int | `268435456` | the most bytes of pictures kept; the oldest are deleted first |

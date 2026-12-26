@@ -12614,7 +12614,9 @@ async fn no_preview_comes_after_they_were_turned_off() {
     let mut alice = client(&ctx, 13722, "alice", TAGGED, &["#c"]).await;
     alice.send("PRIVMSG #c :https://site.test/plain").await;
     alice.expect("site.test/plain").await;
-    ctx.server.previews.set_config(Default::default(), None);
+    ctx.server
+        .previews
+        .set_config(Default::default(), None, Vec::new());
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     assert!(!alice.sync().await.contains("link-preview"));
     assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
@@ -12645,8 +12647,8 @@ async fn one_server_of_a_network_makes_the_preview() {
         enabled: true,
         ..Default::default()
     };
-    hub.server.previews.set_config(on.clone(), None);
-    leaf.server.previews.set_config(on, None);
+    hub.server.previews.set_config(on.clone(), None, Vec::new());
+    leaf.server.previews.set_config(on, None, Vec::new());
     let (here, there) = (serve_site(&hub_ctx, 0), serve_site(&leaf_ctx, 0));
     let mut alice = client(&hub_ctx, 13741, "alice", TAGGED, &["#c"]).await;
     let mut dora = client(&leaf_ctx, 13742, "dora", TAGGED, &["#c"]).await;

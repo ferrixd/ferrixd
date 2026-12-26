@@ -6784,6 +6784,11 @@ impl Server {
                 .web
                 .as_ref()
                 .map(|web| web.base_url(&config.server.name)),
+            std::iter::once(&config.server.name)
+                .chain(config.tls.acme.iter().flat_map(|acme| &acme.domains))
+                .filter(|name| !name.contains('*'))
+                .cloned()
+                .collect(),
         );
         self.updates.set_config(config.updates.clone());
         self.reporting.set_config(config.reporting.clone());

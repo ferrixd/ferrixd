@@ -310,6 +310,7 @@ nick_change_window_secs = 20
 # [link_previews]
 # enabled = true
 # per_minute = 6                  # previews one user may cause
+# blocked_hosts = ["203.0.113.0/24", "*.intern.example.org"]  # never asked
 # cache_minutes = 60
 # image_dir = "/var/lib/ferrixd/previews"  # pictures; needs [web]
 # image_quota_bytes = 268435456
