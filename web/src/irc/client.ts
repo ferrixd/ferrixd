@@ -86,10 +86,14 @@ export const WANTED_CAPS = [
   'draft/metadata-3',
   'draft/metadata-2',
   'draft/webpush',
+  'obby.world/whois',
 ];
 
 /** Batch types whose lines are processed individually when the batch ends. */
 const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport']);
+/** One connection of a user in a `WHOIS` answer: a batch, and a tag with its
+ * number on the lines that were in it. */
+export const WHOIS_SESSION = 'obby.world/whois-session';
 /** Where a metadata line names its target: `METADATA <target> <key>`, `761 <me> <target> <key>`; -1 for others. */
 const metadataAt = (m: Message): number => (m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1);
 /** Transparent batches whose lines are handled on arrival, not at the end. */
@@ -1032,11 +1036,15 @@ export class IrcClient {
   private finishBatch(batch: OpenBatch, parent: OpenBatch | undefined): void {
     // A multiline batch is one logical message.
     const whole = batch.type === 'draft/multiline' ? joinMultiline(batch) : null;
+    // The lines of a WHOIS answer keep the connection they belong to.
+    if (parent && batch.type === WHOIS_SESSION) parent.messages.push(...batch.messages.map((m) => ({ ...m, tags: { ...batch.tags, ...m.tags, [WHOIS_SESSION]: batch.params[0] ?? '' } })));
     if (parent) {
       if (whole) parent.messages.push(whole);
+      // (An answer about several users: a batch for each in that of the label.)
+      else if (batch.type === 'obby.world/whois') parent.messages.push(...batch.messages);
       return;
     }
-    const answer = batch.type === 'labeled-response';
+    const answer = batch.type === 'labeled-response' || batch.type === 'obby.world/whois';
     const { label } = batch.tags;
     const awaited = this.answerLabel(label, whole ? [whole] : batch.messages);
     if ((label && this.quietLabels.delete(label)) || (awaited && answer)) return;

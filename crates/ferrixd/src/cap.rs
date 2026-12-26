@@ -74,6 +74,9 @@ pub enum Cap {
     OperTag,
     /// `draft/metadata-3` — metadata on users and channels.
     Metadata3,
+    /// `obby.world/whois` — `WHOIS` replies as batches, with the user's
+    /// connections.
+    WhoisBatch,
 }
 
 impl Cap {
@@ -114,6 +117,7 @@ impl Cap {
         Cap::E2ee,
         Cap::WebPush,
         Cap::OperTag,
+        Cap::WhoisBatch,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -161,6 +165,7 @@ impl Cap {
             Cap::E2ee => "ferrix.chat/e2ee",
             Cap::WebPush => "draft/webpush",
             Cap::OperTag => "draft/oper-tag",
+            Cap::WhoisBatch => "obby.world/whois",
         }
     }
 

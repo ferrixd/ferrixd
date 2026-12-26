@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.17 | `[multiclient] whois_sessions` |
 | 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
 | 1.11 | `[persistence] retain_messages` |
@@ -320,6 +321,7 @@ Several connections per account. `REHASH`-reloadable. See
 | `always_on_expiry_secs` | int | `604800` | an always-on user without connections quits after this |
 | `auto_away_message` | string | `"Disconnected"` | away message while no device is connected |
 | `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`) |
+| `whois_sessions` | bool | `true` | tell others in `WHOIS` how many connections a user has (with [`obby.world/whois`](/reference/commands#whois-in-batches)); operators and the user always see them |
 
 ## `[web]` — optional {#web-optional}
 

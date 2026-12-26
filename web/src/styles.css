@@ -595,6 +595,10 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 .channel-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ban-list, .ignore-list { list-style: none; margin: 0; padding: 0; }
 .ban-list li, .ignore-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.device-list { list-style: none; margin: 0 0 var(--sp-3); padding: 0; }
+.device-list li { display: flex; gap: var(--sp-2); padding: var(--sp-2) 0; border-bottom: 1px solid var(--border); }
+.device-list li > div { min-width: 0; }
+.device-list p { margin: 0; overflow-wrap: anywhere; }
 .ban-text { display: grid; min-width: 0; }
 .ban-text code { overflow-wrap: anywhere; }
 .account-part { border-bottom: 1px solid var(--border); padding: 0 0 var(--sp-2); }

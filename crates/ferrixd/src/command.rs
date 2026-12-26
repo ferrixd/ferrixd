@@ -5371,6 +5371,7 @@ impl Session {
         let Some(entry) = self.server.find_client(&folded) else {
             // Fall back to a remote (linked) user if we know one.
             if let Some(remote) = self.server.find_remote_user(&folded) {
+                self.open_whois(&remote.nick);
                 self.numeric(
                     RPL_WHOISUSER,
                     &[&remote.nick, &remote.user, &remote.host, "*"],
@@ -5412,11 +5413,12 @@ impl Session {
                 if let Some(away) = &remote.away {
                     self.numeric(RPL_AWAY, &[&remote.nick], Some(away));
                 }
-                self.numeric(RPL_ENDOFWHOIS, &[&remote.nick], Some("End of /WHOIS list"));
+                self.end_whois(&remote.nick);
                 return;
             }
+            self.open_whois(target);
             self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
-            self.numeric(RPL_ENDOFWHOIS, &[target], Some("End of /WHOIS list"));
+            self.end_whois(target);
             return;
         };
 
@@ -5459,6 +5461,16 @@ impl Session {
             (d.bot, d.tls_kx.clone(), metadata.unwrap_or_default())
         };
 
+        let batched = self.open_whois(&nick);
+        let connections = if batched {
+            entry.connections()
+        } else {
+            Vec::new()
+        };
+        // Addresses, certificates and the like stand in the batch of the
+        // connection they belong to, for those who may see them.
+        let sessions = (requester_oper || is_self) && !connections.is_empty();
+
         self.numeric(RPL_WHOISUSER, &[&nick, &user, &host, "*"], Some(&realname));
         if target_bot {
             self.numeric(RPL_WHOISBOT, &[&nick], Some("is a bot"));
@@ -5466,7 +5478,7 @@ impl Session {
         self.whois_profile(&nick, |key| target_meta.get(key));
 
         // Operators (and the user themselves) see the real IP behind any cloak.
-        if requester_oper || is_self {
+        if (requester_oper || is_self) && !sessions {
             let real_host = entry.data.lock().real_host.clone();
             let actual = format!("{user}@{}", real_host.as_ref().unwrap_or(&real_ip));
             self.numeric(
@@ -5519,22 +5531,12 @@ impl Session {
         if target_oper {
             self.numeric(RPL_WHOISOPERATOR, &[&nick], Some("is an IRC operator"));
         }
-        if target_secure {
-            let text = match &target_kx {
-                Some(kx) if crate::pqtls::is_hybrid_name(kx) => {
-                    format!("is using a secure connection (post-quantum key exchange {kx})")
-                }
-                Some(kx) => format!("is using a secure connection (key exchange {kx})"),
-                None => "is using a secure connection".to_owned(),
-            };
-            self.numeric(RPL_WHOISSECURE, &[&nick], Some(&text));
+        if !sessions {
+            if target_secure {
+                self.whois_secure(&nick, target_kx.as_deref());
+            }
+            self.whois_idle(&nick, last_active, connected_at);
         }
-        let idle = now_unix().saturating_sub(last_active);
-        self.numeric(
-            RPL_WHOISIDLE,
-            &[&nick, &idle.to_string(), &connected_at.to_string()],
-            Some("seconds idle, signon time"),
-        );
         if let Some(account) = account {
             self.numeric(
                 RPL_WHOISACCOUNT,
@@ -5545,7 +5547,99 @@ impl Session {
         if let Some(away) = away {
             self.numeric(RPL_AWAY, &[&nick], Some(&away));
         }
-        self.numeric(RPL_ENDOFWHOIS, &[&nick], Some("End of /WHOIS list"));
+        if sessions {
+            self.whois_connections(&nick, &user, &connections);
+        } else if connections.len() > 1 && self.server.multiclient_policy().whois_sessions {
+            self.numeric(
+                RPL_WHOISSPECIAL,
+                &[&nick],
+                Some(&format!("is connected from {} sessions", connections.len())),
+            );
+        }
+        self.end_whois(&nick);
+    }
+
+    /// Start a `WHOIS` reply about `nick`: in a batch of its own for a client
+    /// with `obby.world/whois` (and `batch`). Returns whether it is one.
+    fn open_whois(&self, nick: &str) -> bool {
+        let batched = self.caps().has(Cap::WhoisBatch) && self.caps().has(Cap::Batch);
+        if batched {
+            self.open_reply_batch(Cap::WhoisBatch.name(), &[nick]);
+        }
+        batched
+    }
+
+    fn end_whois(&self, nick: &str) {
+        self.numeric(RPL_ENDOFWHOIS, &[nick], Some("End of /WHOIS list"));
+        // (No-op when there is none.)
+        self.close_reply_batch();
+    }
+
+    fn whois_secure(&self, nick: &str, kx: Option<&str>) {
+        let text = match kx {
+            Some(kx) if crate::pqtls::is_hybrid_name(kx) => {
+                format!("is using a secure connection (post-quantum key exchange {kx})")
+            }
+            Some(kx) => format!("is using a secure connection (key exchange {kx})"),
+            None => "is using a secure connection".to_owned(),
+        };
+        self.numeric(RPL_WHOISSECURE, &[nick], Some(&text));
+    }
+
+    fn whois_idle(&self, nick: &str, last_active: u64, connected_at: u64) {
+        let idle = now_unix().saturating_sub(last_active);
+        self.numeric(
+            RPL_WHOISIDLE,
+            &[nick, &idle.to_string(), &connected_at.to_string()],
+            Some("seconds idle, signon time"),
+        );
+    }
+
+    /// Each connection of a user in an `obby.world/whois-session` batch. The
+    /// one that asks is marked, so that a client can tell itself apart.
+    fn whois_connections(&self, nick: &str, user: &str, connections: &[Arc<ClientEntry>]) {
+        let total = connections.len().to_string();
+        for (i, conn) in connections.iter().enumerate() {
+            let (ip, host, secure, kx, certificate, connected_at) = {
+                let d = conn.data.lock();
+                (
+                    d.real_ip.clone(),
+                    d.real_host.clone(),
+                    d.secure,
+                    d.tls_kx.clone(),
+                    d.cert_fingerprint.clone(),
+                    d.connected_at,
+                )
+            };
+            let since = state::format_server_time(connected_at.saturating_mul(1000));
+            let mut tags = format!("obby.world/since={since}");
+            if conn.id == self.conn.id {
+                tags.push_str(";ferrix.chat/this-connection");
+            }
+            let number = (i + 1).to_string();
+            let batch =
+                self.open_nested_batch("obby.world/whois-session", &[&number, &total], &tags);
+            let Some(outer) = batch else { return };
+            let host = host.as_ref().unwrap_or(&ip);
+            self.numeric(
+                RPL_WHOISHOST,
+                &[nick],
+                Some(&format!("is connecting from {user}@{host} {ip}")),
+            );
+            if secure {
+                self.whois_secure(nick, kx.as_deref());
+            }
+            if let Some(certificate) = certificate {
+                self.numeric(
+                    RPL_WHOISCERTFP,
+                    &[nick],
+                    Some(&format!("has client certificate fingerprint {certificate}")),
+                );
+            }
+            let active = conn.last_command.load(std::sync::atomic::Ordering::Relaxed);
+            self.whois_idle(nick, active, connected_at);
+            self.close_nested_batch(outer);
+        }
     }
 
     // ----------------------------------------------------------------- MODE ---

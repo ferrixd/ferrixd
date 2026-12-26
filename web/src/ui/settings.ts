@@ -9,7 +9,7 @@ import { formatDate } from '../dates';
 import { LOCALES, type Locale, i18n, setLocale, t } from '../i18n';
 import { install, installWay } from '../install';
 import { type PasskeyInfo, cancelled, defaultPasskeyName, listPasskeys, passkeySupported, registerPasskey, removePasskey, renamePasskey } from '../passkey';
-import { minPasswordLength } from '../account';
+import { isHere, minPasswordLength, whoisSessions } from '../account';
 import { type Chat, sendTyping } from '../state';
 import type { UploadTarget } from '../upload';
 import type { CallManager } from '../calls/manager';
@@ -517,7 +517,11 @@ function connectionSection(scope: Scope, options: SettingsOptions): HTMLElement 
   scope.onCleanup(() => (alive = false));
   void client.request('WHOIS', [client.nick.peek()]).then((reply) => {
     if (!alive) return;
-    const secure = reply.find((m) => m.command === '671');
+    // (Without such a list, one line for the whole user. With one, but this
+    // connection not in it, what another one has says nothing about this.)
+    const sessions = whoisSessions(reply);
+    const mine = sessions.length ? (sessions.find(isHere) ?? []) : reply;
+    const secure = mine.find((m) => m.command === '671');
     const text = secure?.params.at(-1) ?? '';
     const group = /post-quantum key exchange (\S+)/.exec(text)?.[1];
     const tls = location.protocol === 'https:';

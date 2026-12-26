@@ -10455,6 +10455,9 @@ pub struct ClientEntry {
     pub nudge: Notify,
     forced_nick: Mutex<Option<ForcedNick>>,
     forced_logout: AtomicBool,
+    /// When this connection last sent a command (Unix seconds). The user's
+    /// `last_active` is that of all its connections.
+    pub last_command: AtomicU64,
     /// Orders the user's identity against its multiline messages: held by
     /// a nick change and by a batch from its first line to its relay, so
     /// linked servers get the batch under the source they still know.
@@ -10503,6 +10506,7 @@ impl ClientEntry {
             nudge: Notify::new(),
             forced_nick: Mutex::new(None),
             forced_logout: AtomicBool::new(false),
+            last_command: AtomicU64::new(now_unix()),
             data: Mutex::new(ClientData::new(host)),
         });
         (entry, rx)
@@ -11000,6 +11004,8 @@ pub struct ClientData {
     pub secure: bool,
     /// The TLS key exchange group (e.g. `X25519MLKEM768`), when known.
     pub tls_kx: Option<String>,
+    /// The SHA-256 fingerprint of the client certificate, if it has one.
+    pub cert_fingerprint: Option<String>,
     /// Umode `+i`: invisible (excluded from the LUSERS visible count and from
     /// mask-based WHO by non-co-members).
     pub invisible: bool,
@@ -11078,6 +11084,7 @@ impl ClientData {
             topics: crate::oper::Watches::default(),
             secure: false,
             tls_kx: None,
+            cert_fingerprint: None,
             invisible: false,
             wallops: false,
             bot: false,

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { changePassword, endLogins, minPasswordLength, resetPassword } from '../src/account';
+import { changePassword, endLogins, minPasswordLength, ownDevices, resetPassword } from '../src/account';
 import type { Message } from '../src/irc/message';
 import { accountSettings } from '../src/ui/account-settings';
 import { Scope } from '../src/ui/dom';
@@ -40,6 +40,68 @@ function settings(fake: ReturnType<typeof fakeChat>) {
 afterEach(() => {
   vi.unstubAllGlobals();
   document.body.replaceChildren();
+});
+
+describe('the devices', () => {
+  const session = (n: number, tags: string, lines: string[]) => [`@batch=w;obby.world/since=2026-12-26T10:00:00.000Z${tags} :srv BATCH +s${n} obby.world/whois-session ${n} 2`, ...lines.map((l) => `@batch=s${n} :srv ${l}`), `@batch=w :srv BATCH -s${n}`];
+
+  it('are listed with where they are and when they were active, this one first', async () => {
+    const { chat, feed, sent } = loggedIn(() => undefined);
+    (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response').add('obby.world/whois');
+    const asked = ownDevices(chat.client, 1_800_000_000_000);
+    const label = /label=(\w+)/.exec(sent.at(-1) ?? '')?.[1];
+    expect(sent.at(-1)).toContain('WHOIS me');
+    feed(
+      `@label=${label} :srv BATCH +w obby.world/whois me`,
+      '@batch=w :srv 311 me me ~me cloak * :me',
+      ...session(1, '', ['378 me me :is connecting from ~me@home.example 192.0.2.1', '317 me me 60 1799990000 :seconds idle, signon time']),
+      ...session(2, ';ferrix.chat/this-connection', ['378 me me :is connecting from ~me@192.0.2.2 192.0.2.2', '671 me me :is using a secure connection', '317 me me 0 1799999000 :seconds idle, signon time']),
+      '@batch=w :srv 318 me me :End of /WHOIS list',
+      ':srv BATCH -w',
+    );
+    expect(await asked).toEqual([
+      { here: true, since: 1_799_999_000_000, active: 1_800_000_000_000, address: '192.0.2.2', secure: true },
+      { here: false, since: 1_799_990_000_000, active: 1_799_999_940_000, address: 'home.example', secure: false },
+    ]);
+    // Asked by the page, not by the person: nothing to read in a conversation.
+    expect(shown({ chat } as ReturnType<typeof fakeChat>)).not.toContain('home.example');
+  });
+
+  it('are asked for each time they are looked at', async () => {
+    const fake = loggedIn(() => undefined);
+    (fake.chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response').add('obby.world/whois');
+    const { view, end } = settings(fake);
+    const asked = () => fake.sent.filter((l) => l.includes('WHOIS')).length;
+    const part = view.querySelector<HTMLDetailsElement>('#account-devices')!;
+    expect(asked()).toBe(0);
+    for (const [open, times] of [[true, 1], [false, 1], [true, 2]] as const) {
+      part.open = open;
+      await new Promise((r) => setTimeout(r, 10));
+      expect(asked()).toBe(times);
+    }
+    end();
+  });
+
+  it('come from an answer about several users, too', async () => {
+    const { chat, feed, sent } = loggedIn(() => undefined);
+    (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response').add('obby.world/whois');
+    const answer = chat.client.request('WHOIS', ['me,bob']);
+    const label = /label=(\w+)/.exec(sent.at(-1) ?? '')?.[1];
+    feed(
+      `@label=${label} :srv BATCH +l labeled-response`,
+      ...['me', 'bob'].flatMap((nick) => [`@batch=l :srv BATCH +${nick} obby.world/whois ${nick}`, `@batch=${nick} :srv 311 me ${nick} ~u h * :${nick}`, `@batch=l :srv BATCH -${nick}`]),
+      ':srv BATCH -l',
+    );
+    expect((await answer).map((m) => m.params[1])).toEqual(['me', 'bob']);
+  });
+
+  it('are not shown by a server that does not tell', () => {
+    const fake = loggedIn(() => undefined);
+    const { view, end } = settings(fake);
+    expect(view.querySelector<HTMLElement>('.device-list')?.hidden).toBe(true);
+    expect(fake.sent.some((l) => l.includes('WHOIS'))).toBe(false);
+    end();
+  });
 });
 
 describe('the account settings', () => {

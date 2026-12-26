@@ -139,10 +139,28 @@ impl Conn {
 
     /// Like [`Conn::spawn`], from an arbitrary source address.
     fn spawn_from(ctx: ConnContext, peer: &str, secure: bool) -> Self {
+        Self::spawn_tls(ctx, peer, None, secure, None)
+    }
+
+    /// Like [`Conn::spawn_from`], with what TLS said about the client: the
+    /// fingerprint of its certificate and the key exchange.
+    fn spawn_tls(
+        ctx: ConnContext,
+        peer: &str,
+        certificate: Option<&str>,
+        secure: bool,
+        kx: Option<&str>,
+    ) -> Self {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let peer = peer.parse().unwrap();
+        let (certificate, kx) = (certificate.map(str::to_owned), kx.map(str::to_owned));
         let task = tokio::spawn(ferrixd::connection::serve(
-            server, peer, ctx, None, secure, None,
+            server,
+            peer,
+            ctx,
+            certificate,
+            secure,
+            kx,
         ));
         let (rd, writer) = tokio::io::split(client);
         Self {
@@ -6372,6 +6390,13 @@ async fn whois_shows_the_profile_of_a_user_on_another_server() {
         whois.contains("320 alice dora :pronouns: they/them"),
         "{whois}"
     );
+    // In a batch, without the connections: this server does not know them.
+    reply(&mut alice, "CAP REQ :batch obby.world/whois").await;
+    let whois = reply(&mut alice, "WHOIS dora").await;
+    let batched = whois.matches("@batch=").count();
+    assert!(whois.contains(" obby.world/whois dora"), "{whois}");
+    assert_eq!(batched + 3, whois.lines().count(), "{whois}");
+    assert!(!whois.contains("whois-session"), "{whois}");
 }
 
 #[tokio::test]
@@ -12382,6 +12407,161 @@ async fn a_multiline_batch_of_a_bot_is_tagged_on_linked_servers() {
             let single = tag_names(got, ":single");
             assert!(single.iter().eq(["bot", "msgid", "time"]), "{got}");
             assert_eq!(tag_names(got, "draft/multiline"), single, "{got}");
+        }
+    }
+}
+
+const TWO_DEVICES: &str =
+    "[multiclient]\nenabled = true\n[[accounts]]\nname = \"alice\"\npassword = \"pw\"\n";
+
+/// `alice` on two connections: one in the clear, one over TLS with a client
+/// certificate.
+async fn alice_on_two_devices(ctx: &ConnContext, caps: &str) -> (Conn, Conn) {
+    let mut one = Conn::spawn_from(ctx.clone(), "192.0.2.10:1", false);
+    sasl_register_caps(&mut one, "alice", "pw", caps).await;
+    let mut two = Conn::spawn_tls(
+        ctx.clone(),
+        "192.0.2.20:1",
+        Some("a1b2c3"),
+        true,
+        Some("X25519MLKEM768"),
+    );
+    sasl_register_caps(&mut two, "alice", "pw", caps).await;
+    one.sync().await;
+    two.sync().await;
+    (one, two)
+}
+
+/// `reply` with the references of its batches replaced by `B1`, `B2`, … in
+/// the order they were opened, the times left out.
+fn named_batches(reply: &str) -> Vec<String> {
+    let mut text = reply.to_owned();
+    let mut opened = Vec::new();
+    for line in reply.lines() {
+        if let Some((_, rest)) = line.split_once(" BATCH +") {
+            opened.push(rest.split(' ').next().unwrap().to_owned());
+        }
+    }
+    for (i, reference) in opened.iter().enumerate() {
+        text = text.replace(reference, &format!("B{}", i + 1));
+    }
+    text.lines()
+        .filter(|line| !line.contains("PONG"))
+        .map(|line| {
+            let line = line.trim_end().replace(":irc.test ", "");
+            match line.split_once("obby.world/since=") {
+                Some((before, after)) => {
+                    let (time, after) = after.split_once([' ', ';']).unwrap();
+                    assert!(time.ends_with(".000Z") && time.len() == 24, "{time}");
+                    format!("{before}since {after}")
+                }
+                None => line,
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn whois_shows_each_connection_in_its_own_batch() {
+    let caps = "batch message-tags labeled-response obby.world/whois";
+    let ctx = context_with_config(TWO_DEVICES);
+    let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
+    let own = named_batches(&reply(&mut one, "WHOIS alice").await);
+    let line = |text: &str| {
+        own.iter()
+            .position(|l| l.starts_with(text))
+            .unwrap_or_else(|| panic!("{text} in {own:#?}"))
+    };
+    assert_eq!(own[0], "BATCH +B1 obby.world/whois alice");
+    let order = [
+        line("@batch=B1 311 alice alice "),
+        line("@batch=B1;since ferrix.chat/this-connection BATCH +B2 obby.world/whois-session 1 2"),
+        line("@batch=B2 378 alice alice :is connecting from ~alice@192.0.2.10 192.0.2.10"),
+        line("@batch=B2 317 alice alice 0 "),
+        line("@batch=B1 BATCH -B2"),
+        line("@batch=B1;since BATCH +B3 obby.world/whois-session 2 2"),
+        line("@batch=B3 378 alice alice :is connecting from ~alice@192.0.2.20 192.0.2.20"),
+        line("@batch=B3 671 alice alice :is using a secure connection (post-quantum"),
+        line("@batch=B3 276 alice alice :has client certificate fingerprint a1b2c3"),
+        line("@batch=B3 317 alice alice 0 "),
+        line("@batch=B1 BATCH -B3"),
+        line("@batch=B1 318 alice alice "),
+        line("BATCH -B1"),
+    ];
+    assert!(order.is_sorted(), "{own:#?}");
+    assert_eq!(own.len() - 1, order[12], "nothing after it: {own:#?}");
+    // Once each, and not outside the sessions.
+    let count = |code: &str| own.iter().filter(|l| l.contains(code)).count();
+    assert_eq!(
+        [" 317 ", " 338 ", " 378 ", " 671 ", " 276 ", " 320 "].map(count),
+        [2, 0, 2, 1, 1, 0],
+        "{own:#?}"
+    );
+
+    // With a label: on the batch, which holds everything.
+    let labeled = reply(&mut one, "@label=w1 WHOIS alice").await;
+    let first = labeled.lines().next().unwrap();
+    assert!(
+        first.starts_with("@label=w1 :irc.test BATCH +")
+            && first.trim_end().ends_with(" obby.world/whois alice"),
+        "{labeled}"
+    );
+    assert_eq!(named_batches(&labeled)[1..], own[1..]);
+    // Several targets: a batch for each, unknown nicks included.
+    let both = named_batches(&reply(&mut one, "WHOIS alice,nobody").await);
+    assert!(both.contains(&"BATCH +B4 obby.world/whois nobody".to_owned()));
+    let end: Vec<&str> = both.iter().rev().take(4).map(String::as_str).collect();
+    assert_eq!(end[0], "BATCH -B4");
+    assert!(end[1].starts_with("@batch=B4 318 "), "{both:#?}");
+    assert!(end[2].starts_with("@batch=B4 401 "), "{both:#?}");
+}
+
+#[tokio::test]
+async fn whois_keeps_the_connections_of_others_private() {
+    let caps = "batch message-tags obby.world/whois";
+    let ctx = context_with_config(&format!("{TWO_DEVICES}{ROOT}"));
+    let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
+    let mut bob = client(&ctx, 13601, "bob", caps, &[]).await;
+    let seen = named_batches(&reply(&mut bob, "WHOIS alice").await);
+    let text = seen.join("\n");
+    assert!(
+        seen.contains(&"@batch=B1 320 bob alice :is connected from 2 sessions".to_owned()),
+        "{text}"
+    );
+    for secret in [
+        "whois-session",
+        " 378 ",
+        " 338 ",
+        " 276 ",
+        "a1b2c3",
+        "since",
+        "192.0.2.20",
+    ] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    assert_eq!(text.matches(" 317 ").count(), 1, "{text}");
+    // The number is not shown for one connection, nor when it is switched off.
+    assert!(!reply(&mut bob, "WHOIS bob").await.contains("sessions"));
+    let mut policy = ctx.server.multiclient_policy();
+    policy.whois_sessions = false;
+    ctx.server.set_multiclient_policy(policy);
+    assert!(!reply(&mut bob, "WHOIS alice").await.contains("sessions"));
+
+    // An operator who may see addresses gets the connections.
+    reply(&mut bob, "OPER root pw").await;
+    let seen = reply(&mut bob, "WHOIS alice").await;
+    assert_eq!(seen.matches("+").count(), 3, "{seen}");
+    assert!(seen.contains(" 378 bob alice :is connecting from ~alice@192.0.2.20 192.0.2.20"));
+    assert!(!seen.contains("this-connection"), "{seen}");
+
+    // Without the capability, or without `batch`, nothing changes.
+    for caps in ["batch message-tags", "message-tags obby.world/whois"] {
+        reply(&mut one, "CAP REQ :-batch -obby.world/whois").await;
+        reply(&mut one, &format!("CAP REQ :{caps}")).await;
+        let plain = reply(&mut one, "WHOIS alice").await;
+        assert!(plain.contains(" 338 alice alice ~alice@192.0.2.10 192.0.2.10 "));
+        for new in ["BATCH", " 378 ", " 276 ", "sessions"] {
+            assert!(!plain.contains(new), "{new} in {plain}");
         }
     }
 }

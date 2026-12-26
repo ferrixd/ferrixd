@@ -314,6 +314,7 @@ pub async fn serve<S>(
         let mut d = entry.data.lock();
         d.secure = secure;
         d.tls_kx = kx;
+        d.cert_fingerprint.clone_from(&cert_fp);
         d.dnsbl_mark = dnsbl_mark;
         if let Some(name) = &host_name {
             d.host.clone_from(name);
@@ -451,7 +452,12 @@ pub async fn serve<S>(
         match parsed {
             Ok(message) => {
                 Metrics::incr(&ctx.server.metrics.commands_total);
-                session.entry.data.lock().last_active = crate::state::now_unix();
+                let now = crate::state::now_unix();
+                session.entry.data.lock().last_active = now;
+                session
+                    .conn
+                    .last_command
+                    .store(now, std::sync::atomic::Ordering::Relaxed);
                 command::settle(&ctx.server, &message).await;
                 // A multiline batch ends: room for it on its links,
                 // kept until it is relayed (see `LinkRoom`).

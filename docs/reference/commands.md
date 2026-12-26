@@ -96,6 +96,34 @@ Status-targeted messages are not recorded in the shared channel history.
 | `REDACT <target> <msgid> [:<reason>]` | | delete a sent message from history (`draft/message-redaction`); channel ops may redact anything, everyone else only their own (sent from the same account, or without one from the same `nick!user@host`); federated over S2S |
 | `RENAME <#old> <#new> [:<reason>]` | | rename a channel in place (`draft/channel-rename`, op-only); members, modes, topic, history, registration and read markers follow; non-supporting members get a PART/JOIN resync; the channel type (its prefix) cannot change (`CANNOT_RENAME`) |
 
+### WHOIS in batches
+
+A client with [`obby.world/whois`](/reference/capabilities) and `batch` gets the
+reply to `WHOIS`, up to and including `318`, in one batch per user:
+
+```text
+:irc.example.org BATCH +a obby.world/whois alice
+@batch=a :irc.example.org 311 alice alice ~alice host.example * :Alice
+@batch=a;obby.world/since=2026-12-26T10:00:00.000Z :irc.example.org BATCH +b obby.world/whois-session 1 2
+@batch=b :irc.example.org 378 alice alice :is connecting from ~alice@192.0.2.10 192.0.2.10
+@batch=b :irc.example.org 671 alice alice :is using a secure connection
+@batch=b :irc.example.org 317 alice alice 12 1798279200 :seconds idle, signon time
+@batch=a :irc.example.org BATCH -b
+…
+@batch=a :irc.example.org 318 alice alice :End of /WHOIS list
+:irc.example.org BATCH -a
+```
+
+- Each connection of the user has a batch of its own: its number, how many there
+  are, and since when it is connected. Inside are its address (`378`), its
+  encryption (`671`), the fingerprint of its client certificate (`276`) and its
+  idle time (`317`).
+- Only the user and operators with the [`inspect` privilege](/guide/operators#operator-classes)
+  see the connections. Everyone else gets one `671` and `317` for the user, and
+  `320 … :is connected from 2 sessions` if there are several. To hide that number,
+  set [`[multiclient] whois_sessions = false`](/reference/config#multiclient-optional).
+- The connection that asks has the tag `ferrix.chat/this-connection`.
+- The connections of a user on another server are not shown.
 
 ### Metadata
 
