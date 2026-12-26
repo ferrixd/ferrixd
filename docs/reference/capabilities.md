@@ -4,7 +4,7 @@ keywords: [IRCv3, draft/metadata-3, draft/multiline]
 
 # IRCv3 Capabilities
 
-ferrixd implements **36 negotiable capabilities**. 31 of them are always
+ferrixd implements **36 negotiable capabilities**. 32 of them are always
 advertised in `CAP LS 302`; the other four — `soju.im/search`,
 `draft/webpush`, `ferrix.chat/calls` and `ferrix.chat/e2ee` — only when
 their feature is enabled (search is on by default whenever `[persistence]`
