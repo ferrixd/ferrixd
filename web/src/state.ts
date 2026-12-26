@@ -284,12 +284,13 @@ export class Buffer {
     return [...this.lines.peek(), ...(this.newer.peek() ?? [])].some((l) => l.msgid === msgid);
   }
 
-  /** A history request is out (`true`), answered (`false`) or failed. */
-  setLoading(state: boolean | 'failed'): void {
+  /** A history request is out (`true`), answered (`false`) or failed, or
+   * goes out once connected (`waiting`: no answer is due yet). */
+  setLoading(state: boolean | 'failed' | 'waiting'): void {
     clearTimeout(this.historyTimer);
     if (state === true) this.historyTimer = setTimeout(() => this.setLoading('failed'), HISTORY_TIMEOUT_MS);
     batch(() => {
-      this.loadingHistory.value = state === true;
+      this.loadingHistory.value = state === true || state === 'waiting';
       this.historyFailed.value = state === 'failed';
     });
   }
@@ -1432,7 +1433,7 @@ export class Chat {
       // Too early (the chat shows while it still connects). What the server
       // supports is not known yet either.
       this.waitingHistory.add(buffer);
-      buffer.setLoading(true);
+      buffer.setLoading('waiting');
       return;
     }
     const name = buffer.name.peek();
@@ -1504,6 +1505,9 @@ export class Chat {
     // (The newest messages are not even loaded.)
     if (buffer.newer.peek()) return;
     const last = buffer.lines.peek().findLast((l) => isMessage(l.kind));
+    // Nothing to read yet, and what comes with the connection may never be
+    // looked at: it is read when it is shown.
+    if (!last && !this.client.ready) return;
     const time = last?.time ?? Date.now();
     const had = buffer.unread.peek() > 0 || time > buffer.readMarker.peek();
     buffer.markRead(time);

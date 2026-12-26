@@ -68,7 +68,15 @@ describe('before the welcome', () => {
     client.connect({ url: 'wss://x/irc', nick: 'me', credentials: { account: 'me', password: 'secret' } });
     return { client, chat, socket: Socket.all.at(-1)! };
   }
-  const asked = ['MARKREAD zoe', 'CHATHISTORY LATEST zoe * 50', 'MARKREAD zoe timestamp=2026-02-01T00:00:00.000Z'];
+  const asked = ['MARKREAD zoe', 'CHATHISTORY LATEST zoe * 50'];
+  const read = 'MARKREAD zoe timestamp=2026-01-01T00:00:00.000Z';
+  const reconnected = async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+    const next = Socket.all.at(-1)!;
+    next.login();
+    next.welcome();
+    return next;
+  };
 
   it('a conversation opened during the login is loaded once it is done', () => {
     const { chat, socket } = connecting();
@@ -82,6 +90,8 @@ describe('before the welcome', () => {
     socket.says(...HISTORY);
     expect(zoe.lines.value.map((l) => l.text)).toEqual(['hello']);
     expect(zoe.loadingHistory.value).toBe(false);
+    // Read once it is shown, up to what is shown.
+    expect(socket.about('zoe')).toEqual([...asked, read]);
     expect(chat.toasts.value).toEqual([]);
   });
 
@@ -119,6 +129,57 @@ describe('before the welcome', () => {
     chat.part(chat.find('zoe')!);
     socket.welcome();
     expect(socket.about('zoe')).toEqual([]);
+  });
+
+  it('one opened and left again stays unread', async () => {
+    const { chat, socket } = connecting();
+    socket.login();
+    socket.welcome();
+    socket.close();
+    chat.openQuery('zoe');
+    chat.select('*');
+    const next = await reconnected();
+    next.says(...HISTORY);
+    expect(next.about('zoe')).toEqual(asked);
+    expect(chat.find('zoe')!.unread.value).toBe(1);
+  });
+
+  it('what was read without a connection is told to the server', async () => {
+    const { chat, socket } = connecting();
+    socket.login();
+    socket.welcome();
+    socket.says('@msgid=1;time=2026-01-01T00:00:00.000Z :zoe!u@h PRIVMSG me :hello');
+    socket.close();
+    chat.openQuery('zoe');
+    expect((await reconnected()).about('zoe')).toEqual([read]);
+  });
+
+  it('a long login does not count as a missing answer', async () => {
+    const { chat, socket } = connecting();
+    socket.login();
+    chat.openQuery('zoe');
+    const zoe = chat.find('zoe')!;
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(zoe.loadingHistory.value).toBe(true);
+    socket.welcome();
+    expect(socket.about('zoe')).toEqual(asked);
+    // From then on it does.
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(zoe.historyFailed.value).toBe(true);
+  });
+
+  it('older messages cannot be loaded, and that shows at once', () => {
+    const { chat, socket } = connecting();
+    socket.login();
+    socket.welcome();
+    chat.openQuery('zoe');
+    socket.says(...HISTORY);
+    const zoe = chat.find('zoe')!;
+    zoe.historyDone.value = false;
+    socket.close();
+    chat.loadOlder(zoe);
+    expect(zoe.loadingHistory.value).toBe(false);
+    expect(zoe.historyFailed.value).toBe(true);
   });
 
   it('nothing but the registration goes out', async () => {
