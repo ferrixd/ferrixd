@@ -5372,6 +5372,12 @@ async fn filehost_uploads_over_http() {
         "{isupport}"
     );
 
+    // Obby looks for its own token, and must not find `draft/FILEHOST`:
+    // there it would upload without a login.
+    let isupport = format!("{welcome}{isupport}");
+    assert!(isupport.contains(&format!("obby.world/FILEHOST={base}/upload")));
+    assert!(!isupport.contains("draft/FILEHOST"));
+
     let auth = format!(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("alice:{}", pw("pw")))
@@ -5530,6 +5536,225 @@ async fn filehost_uploads_over_http() {
         .await
         .unwrap();
     assert_eq!(gone.status, 404);
+}
+
+/// A server with uploads over plain HTTP, and its base address.
+async fn upload_server(
+    ctx: &ConnContext,
+    dir: &std::path::Path,
+    encryption: ferrixd::config::UploadEncryption,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = ferrixd::filehost::FileHost::open(
+        &ferrixd::config::FilehostConfig {
+            enabled: true,
+            max_bytes: 1024,
+            encryption,
+            storage: ferrixd::config::StorageConfig::Local {
+                path: dir.display().to_string(),
+            },
+            ..Default::default()
+        },
+        &base,
+    )
+    .unwrap();
+    ctx.server.filehost.set(host).unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                tls: false,
+                public_url: None,
+                irc: false,
+                client: false,
+                root: String::new(),
+            },
+        ),
+    ));
+    base
+}
+
+#[tokio::test]
+async fn obby_uploads_with_a_token_for_uploads_only() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let mut guest = Conn::spawn(ctx.clone(), 9990);
+    guest.register("guest").await;
+    guest.expect(" 422 ").await;
+    guest.send("TOKEN GENERATE FILEHOST").await;
+    guest.expect("FAIL TOKEN UNKNOWN_SERVICE FILEHOST :").await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let optional = ferrixd::config::UploadEncryption::Optional;
+    let base = upload_server(&ctx, tmp.path(), optional).await;
+
+    // Only for those with a login, and only this one service.
+    guest.send("TOKEN GENERATE FILEHOST").await;
+    guest.expect("FAIL TOKEN ACCOUNT_REQUIRED :").await;
+    guest.send("TOKEN VALIDATE FILEHOST x").await;
+    guest.expect("FAIL TOKEN UNKNOWN_COMMAND VALIDATE :").await;
+    guest.send("TOKEN GENERATE").await;
+    guest.expect(" 461 guest TOKEN ").await;
+
+    let mut alice = Conn::spawn(ctx.clone(), 9991);
+    alice.send("CAP REQ :sasl").await;
+    alice.expect("ACK").await;
+    alice.send("AUTHENTICATE PLAIN").await;
+    alice.expect("AUTHENTICATE +").await;
+    alice
+        .send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("alice", pw("pw"))
+        ))
+        .await;
+    alice.expect("903").await;
+    alice.send("CAP END").await;
+    alice.register("alice").await;
+    alice.expect(" 422 ").await;
+    alice.send("TOKEN GENERATE nothing").await;
+    alice.expect("FAIL TOKEN UNKNOWN_SERVICE nothing :").await;
+    // As Obby asks: in lower case, with the channel the file is for.
+    alice.send("TOKEN GENERATE filehost channel:#c").await;
+    let line = alice.expect("TOKEN GENERATE").await;
+    let (_, token) = line
+        .trim_end()
+        .split_once(&format!("TOKEN GENERATE filehost {base}/upload :"))
+        .unwrap_or_else(|| panic!("{line}"));
+    let bearer = format!("Bearer {token}");
+
+    // The example of the document.
+    let upload = format!("{base}/upload");
+    let sent = request(
+        "POST",
+        &upload,
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "image/jpeg"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"picture.jpeg\"",
+            ),
+        ],
+        Some(b"jpeg"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.status, 201);
+    let location = sent.header("location").unwrap().to_owned();
+    assert!(location.ends_with("/picture.jpeg"), "{location}");
+
+    // The token opens nothing else.
+    let id = location.split('/').nth(4).unwrap();
+    let file = format!("{base}/files/{id}");
+    let refused = request(
+        "DELETE",
+        &file,
+        &[("Authorization", &bearer)],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status, 401);
+
+    // What Obby 0.4.3 really does: it adds its own paths to the address,
+    // sends a form with the file in it twice, and reads the answer as JSON.
+    let info = request(
+        "GET",
+        &format!("{upload}/upload/info"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
+    assert_eq!(info["max_size"], 1024);
+    assert_eq!(info["allowed_extensions"], serde_json::json!([]));
+    let content = "x".repeat(1000);
+    let part = |field: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"cat.png\"\r\n\
+             Content-Type: image/png\r\n\r\n{content}\r\n"
+        )
+    };
+    let form = format!("{}{}--b--\r\n", part("file"), part("image"));
+    let form_type = ("Content-Type", "multipart/form-data; boundary=b");
+    let post = async |auth: &str, body: &str| {
+        request(
+            "POST",
+            &format!("{upload}/upload"),
+            &[("Authorization", auth), form_type],
+            Some(body.as_bytes()),
+            Limits::default(),
+        )
+        .await
+        .unwrap()
+    };
+    let sent = post(&bearer, &form).await;
+    assert_eq!(sent.status, 201);
+    let answer: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    let link = format!("{upload}{}", answer["saved_url"].as_str().unwrap());
+    let got = request("GET", &link, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!((got.status, &got.body[..]), (200, content.as_bytes()));
+    assert_eq!(got.header("content-type"), Some("image/png"));
+    assert_eq!(post("Bearer nonsense", &form).await.status, 401);
+    assert_eq!(post(&bearer, "--b--").await.status, 400);
+    // The limit is for the file, not for the form around it.
+    let big = form.replace(&content, &"x".repeat(1025));
+    assert_eq!(post(&bearer, &big).await.status, 413);
+
+    // Revoked with the other tokens.
+    alice.send("ACCOUNT TOKEN REVOKE").await;
+    alice.expect("TOKEN_REVOKED").await;
+    assert_eq!(post(&bearer, &form).await.status, 401);
+}
+
+#[tokio::test]
+async fn obby_is_told_that_only_encrypted_uploads_are_taken() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let tmp = tempfile::tempdir().unwrap();
+    let required = ferrixd::config::UploadEncryption::Required;
+    let base = upload_server(&ctx, tmp.path(), required).await;
+    let info = request(
+        "GET",
+        &format!("{base}/upload/upload/info"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
+    assert_eq!(info["allowed_extensions"], serde_json::json!([".fxe"]));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (token, _) = ctx.server.web_tokens.issue("alice", 0, now).unwrap();
+    let refused = request(
+        "POST",
+        &format!("{base}/upload"),
+        &[
+            ("Authorization", &format!("Bearer {token}")),
+            ("Content-Type", "image/jpeg"),
+        ],
+        Some(b"jpeg"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status, 415);
+    let text = String::from_utf8(refused.body).unwrap();
+    assert!(text.contains("encrypted"), "{text}");
 }
 
 #[tokio::test]

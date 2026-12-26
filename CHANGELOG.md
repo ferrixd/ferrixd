@@ -13,6 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draft/chathistory-context`, also when they are newer than the page. They do not
   count towards the limit. For clients with `message-tags`; `draft/event-playback`
   is no longer needed for reactions. The web client uses them.
+- **Uploads for Obby** (#308). With `[filehost]`, the server also names its upload
+  address as `obby.world/FILEHOST`, gives tokens for it with
+  `TOKEN GENERATE FILEHOST` (15 minutes, for uploads only), and takes the form
+  uploads that Obby sends. Obby cannot encrypt files the way ferrixd asks for, so it
+  needs `encryption = "optional"`.
 
 ### Changed
 

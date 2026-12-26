@@ -95,6 +95,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "WEBPUSH" => "WEBPUSH",
         "LISTING" => "LISTING",
         "ACCOUNT" => "ACCOUNT",
+        "TOKEN" => "TOKEN",
         "JOIN" => "JOIN",
         "PART" => "PART",
         "PRIVMSG" => "PRIVMSG",
@@ -291,6 +292,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         }
         Some("BATCH") => session.cmd_batch(params, client_tag_string(msg)),
         Some("ACCOUNT") => session.cmd_account(params),
+        Some("TOKEN") => session.cmd_token(params),
         Some("SEARCH") => session.cmd_search(params),
         Some("CALL") => session.cmd_call(params),
         Some("KEYS") => session.cmd_keys(params),
@@ -640,6 +642,13 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         &[
             "ACCOUNT INFO|PASSWORD|RESET|CERT|EMAIL|DROP …",
             "Manage your account: PASSWORD <old> <new>, RESET <account> [<code> <new>], CERT ADD [fp]|DEL <fp>|LIST, EMAIL <addr|*>, DROP <password>. Operators: ACCOUNT SET <account> …",
+        ],
+    ),
+    (
+        "TOKEN",
+        &[
+            "TOKEN GENERATE FILEHOST",
+            "Get a token for uploads, valid for 15 minutes.",
         ],
     ),
     (

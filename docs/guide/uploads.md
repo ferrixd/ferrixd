@@ -54,10 +54,11 @@ The `[web]` listener uses the same certificate as the IRC TLS listeners
 accepted on a loopback address, for a TLS-terminating reverse proxy in
 front; set `public_url` to the address clients use.
 
-Connected clients see the upload endpoint in `ISUPPORT`:
+Connected clients see the upload endpoint in `ISUPPORT`, under two names:
+`soju.im/FILEHOST`, and `obby.world/FILEHOST` for [Obby](#obby).
 
 ```text
-:irc.example.org 005 alice … soju.im/FILEHOST=https://chat.example.org/upload :are supported by this server
+:irc.example.org 005 alice … soju.im/FILEHOST=https://chat.example.org/upload obby.world/FILEHOST=https://chat.example.org/upload :are supported by this server
 ```
 
 ## The protocol
@@ -92,6 +93,40 @@ IP out for the rest of the window), `411` (chunked uploads — send a
 too long / not Ogg), `415` (a plain file while encryption is required, or
 type not allowed), `429` (upload rate), `503`
 (storage failure).
+
+### Obby
+
+<Maturity level="beta" since="1.17" /> [Obby](https://github.com/obbyworld/obsidianirc)
+(formerly ObsidianIRC) uploads files if you set `encryption = "optional"`. With
+`"required"` it says that the file host does not accept the file: it cannot
+encrypt files the way ferrixd asks for.
+
+- **The address** is in `obby.world/FILEHOST`, which by
+  [its description](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/filehost.md)
+  is for users of the network, with a login. ferrixd does not send
+  `draft/FILEHOST`: there, clients would upload without a login.
+- **The token.** A user who is logged in asks for one per file:
+
+  ```text
+  → TOKEN GENERATE FILEHOST
+  ← :irc.example.org TOKEN GENERATE FILEHOST https://chat.example.org/upload :<token>
+  ```
+
+  It goes into `Authorization: Bearer <token>`, is valid for 15 minutes and is
+  good for uploads only, not for deleting files. An account holds at most 32.
+  `ACCOUNT TOKEN REVOKE` ends them too. A scope after the service, such as a
+  channel, is accepted and has no effect. Refusals are `FAIL TOKEN` with
+  `ACCOUNT_REQUIRED` or `UNKNOWN_SERVICE` (also while uploads are off).
+- **The upload.** `POST /upload` works as described above. Obby 0.4.3 itself does
+  it differently: it adds its own paths to the address. `POST /upload/upload` takes
+  a form (`multipart/form-data`) and answers with JSON, `GET /upload/upload/info`
+  tells the largest size, and `/upload/files/…` are the same files as `/files/…`.
+
+`TOKEN` comes from the proposal
+[`draft/authtoken`](https://github.com/ircv3/ircv3-specifications/pull/602), which
+is not merged. ferrixd has only the part above, so it does not offer the
+capability. The reply names the address before the token, as Obby expects it; the
+current text of the proposal does not.
 
 ## End-to-end encryption
 

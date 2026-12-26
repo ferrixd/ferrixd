@@ -92,6 +92,7 @@ refuse control characters (`FAIL METADATA INVALID_VALUE`); see
 | Passkey challenge | 5 minutes, single use | enrolment (`ACCOUNT PASSKEY CHALLENGE`) and SASL `WEBAUTHN` |
 | Passkey enrolment data | 16,384 B | sum of `ACCOUNT PASSKEY DATA` chunks; `FAIL ACCOUNT PASSKEY_TOO_LONG` beyond |
 | Login tokens (`ACCOUNT LOGINTOKEN`) | 30 days; 10 per account | stored as SHA-256 hashes on the account, synced to linked servers |
+| Tokens for uploads only (`TOKEN GENERATE FILEHOST`) | 15 minutes; 32 live per account | kept like upload tokens |
 | Upload tokens (`ACCOUNT TOKEN`) | 12 hours; 8 live per account, 100,000 per server | kept in memory as SHA-256 hashes; a restart revokes them |
 
 ## History

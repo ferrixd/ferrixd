@@ -8,6 +8,7 @@
 //! | `GET /config.json` | what the web client needs to know about this server |
 //! | `GET /…` | the web client's files from `[web] root` (`[web] client`) |
 //! | `POST /upload` | upload (HTTP Basic auth with account credentials) → `201` + `Location` |
+//! | `POST /upload/upload`, `GET /upload/upload/info`, `GET /upload/files/…` | the same for Obby, which adds these paths to the upload address (a form upload, answered with JSON) |
 //! | `HEAD`/`OPTIONS /upload` | discovery: `Accept-Post` lists the accepted types |
 //! | `GET`/`HEAD /files/<id>[/<name>]` | download (an encrypted upload opened in a browser tab gets the decrypting viewer) |
 //! | `DELETE /files/<id>` | delete your own upload |
@@ -154,19 +155,19 @@ impl WebService {
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
         }) {
-            // The token is good only while its account is: still there,
-            // still verified, and the same account (not a later one
-            // registered under the same name).
-            let live =
-                self.server
-                    .web_tokens
-                    .check(token.trim())
-                    .filter(|(account, created_ms)| {
-                        self.server
-                            .accounts
-                            .info(account)
-                            .is_some_and(|i| i.verified && i.created_ms == *created_ms)
-                    });
+            // A token for uploads opens nothing else. Any token is good only
+            // while its account is: still there, still verified, and the same
+            // account (not a later one registered under the same name).
+            let live = self
+                .server
+                .web_tokens
+                .check_for(token.trim(), token_scope(request))
+                .filter(|(account, created_ms)| {
+                    self.server
+                        .accounts
+                        .info(account)
+                        .is_some_and(|i| i.verified && i.created_ms == *created_ms)
+                });
             return match live {
                 Some((account, created_ms)) => {
                     attempt.passed();
@@ -260,6 +261,15 @@ impl WebService {
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (request.method.as_str(), segments.as_slice()) {
             (_, ["upload"]) => self.upload_route(request).await,
+            // Obby appends its own paths to the address of the file host.
+            ("GET" | "HEAD", ["upload", "upload", "info"]) => self.obby_upload_info(),
+            ("OPTIONS", ["upload", "upload", "info"] | ["upload", "files", ..]) => {
+                preflight("GET, HEAD, OPTIONS")
+            }
+            (_, ["upload", "upload"]) => self.upload_route(request).await,
+            ("GET" | "HEAD", ["upload", "files", id] | ["upload", "files", id, _]) => {
+                self.download(&request, id).await
+            }
             ("OPTIONS", ["files", ..]) => preflight("GET, HEAD, DELETE, OPTIONS"),
             ("GET" | "HEAD", ["files", id] | ["files", id, _]) => self.download(&request, id).await,
             ("DELETE", ["files", id]) => self.delete(&request, id).await,
@@ -270,7 +280,31 @@ impl WebService {
         }
     }
 
-    async fn upload_route(&self, request: Request) -> Response {
+    /// What Obby asks before an upload. Where only encrypted uploads are
+    /// taken, no ordinary file name passes its check, and Obby says so
+    /// instead of uploading for nothing.
+    fn obby_upload_info(&self) -> Response {
+        let Some(host) = self.server.filehost.get() else {
+            return Response::text(404, "not found");
+        };
+        let config = host.config();
+        let extensions: &[&str] = match config.encryption {
+            crate::config::UploadEncryption::Required => &[".fxe"],
+            // Empty means that the server decides when it sees the file.
+            crate::config::UploadEncryption::Optional => &[],
+        };
+        cors(Response::json(
+            200,
+            &json!({
+                "max_size": config.max_bytes,
+                "allowed_extensions": extensions,
+                "scanning_enabled": false,
+            }),
+        ))
+        .with("Cache-Control", "no-cache")
+    }
+
+    async fn upload_route(&self, mut request: Request) -> Response {
         let Some(host) = self.server.filehost.get().cloned() else {
             return Response::text(404, "not found");
         };
@@ -293,13 +327,25 @@ impl WebService {
                 if !self.still_authorized(&request, &account, created_ms, &stamp) {
                     return challenge(cors(Response::text(401, "authentication required")));
                 }
-                let Some(mime) = request.header("content-type").map(str::to_owned) else {
+                let Some(content_type) = request.header("content-type").map(str::to_owned) else {
                     return cors(Response::text(415, "Content-Type required"));
                 };
-                let filename = request
-                    .header("content-disposition")
-                    .and_then(crate::filehost::disposition_filename)
-                    .unwrap_or_default();
+                let body = std::mem::take(&mut request.body);
+                let form = request.path == OBBY_UPLOAD;
+                let (filename, mime, body) = if form {
+                    match crate::multipart::file(&content_type, body) {
+                        Some(file) => (file.name, file.mime, file.data),
+                        None => {
+                            return cors(Response::text(400, "a form with one file is required"));
+                        }
+                    }
+                } else {
+                    let filename = request
+                        .header("content-disposition")
+                        .and_then(crate::filehost::disposition_filename)
+                        .unwrap_or_default();
+                    (filename, content_type, body)
+                };
                 // Published only while the same registration still exists
                 // (see `FileHost::upload_for`): an account dropped during
                 // the storage write keeps no upload.
@@ -314,11 +360,17 @@ impl WebService {
                         .is_some_and(|held| credential_holds(&server, &owner, registration, held))
                 };
                 match host
-                    .upload_for(&account, &filename, &mime, request.body, &owner_live)
+                    .upload_for(&account, &filename, &mime, body, &owner_live)
                     .await
                 {
                     Ok(upload) => {
                         let url = host.file_url(&upload);
+                        if form {
+                            // Obby puts the address of the file host before it.
+                            let path = host.file_path(&upload);
+                            return cors(Response::json(201, &json!({ "saved_url": path })))
+                                .with("Location", &url);
+                        }
                         cors(Response::text(201, &url)).with("Location", &url)
                     }
                     Err(err) => {
@@ -452,13 +504,20 @@ impl Service for WebService {
                 .filehost
                 .get()
                 .map_or(0, |h| h.config().max_bytes),
+            // Obby sends the file twice, under two field names.
+            ("POST", OBBY_UPLOAD) => self.server.filehost.get().map_or(0, |h| {
+                h.config()
+                    .max_bytes
+                    .saturating_mul(2)
+                    .saturating_add(crate::multipart::MAX_FRAMING)
+            }),
             _ => 0,
         }
     }
 
     fn authorize_body(&self, request: &Request) -> Result<Option<String>, Response> {
         // Only uploads carry a body; check the credentials before reading it.
-        if request.method == "POST" && request.path == "/upload" {
+        if request.method == "POST" && matches!(request.path.as_str(), "/upload" | OBBY_UPLOAD) {
             if self.server.filehost.get().is_none() {
                 return Err(Response::text(404, "not found"));
             }
@@ -535,6 +594,18 @@ impl Service for WebService {
             .instrument(tracing::info_span!("conn", %peer))
             .await;
         })
+    }
+}
+
+/// Where Obby uploads to: it adds `/upload` to the address it is given.
+const OBBY_UPLOAD: &str = "/upload/upload";
+
+/// What a bearer token must be good for to allow `request`.
+fn token_scope(request: &Request) -> crate::passkey::TokenScope {
+    if request.method == "POST" && matches!(request.path.as_str(), "/upload" | OBBY_UPLOAD) {
+        crate::passkey::TokenScope::Upload
+    } else {
+        crate::passkey::TokenScope::Account
     }
 }
 
@@ -651,7 +722,8 @@ fn credential_holds(
     match held {
         HeldCredential::Bearer(token) => server
             .web_tokens
-            .check(token)
+            // Only uploads are checked again.
+            .check_for(token, crate::passkey::TokenScope::Upload)
             .is_some_and(|(a, c)| server.fold(&a) == account && c == created_ms),
         HeldCredential::LoginToken { user, secret } => accounts
             .login_token_holder(user, secret)
