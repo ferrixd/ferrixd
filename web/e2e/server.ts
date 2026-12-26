@@ -94,10 +94,12 @@ export class Ferrixd {
   readonly dir = mkdtempSync(join(tmpdir(), 'ferrixd-e2e-'));
   private readonly file = join(this.dir, 'ferrixd.toml');
   readonly port: number;
+  private readonly extra: string;
 
   /** `registration`: more settings for `[account_registration]`. */
-  constructor(port: number, private readonly extra = '', registration = '') {
+  constructor(port: number, extra = '', registration = '') {
     this.port = port;
+    this.extra = extra;
     writeFileSync(this.file, config(this.dir, port, extra, registration));
   }
 

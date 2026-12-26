@@ -40,6 +40,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A SASL login no longer ends up in another account of the same name.** If an account was
   dropped, or replaced by one of the same name, while a login to it was under way, that
   login could still succeed.
+- **A login counts only while its account is there.** Whoever logged in before connecting
+  stayed logged in if the account was deleted before the connection was registered.
 - **A user kept online by `always_on` ends with the account.** Without a connection, the
   user stayed after the account was deleted.
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,

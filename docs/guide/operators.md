@@ -285,6 +285,9 @@ stays.
 Only an account that is no longer in `[[accounts]]` ends something: whoever is logged in to
 it is logged out, and disconnected if the server
 [requires an account](/guide/accounts#only-with-an-account).
+Someone who is still connecting is logged out when that is done, so gets in as a guest at
+most. This is about the users of this server: on linked servers, take the account out of
+their configuration too, and reload them.
 
 What it reloads:
 

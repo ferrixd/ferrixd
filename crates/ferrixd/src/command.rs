@@ -9691,7 +9691,7 @@ mod batch_recipient_tests {
                 }
                 let _ = received(&mut rx);
                 let (hooked, mut left) = (Arc::downgrade(&server), changes);
-                *server.isupport_hook.0.lock() = Some(Box::new(move |at| {
+                *server.race_hook.0.lock() = Some(Box::new(move |at| {
                     let Some(server) = hooked.upgrade() else {
                         return;
                     };
@@ -9706,7 +9706,7 @@ mod batch_recipient_tests {
                 } else {
                     session.send_isupport_once();
                 }
-                *server.isupport_hook.0.lock() = None;
+                *server.race_hook.0.lock() = None;
                 let told = received(&mut rx);
                 let now = server.registration.account_required();
                 assert_eq!(

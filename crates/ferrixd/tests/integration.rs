@@ -12903,6 +12903,57 @@ async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is
     assert!(!fresh.sync().await.contains(" 901 "));
 }
 
+/// An account that is deleted between the login and the end of the
+/// registration lets nobody in; nobody knows of the connection yet to tell it.
+#[tokio::test]
+async fn a_login_to_an_account_deleted_before_registering_does_not_count() {
+    let ctx = test_context();
+    let set = |required: bool| {
+        ctx.server
+            .apply_config(&accounts_in_config(required, &[]))
+            .unwrap();
+    };
+    for (i, (required, again)) in [(true, false), (true, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        set(required);
+        let register = || {
+            let accounts = &ctx.server.accounts;
+            accounts.register("bob", "bob-secret", None, None).unwrap();
+        };
+        register();
+        let mut conn = Conn::spawn(ctx.clone(), 13580 + u16::try_from(i).unwrap());
+        conn.send("CAP REQ :sasl").await;
+        conn.expect("ACK").await;
+        conn.send("AUTHENTICATE PLAIN").await;
+        conn.expect("AUTHENTICATE +").await;
+        conn.send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("bob", "bob-secret")
+        ))
+        .await;
+        conn.expect(" 903 ").await;
+        assert!(ctx.server.drop_account("bob", None, true));
+        if again {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            register();
+        }
+        conn.send("NICK bob").await;
+        conn.send("USER bob 0 * :x").await;
+        conn.send("CAP END").await;
+        if required {
+            let got = until_closed(&mut conn).await;
+            assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{got}");
+            assert!(got.contains(" 901 ") && !got.contains(" 001 "), "{got}");
+        } else {
+            let got = conn.expect(" 001 ").await;
+            assert!(got.contains(" 901 "), "{got}");
+        }
+        ctx.server.drop_account("bob", None, true);
+    }
+}
+
 /// A login is one to the account whose password was checked, not to another
 /// one that has its name by the end: a registered account that a configured
 /// one was hiding, or one that was registered again.

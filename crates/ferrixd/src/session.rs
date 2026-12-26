@@ -110,6 +110,9 @@ pub struct Session {
     /// Whether that list said that an account is required, which `REHASH`
     /// may change before the registration ends.
     isupport_account_required: bool,
+    /// Whether that was in replies held back for a label, so has to be
+    /// looked at again once they are sent.
+    isupport_unchecked: bool,
     /// When this connection's recent `SETNAME` changes happened (rate limit,
     /// see [`crate::command::SETNAME_BURST`]).
     pub setname_times: Vec<std::time::Instant>,
@@ -419,6 +422,7 @@ impl Session {
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
             isupport_account_required: false,
+            isupport_unchecked: false,
             setname_times: Vec::new(),
             quit: None,
             first_command_received: false,
@@ -826,6 +830,16 @@ impl Session {
         };
         for line in self.labeled(&label, buffer) {
             self.conn.send_direct(line);
+        }
+    }
+
+    /// [`Self::end_label`] after a command. What it told about
+    /// `draft/ACCOUNTREQUIRED` may be out of date by now, and the change
+    /// announced already, before the replies held back until here.
+    pub(crate) fn finish_label(&mut self) {
+        self.end_label();
+        if std::mem::take(&mut self.isupport_unchecked) {
+            self.correct_account_required();
         }
     }
 
@@ -1438,14 +1452,16 @@ impl Session {
         }
     }
 
-    /// Whether this login was to an account that the configuration no longer
-    /// has.
+    /// Whether this login was to an account that is there no more.
     pub(crate) fn login_ended(&self) -> bool {
         let (account, created_ms, began) = {
             let d = self.entry.data.lock();
             (d.account.clone(), d.account_created_ms, d.login_began)
         };
-        account.is_some_and(|a| self.server.config_login_ended(&a, created_ms, began))
+        account.is_some_and(|a| {
+            self.server.config_login_ended(&a, created_ms, began)
+                || self.server.registered_login_ended(&a, created_ms)
+        })
     }
 
     /// Emit the post-registration burst (001–005, LUSERS, MOTD) and flip state.
@@ -1454,6 +1470,8 @@ impl Session {
         if self.login_ended() {
             self.apply_forced_logout();
         }
+        #[cfg(test)]
+        self.server.race_hook.call("register");
         // A configured connection password must have been supplied via PASS.
         if !self.server.client_password_ok(self.pass.as_deref()) {
             self.numeric(ERR_PASSWDMISMATCH, &[], Some("Password incorrect"));
@@ -1495,8 +1513,8 @@ impl Session {
         let account = self.entry.data.lock().account.clone();
         if let Some(account) = &account
             && let Some(user) = self.server.multiclient_target(account, self.conn.id)
+            && self.attach_to(user)
         {
-            self.attach_to(user);
             return;
         }
 
@@ -1517,9 +1535,10 @@ impl Session {
         }
         // Known from here on: what ended before is seen here, what ends later
         // reaches it.
-        if self.login_ended() {
-            self.entry.force_logout();
+        if self.entry.take_forced_logout() || self.login_ended() {
+            self.apply_forced_logout();
         }
+        let account = self.account();
 
         self.apply_cloak();
         if !self.admit() {
@@ -1572,8 +1591,21 @@ impl Session {
     /// Become another connection of the already-online `user` (multiclient):
     /// drop this connection's own identity, take the user's, and replay its
     /// state — welcome burst, then every channel as a JOIN with topic and
-    /// names — so the new device looks exactly like the others.
-    fn attach_to(&mut self, user: Arc<ClientEntry>) {
+    /// names — so the new device looks exactly like the others. `false`, and
+    /// nothing has changed, if the user ends just now.
+    fn attach_to(&mut self, user: Arc<ClientEntry>) -> bool {
+        let reattached = user.live_connections() == 0;
+        #[cfg(test)]
+        self.server.race_hook.call("attach");
+        user.attach(self.conn.clone());
+        // Whoever ended the user before this told its connections, and this
+        // was none of them; from here on it is.
+        if user.has_ended() {
+            let remaining = user.detach(self.conn.id);
+            self.server
+                .after_connection_left(&user, remaining, "Connection closed");
+            return false;
+        }
         self.server.forget_connection_identity(&self.conn);
         // What this connection set and subscribed to before registration
         // (draft/metadata-3) is the user's now.
@@ -1585,7 +1617,6 @@ impl Session {
             )
         };
         crate::command::adopt_metadata(&self.server, &user, metadata, subs, self.conn.id);
-        let reattached = user.live_connections() == 0;
         {
             let (nick, uname, host) = {
                 let d = user.data.lock();
@@ -1597,7 +1628,6 @@ impl Session {
             d.host = host;
             d.registered = true;
         }
-        user.attach(self.conn.clone());
         self.entry = user.clone();
         self.registered = true;
         tracing::info!(
@@ -1658,6 +1688,7 @@ impl Session {
             let server = self.server_name();
             self.send_bytes(crate::metadata::sync_later(server, &nick, "*ALL", 0));
         }
+        true
     }
 
     /// The registration burst: 001–005, LUSERS and MOTD.
@@ -1757,6 +1788,12 @@ impl Session {
     /// it was told. A `REHASH` can change it again, and announce that, before
     /// this is sent: so look again until what was sent last is true.
     pub(crate) fn correct_account_required(&mut self) {
+        // The list may be among the replies held back for a label, which this
+        // must not overtake: [`Self::finish_label`] looks once they are out.
+        if self.label_buffer.borrow().is_some() {
+            self.isupport_unchecked = true;
+            return;
+        }
         loop {
             let required = self.server.registration.account_required();
             if self.isupport_account_required == required {
@@ -1764,7 +1801,7 @@ impl Session {
             }
             self.isupport_account_required = required;
             #[cfg(test)]
-            self.server.isupport_hook.call("read");
+            self.server.race_hook.call("read");
             self.server
                 .send_isupport_token(&self.conn, crate::verify::account_required_change(required));
         }
@@ -1775,7 +1812,7 @@ impl Session {
     pub(crate) fn send_isupport(&mut self) {
         self.isupport_account_required = self.server.registration.account_required();
         #[cfg(test)]
-        self.server.isupport_hook.call("list");
+        self.server.race_hook.call("list");
         let info = &self.server.info;
         let max_ch = info.max_channels;
         // CHANMODES type groups: A=list (b,e,I), B=always-param (k), C=param-when-set

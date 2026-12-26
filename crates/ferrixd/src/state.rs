@@ -861,6 +861,23 @@ impl std::fmt::Debug for SendHook {
     }
 }
 
+/// Counts [`Server::accounts_read`] up when a `REHASH` starts to read the
+/// accounts again and when it is done (or gave up).
+struct AccountsRead<'a>(&'a AtomicU64);
+
+impl<'a> AccountsRead<'a> {
+    fn begin(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for AccountsRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 impl LinkHandle {
     /// Mark the handle as a TS6 bridge.
     #[must_use]
@@ -1427,6 +1444,9 @@ pub struct Server {
     pub passkeys: crate::passkey::Passkeys,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
     pub web_tokens: crate::passkey::WebTokens,
+    /// Odd while the accounts are being read again (`REHASH`): one that is
+    /// not there may be back in a moment.
+    accounts_read: AtomicU64,
     /// Failed-authentication throttle per source network (SASL, OPER,
     /// VERIFY, web and admin logins), see [`crate::authlimit`].
     pub auth_throttle: crate::authlimit::AuthThrottle,
@@ -1486,11 +1506,15 @@ pub struct Server {
     /// `"registration"` once it has read it.
     #[cfg(test)]
     open_hook: SendHook,
-    /// Test hook into telling a client about `draft/ACCOUNTREQUIRED`, once
-    /// the setting is read: `"list"` for the whole `ISUPPORT` list,
-    /// `"read"` for a correction.
+    /// Test hook into places that something else can come in between.
+    /// Telling a client about `draft/ACCOUNTREQUIRED`, once the setting is
+    /// read: `"list"` for the whole `ISUPPORT` list, `"read"` for a
+    /// correction. `"register"`: a connection registers, its login was looked
+    /// at. `"attach"`: it is about to become another device of a user.
+    /// `"command"`: a command is about to run. `"detach"`: an always-on user
+    /// is about to be without a connection.
     #[cfg(test)]
-    pub(crate) isupport_hook: SendHook,
+    pub(crate) race_hook: SendHook,
     /// Which directly-connected peer each network SID is reachable through
     /// (`sid` → `peer_sid`). Populated as servers announce themselves; used to
     /// reject a peer that tries to speak for a SID it does not route (S2S
@@ -1683,6 +1707,7 @@ impl Server {
             reporting: crate::reporting::Reporting::default(),
             passkeys: crate::passkey::Passkeys::default(),
             web_tokens: crate::passkey::WebTokens::default(),
+            accounts_read: AtomicU64::new(0),
             auth_throttle: crate::authlimit::AuthThrottle::default(),
             web_auth_throttle: crate::authlimit::AuthThrottle::default(),
             filehost: std::sync::OnceLock::new(),
@@ -1708,7 +1733,7 @@ impl Server {
             #[cfg(test)]
             open_hook: SendHook::default(),
             #[cfg(test)]
-            isupport_hook: SendHook::default(),
+            race_hook: SendHook::default(),
             remote_routes: DashMap::new(),
             net_joins: DashMap::new(),
             remote_servers: DashMap::new(),
@@ -1817,7 +1842,7 @@ impl Server {
         }
         let folded = self.fold(account);
         self.clients.iter().find_map(|entry| {
-            if entry.id == conn_id || entry.was_killed() || entry.torn_down.load(Ordering::SeqCst) {
+            if entry.id == conn_id || entry.has_ended() {
                 return None;
             }
             let d = entry.data.lock();
@@ -1869,7 +1894,15 @@ impl Server {
         let has_account = user.data.lock().account.is_some();
         // (With a logout on its way, the account is as good as gone.)
         if policy.always_on && has_account && !user.was_killed() && !user.logout_pending() {
+            #[cfg(test)]
+            self.race_hook.call("detach");
             user.mark_detached();
+            // Whoever ended it before this left that to its connection, which
+            // is this one; from here on they see that there is none.
+            if user.logout_pending() || user.was_killed() {
+                self.teardown_user(user, reason);
+                return;
+            }
             if user.data.lock().away.is_none() {
                 self.set_away(user, Some(&policy.auto_away_message));
                 user.auto_away.store(true, Ordering::SeqCst);
@@ -6639,6 +6672,7 @@ impl Server {
             config.server.admin_contact.clone(),
         ];
         let offered_before = self.offered_caps();
+        let reading = AccountsRead::begin(&self.accounts_read);
         self.accounts.clear();
         for account in &config.accounts {
             if let Some(hash) = &account.password_hash {
@@ -6731,6 +6765,7 @@ impl Server {
         // Self-registered accounts survive a REHASH: re-apply the persisted set
         // on top of the config seed (config-defined names win on collision).
         self.restore_persisted_accounts();
+        drop(reading);
         self.note_config_accounts(config.accounts.iter().map(|a| self.fold(&a.name)).collect());
         Ok(())
     }
@@ -6790,6 +6825,21 @@ impl Server {
                 .accounts
                 .info(account)
                 .is_none_or(|i| i.created_ms == 0 || Some(i.created_ms) != created_ms)
+    }
+
+    /// Whether the registered account created at `created_ms` that a login to
+    /// `account` was to is there no more: deleted, or another one has its
+    /// name. (Not while the accounts are being read again.)
+    pub(crate) fn registered_login_ended(&self, account: &str, created_ms: Option<u64>) -> bool {
+        // Those of the configuration all have 0.
+        let Some(created_ms) = created_ms.filter(|&c| c != 0) else {
+            return false;
+        };
+        let before = self.accounts_read.load(Ordering::SeqCst);
+        match self.accounts.info(account) {
+            Some(now) => now.created_ms != created_ms,
+            None => before.is_multiple_of(2) && self.accounts_read.load(Ordering::SeqCst) == before,
+        }
     }
 
     /// Load persisted self-registered accounts into the live store (no-op
@@ -10641,6 +10691,12 @@ impl ClientEntry {
         }
         self.signal_kill(reason);
         true
+    }
+
+    /// Whether the user is on its way out or gone: killed, or torn down.
+    #[must_use]
+    pub(crate) fn has_ended(&self) -> bool {
+        self.was_killed() || self.torn_down.load(Ordering::SeqCst)
     }
 
     /// Whether the user was killed (as opposed to a connection dropping).
