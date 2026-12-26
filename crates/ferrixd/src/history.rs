@@ -281,6 +281,7 @@ pub type PageContext<'a> = HashMap<&'a str, Vec<&'a StoredMessage>>;
 /// taken back under another nick is gone. A user is an account, or a nick
 /// without one: a nick can have had several owners. Beyond
 /// [`MAX_MESSAGE_CONTEXT`] and [`MAX_PAGE_CONTEXT`] the oldest are left out.
+/// The newest link preview of each message comes in any case.
 #[must_use]
 pub fn page_context<'a>(
     msgs: &'a [Arc<StoredMessage>],
@@ -293,14 +294,21 @@ pub fn page_context<'a>(
         .collect();
     let mut context = PageContext::new();
     let mut settled = HashSet::new();
+    let mut previewed = HashSet::new();
     let mut total = 0;
     for message in msgs.iter().rev() {
-        if total == MAX_PAGE_CONTEXT {
-            break;
-        }
         let Some((parent, reaction)) = message.reaction() else {
             continue;
         };
+        if crate::preview::is_preview(&message.text) {
+            if parents.contains(parent) && previewed.insert(parent) {
+                context.entry(parent).or_default().push(message.as_ref());
+            }
+            continue;
+        }
+        if total == MAX_PAGE_CONTEXT {
+            continue;
+        }
         let user = match message.account.as_deref() {
             Some(account) => (true, account),
             None => (false, message.source.split('!').next().unwrap_or_default()),
@@ -309,7 +317,8 @@ pub fn page_context<'a>(
             continue;
         }
         let of_parent = context.entry(parent).or_default();
-        if of_parent.len() < MAX_MESSAGE_CONTEXT {
+        let previews = usize::from(previewed.contains(parent));
+        if of_parent.len() < MAX_MESSAGE_CONTEXT + previews {
             of_parent.push(message.as_ref());
             total += 1;
         }
@@ -1241,6 +1250,44 @@ mod tests {
         assert_eq!(last.len(), MAX_MESSAGE_CONTEXT);
         assert!(last[0].text.starts_with("+draft/react=e10;"));
         assert!(!context.contains_key(format!("{:016x}", 1).as_str()));
+    }
+
+    /// A preview is older than most reactions, but is not one of them.
+    #[test]
+    fn a_preview_comes_however_many_reactions_there_are() {
+        let title = crate::preview::TITLE_TAG;
+        let page: Vec<_> = (1..=20).map(|i| msg(i, i)).collect();
+        let mut msgs = page.clone();
+        for parent in 1..=20 {
+            for (n, name) in ["Old", "New"].into_iter().enumerate() {
+                let tags = format!("+reply={parent:016x};{title}={name}");
+                msgs.push(reaction(100 * parent + n as u64, &tags));
+            }
+        }
+        for parent in 1..=20 {
+            for i in 0..60 {
+                let tags = format!("+draft/react=e{i};+reply={parent:016x}");
+                msgs.push(reaction(10_000 * parent + i, &tags));
+            }
+        }
+        let context = page_context(&msgs, &page);
+        for parent in 1..=20 {
+            let of = &context[format!("{parent:016x}").as_str()];
+            assert!(of[0].text.ends_with("=New"), "{parent}: {}", of[0].text);
+            let previews = of.iter().filter(|m| m.text.contains(title)).count();
+            assert_eq!(previews, 1, "{parent}");
+        }
+        let all: usize = context.values().map(Vec::len).sum();
+        assert_eq!(all, MAX_PAGE_CONTEXT + 20);
+        let last = &context[format!("{:016x}", 20).as_str()];
+        assert_eq!(last.len(), MAX_MESSAGE_CONTEXT + 1);
+        // Nor does one that comes after them take a place of theirs.
+        let late = format!("+reply={:016x};{title}=Late", 20);
+        msgs.push(reaction(900_000, &late));
+        let context = page_context(&msgs, &page);
+        let last = &context[format!("{:016x}", 20).as_str()];
+        assert_eq!(last.len(), MAX_MESSAGE_CONTEXT + 1);
+        assert_eq!(last.last().unwrap().text, late);
     }
 
     fn seeded() -> History {

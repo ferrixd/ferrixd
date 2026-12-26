@@ -26,18 +26,30 @@ export function previewOf(msg: Message): { target: string; preview: LinkPreview 
   return { target, preview: { title, snippet: msg.tags['obsidianirc/link-preview-snippet'] ?? '', image: isTrustedUrl(image) ? image : '' } };
 }
 
-/** The link in `text` its preview is about: the first one the server can
- * have read (the same rules as `first_link` there). */
+/** The link in `text` its preview is about, with its fragment. Which one that
+ * is must be found by the rules of `first_link` on the server: under another
+ * link, the preview would say something wrong. */
 export function previewedLink(text: string): string | undefined {
-  // eslint-disable-next-line no-control-regex
-  for (const [found] of text.matchAll(/https:\/\/[^\s<>"`\u0000-\u001f]+/gi)) {
-    const link = trimLink(found.split('#')[0]!);
-    if (URL.canParse(link) && /^https:\/\/[\w.[\]:-]+(?=[/?]|$)/i.test(link)) {
-      const url = new URL(link);
-      if (!url.port && url.href.length <= 2048) return link;
-    }
+  for (const [found] of text.matchAll(/[hH][tT][tT][pP][sS]:\/\/[^\p{White_Space}\p{Cc}<>"`]*/gu)) {
+    if (!requestable(trimLink(found.split('#')[0]!))) continue;
+    const link = trimLink(found);
+    return URL.canParse(link) ? link : undefined;
   }
   return undefined;
+}
+
+/** Whether the server requests `link` (`requestable` there). */
+function requestable(link: string): boolean {
+  const rest = link.slice('https://'.length);
+  // Letters beyond ASCII are sent as `%XX` for each byte.
+  const beyond = [...rest].filter((c) => c > '\x7f').join('');
+  const length = link.length - beyond.length + 3 * new TextEncoder().encode(beyond).length;
+  const authority = rest.split(/[/?]/, 1)[0]!;
+  const [, host, port] = /^\[([^\]]*)\](?::(.*)|.*)$/.exec(authority) ?? /^([^[].*?|)(?::([^:]*))?$/.exec(authority) ?? [];
+  // (A name in other letters would have to be translated first.)
+  // eslint-disable-next-line no-control-regex
+  const named = !!host && !/[@%]|[^\x00-\x7f]/.test(authority);
+  return length <= 2048 && named && (port === undefined || /^\+?0*443$/.test(port));
 }
 
 /** `link` without the punctuation of the sentence around it. */

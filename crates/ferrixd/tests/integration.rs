@@ -12584,6 +12584,28 @@ async fn a_deleted_message_gets_no_preview() {
     assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
 }
 
+/// A deletion that has begun is done before the preview is decided on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_waits_for_a_deletion() {
+    let ctx = preview_context("");
+    let asked = serve_site(&ctx, 400);
+    let mut alice = client(&ctx, 13723, "alice", TAGGED, &["#c"]).await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    let msgid = msgid_of(&alice.expect("site.test/plain").await, "site.test/plain");
+    {
+        let _order = ctx.server.history_order("#c");
+        // The page is read meanwhile.
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let latest = ferrixd::history::Selector::Latest;
+        let stored = ctx.server.history.latest("#c", &latest, 10, true);
+        assert!(!stored.iter().any(|m| m.text.contains("link-preview")));
+        ctx.server.history.redact("#c", &msgid).unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+    assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
+}
+
 /// Previews were turned off (`REHASH`) while the page was being read.
 #[tokio::test]
 async fn no_preview_comes_after_they_were_turned_off() {

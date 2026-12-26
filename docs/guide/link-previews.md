@@ -90,7 +90,8 @@ of the Obby project. A preview is a `TAGMSG` from the server, for clients with
 - Clients cannot send these tags. The server also takes them off messages that users
   of linked servers send.
 - In the history, a preview comes with its message, like a
-  [reaction](/reference/chathistory#reactions-with-their-message).
+  [reaction](/reference/chathistory#reactions-with-their-message), but the limit for
+  reactions does not count for it.
 - On linked servers, the server a message was sent on makes the preview. Its picture
   is on that server. The web client shows only pictures of its own server, the text
   always.

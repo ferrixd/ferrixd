@@ -6462,53 +6462,72 @@ impl Server {
         tokio::spawn(async move {
             let preview = server.previews.preview(&link).await;
             drop(place);
-            let Some(preview) = preview else { return };
-            let (display, unwanted) = {
-                let d = channel.data.lock();
-                (d.name.clone(), d.modes.no_previews)
-            };
-            let folded = server.fold(&display);
-            let live = server
-                .find_channel(&folded)
-                .is_some_and(|now| Arc::ptr_eq(&now, &channel));
-            // A message deleted meanwhile gets none.
-            let deleted = was_stored && server.history.find(&folded, &msgid).is_none();
-            // Nor does one that was being read when previews were turned off.
-            if unwanted || !live || deleted || !server.previews.enabled() {
-                return;
+            if let Some(preview) = preview {
+                server.publish_preview(&channel, &msgid, was_stored, &preview);
             }
-            let tags = server.previews.tags(&preview, &msgid);
-            let source = server.info.name.clone();
-            let (id, now_ms) = (server.history.next_msgid(), now_millis());
-            let event = crate::deliver::Event::new(format!(":{source} TAGMSG {display}"))
-                .with_client_tags(tags.clone())
-                .with_time(format_server_time(now_ms))
-                .with_msgid(id.clone());
-            // Recorded first, like messages.
-            server.record_channel_history(
-                &folded,
-                Some(&channel),
-                Arc::new(crate::history::StoredMessage {
-                    withheld_from: None,
-                    bot: false,
-                    msgid: id.clone(),
-                    time_ms: now_ms,
-                    source: source.clone(),
-                    account: None,
-                    kind: crate::history::MessageKind::Tagmsg,
-                    target: display.clone(),
-                    text: tags.clone(),
-                }),
-            );
-            crate::deliver::to_channel_capped_status(
-                &channel,
-                &event,
-                crate::cap::Cap::MessageTags,
-                None,
-                None,
-            );
-            server.relay_tagmsg(&source, &display, &tags, None, Some((&id, now_ms)));
         });
+    }
+
+    /// Send `preview` to `channel` unless message `msgid`, which `was_stored`
+    /// when the page was asked for, is deleted by now. From that check to the
+    /// relay in the channel's history order, as a deletion is: it comes
+    /// either before the check, or after the preview.
+    fn publish_preview(
+        &self,
+        channel: &Arc<ChannelEntry>,
+        msgid: &str,
+        was_stored: bool,
+        preview: &crate::preview::Preview,
+    ) {
+        let (display, folded, _order) = loop {
+            let display = channel.data.lock().name.clone();
+            let folded = self.fold(&display);
+            let order = self.history_order(&folded);
+            // (A rename holds the orders of both names.)
+            if channel.data.lock().name == display {
+                break (display, folded, order);
+            }
+        };
+        let unwanted = channel.data.lock().modes.no_previews;
+        let live = self
+            .find_channel(&folded)
+            .is_some_and(|now| Arc::ptr_eq(&now, channel));
+        let deleted = was_stored && self.history.find(&folded, msgid).is_none();
+        // Nor is one sent that was being read when previews were turned off.
+        if unwanted || !live || deleted || !self.previews.enabled() {
+            return;
+        }
+        let tags = self.previews.tags(preview, msgid);
+        let source = self.info.name.clone();
+        let (id, now_ms) = (self.history.next_msgid(), now_millis());
+        let event = crate::deliver::Event::new(format!(":{source} TAGMSG {display}"))
+            .with_client_tags(tags.clone())
+            .with_time(format_server_time(now_ms))
+            .with_msgid(id.clone());
+        // Recorded first, like messages.
+        self.record_channel_history(
+            &folded,
+            Some(channel),
+            Arc::new(crate::history::StoredMessage {
+                withheld_from: None,
+                bot: false,
+                msgid: id.clone(),
+                time_ms: now_ms,
+                source: source.clone(),
+                account: None,
+                kind: crate::history::MessageKind::Tagmsg,
+                target: display.clone(),
+                text: tags.clone(),
+            }),
+        );
+        crate::deliver::to_channel_capped_status(
+            channel,
+            &event,
+            crate::cap::Cap::MessageTags,
+            None,
+            None,
+        );
+        self.relay_tagmsg(&source, &display, &tags, None, Some((&id, now_ms)));
     }
 
     /// Relay a `TAGMSG` to each peer that has a member of `channel_display`

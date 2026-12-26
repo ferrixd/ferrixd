@@ -191,6 +191,8 @@ impl Previews {
         if own.is_some() && own == host_of(&link) {
             return None;
         }
+        // The place first: without one, nothing is made, and nothing counts.
+        let place = self.queue.clone().try_acquire_owned().ok()?;
         {
             let now = Instant::now();
             let mut asked = self.asked.lock();
@@ -201,7 +203,7 @@ impl Previews {
             }
             *count += 1;
         }
-        Some((link, self.queue.clone().try_acquire_owned().ok()?))
+        Some((link, place))
     }
 
     /// The preview of `link`: a new one, or the one made before.
@@ -901,6 +903,33 @@ mod tests {
             first_link(&format!("https://a.example/{}", "x".repeat(2048))),
             None
         );
+    }
+
+    /// A long address with other letters is measured as it is requested.
+    #[test]
+    fn a_link_is_as_long_as_its_request() {
+        let long = |n: usize| format!("https://a.example/{}", "ä".repeat(n));
+        assert!(first_link(&long(338)).is_some());
+        assert_eq!(first_link(&long(339)), None);
+    }
+
+    #[test]
+    fn a_full_queue_does_not_count_for_the_user() {
+        let previews = Previews::default();
+        let config = LinkPreviewConfig {
+            enabled: true,
+            per_minute: 1,
+            ..Default::default()
+        };
+        previews.set_config(config, None);
+        let all = previews.queue.clone();
+        let full = all.try_acquire_many_owned(QUEUE as u32).unwrap();
+        assert!(previews.admit("bob", "https://a.example/").is_none());
+        drop(full);
+        assert!(previews.admit("bob", "https://a.example/").is_some());
+        assert!(previews.admit("bob", "https://a.example/").is_none());
+        let free = previews.queue.available_permits();
+        assert_eq!(free, QUEUE, "a refused link keeps no place");
     }
 
     #[test]

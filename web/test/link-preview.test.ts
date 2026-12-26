@@ -46,8 +46,27 @@ describe('link previews', () => {
     expect(previewedLink('no https://a.test:8443/x but https://b.test/y.')).toBe('https://b.test/y');
     expect(previewedLink(`https://a.test/${'x'.repeat(2048)} https://b.test/`)).toBe('https://b.test/');
     expect(previewedLink('https://bücher.test/ (https://b.test/a_(b))')).toBe('https://b.test/a_(b)');
-    expect(previewedLink('https://b.test/x?#top')).toBe('https://b.test/x');
+    // Measured as it is requested, not as the browser would tidy it up.
+    const next = 'https://b.test/';
+    const tidied = `https://a.test/${'x/../'.repeat(500)}`;
+    expect(previewedLink(`${tidied} ${next}`)).toBe(next);
+    const quoted = `https://a.test/${"'x".repeat(1000)}`;
+    expect(previewedLink(`${quoted} ${next}`)).toBe(quoted);
+    const long = (n: number) => `https://a.example/${'ä'.repeat(n)}`;
+    expect(previewedLink(`${long(338)} ${next}`)).toBe(long(338));
+    expect(previewedLink(`${long(339)} ${next}`)).toBe(next);
+    expect(previewedLink(`https://u:p@a.test/ https://a%41.test/ https:// ${next}`)).toBe(next);
+    expect(previewedLink(`https://a.test:443/x ${next}`)).toBe('https://a.test:443/x');
+    expect(previewedLink(`https://[2001:db8::1]/x ${next}`)).toBe('https://[2001:db8::1]/x');
+    expect(previewedLink(`https://a.test/\u0085x ${next}`)).toBe('https://a.test/');
+    // One the server takes and the browser does not: no other instead.
+    expect(previewedLink(`https://a|b.test/ ${next}`)).toBeUndefined();
     expect(previewedLink('http://b.test/')).toBeUndefined();
+  });
+
+  it('lead to the place in the page', () => {
+    expect(previewedLink('https://b.test/x?#top')).toBe('https://b.test/x?#top');
+    expect(previewedLink('(see https://b.test/x#a_(b)).')).toBe('https://b.test/x#a_(b)');
   });
 
   it('load no picture from another host', async () => {
