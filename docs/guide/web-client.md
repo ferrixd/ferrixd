@@ -111,6 +111,8 @@ through. Mind two more things:
   few letters. Each one keeps its unsent text and its reading position. After
   a reload, the channels and the direct conversations are back, those with a
   channel key too.
+- **Bots of a channel** with `/bots` or in the channel settings: add one, remove it, or
+  ask for it — [bots in channels](/guide/channel-bots).
 - **Commands of bots**: after `/`, the commands of the bots in the conversation
   are offered, too, with their options. The answer shows the call it belongs to —
   [bot commands](/guide/bot-commands).

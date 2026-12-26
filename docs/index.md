@@ -70,7 +70,7 @@ features:
       SCRAM-SHA-256 and passkeys over Argon2id-hashed accounts.
   - title: Extensive IRCv3 support
     details: >-
-      37 negotiable capabilities — 19 ratified specifications, 13 drafts or
+      38 negotiable capabilities — 19 ratified specifications, 13 drafts or
       proposals and vendor extensions — including server-time, batch,
       labeled-response, draft/chathistory and draft/multiline, checked by
       the irctest conformance suite in CI. See the capability matrix.

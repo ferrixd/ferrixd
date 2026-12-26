@@ -18,6 +18,10 @@ const LIST = '+draft/bot-cmds';
 const CHANGED = '+draft/bot-cmds-changed';
 const CALL = '+draft/bot-cmd';
 export const CALL_ERROR = '+draft/bot-cmd-error';
+/** What the server says about a bot (`obby.world/channel-bots`): all about it,
+ * or only its commands' names. Nobody else can send a tag without `+`. */
+const INFO = 'obby.world/bot-info';
+const NAMES = 'draft/bot-cmds';
 
 /** Most of anything kept of one bot, and of bots. */
 const MAX_COMMANDS = 64;
@@ -103,7 +107,10 @@ function readOption(raw: unknown): BotOption | null {
 /** The commands in the value of a `+draft/bot-cmds` tag. A command that is
  * not described properly is left out: it could not be called properly. */
 export function readCommands(value: string | undefined): BotCommand[] | null {
-  const raw = decode(value);
+  return commandsIn(decode(value));
+}
+
+function commandsIn(raw: Record<string, unknown> | null): BotCommand[] | null {
   if (!raw || !Array.isArray(raw.commands)) return null;
   const commands = new Map<string, BotCommand>();
   for (const item of list(raw.commands, MAX_COMMANDS)) {
@@ -210,6 +217,8 @@ export interface Place {
   has: (nick: string) => boolean;
 }
 
+const BOT_LISTS = 'obby.world/channel-bots';
+
 export class Bots {
   /** By folded nick. */
   readonly known: Signal<ReadonlyMap<string, Bot>> = signal(new Map());
@@ -263,6 +272,8 @@ export class Bots {
 
   /** Forget the bots whose (folded) nick is not `here`. */
   keep(here: (nick: string) => boolean): void {
+    // (The server says who is out of sight, and who is to be known all the same.)
+    if (this.client.has(BOT_LISTS)) return;
     for (const nick of [...this.known.peek().keys()]) if (!here(nick)) this.forget(nick);
   }
 
@@ -274,8 +285,20 @@ export class Bots {
   /** A `TAGMSG` about commands, but not a call. Says whether it was one. */
   heard(msg: Message): boolean {
     const nick = msg.source?.name;
+    if (INFO in msg.tags || NAMES in msg.tags) {
+      const info = decode(msg.tags[INFO]);
+      if (nick && info?.event === 'remove') this.forget(nick);
+      else if (nick) {
+        const commands = commandsIn(info);
+        if (commands) this.learn(nick, true, commands);
+        // The server leaves out what is too long, and what it does not know:
+        // the bot says it, if somebody wanted to know.
+        else if (this.known.peek().has(this.client.fold(nick)) || this.asked.size) this.ask(nick);
+      }
+      return true;
+    }
     if (LIST in msg.tags) {
-      if (nick) this.learn(nick, 'bot' in msg.tags, msg.tags[LIST]);
+      if (nick) this.learn(nick, 'bot' in msg.tags, readCommands(msg.tags[LIST]));
       return true;
     }
     if (CHANGED in msg.tags) {
@@ -292,12 +315,11 @@ export class Bots {
   /** A list that came in several messages. */
   heardBatch(messages: readonly Message[]): void {
     const [first] = messages;
-    if (first?.source) this.learn(first.source.name, 'bot' in first.tags, messages.map((m) => m.tags[LIST] ?? '').join(''));
+    if (first?.source) this.learn(first.source.name, 'bot' in first.tags, readCommands(messages.map((m) => m.tags[LIST] ?? '').join('')));
   }
 
-  private learn(nick: string, marked: boolean, value: string | undefined): void {
+  private learn(nick: string, marked: boolean, commands: BotCommand[] | null): void {
     const key = this.client.fold(nick);
-    const commands = readCommands(value);
     if (!commands || key === this.client.fold(this.client.nick.peek())) return;
     const known = new Map(this.known.peek());
     known.delete(key);

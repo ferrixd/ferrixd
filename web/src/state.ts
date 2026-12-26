@@ -9,6 +9,7 @@ import { batch, effect, persistedSignal, signal, type Signal } from '@bquery/bqu
 import { isCallFailure } from './calls/codes';
 import { plainError } from './errors';
 import { type Cursor, type Gap, HISTORY_CONTEXT, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
+import { type BotNews, readBotNews } from './channelbots';
 import { BOT_CMDS, Bots, CALL_ERROR, type Place, callError, readCall } from './botcmds';
 import { Workflows } from './bottools';
 import { t } from './i18n';
@@ -423,6 +424,8 @@ export class Chat {
   private readonly joinSeen = new Map<string, number>();
 
   readonly bots: Bots;
+  /** The last thing the server said about the bots of a channel. */
+  readonly botNews: Signal<BotNews | null> = signal(null);
   readonly work: Workflows;
 
   constructor(readonly client: IrcClient) {
@@ -849,6 +852,12 @@ export class Chat {
    * by itself (a token among them, which is nobody's to read). */
   private noted(msg: Message, params: string[]): void {
     if (asked(msg.tags.label) || (params[0] === 'ACCOUNT' && /TOKEN/.test(params[1] ?? ''))) return;
+    const news = readBotNews(params);
+    if (news) {
+      this.botNews.value = news;
+      this.info(news.text, 'info', this.find(news.channel) ?? this.server);
+      return;
+    }
     this.info(params.at(-1) ?? '');
   }
 
@@ -904,6 +913,7 @@ export class Chat {
     // An unset profile key is an empty field, not an error: the
     // profile store clears it (see `Profiles`).
     if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET') return;
+    if (p[0] === 'CHANNEL' && p[1]?.startsWith('BOT_')) this.botNews.value = { channel: p[2] ?? '', text: '' };
     if (p[0] === 'CHATHISTORY') {
       for (const b of this.buffers.peek()) if (b.loadingHistory.peek() && p.some((x) => this.key(x) === this.key(b.name.peek()))) b.setLoading('failed');
     }
@@ -2052,10 +2062,10 @@ export function withoutReaction<T extends { reactions: Record<string, string[]> 
   return { ...line, reactions: rest.length ? { ...reactions, [emoji]: rest } : reactions };
 }
 
-/** The message a line replies to: the ratified `+reply`, or the draft name
- * older clients still send. */
+/** The message a line replies to: the ratified `+reply`, the draft name
+ * older clients still send, or what a bot says it answers. */
 export function replyTag(tags: Record<string, string>): string | undefined {
-  return tags['+reply'] || tags['+draft/reply'] || undefined;
+  return tags['+reply'] || tags['+draft/reply'] || tags['+obby.world/invoked-by'] || undefined;
 }
 
 /** Reply tags to send: the ratified `+reply` plus `+draft/reply` for clients

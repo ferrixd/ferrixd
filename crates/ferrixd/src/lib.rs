@@ -13,6 +13,7 @@ pub mod backup;
 pub mod bans;
 pub mod bot;
 pub mod botcmds;
+pub mod botlist;
 pub mod bottools;
 pub mod calls;
 pub mod cap;

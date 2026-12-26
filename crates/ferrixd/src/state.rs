@@ -1402,6 +1402,8 @@ pub struct Server {
     pub proxies: crate::proxy::Proxies,
     /// Plugin-owned bot pseudo-clients.
     pub bots: crate::bot::Bots,
+    /// The bots of each channel, and who is told of them.
+    pub bot_lists: crate::botlist::BotLists,
     /// `[multiclient]` policy.
     multiclient: RwLock<crate::config::MulticlientConfig>,
     /// Call signalling policy and tracked calls (`[calls]`).
@@ -1660,6 +1662,7 @@ impl Server {
             host_names: crate::rdns::HostNames::default(),
             proxies: crate::proxy::Proxies::default(),
             bots: crate::bot::Bots::default(),
+            bot_lists: crate::botlist::BotLists::default(),
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
@@ -4216,14 +4219,55 @@ impl Server {
             .or_insert_with(boot_id)
             .clone();
         self.remote_by_uid.insert(user.uid.clone(), folded.clone());
+        let bot = user.bot;
         self.remote_users.insert(folded, user);
+        self.touch_bots_if(bot);
+    }
+
+    /// A bot came, went, or is somewhere else now, if it is one.
+    fn touch_bots_if(&self, bot: bool) {
+        if bot {
+            self.bot_lists.touch();
+        }
+    }
+
+    /// Every user of a linked server with the umode `+B`, with its channels.
+    pub(crate) fn remote_bots<T>(
+        &self,
+        read: impl Fn(&RemoteUser, HashSet<String>) -> T,
+    ) -> Vec<T> {
+        let bots: Vec<RemoteUser> = self
+            .remote_users
+            .iter()
+            .filter(|u| u.bot)
+            .map(|u| u.clone())
+            .collect();
+        bots.iter()
+            .map(|bot| {
+                let channels = self.remote_channels.get(&bot.uid);
+                read(bot, channels.map(|c| c.clone()).unwrap_or_default())
+            })
+            .collect()
+    }
+
+    /// This server's operators of a channel.
+    pub(crate) fn channel_operators(&self, folded: &str) -> Vec<Arc<ClientEntry>> {
+        self.find_channel(folded)
+            .map(|channel| channel.member_snapshot())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, prefix)| prefix.op)
+            .map(|(entry, _)| entry)
+            .collect()
     }
 
     /// Remove a remote user by UID via the index. Returns the removed record.
     fn remote_remove_by_uid(&self, uid: &str) -> Option<RemoteUser> {
         self.remote_epochs.remove(uid);
         let folded = self.remote_by_uid.remove(uid).map(|(_, f)| f)?;
-        self.remote_users.remove(&folded).map(|(_, u)| u)
+        let (_, user) = self.remote_users.remove(&folded)?;
+        self.touch_bots_if(user.bot);
+        Some(user)
     }
 
     /// Accept a remote user introduction, resolving any nick collision by a
@@ -7721,6 +7765,8 @@ impl Server {
         // bounded like any other; the channel list is the operator's).
         if removed.is_some() && !self.is_channel_registered(folded) {
             self.history.forget(folded);
+            // Whoever takes the name next starts anew.
+            self.bot_lists.forget(self, folded);
         }
     }
 
@@ -7806,6 +7852,7 @@ impl Server {
                 moved_registration = true;
             }
             self.channels.remove(old_folded);
+            self.bot_lists.renamed(self, old_folded, &new_folded);
             self.retarget_remote_batches(old_folded, new_name);
             self.renamed_channels
                 .lock()
@@ -8090,8 +8137,10 @@ impl Server {
                 .insert(record.folded.clone(), record);
         }
         let bans = store.load_bans();
+        let bots = store.load_channel_bots();
         let _ = self.chanreg.set(store);
         self.restore_bans(bans);
+        self.bot_lists.load(self, bots);
         self.ensure_vapid();
         Ok(())
     }
@@ -8216,6 +8265,9 @@ impl Server {
             && let Some(store) = self.chanreg.get()
         {
             store.delete(folded);
+        }
+        if self.find_channel(folded).is_none() {
+            self.bot_lists.forget(self, folded);
         }
     }
 
@@ -8521,7 +8573,10 @@ impl Server {
                 '-' => adding = false,
                 'o' => user.oper = adding,
                 'i' => user.invisible = adding,
-                c if c == crate::command::BOT_UMODE => user.bot = adding,
+                c if c == crate::command::BOT_UMODE => {
+                    user.bot = adding;
+                    self.bot_lists.touch();
+                }
                 _ => {} // `+w` and friends are a local delivery choice
             }
         }
@@ -9243,6 +9298,7 @@ impl Server {
             .entry(uid.to_owned())
             .or_default()
             .insert(folded);
+        self.touch_bots_if(user.bot);
         let new_channel = created.then(|| channel.clone());
         if already {
             return new_channel; // a burst re-join: membership refreshed, nothing to announce
@@ -9410,6 +9466,7 @@ impl Server {
                         .trailing(reason)
                         .body(),
                 );
+                self.touch_bots_if(user.bot);
                 crate::deliver::to_channel(&channel, &part, None);
                 self.record_channel_event(
                     &folded,
@@ -10028,6 +10085,7 @@ impl Server {
                 format!("{} {reason}", member.nick),
             );
         }
+        self.bot_lists.touch();
         self.reap_channel(&folded);
     }
 
@@ -10391,6 +10449,7 @@ impl Server {
 
         // Drop the id index entry (ids are monotonic and never reused).
         self.by_id.remove(&entry.id);
+        self.touch_bots_if(entry.data.lock().bot);
 
         // MONITOR: tell watchers this nick went offline, and drop this client's
         // own watches from the reverse index.
@@ -10479,6 +10538,9 @@ pub struct ClientEntry {
     /// a nick change and by a batch from its first line to its relay, so
     /// linked servers get the batch under the source they still know.
     identity_order: Mutex<()>,
+    /// The bots its connections were told of (`obby.world/channel-bots`), by
+    /// uid. Held while telling them; lock it before `data`.
+    pub bots_shown: Mutex<HashMap<String, crate::botlist::Told>>,
     /// Mutable client state; lock briefly, never across an `.await`.
     pub data: Mutex<ClientData>,
 }
@@ -10523,6 +10585,7 @@ impl ClientEntry {
             nudge: Notify::new(),
             forced_nick: Mutex::new(None),
             forced_logout: AtomicBool::new(false),
+            bots_shown: Mutex::default(),
             data: Mutex::new(ClientData::new(host)),
         });
         (entry, rx)

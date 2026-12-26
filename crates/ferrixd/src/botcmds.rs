@@ -325,6 +325,26 @@ impl List {
         Ok(list)
     }
 
+    /// The commands as JSON.
+    #[must_use]
+    pub fn commands(&self) -> serde_json::Value {
+        serde_json::to_value(&self.commands).unwrap_or_default()
+    }
+
+    /// Their names.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.commands.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// Whether one of them can be called by anybody, outside of channels.
+    #[must_use]
+    pub fn in_pm(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|c| c.contexts.contains(&Context::Pm))
+    }
+
     /// The value of [`LIST_TAG`], in pieces of one message each.
     #[must_use]
     pub fn pieces(&self) -> Vec<String> {

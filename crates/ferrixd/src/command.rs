@@ -38,6 +38,7 @@ use crate::state::{self, ChannelEntry, ClientEntry, Member, MemberPrefix, Topic,
 use crate::wire::Line;
 
 mod accounts;
+mod bots;
 mod calls;
 mod rfc2812;
 mod search;
@@ -711,6 +712,8 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
             "CHANNEL <#channel> DROP | TRANSFER <account>",
             "CHANNEL <#channel> ACCESS [LIST | ADD <account> <OP|VOICE> | DEL <account>]",
             "Manage a channel registration (its founder).",
+            "CHANNEL <#channel> BOT [LIST | ASK <nick> [:<why>] | ADD <nick> | DEL <nick> | DENY <nick> [:<reason>]]",
+            "Bots for a channel (members ask, its operators decide).",
         ],
     ),
     (
@@ -1645,6 +1648,12 @@ impl Session {
                                 .param("ACK")
                                 .trailing(requested),
                         );
+                        if self.registered
+                            && caps.admits(Cap::ChannelBots)
+                            && !before.admits(Cap::ChannelBots)
+                        {
+                            crate::botlist::show(self, None);
+                        }
                     }
                     ReqParse::Unknown => self.send(
                         Line::server(self.server_name())
@@ -3195,12 +3204,17 @@ impl Session {
     /// - `CHANNEL <#channel> TRANSFER <account>`: a new founder
     /// - `CHANNEL <#channel> ACCESS [LIST]`: who gets `+o` or `+v` on joining
     /// - `CHANNEL <#channel> ACCESS ADD <account> <OP|VOICE>`, `… DEL <account>`
+    /// - `CHANNEL <#channel> BOT …`: also for others, see `Session::channel_bot`
     fn cmd_channel(&mut self, params: &[&str]) {
         const COMMAND: &str = "CHANNEL";
         let (Some(&name), sub) = (params.first(), params.get(1)) else {
             self.need_more_params(COMMAND);
             return;
         };
+        if sub.is_some_and(|s| s.eq_ignore_ascii_case("BOT")) {
+            self.channel_bot(name, params.get(2..).unwrap_or_default());
+            return;
+        }
         let folded = self.server.fold(name);
         let Some(record) = self.server.channel_registration(&folded) else {
             self.fail(
@@ -3264,7 +3278,7 @@ impl Session {
                 COMMAND,
                 "UNKNOWN_SUBCOMMAND",
                 &[other],
-                "Unknown subcommand (DROP, TRANSFER, ACCESS)",
+                "Unknown subcommand (DROP, TRANSFER, ACCESS, BOT)",
             ),
         }
     }
@@ -3543,6 +3557,7 @@ impl Session {
                 if self.registered {
                     self.broadcast_nick_change(&current, nick);
                     self.server.propagate_nick_change(self.entry.id, nick);
+                    self.server.bot_lists.touch();
                 }
             }
             return true;
@@ -3604,6 +3619,7 @@ impl Session {
             }
             self.broadcast_nick_change(&current, nick);
             self.server.propagate_nick_change(self.entry.id, nick);
+            self.server.bot_lists.touch();
             crate::calls::follow_nick(&self.server, self.entry.id, self.account().as_deref(), nick);
             // MONITOR: the old nick just went offline, the new nick came online.
             self.server.monitor_offline(&current);
@@ -3900,7 +3916,7 @@ impl Session {
         );
     }
 
-    fn join_channel(&mut self, name: &str, key: Option<&str>, force: bool) {
+    pub(crate) fn join_channel(&mut self, name: &str, key: Option<&str>, force: bool) {
         if !self.server.is_channel(name) {
             self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
             return;
@@ -4087,6 +4103,10 @@ impl Session {
         if created {
             self.server.propagate_created_channel(&channel, None);
         }
+        if self.entry.data.lock().bot {
+            self.server.bot_lists.touch();
+        }
+        crate::botlist::show(self, Some(&self.server.fold(&display)));
     }
 
     fn cmd_part(&mut self, params: &[&str]) {
@@ -4100,7 +4120,7 @@ impl Session {
         }
     }
 
-    fn part_one(&mut self, name: &str, reason: Option<&str>) {
+    pub(crate) fn part_one(&mut self, name: &str, reason: Option<&str>) {
         let folded = self.server.fold(name);
         let Some(channel) = self.server.find_channel(&folded) else {
             self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
@@ -4167,7 +4187,12 @@ impl Session {
         self.server
             .propagate_spart(self.entry.id, &display, reason.unwrap_or("Leaving"));
         self.server.reap_channel(&folded);
+        if self.entry.data.lock().bot {
+            self.server.bot_lists.touch();
+        }
         self.deliver_self(&event);
+        // The bots there are out of sight now.
+        crate::botlist::update(&self.server, &self.entry);
     }
 
     fn cmd_topic(&mut self, params: &[&str]) {
@@ -5822,6 +5847,9 @@ impl Session {
             // Linked servers track oper status and invisibility (remote WHOIS,
             // LUSERS, oper-only visibility).
             self.server.propagate_umodes(self.entry.id, &changed.flags);
+            if changed.flags.contains(BOT_UMODE) {
+                self.server.bot_lists.touch();
+            }
         }
         if topics_changed {
             self.send_topics();
@@ -6444,6 +6472,7 @@ impl Session {
             // KICK to the target).
             self.server
                 .propagate_kick(self.entry.id, &display, &target_uid, reason);
+            self.server.bot_lists.touch();
         });
         self.deliver_self(&event);
         if let Some(target) = victim {

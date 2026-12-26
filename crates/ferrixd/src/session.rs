@@ -1530,6 +1530,8 @@ impl Session {
             self.server.apply_plugin_actions(outcome.actions);
         }
 
+        crate::botlist::show(self, None);
+
         // `[multiclient] rejoin`: back into the channels the account was in.
         if let Some(account) = &account
             && self.server.multiclient_policy().rejoin
@@ -1629,6 +1631,7 @@ impl Session {
             let server = self.server_name();
             self.send_bytes(crate::metadata::sync_later(server, &nick, "*ALL", 0));
         }
+        crate::botlist::show(self, None);
     }
 
     /// The registration burst: 001–005, LUSERS and MOTD.

@@ -52,6 +52,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `LIST [filters]` | | channel directory; `+s` channels hidden from non-members; `SAFELIST`; ELIST filters: `>n`/`<n` member counts, `C<n`/`C>n` creation age, `T<n`/`T>n` topic age (minutes), name masks and `!mask`; several names or filters are separated by commas. A long list is sent as fast as you read it |
 | `REGISTER <#chan>` | @ | register the channel to your account (founder, persisted topic/modes, auto-op) — [details](/guide/channels#channel-registration) |
 | `CHANNEL <#chan> ACCESS [LIST]` / `ACCESS ADD <account> <OP\|VOICE>` / `ACCESS DEL <account>` | | who gets `+o` or `+v` when joining your registered channel (founder; operators with `accounts`) — [details](/guide/channels#sharing-and-handing-over) |
+| `CHANNEL <#chan> BOT [LIST]` / `BOT ASK <nick> [:<why>]` / `BOT ADD <nick>` / `BOT DEL <nick>` / `BOT DENY <nick> [:<reason>]` | | the bots of the channel: members list them and ask, channel operators decide — [details](/guide/channel-bots) |
 | `CHANNEL <#chan> TRANSFER <account>` | | make another account the founder |
 | `CHANNEL <#chan> DROP`, `UNREGISTER <#chan>` | | end the registration |
 
@@ -202,7 +203,7 @@ command that is not valid UTF-8 (`INVALID_UTF8`). The other codes ferrixd emits:
 
 | Command | Codes |
 | --- | --- |
-| `CHANNEL` | `NEED_MORE_PARAMS`, `NOT_REGISTERED`, `FOUNDER_REQUIRED`, `NO_SUCH_ACCOUNT`, `INVALID_LEVEL`, `ACCESS_FULL`, `NOT_LISTED`, `UNKNOWN_SUBCOMMAND` |
+| `CHANNEL` | `NEED_MORE_PARAMS`, `NOT_REGISTERED`, `FOUNDER_REQUIRED`, `NO_SUCH_ACCOUNT`, `INVALID_LEVEL`, `ACCESS_FULL`, `NOT_LISTED`, `UNKNOWN_SUBCOMMAND`; for `BOT`: `NOT_ON_CHANNEL`, `OPERATOR_REQUIRED`, `BOT_NOT_OFFERED`, `BOT_NOT_THERE`, `BOT_ALREADY_THERE`, `BOT_ALREADY_REQUESTED`, `BOT_REQUEST_DENIED`, `BOT_NOT_REQUESTED`, `BOT_OFFLINE`, `BOT_NOT_ADDED`, `BOT_NOT_REMOVED` |
 | `BATCH` | `INVALID_REFTAG`, `UNKNOWN_TYPE`, `TIMEOUT` (client-batch: the batch's lines are dropped); `MULTILINE_INVALID_TARGET`, `MULTILINE_INVALID`, `MULTILINE_MAX_LINES`, `MULTILINE_MAX_BYTES` |
 | `CHATHISTORY` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `INVALID_PARAMS` |
 | `SETNAME` | `INVALID_REALNAME`, `CANNOT_CHANGE_REALNAME` |

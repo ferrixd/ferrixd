@@ -184,7 +184,8 @@ process — and without giving up the sandbox:
   mentions it by name or messages it privately, the plugin's
   `ferrix_on_bot_message` hook fires; it answers with `ferrix.bot_say`. It can also
   offer [commands](/guide/bot-commands) that clients complete, and show the
-  [steps](/guide/bot-steps) of its work. A bot
+  [steps](/guide/bot-steps) of its work. With `offered_in`, operators of channels
+  [bring it in](/guide/channel-bots) themselves. A bot
   that was killed comes back by itself. To keep it out, ban it, or set
   `reconnect = false` in its `[plugins.bots]` entry.
 - **`http`** lets the plugin make outbound HTTP requests — but only to
