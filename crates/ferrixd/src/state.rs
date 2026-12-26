@@ -2531,8 +2531,8 @@ impl Server {
     }
 
     /// `[multiclient] rejoin`: remember the channels that the account
-    /// created at `created_ms` was in. Not if the name belongs to another
-    /// one by now: a user of a deleted account may leave long after that.
+    /// created at `created_ms` was in. Not if it is gone by now: a user of a
+    /// deleted account may leave long after that.
     pub fn remember_account_channels(&self, account: &str, created_ms: u64, channels: Vec<String>) {
         use dashmap::mapref::entry::Entry;
         if channels.is_empty() {
@@ -2545,7 +2545,7 @@ impl Server {
         if self
             .accounts
             .info(account)
-            .is_some_and(|i| i.created_ms != created_ms)
+            .is_none_or(|now| now.created_ms != created_ms)
         {
             return;
         }
@@ -2571,7 +2571,7 @@ impl Server {
     #[must_use]
     pub fn take_account_channels(&self, account: &str, created_ms: u64) -> Vec<String> {
         self.forget_account_channels(&self.fold(account), |left| {
-            left.created_ms.is_none_or(|t| t == created_ms)
+            left.created_ms == Some(created_ms)
         })
     }
 
@@ -2595,20 +2595,37 @@ impl Server {
         known.remove().channels
     }
 
-    /// Forget the channels remembered for accounts that are gone, or that
-    /// have another one of their name now. (The accounts are all loaded.)
+    /// Forget the channels remembered for the account name `folded`, unless
+    /// they are those of the account that has it now.
+    fn forget_channels_of_gone_account(&self, folded: &str) {
+        let _ = self.forget_account_channels(folded, |left| {
+            self.accounts
+                .info(folded)
+                .is_none_or(|now| left.created_ms != Some(now.created_ms))
+        });
+    }
+
+    /// [`Server::forget_channels_of_gone_account`] for all names. (The
+    /// accounts are all loaded.) What an earlier version stored does not say
+    /// which account it is of: from here on, the one there is now.
     pub(crate) fn forget_channels_of_gone_accounts(&self) {
+        for mut left in self.account_channels.iter_mut() {
+            if left.created_ms.is_none()
+                && let Some(now) = self.accounts.info(left.key())
+            {
+                left.created_ms = Some(now.created_ms);
+                if let Some(store) = self.chanreg.get() {
+                    store.save_account_channels(left.key(), Some(left.value()));
+                }
+            }
+        }
         let names: Vec<String> = self
             .account_channels
             .iter()
             .map(|e| e.key().clone())
             .collect();
         for folded in names {
-            let _ = self.forget_account_channels(&folded, |left| {
-                self.accounts
-                    .info(&folded)
-                    .is_none_or(|now| left.created_ms.is_some_and(|t| t != now.created_ms))
-            });
+            self.forget_channels_of_gone_account(&folded);
         }
     }
 
@@ -7106,7 +7123,6 @@ impl Server {
         propagate: bool,
     ) -> AccountDrop {
         let mut outcome = AccountDrop::Dropped;
-        let created_ms;
         let folded = self.fold(name);
         let updated_ms = self
             .accounts
@@ -7122,7 +7138,6 @@ impl Server {
             let Some(record) = self.accounts.take_managed_if(name, older_than, checked) else {
                 return AccountDrop::Refused;
             };
-            created_ms = record.created_ms;
             // Only a deletion that is stored counts: otherwise the account
             // (with its login tokens) would come back at the next start.
             // It stays, and the drop can be retried.
@@ -7169,10 +7184,7 @@ impl Server {
             });
         }
         self.read_markers.remove(&format!("a\0{folded}"));
-        // (Not those of one registered since.)
-        let _ = self.forget_account_channels(&folded, |left| {
-            left.created_ms.is_none_or(|t| t <= created_ms)
-        });
+        self.forget_channels_of_gone_account(&folded);
         self.history.erase_account_dms(name);
         if let Some(host) = self.filehost.get().cloned() {
             let account = folded.clone();
@@ -13318,6 +13330,47 @@ mod tests {
         server.burst_to_peer("2BB");
         let burst = drain_link(&mut b_rx);
         assert!(burst.contains("SACCT Bob "), "{burst}");
+    }
+
+    /// An account that takes the name while the one before is being deleted
+    /// keeps the channels that it left, also if it was made before that one.
+    #[test]
+    fn deleting_an_account_spares_the_channels_of_the_next_one() {
+        let server = test_server();
+        for made_before in [true, false] {
+            let register = |name: &str| server.accounts.register(name, pw("pw"), None, None);
+            register("bob").unwrap();
+            let bob = server.accounts.record("bob").unwrap();
+            let left = |name: &str| vec![name.to_owned()];
+            server.remember_account_channels("bob", bob.created_ms, left("#secret"));
+            let mut next = bob.clone();
+            next.created_ms = if made_before {
+                bob.created_ms - 1_000
+            } else {
+                bob.created_ms + 1_000
+            };
+            // The deletion stops here: the account is gone, its channels
+            // are not yet.
+            let marker = "a\0bob".to_owned();
+            server.read_markers.entry(marker.clone()).or_default();
+            let held = server.read_markers.get_mut(&marker);
+            std::thread::scope(|threads| {
+                let deletion = threads.spawn(|| server.drop_account("bob", None, true));
+                let started = std::time::Instant::now();
+                while server.accounts.info("bob").is_some() {
+                    assert!(started.elapsed().as_secs() < 10, "not deleted");
+                    std::thread::yield_now();
+                }
+                server.accounts.restore_record(next.clone());
+                server.remember_account_channels("bob", next.created_ms, left("#mine"));
+                drop(held);
+                assert!(deletion.join().unwrap());
+            });
+            let take = |made| server.take_account_channels("bob", made);
+            assert!(take(bob.created_ms).is_empty(), "{made_before}");
+            assert_eq!(take(next.created_ms), ["#mine"], "{made_before}");
+            assert!(server.drop_account("bob", None, true));
+        }
     }
 
     #[test]

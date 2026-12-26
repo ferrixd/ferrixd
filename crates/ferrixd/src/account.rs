@@ -862,6 +862,8 @@ pub struct AccountStore {
     next_profile_rev: AtomicU64,
     /// Held across a local profile save (write, persist, undo on failure).
     profile_save: std::sync::Mutex<()>,
+    /// The `created_ms` of the last account registered here.
+    last_created_ms: parking_lot::Mutex<u64>,
 }
 
 /// One profile key written by [`AccountStore::update_profile`]: what it
@@ -898,6 +900,7 @@ impl AccountStore {
             profile_revs: DashMap::new(),
             next_profile_rev: AtomicU64::new(0),
             profile_save: std::sync::Mutex::new(()),
+            last_created_ms: parking_lot::Mutex::new(0),
         }
     }
 
@@ -1024,6 +1027,14 @@ impl AccountStore {
             });
     }
 
+    /// The time to note for an account created now. It tells two accounts of
+    /// one name apart, so no two get the same one, whatever the clock says.
+    fn next_created_ms(&self) -> u64 {
+        let mut last = self.last_created_ms.lock();
+        *last = crate::state::now_millis().max(last.saturating_add(1));
+        *last
+    }
+
     /// Create a self-managed account (`REGISTER`). `pending` is the
     /// outstanding verification when the account must be verified first.
     ///
@@ -1040,7 +1051,7 @@ impl AccountStore {
         let started = crate::state::now_millis();
         let hash = Self::hash_password_random(password)?;
         let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
-        let now = crate::state::now_millis();
+        let now = self.next_created_ms();
         // A code's lifetime counts from the commit, not from before the
         // (slow) derivation.
         if let Some(pending) = pending.as_mut() {
@@ -2826,6 +2837,28 @@ mod tests {
         // ...so the failed issue's rollback must not bring it back.
         store.withdraw_login_token("hal", &issued);
         assert!(store.login_token_holder("hal", &oldest.token).is_none());
+    }
+
+    /// Not even if registered at the same moment, or when the clock was put
+    /// back since.
+    #[test]
+    fn no_two_accounts_are_created_at_the_same_time() {
+        let store = store();
+        let mut last = 0;
+        for _ in 0..10_000 {
+            let made = store.next_created_ms();
+            assert!(made > last, "{made} after {last}");
+            last = made;
+        }
+        let ahead = last + 3_600_000;
+        *store.last_created_ms.lock() = ahead;
+        let mut made = Vec::new();
+        for _ in 0..2 {
+            store.register("bob", pw("pw"), None, None).unwrap();
+            made.push(store.info("bob").unwrap().created_ms);
+            assert!(store.take_managed_if("bob", None, None).is_some());
+        }
+        assert_eq!(made, [ahead + 1, ahead + 2]);
     }
 
     fn store() -> AccountStore {

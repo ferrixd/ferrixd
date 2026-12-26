@@ -4655,6 +4655,19 @@ async fn rejoin_goes_on_with_what_an_earlier_version_stored() {
         assert!(rejoined(&ctx, "gone").await.is_empty());
         assert!(ctx.server.drop_account("gone", None, true));
     }
+    // It is of the account there was at the start, not of one that a linked
+    // server puts in its place.
+    write("bob");
+    let ctx = rejoin_context(&db);
+    let mut other = ctx.server.accounts.record("bob").unwrap();
+    other.created_ms += 1_000;
+    other.updated_ms += 1_000;
+    let fields = other.encode_fields();
+    assert!(
+        ctx.server
+            .apply_remote_account("bob", other.updated_ms, &fields)
+    );
+    assert!(rejoined(&ctx, "bob").await.is_empty());
 }
 
 /// An account that was taken out of the configuration takes its channels
@@ -4686,6 +4699,18 @@ async fn rejoin_forgets_accounts_taken_out_of_the_configuration() {
         set(&["eve"]);
         set(&["bob", "eve"]);
         assert!(rejoined(&ctx, "bob").await.is_empty(), "{persistent}");
+        // Nor if its user leaves only after that. (Nothing tells two
+        // accounts of one name in the configuration apart.)
+        let mut late = Conn::spawn(ctx.clone(), 9990);
+        sasl_register(&mut late, "bob", pw("pw"), "bob").await;
+        late.send("JOIN #secret").await;
+        late.expect("366").await;
+        set(&["eve"]);
+        late.send("QUIT").await;
+        late.expect("ERROR").await;
+        gone(&ctx, "bob").await;
+        set(&["bob", "eve"]);
+        assert!(rejoined(&ctx, "bob").await.is_empty(), "{persistent}: late");
     }
 }
 
