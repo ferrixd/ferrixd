@@ -34,12 +34,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `TAGMSG` lines without their tags in the history.
 - **An account taken out of `[[accounts]]` ends its logins with `REHASH`**, like a
   deleted one: the user is logged out, and disconnected where an account is required.
+  The same happens to whoever is logged in to a registered account when
+  `[[accounts]]` gets one of its name.
 
 ### Fixed
 
 - **A SASL login no longer ends up in another account of the same name.** If an account was
   dropped, or replaced by one of the same name, while a login to it was under way, that
   login could still succeed.
+- **`REGISTER` and `VERIFY` only log in to the account that was registered or verified.**
+  If it was deleted and registered again by somebody else at that moment, they logged in
+  to the other one, and `VERIFY` confirmed that one's e-mail address.
 - **A login counts only while its account is there.** Whoever logged in before connecting
   stayed logged in if the account was deleted before the connection was registered.
 - **The end of an account does not log out who has just logged in to another one.** The

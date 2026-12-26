@@ -1030,6 +1030,8 @@ impl AccountStore {
 
     /// Create a self-managed account (`REGISTER`). `pending` is the
     /// outstanding verification when the account must be verified first.
+    /// Returns when it was created, which tells it from another account that
+    /// gets the name later.
     ///
     /// # Errors
     ///
@@ -1040,7 +1042,7 @@ impl AccountStore {
         password: &str,
         email: Option<String>,
         mut pending: Option<PendingVerification>,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let started = crate::state::now_millis();
         let hash = Self::hash_password_random(password)?;
         let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
@@ -1066,7 +1068,7 @@ impl AccountStore {
                     updated_ms: now,
                     ..Account::seeded(name)
                 });
-                Ok(())
+                Ok(now)
             }
         }
     }

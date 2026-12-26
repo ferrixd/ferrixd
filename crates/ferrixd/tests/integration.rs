@@ -12746,6 +12746,63 @@ async fn an_account_taken_out_of_the_configuration_ends_its_logins() {
     assert!(reply(&mut bob, "WHOIS bob").await.contains(" 330 "));
 }
 
+/// The configuration can take the name of a registered account. That is
+/// another account then, and nobody is logged in to it who was to the first.
+#[tokio::test]
+async fn an_account_of_the_configuration_ends_logins_to_a_registered_one_of_its_name() {
+    for persistent in [true, false] {
+        for required in [true, false] {
+            let dir = empty_dir("config-takes-name");
+            let ctx = if persistent {
+                persistent_context(&dir.path().join("ferrixd.db"))
+            } else {
+                test_context()
+            };
+            let case = format!("persistent {persistent}, required {required}");
+            let set = |names: &[&str]| {
+                let config = accounts_in_config(required, names);
+                ctx.server.apply_config(&config).unwrap();
+            };
+            set(&["carol"]);
+            for name in ["alice", "bob"] {
+                let accounts = &ctx.server.accounts;
+                accounts.register(name, pw("pw"), None, None).unwrap();
+                assert!(ctx.server.persist_account(name));
+            }
+            let mut carol = Conn::spawn(ctx.clone(), 13550);
+            sasl_register_caps(&mut carol, "carol", "carol-secret", "").await;
+            let mut alice = Conn::spawn(ctx.clone(), 13551);
+            sasl_register_caps(&mut alice, "alice", pw("pw"), "").await;
+            let mut bob = Conn::spawn(ctx.clone(), 13552);
+            sasl_register_caps(&mut bob, "bob", pw("pw"), "").await;
+
+            set(&["carol", "BOB"]);
+            let got = if required {
+                until_closed(&mut bob).await
+            } else {
+                bob.sync().await
+            };
+            assert!(got.contains(" 901 bob "), "{case}: {got}");
+            assert_eq!(got.contains("ACCOUNT_REQUIRED"), required, "{case}: {got}");
+            assert!(!carol.sync().await.contains(" 901 "), "{case}");
+            if !persistent {
+                // Nothing kept the registered ones: they are all gone.
+                continue;
+            }
+            assert!(!alice.sync().await.contains(" 901 "), "{case}");
+            drop(bob);
+            let server = ctx.server.clone();
+            wait_for("bob to be gone", || server.find_client("bob").is_none()).await;
+
+            // Without it, the registered one is there again.
+            set(&["carol"]);
+            let mut bob = Conn::spawn(ctx.clone(), 13553);
+            sasl_register_caps(&mut bob, "bob", pw("pw"), "").await;
+            assert!(!alice.sync().await.contains(" 901 "), "{case}");
+        }
+    }
+}
+
 /// Whoever is a guest when an account becomes required may stay, but nobody
 /// becomes one after that, however close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

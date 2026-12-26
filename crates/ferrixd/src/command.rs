@@ -9426,15 +9426,28 @@ impl Session {
             .with_oper(self.entry.data.lock().oper)
     }
 
-    /// Log in to `account`, which this connection has just registered.
-    fn log_in_registered(&mut self, account: &str) {
-        let began = self.server.config_removals();
-        let created_ms = self.server.accounts.info(account).map(|i| i.created_ms);
-        self.log_in(state::Login {
+    /// Log in to `account`, created at `created_ms`, which this connection has
+    /// just registered or verified with `command`. Not if that one is there no
+    /// more: another one may have the name by now. Returns whether it did.
+    fn log_in_registered(&mut self, command: &str, account: &str, created_ms: u64) -> bool {
+        #[cfg(test)]
+        self.server.race_hook.call_outer("registered");
+        let login = state::Login {
             account: account.to_owned(),
-            created_ms,
-            began,
-        });
+            created_ms: Some(created_ms),
+            began: self.server.config_removals(),
+        };
+        if self.server.login_ended(&login) {
+            self.fail(
+                command,
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "The account is not available any more",
+            );
+            return false;
+        }
+        self.log_in(login);
+        true
     }
 
     /// Log in, and tell everybody.

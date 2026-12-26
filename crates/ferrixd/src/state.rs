@@ -1523,7 +1523,9 @@ pub struct Server {
     /// `"command"`: a command is about to run. `"detach"`: an always-on user
     /// is about to be without a connection. `"login"`: a SASL login is about
     /// to count. `"dropped"`: an account is deleted, its logins are not
-    /// ended yet.
+    /// ended yet. `"code"`: a verification code was right, the account is
+    /// about to be verified. `"registered"`: whoever registered or verified
+    /// an account is about to be logged in to it.
     #[cfg(test)]
     pub(crate) race_hook: SendHook,
     /// Which directly-connected peer each network SID is reachable through
@@ -6812,7 +6814,8 @@ impl Server {
     }
 
     /// The configuration has the accounts `now` (folded): log out whoever is
-    /// logged in to one it no longer has.
+    /// logged in to one it no longer has, or to a registered one that is there
+    /// no more, as the configuration has its name now.
     fn note_config_accounts(&self, now: HashSet<String>) {
         let gone: Vec<String> = {
             let mut known = self.config_accounts.write();
@@ -6825,19 +6828,13 @@ impl Server {
             known.now = now;
             gone
         };
-        if gone.is_empty() {
-            return;
-        }
         for account in &gone {
             tracing::info!(event = "account.removed", %account, "account is no longer in the configuration");
             // (Not those of a registered account of the same name, which is
             // back now.)
             self.revoke_web_tokens_of(account, 0);
         }
-        self.logout_local_users(|d| {
-            d.login()
-                .is_some_and(|l| self.config_login_ended(&l.account, l.created_ms, l.began))
-        });
+        self.logout_local_users(|d| d.login().is_some_and(|l| self.login_ended(&l)));
     }
 
     /// How often accounts were taken out of the configuration: the `began`

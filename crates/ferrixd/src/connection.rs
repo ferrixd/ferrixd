@@ -1176,6 +1176,79 @@ mod race_tests {
         }
     }
 
+    /// Nobody is logged in to an account they did not register or verify,
+    /// only because it has the name by then.
+    #[tokio::test]
+    async fn a_registration_does_not_log_in_to_another_account_of_the_name() {
+        let pending = |code: &str| crate::account::PendingVerification {
+            code_hash: crate::verify::hash_code(code),
+            expires_ms: crate::state::now_millis() + 60_000,
+            new_email: None,
+        };
+        let register = move |server: &Arc<Server>, code: Option<&str>| {
+            let mail = Some("bob@example.org".to_owned());
+            let accounts = &server.accounts;
+            accounts
+                .register("bob", "bob", mail, code.map(pending))
+                .unwrap();
+        };
+        for (point, verify) in [("registered", false), ("registered", true), ("code", true)] {
+            for then in ["stays", "gone", "another", "configured"] {
+                let case = format!("{point} {verify} {then}");
+                let server = server(&[], &required(false));
+                if verify {
+                    register(&server, Some("111111"));
+                }
+                let mut guest = Client::new(&server);
+                guest
+                    .send(&[
+                        "CAP REQ :standard-replies",
+                        "NICK guest",
+                        "USER guest 0 * :x",
+                        "CAP END",
+                        "PING :there",
+                    ])
+                    .await;
+                guest.until("PONG").await;
+                let came = at(&server, point, move |server| match then {
+                    "stays" => {}
+                    "configured" => configure(server, &["bob"], &required(false)),
+                    _ => {
+                        assert!(server.drop_account("bob", None, true));
+                        std::thread::sleep(Duration::from_millis(5));
+                        if then == "another" {
+                            register(server, Some("222222"));
+                        }
+                    }
+                });
+                let ask = if verify {
+                    "VERIFY bob 111111"
+                } else {
+                    "REGISTER bob * secret"
+                };
+                guest.send(&[ask, "PING :there"]).await;
+                let got = guest.until("PONG").await;
+                assert!(came.load(Ordering::SeqCst), "{case}");
+                let user = server.find_client("guest").unwrap();
+                let account = user.data.lock().account.clone();
+                if then == "stays" {
+                    assert!(got.contains(" SUCCESS bob "), "{case}: {got}");
+                    assert_eq!(account.as_deref(), Some("bob"), "{case}");
+                    assert!(server.accounts.info("bob").unwrap().verified, "{case}");
+                    continue;
+                }
+                assert!(!got.contains(" SUCCESS "), "{case}: {got}");
+                let command = ask.split(' ').next().unwrap();
+                assert!(got.contains(&format!("FAIL {command} ")), "{case}: {got}");
+                assert_eq!(account, None, "{case}");
+                if then == "another" {
+                    let now = server.accounts.info("bob").unwrap();
+                    assert!(!now.verified, "{case}: not by the code of the one before");
+                }
+            }
+        }
+    }
+
     /// Nor does deleting an account log out who has registered its name
     /// again by the time that the logins are looked at.
     #[tokio::test]
