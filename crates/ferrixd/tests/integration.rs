@@ -12387,6 +12387,36 @@ async fn a_failed_mail_to_a_new_address_leaves_the_account() {
     assert!(ctx.server.accounts.exists("ida"));
 }
 
+/// With several devices, the one that asked is told, in the way it knows.
+#[tokio::test]
+async fn a_failed_mail_is_reported_to_the_device_that_asked() {
+    let ctx = multiclient_context(false, false);
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    ctx.server
+        .accounts
+        .register("ida", pw("pw"), None, None)
+        .unwrap();
+    let mut phone = Conn::spawn(ctx.clone(), 13540);
+    sasl_register_caps(&mut phone, "ida", pw("pw"), "standard-replies").await;
+    let mut laptop = Conn::spawn(ctx.clone(), 13541);
+    sasl_register_caps(&mut laptop, "ida", pw("pw"), "message-tags").await;
+
+    laptop.send("ACCOUNT EMAIL laptop@example.org").await;
+    let told = laptop.expect("Could not send").await;
+    assert!(told.contains("NOTICE ida :Could not send"), "{told}");
+    let other = phone.sync().await;
+    assert!(!other.contains("Could not send"), "{other}");
+
+    phone.send("ACCOUNT EMAIL phone@example.org").await;
+    phone.expect("FAIL VERIFY DELIVERY_FAILED ida").await;
+    let other = laptop.sync().await;
+    assert!(!other.contains("Could not send"), "{other}");
+}
+
 #[tokio::test]
 async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() {
     let ctx = context_with_config(&format!("{REQUIRED}false\n"));

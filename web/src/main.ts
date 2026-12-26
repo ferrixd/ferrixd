@@ -219,7 +219,7 @@ async function main(): Promise<void> {
     const retry = retryLogin;
     retryLogin = null;
     show((scope) =>
-      loginView(scope, config, fields, () => loginError, (result) => (result.register && config.accountRequired.has(result.url) ? void registerFirst(result) : start(result)), retry ? () => {
+      loginView(scope, config, fields, () => loginError, (result) => (result.register && config.accountRequired.has(result.url) ? registerFirst(result) : start(result)), retry ? () => {
         // The token another tab saved meanwhile, if any, is the one to use.
         const token = savedTokenFor(retry.url, retry.account);
         start(token ? { ...retry, password: token, retried: false } : retry);

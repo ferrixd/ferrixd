@@ -56,7 +56,8 @@ export function loginView(
   config: ServerConfig,
   saved: SavedLogin,
   error: () => string | null,
-  submit: (result: LoginResult) => void,
+  /** With a promise, the form waits for its end: no other attempt meanwhile. */
+  submit: (result: LoginResult) => void | Promise<void>,
   /** Offered after a connection failed before the saved login token was
    * checked: tries again with it, no password needed. */
   retrySaved?: () => void,
@@ -195,6 +196,17 @@ export function loginView(
   });
 
   const submitButton = h('button', { type: 'submit', class: 'primary block' });
+  let waiting = false;
+  const wait = (on: boolean) => {
+    waiting = form.inert = submitButton.disabled = on;
+  };
+  const attempt = (result: LoginResult) => {
+    if (waiting) return;
+    const end = submit(result);
+    if (!end) return;
+    wait(true);
+    void end.finally(() => wait(false));
+  };
   // Passkey login: the account is optional (the authenticator offers the
   // passkeys it holds for this site); the nick defaults to the account.
   const passkeyButton = h(
@@ -211,7 +223,7 @@ export function loginView(
           nick.reportValidity();
           return;
         }
-        submit({ url: url.value.trim(), nick: n, ...(acct ? { account: acct } : {}), passkey: true, remember: remember.checked });
+        attempt({ url: url.value.trim(), nick: n, ...(acct ? { account: acct } : {}), passkey: true, remember: remember.checked });
       },
     },
     icon('key'),
@@ -268,7 +280,7 @@ export function loginView(
           result.password = password.value;
         }
         if (m === 'register') result.register = { email: email.value.trim() || '*' };
-        submit(result);
+        attempt(result);
       },
     },
     h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('div', {}, h('h1', {}, t('login.heading', { network: config.network ?? 'IRC' })), h('p', { class: 'muted' }, t('login.tagline')))),
@@ -284,7 +296,7 @@ export function loginView(
     emailField,
     h('div', { class: 'field inline' }, remember, rememberLabel),
     errorBox,
-    retrySaved ? h('button', { type: 'button', class: 'block', onclick: retrySaved }, t('login.retrySaved')) : null,
+    retrySaved ? h('button', { type: 'button', class: 'block', onclick: () => waiting || retrySaved() }, t('login.retrySaved')) : null,
     submitButton,
     divider,
     passkeyButton,

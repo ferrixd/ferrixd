@@ -225,7 +225,8 @@ impl Session {
     /// again. (Not with `FAIL REGISTER`: clients count the answers to it.)
     fn spawn_code_delivery(&self, account: &str, email: &str, code: String, rollback: bool) {
         let server = self.server.clone();
-        let entry = self.entry.clone();
+        // The user may have other devices: the answer is for this one.
+        let (entry, conn) = (self.entry.clone(), self.conn.clone());
         let policy = server.registration.config();
         let message = CodeMessage {
             network: server.info.network.clone(),
@@ -248,7 +249,7 @@ impl Session {
                     server.drop_account(&message.account, None, true);
                 }
                 let line = Line::server(&server.info.name);
-                let line = if entry.caps().has(Cap::StandardReplies) {
+                let line = if conn.own_caps().has(Cap::StandardReplies) {
                     line.command("FAIL")
                         .param("VERIFY")
                         .param("DELIVERY_FAILED")
@@ -256,10 +257,11 @@ impl Session {
                 } else {
                     line.command("NOTICE").param(&entry.nick())
                 };
-                entry.send_line(line.trailing(&format!(
+                let line = line.trailing(&format!(
                     "Could not send the verification code for {}; please try again later",
                     message.account
-                )));
+                ));
+                conn.send_direct(line.build());
             }
             drop(running);
         });

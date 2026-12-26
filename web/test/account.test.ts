@@ -318,6 +318,42 @@ describe('a server that requires an account', () => {
     scope.dispose();
   });
 
+  it('takes one attempt at a time while an account is registered', async () => {
+    const answers: (() => void)[] = [];
+    const submit = vi.fn(() => new Promise<void>((resolve) => answers.push(resolve)));
+    const retry = vi.fn();
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, { url: here, nick: 'alice', account: 'alice' }, () => null, submit, retry, 'register'));
+    const form = document.querySelector('form')!;
+    const again = [...form.querySelectorAll('button')].find((b) => b.textContent === 'Try again with the saved login')!;
+    const send = () => form.dispatchEvent(new Event('submit', { cancelable: true }));
+    send();
+    expect(form.inert).toBe(true);
+    // Neither once more, nor a login instead.
+    send();
+    document.querySelector<HTMLElement>('#login-tab-account')!.click();
+    send();
+    again.click();
+    expect([submit.mock.calls.length, retry.mock.calls.length]).toEqual([1, 0]);
+    answers[0]!();
+    await settled();
+    expect(form.inert).toBe(false);
+    send();
+    expect(submit).toHaveBeenCalledTimes(2);
+    scope.dispose();
+  });
+
+  it('leaves the form as it is after a login that says nothing about its end', () => {
+    const submit = vi.fn();
+    const scope = new Scope();
+    document.body.append(loginView(scope, config, { url: here, account: 'alice' }, () => null, submit));
+    const form = document.querySelector('form')!;
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect([submit.mock.calls.length, form.inert]).toEqual([2, false]);
+    scope.dispose();
+  });
+
   it('is no reason to ask for an account on another one', () => {
     const scope = new Scope();
     document.body.append(loginView(scope, config, { url: here }, () => null, () => undefined));
