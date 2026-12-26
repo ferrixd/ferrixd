@@ -63,8 +63,11 @@ pub struct Session {
     /// Failed `VERIFY` attempts on this connection (brute-force guard).
     pub verify_failures: u8,
     /// Held by every delivery of a verification code this connection asked
-    /// for, while it lasts.
-    pub(crate) deliveries: Arc<()>,
+    /// for, while it lasts. `None` once its time to register is up: it stays
+    /// for what is on its way, not for more.
+    pub(crate) deliveries: Option<Arc<()>>,
+    /// The same, to see whether one lasts.
+    deliveries_left: std::sync::Weak<()>,
     /// Failed SASL/`OPER` credential checks on this connection; the
     /// connection is closed after a few (see [`crate::authlimit`] for the
     /// per-network count that survives reconnects).
@@ -382,6 +385,7 @@ impl Session {
         peer: SocketAddr,
         cert_fp: Option<String>,
     ) -> Self {
+        let deliveries = Arc::new(());
         Self {
             server,
             conn: entry.clone(),
@@ -397,7 +401,8 @@ impl Session {
             is_service: false,
             internal: false,
             verify_failures: 0,
-            deliveries: Arc::default(),
+            deliveries_left: Arc::downgrade(&deliveries),
+            deliveries: Some(deliveries),
             auth_failures: 0,
             auth_slot: None,
             attempted_nick: None,
@@ -1108,10 +1113,12 @@ impl Session {
     }
 
     /// Whether a verification code is on its way: its client is told if it
-    /// cannot be delivered, so the connection stays until that is known.
-    #[must_use]
-    pub fn awaits_delivery(&self) -> bool {
-        Arc::strong_count(&self.deliveries) > 1
+    /// cannot be delivered, so the connection stays until that is known. For
+    /// a connection whose time to register is up: codes it asks for from now
+    /// on do not count.
+    pub fn awaits_last_delivery(&mut self) -> bool {
+        self.deliveries = None;
+        self.deliveries_left.strong_count() > 0
     }
 
     /// The client's logged-in account name, if any.

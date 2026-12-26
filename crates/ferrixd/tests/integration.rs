@@ -12549,6 +12549,43 @@ async fn a_client_waits_for_every_code_it_asked_for() {
     assert!(ctx.server.accounts.exists("quick") && !ctx.server.accounts.exists("slow"));
 }
 
+/// It does so for what was on its way when the time was up: one code after
+/// the other is no way to stay without ever connecting.
+#[tokio::test]
+async fn a_client_cannot_stay_by_asking_for_more_and_more_codes() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(2);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = deliver_on_command(dir.path());
+    config.max_per_ip_per_hour = 0;
+    let slow = config.command[2].clone();
+    let second = dir.path().join("second");
+    config.command[2] = format!(
+        "if [ \"$FERRIXD_ACCOUNT\" = second ]; then touch '{}'; exec sleep 20; fi; {slow}",
+        second.display()
+    );
+    ctx.server.registration.set_config(config);
+    let mut gina = Conn::spawn(ctx.clone(), 13543);
+    gina.send("CAP LS 302").await;
+    gina.send("REGISTER first g@example.org first-secret").await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED first").await;
+    tokio::time::sleep(ctx.registration_timeout + Duration::from_millis(500)).await;
+    gina.send("REGISTER second g@example.org second-secret")
+        .await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED second").await;
+    appears(&second).await;
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    // The first is still reported, the second is not waited for.
+    let told = until_closed(&mut gina).await;
+    assert!(
+        told.contains("Could not send the verification code for first"),
+        "{told}"
+    );
+    assert!(told.contains("Registration timeout"), "{told}");
+    // Its code comes nevertheless.
+    assert!(ctx.server.accounts.exists("second"));
+}
+
 /// A new address that cannot be reached is no reason to lose the account.
 #[tokio::test]
 async fn a_failed_mail_to_a_new_address_leaves_the_account() {

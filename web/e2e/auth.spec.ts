@@ -153,6 +153,33 @@ for (const [what, required] of [['before connecting', true], ['while connected',
   });
 }
 
+test('says that the code could not be sent also if both answers come at once', async ({ page, server }) => {
+  const closed = new Ferrixd(server.port + 5, '', 'required = true');
+  await closed.start();
+  try {
+    // Before the screen for the code is there: the server is not that fast.
+    await page.routeWebSocket(/\/irc$/, (socket) => {
+      socket.onMessage((line) => {
+        const account = /^REGISTER (\S+)/.exec(String(line))?.[1];
+        if (account) socket.send(`:srv REGISTER VERIFICATION_REQUIRED ${account} :Sent\r\n:srv FAIL VERIFY DELIVERY_FAILED ${account} :Could not send`);
+      });
+    });
+    await page.goto(closed.url);
+    await page.getByRole('tab', { name: 'Create an account' }).click();
+    await page.locator('#login-account').fill('gus');
+    await page.locator('#login-password').fill(PASSWORD);
+    await page.locator('#login-email').fill('gus@example.org');
+    await page.locator('#login-panel button[type=submit]').click();
+    await expect(page.getByRole('heading', { name: 'The code could not be sent' })).toBeVisible();
+    await expect(page.locator('#verify-code')).toBeHidden();
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
+    await expect(page.locator('#login-email')).toBeVisible();
+    await expect(page.locator('#login-account')).toHaveValue('gus');
+  } finally {
+    await closed.destroy();
+  }
+});
+
 test('takes a code left for later also if codes are new to the server', async ({ page, server }, info) => {
   const mail = info.outputPath('mail');
   const changed = new Ferrixd(server.port + 5, '', 'required = true');
