@@ -293,7 +293,7 @@ pub const WEB_TOKEN_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 pub const UPLOAD_TOKEN_TTL_MS: u64 = 15 * 60 * 1000;
 /// Most live upload tokens one account holds. A client asks for one per
 /// file, and for all files of a batch before the first upload.
-pub const MAX_UPLOAD_TOKENS_PER_ACCOUNT: usize = 32;
+pub const MAX_UPLOAD_TOKENS_PER_ACCOUNT: usize = 256;
 /// Most live tokens (all accounts).
 const MAX_WEB_TOKENS: usize = 100_000;
 /// Most live tokens one account holds; issuing another drops its oldest.
@@ -1329,6 +1329,14 @@ mod tests {
         assert!(tokens.check(&whole).is_some());
         assert!(tokens.check_for(&upload, TokenScope::Upload).is_none());
         assert_eq!(tokens.tokens.len(), MAX_UPLOAD_TOKENS_PER_ACCOUNT + 1);
+        // All of a large batch are there when its first upload begins.
+        let batch: Vec<String> = (0..200)
+            .map(|_| tokens.issue_scoped("bob", 1, now, TokenScope::Upload))
+            .map(|issued| issued.unwrap().0)
+            .collect();
+        let live = |token: &String| tokens.check_for(token, TokenScope::Upload).is_some();
+        assert!(batch.iter().all(live));
+        tokens.revoke_registration("bob", 1, str::to_owned);
         tokens.revoke_registration("alice", 1, str::to_owned);
         assert!(tokens.tokens.is_empty());
     }
