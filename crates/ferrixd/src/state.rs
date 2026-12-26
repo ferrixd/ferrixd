@@ -1858,18 +1858,11 @@ impl Server {
     /// The user logged in to the account `folded`, here or on a linked server.
     #[must_use]
     pub fn user_of_account(&self, folded: &str) -> (Option<Arc<ClientEntry>>, Option<RemoteUser>) {
-        let local = self.clients.iter().find_map(|entry| {
-            if entry.was_killed() || entry.torn_down.load(Ordering::SeqCst) {
-                return None;
-            }
-            let same = {
-                let d = entry.data.lock();
-                d.registered
-                    && !d.service
-                    && d.account.as_deref().is_some_and(|a| self.fold(a) == folded)
-            };
-            same.then(|| entry.clone())
-        });
+        let local = self
+            .clients
+            .iter()
+            .find(|entry| self.is_user_of(entry, folded))
+            .map(|entry| entry.clone());
         let remote = local.is_none().then(|| {
             self.remote_users
                 .iter()
@@ -1881,6 +1874,24 @@ impl Server {
                 .map(|user| user.clone())
         });
         (local, remote.flatten())
+    }
+
+    /// Everyone on this server who is logged in to the account `folded`:
+    /// several users if they have different nicks.
+    fn local_users_of_account(&self, folded: &str) -> Vec<Arc<ClientEntry>> {
+        self.clients
+            .iter()
+            .filter(|entry| self.is_user_of(entry, folded))
+            .map(|entry| entry.clone())
+            .collect()
+    }
+
+    fn is_user_of(&self, entry: &ClientEntry, folded: &str) -> bool {
+        if entry.was_killed() || entry.torn_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let d = entry.data.lock();
+        d.registered && !d.service && d.account.as_deref().is_some_and(|a| self.fold(a) == folded)
     }
 
     /// Set the `[multiclient]` policy (config apply, tests).
@@ -2410,11 +2421,13 @@ impl Server {
         let folded = self.fold(&message.target);
         let silences =
             |user: &ClientEntry, source: &str| user.silences(source, self.info.casemapping);
-        message.withheld_from = self
-            .user_of_account(&folded)
-            .0
-            .filter(|user| silences(user, &message.source))
-            .map(|user| self.client_dm_identity(&user));
+        // (Users of one account share its history: it is withheld only if
+        // all of them ignore the sender.)
+        let users = self.local_users_of_account(&folded);
+        message.withheld_from = users
+            .first()
+            .filter(|_| users.iter().all(|user| silences(user, &message.source)))
+            .map(|user| self.client_dm_identity(user));
         let message = Arc::new(message);
         self.history
             .record(&self.kept_key(&account, &folded), message.clone());
@@ -2433,10 +2446,10 @@ impl Server {
         };
         // Whoever has logged in since gets it now. (Looked up once it is
         // stored: who comes later finds it in the history.)
-        if let Some(user) = self.user_of_account(&folded).0
-            && !silences(&user, &message.source)
-        {
-            crate::deliver::to_client(&user, &event_to(&user.nick()));
+        for user in self.local_users_of_account(&folded) {
+            if !silences(&user, &message.source) {
+                crate::deliver::to_client(&user, &event_to(&user.nick()));
+            }
         }
         if message.kind == crate::history::MessageKind::PrivMsg && message.withheld_from.is_none() {
             let mut caps = crate::cap::CapSet::empty();
@@ -12661,6 +12674,56 @@ mod tests {
         assert!(!drain_mailbox(&mut rx).contains(&sealed));
         let stored = server.history.find(&server.kept_key("alice", "bob"), "m3");
         assert_eq!(stored.unwrap().withheld_from.as_deref(), Some("a:bob"));
+    }
+
+    #[test]
+    fn a_kept_message_reaches_every_user_of_the_account() {
+        let server = test_server();
+        server
+            .accounts
+            .register("bob", "a-password", None, None)
+            .unwrap();
+        let login = |id: u64, nick: &str, account: &str| {
+            let (user, rx) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
+            {
+                let mut d = user.data.lock();
+                d.nick = nick.to_owned();
+                d.registered = true;
+                d.account = Some(account.to_owned());
+            }
+            let mut caps = CapSet::empty();
+            caps.insert(crate::cap::Cap::MessageTags);
+            user.set_caps(caps);
+            server.claim_nick(nick, &user);
+            (user, rx)
+        };
+        let (phone, mut phone_rx) = login(1, "bob-phone", "bob");
+        let (desk, mut desk_rx) = login(2, "bob-desk", "Bob");
+        let (_carol, mut carol_rx) = login(3, "carol", "carol");
+        let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+        let keep = |id: &str| {
+            server.keep_remote_sealed("2BB", kept_message(id, &sealed), &sealed, &Bytes::new());
+            let stored = server.history.find(&server.kept_key("alice", "bob"), id);
+            stored.unwrap().withheld_from.clone()
+        };
+        assert_eq!(keep("m1"), None);
+        for (rx, nick) in [(&mut phone_rx, "bob-phone"), (&mut desk_rx, "bob-desk")] {
+            let got = drain_mailbox(rx);
+            assert_eq!(got.matches("msgid=m1").count(), 1, "{nick}: {got}");
+            assert!(got.contains(&format!("PRIVMSG {nick} :")), "{got}");
+        }
+        // One of them ignores the sender: the other one still gets it, also
+        // from the history.
+        phone.data.lock().silence.insert("alice!*@*".to_owned());
+        assert_eq!(keep("m2"), None);
+        assert!(!drain_mailbox(&mut phone_rx).contains("msgid=m2"));
+        assert!(drain_mailbox(&mut desk_rx).contains("msgid=m2"));
+        // Both do.
+        desk.data.lock().silence.insert("alice!*@*".to_owned());
+        assert_eq!(keep("m3").as_deref(), Some("a:bob"));
+        for rx in [&mut phone_rx, &mut desk_rx, &mut carol_rx] {
+            assert!(!drain_mailbox(rx).contains(&sealed));
+        }
     }
 
     #[test]
