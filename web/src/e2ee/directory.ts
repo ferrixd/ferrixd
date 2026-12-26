@@ -99,10 +99,13 @@ export class ServerDirectory implements Directory {
             question.fail(refused(msg));
             return true;
           }
-          return read(msg, (value) => {
+          const mine = read(msg, (value) => {
             end();
             resolve(value);
           });
+          // More of it may take as long again.
+          if (mine && this.questions.has(question)) expect();
+          return mine;
         },
         fail: (err) => {
           end();
@@ -113,14 +116,15 @@ export class ServerDirectory implements Directory {
       // still awaited for a while, or the next question would take it for its
       // own.
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const sent = () => {
+      const expect = () => {
+        clearTimeout(timer);
         timer = setTimeout(() => {
           reject(new KeysRefused('TIMEOUT', 'The server did not answer'));
           timer = setTimeout(end, LATE_MS);
         }, TIMEOUT_MS);
       };
       this.questions.add(question);
-      if (!send({ sent })) question.fail(new KeysRefused('CLOSED', 'Not connected'));
+      if (!send({ sent: expect })) question.fail(new KeysRefused('CLOSED', 'Not connected'));
     });
   }
 

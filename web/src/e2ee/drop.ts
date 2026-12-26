@@ -1,26 +1,31 @@
 /** Deleting the databases with a device's keys. Apart from the store itself:
  * a logout needs it also where that was never loaded. */
 
-import { read, write } from '../remember';
+import { write } from '../remember';
 
-/** The databases that are still to be deleted. */
-const KEY = 'ferrix.e2ee.drop';
+/** A database that is still to be deleted: a record of its own, so that tabs
+ * which finish at the same time do not undo each other's. */
+const NOTED = 'ferrix.e2ee.drop ';
 
 const waiting = (): string[] => {
-  const names = read(KEY);
-  return Array.isArray(names) ? names.filter((n): n is string => typeof n === 'string') : [];
+  try {
+    const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i) ?? '');
+    return keys.filter((key) => key.startsWith(NOTED)).map((key) => key.slice(NOTED.length));
+  } catch {
+    // The storage is blocked: nothing was noted.
+    return [];
+  }
 };
 
 /** `name` has to go, even if this page ends before it is gone: the next one
  * goes on with it (`finishDrops`). */
 export function dropLater(name: string): void {
-  write(KEY, [...new Set([...waiting(), name])]);
+  write(NOTED + name, true);
 }
 
 /** `name` is gone, or in use again. */
 export function dropSettled(name: string): void {
-  const left = waiting().filter((n) => n !== name);
-  write(KEY, left.length ? left : undefined);
+  write(NOTED + name, undefined);
 }
 
 /** Delete the database `name`, with the keys of a device in it. */

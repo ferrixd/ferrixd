@@ -37,12 +37,38 @@ export const test = base.extend<Fixtures, { server: Ferrixd }>({
     for (const user of users) user.close();
   },
   noErrors: [
-    async ({ browser }, use) => {
+    async ({ browser }, use, info) => {
       const errors: string[] = [];
-      const watch = (context: BrowserContext) => context.on('page', (page) => page.on('pageerror', (e) => errors.push(e.message)));
+      // What happened, for the log of a test that fails: warnings, and the
+      // commands (without what is in them) about encryption keys.
+      const story: string[] = [];
+      const start = Date.now();
+      let pages = 0;
+      const watch = (context: BrowserContext) =>
+        context.on('page', (page) => {
+          const id = ++pages;
+          let last = '';
+          const tell = (text: string) => {
+            if (text !== last) story.push(`${((Date.now() - start) / 1000).toFixed(2)} page ${id}: ${text.slice(0, 200)}`);
+            last = text;
+          };
+          page.on('pageerror', (e) => errors.push(e.message));
+          page.on('console', (m) => ['warning', 'error'].includes(m.type()) && tell(m.text()));
+          page.on('websocket', (socket) => {
+            tell('connected');
+            const see = (way: string) => ({ payload }: { payload: string | Buffer }) => {
+              const verb = /(?:^|\s)((?:FAIL )?KEYS [A-Z_]+|REGISTER SUCCESS|90[01] )/.exec(String(payload))?.[1];
+              if (verb) tell(`${way} ${verb}`);
+            };
+            socket.on('framesent', see('>'));
+            socket.on('framereceived', see('<'));
+            socket.on('close', () => tell('disconnected'));
+          });
+        });
       browser.on('context', watch);
       await use();
       browser.off('context', watch);
+      if (info.status !== info.expectedStatus) console.log(`${info.title}:\n${story.slice(-150).join('\n')}`);
       // Whatever a test looks at: nothing may throw meanwhile.
       expect(errors).toEqual([]);
     },

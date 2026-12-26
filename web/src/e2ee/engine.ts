@@ -128,6 +128,10 @@ interface Sending {
   members: string;
   count: number;
   made: number;
+  /** Members (`account/device`) that are not in it: their published keys
+   * could not be used when they were last asked for (`tried`). */
+  left?: string[];
+  tried?: number;
 }
 
 interface GroupMeta {
@@ -168,6 +172,8 @@ const MAX_WRONG = 3;
 const LEAVE_MS = 5000;
 /** A handshake that could not be asked for again is not tried sooner. */
 const ASK_AGAIN_MS = 60_000;
+/** Devices whose keys were of no use are not asked for theirs sooner. */
+const LEFT_MS = 10 * 60_000;
 /** Bundles fetched at the same time. */
 const PARALLEL = 8;
 
@@ -190,6 +196,8 @@ export class Engine {
   private again = false;
   /** Until when these groups are not asked for again. */
   private readonly renewed = new Map<string, number>();
+  /** Accounts that published keys which were not looked at yet. */
+  private readonly fresh = new Set<string>();
 
   constructor(
     readonly mls: Mls,
@@ -712,17 +720,37 @@ export class Engine {
     });
   }
 
+  /** The server says that `account` published keys. */
+  published(account: string): void {
+    this.fresh.add(account);
+  }
+
+  /** Whether one of the members left out of `current` can be let in now. */
+  private async lateMember(key: string, current: Sending, members: readonly { account: string; device: string; key: string }[]): Promise<boolean> {
+    const left = members.filter((m) => current.left?.includes(`${m.account}/${m.device}`));
+    if (!left.length || (this.now() - (current.tried ?? current.made) < LEFT_MS && !left.some((m) => this.fresh.has(m.account)))) return false;
+    for (const { account } of left) this.fresh.delete(account);
+    // (No answer is no reason to send nothing to the others.)
+    if ((await this.packages(left).catch(() => [])).length) return true;
+    current.tried = this.now();
+    await this.store.write([[key, current]]);
+    return false;
+  }
+
   /** The group to send in: the one there is, or a new one. */
   private async sendingGroup(me: Me, place: Place, members: readonly { account: string; device: string; key: string }[], strict: boolean): Promise<Sending> {
     const key = `send/${placeKey(place)}`;
     const wanted = members.map((m) => `${m.account}/${m.device}`).sort().join(' ');
     const now = this.now();
     const current = await this.store.get<Sending>(key);
-    if (current && current.members === wanted && current.count < MAX_MESSAGES && now - current.made < GROUP_AGE) return current;
+    if (current && current.members === wanted && current.count < MAX_MESSAGES && now - current.made < GROUP_AGE && !(await this.lateMember(key, current, members))) return current;
+    for (const { account } of members) this.fresh.delete(account);
     const { group, state, welcome, admitted } = await this.mls.createGroup(this.credential(me), this.deviceKey(me), await this.packages(members));
     const left = strict && members.find((m) => m.account !== me.account && !admitted.some((p) => p.credential.account === m.account));
     if (left) throw new SealError('nobody', left.account);
-    const sending: Sending = { group, members: wanted, count: 0, made: now };
+    const names = new Set(admitted.map(nameOf));
+    const out = members.map((m) => `${m.account}/${m.device}`).filter((name) => !names.has(name));
+    const sending: Sending = { group, members: wanted, count: 0, made: now, ...(out.length ? { left: out } : {}) };
     // The handshake first: a message nobody has the keys for is lost.
     if (welcome) await this.directory.send(admitted.map(nameOf), encodeLetter(welcome));
     await this.store.write([[key, sending], [`s/${group}`, state], ...(current ? [[`s/${current.group}`, undefined] as Change] : [])]);
@@ -816,12 +844,12 @@ export class Engine {
   }
 
   /** The newest messages that contain all of `words`. */
-  async search(words: readonly string[], filter: { to?: Place; nick?: string }, limit: number): Promise<Kept[]> {
+  async search(words: readonly string[], filter: { to?: readonly Place[]; nick?: string }, limit: number): Promise<Kept[]> {
     const wanted = words.map((w) => w.toLocaleLowerCase()).filter(Boolean);
     const found = (await this.store.list<Kept>('m/')).map(([, kept]) => kept).filter((kept) => {
       const text = kept.content.text?.toLocaleLowerCase();
       if (!text || kept.bad || !kept.id) return false;
-      if (filter.to && !samePlace(kept.content.to, filter.to)) return false;
+      if (filter.to && !filter.to.some((place) => samePlace(kept.content.to, place))) return false;
       if (filter.nick && kept.nick?.toLowerCase() !== filter.nick.toLowerCase()) return false;
       return wanted.every((w) => text.includes(w));
     });

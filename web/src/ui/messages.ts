@@ -1187,7 +1187,7 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
         // closed either.
         const words = arg.split(' ').filter(Boolean);
         const [verb = '', targets = ''] = words.slice(words.findIndex((w) => !/^[@:]/.test(w)));
-        const into = /^(privmsg|notice|tagmsg)$/i.test(verb) && targets.split(',').filter(Boolean).map((name) => chat.conversation(chat.wholeChannel(name))).find((b) => chat.encryption.encrypts(b));
+        const into = /^(privmsg|notice|tagmsg)$/i.test(verb) && targets.split(',').filter(Boolean).map((name) => chat.conversation(chat.wholeChannel(name))).find((b) => chat.encryption.encrypts(b) || chat.encryption.undecided(b));
         if (into) throw new Error(t('crypt.raw', { target: into.name.peek() }));
         const trailing = arg.indexOf(' :');
         if (trailing !== -1) {

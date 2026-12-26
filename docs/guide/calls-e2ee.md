@@ -532,8 +532,8 @@ up to 4000 characters, as base64url in a tag:
 | `KEYS MAIL <device>` | `@ferrix.chat/data=<piece> KEYS LETTER <device> <id> <sender> <n>/<m>` each, then `KEYS ENDMAIL <device> <+\|.> <prekeys-left>`; `+`: ask again after acknowledging, there is more |
 | `KEYS ACK <device> <id> [<id>…]` | none; the server deletes these letters |
 
-A letter is deleted after 30 days, or as the oldest when more than 256 wait for a
-device.
+A letter is deleted after 30 days. When more than 256 wait for a device, the oldest one
+of the sender with the most letters goes, so nobody can push out what others sent.
 
 Errors are `FAIL KEYS <code>`: `ACCOUNT_REQUIRED`, `INVALID_BUNDLE`, `INVALID_DATA`,
 `TOO_MANY_DEVICES`, `TOO_MANY_PREKEYS`, `TOO_MANY_RECIPIENTS`, `NOTHING_TO_SEND`, `NO_SUCH_DEVICE`,
@@ -545,14 +545,17 @@ anyone may fetch a bundle (rate-limited), as in Signal.
 **Messages** carry their ciphertext in the tag `+ferrix.chat/e2ee`. The server replaces their
 text with `[Encrypted message: this client cannot show it]` and removes tags that say
 something about the content. The [search index](/guide/history#searching-history) never contains them, and
-neither the older form, a text that starts with `ferrix-e2ee:`. Only clients that negotiated
-`ferrix.chat/e2ee` get the ciphertext. An encrypted direct message to an account that is not
-logged in, but has published keys, is kept in the history for it.
+neither the older form, a text that starts with `ferrix-e2ee:`. The ciphertext goes to every
+client that negotiated `message-tags`; others get only the replacement text. An encrypted direct
+message to an account that is not logged in, but has published keys, is kept in the history for
+it, on every server linked at that moment.
 
 The directory is persisted with `[persistence]`, as is the mailbox, and synced network-wide
 over S2S. A removed device leaves a tombstone, so a stale copy from a server that missed the
 removal (e.g. across a netsplit) cannot bring it back. Dropping an account removes its
-devices. Other servers hand out only the signed prekey, not one-time prekeys.
+devices. One-time prekeys longer than 512 characters, and those of a
+device whose keys do not fit one link line, stay on the server they were published on: other
+servers hand out only the signed prekey of such a device.
 
 ::: warning Experimental
 The wire format may change to follow the IRCv3 end-to-end encryption work once that

@@ -749,6 +749,103 @@ async fn end_to_end_encryption_spans_the_network() {
     }
 }
 
+/// An encrypted message for an account that is away waits on every server:
+/// nobody knows where the account logs in. So does its deletion.
+#[tokio::test]
+async fn an_encrypted_message_waits_wherever_the_account_logs_in() {
+    let mut net = Net::new(3).await;
+    for node in &net.nodes {
+        node.server.keys.set_config(ferrixd::config::E2eeConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    for name in ["alice", "bob"] {
+        let mut c = net.client(0, &format!("{name}-new")).await;
+        c.run(&format!("NICK {name}")).await;
+        c.run(&format!("REGISTER * * {}", pw("secret-pass-1")))
+            .await;
+        if name == "bob" {
+            c.run("CAP REQ ferrix.chat/e2ee").await;
+            c.run(r#"KEYS PUBLISH phone :{"identity_key":"SWQ","signed_prekey":"U1BL","signature":"U2ln"}"#)
+                .await;
+        }
+        c.send("QUIT").await;
+        c.expect("ERROR").await;
+    }
+    net.converged().await;
+    wait_for("the keys to arrive", || {
+        net.nodes
+            .iter()
+            .all(|n| !n.server.keys.devices("bob").is_empty())
+    })
+    .await;
+    let caps = "CAP REQ :message-tags server-time batch account-tag echo-message \
+                draft/chathistory draft/message-redaction ferrix.chat/e2ee";
+    let mut alice = net.sasl_client(0, "alice", pw("secret-pass-1")).await;
+    alice.run(caps).await;
+    net.converged().await;
+    let sealed = |mark: &str| format!("1:AAEAAh{mark}{}", "A".repeat(60));
+    let mut ids = Vec::new();
+    for (mark, command) in [("one", "PRIVMSG"), ("two", "NOTICE")] {
+        alice
+            .send(&format!(
+                "@+ferrix.chat/e2ee={} {command} bob :hidden",
+                sealed(mark)
+            ))
+            .await;
+        let echo = alice.expect(&format!("{command} bob")).await;
+        let line = echo
+            .lines()
+            .find(|l| l.contains(&sealed(mark)))
+            .unwrap()
+            .to_owned();
+        let id = line.split("msgid=").nth(1).unwrap();
+        ids.push(id.split([';', ' ']).next().unwrap().to_owned());
+    }
+    // Plain text is not kept for anybody.
+    assert!(alice.run("PRIVMSG bob :plain").await.contains(" 401 "));
+    let key = ferrixd::history::pair_key("a:alice", "a:bob");
+    let servers: Vec<_> = net.nodes.iter().map(|n| n.server.clone()).collect();
+    let kept = |node: usize| {
+        servers[node]
+            .history
+            .latest(&key, &ferrixd::history::Selector::Latest, 50, true)
+    };
+    wait_for("the messages to arrive", || {
+        (0..3).all(|n| kept(n).len() == 2)
+    })
+    .await;
+    for node in 1..3 {
+        for (here, there) in kept(node).iter().zip(kept(0).iter()) {
+            assert_eq!(format!("{here:?}"), format!("{there:?}"));
+        }
+    }
+    let mut bob = net.sasl_client(2, "bob", pw("secret-pass-1")).await;
+    bob.run(caps).await;
+    let got = bob.run("CHATHISTORY LATEST alice * 10").await;
+    for (mark, id) in [("one", &ids[0]), ("two", &ids[1])] {
+        assert!(got.contains(&sealed(mark)) && got.contains(id), "{got}");
+    }
+    assert!(got.contains("account=alice"), "{got}");
+    assert!(
+        !got.contains("hidden") && got.contains(ferrixd::e2ee::FALLBACK_TEXT),
+        "{got}"
+    );
+    bob.send("QUIT").await;
+    bob.expect("ERROR").await;
+    net.converged().await;
+
+    // Taken back while nobody is there: gone everywhere.
+    alice.run(&format!("REDACT bob {}", ids[0])).await;
+    wait_for("the deletion to arrive", || {
+        (0..3).all(|n| kept(n).iter().map(|m| &m.msgid).eq([&ids[1]]))
+    })
+    .await;
+}
+
 /// Log a registered connection in to `account`.
 async fn log_in(conn: &mut Conn, account: &str, password: &str) {
     conn.run("CAP REQ :sasl").await;

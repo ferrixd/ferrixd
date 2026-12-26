@@ -664,6 +664,36 @@ where
                     server.forward_to_links(peer_sid, &raw);
                 }
             }
+            LinkMessage::KeptMessage {
+                msgid,
+                time_ms,
+                source,
+                account,
+                target,
+                notice,
+                bot,
+                sealed,
+            } => {
+                let kind = if notice {
+                    crate::history::MessageKind::Notice
+                } else {
+                    crate::history::MessageKind::PrivMsg
+                };
+                let message = crate::history::StoredMessage {
+                    withheld_from: None,
+                    bot,
+                    msgid,
+                    time_ms: time_ms.min(crate::state::now_millis()),
+                    source,
+                    account: Some(account),
+                    kind,
+                    target,
+                    text: crate::e2ee::stored_text("", Some(&sealed)),
+                };
+                if server.keep_remote_sealed(message, &sealed) {
+                    server.forward_to_links(peer_sid, &raw);
+                }
+            }
             LinkMessage::CallSync { id, channel, state } => {
                 crate::calls::on_link_sync(server, peer_sid, &id, &channel, &state, &raw);
             }

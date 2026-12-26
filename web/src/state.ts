@@ -844,7 +844,11 @@ export class Chat {
   // ----- encrypted messages ---------------------------------------------------
 
   /** Decrypt `lines` of `buffer`; those that cannot be read say why. */
-  private async openLines(buffer: Buffer, lines: readonly Line[], live = false): Promise<Line[]> {
+  private openLines(buffer: Buffer, lines: readonly Line[], live = false): Promise<Line[]> {
+    return this.encryption.whileReading(buffer, this.openLinesNow(buffer, lines, live));
+  }
+
+  private async openLinesNow(buffer: Buffer, lines: readonly Line[], live: boolean): Promise<Line[]> {
     const wanted = lines.map(({ crypt, ...line }) => ({ ...line, value: crypt?.value ?? '' }));
     const opened = await this.encryption.open(buffer, wanted, live);
     const newest = lines.findLast((_, i) => ['open', 'unknown'].includes(opened[i]?.crypt.state ?? ''));
@@ -1460,7 +1464,10 @@ export class Chat {
     const known = new Set(buffer.lines.peek().map((l) => l.msgid));
     batch(() => {
       const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0);
-      for (const id of deletedIn(buffer.lines.peek(), page, until)) buffer.update(id, redacted);
+      for (const id of deletedIn(buffer.lines.peek(), page, until)) {
+        buffer.update(id, redacted);
+        this.encryption.forget(id);
+      }
       const lines = this.readPage(buffer, b.messages, kind === 'restart');
       this.placePage(buffer, { kind, lines, page, gap, full: page.length >= HISTORY_PAGE && !ended, lost: kind === 'after' && !page.length && !ended });
       if (buffer.latestNext && !buffer.request) this.toLatest(buffer);
@@ -1696,14 +1703,22 @@ export class Chat {
    */
   say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => boolean | void, action = isAction(text), sealed = false): void {
     const how = sealed ? 'seal' : this.encryption.decide(buffer);
+    const message: Outgoing = { id: ++this.nextOutgoing, text, time: Date.now(), tags: extraTags, action, state: 'sending', reason: '', unconfirmed: false, missing: [], ...(replyTo ? { replyTo } : {}), ...(how === 'seal' ? { sealed: true } : {}) };
     if (how === 'ask') {
-      void this.encryption.settle(buffer).then(() => this.say(buffer, text, replyTo, extraTags, unsent, action));
+      // Shown as on its way meanwhile; the user may take it back.
+      const { id } = message;
+      buffer.outgoing.value = [...buffer.outgoing.peek(), message];
+      const goOn = () => {
+        if (!buffer.outgoing.peek().some((o) => o.id === id)) return;
+        this.discard(buffer, id);
+        this.say(buffer, text, replyTo, extraTags, unsent, action);
+      };
+      void this.encryption.decided(buffer).then(goOn, goOn);
       return;
     }
     const seal = how === 'seal';
     const target = buffer.name.peek();
-    const id = ++this.nextOutgoing;
-    const message: Outgoing = { id, text, time: Date.now(), tags: extraTags, action, state: 'sending', reason: '', unconfirmed: false, missing: [], ...(replyTo ? { replyTo } : {}), ...(seal ? { sealed: true } : {}) };
+    const { id } = message;
     const tracked = seal || (this.client.has('echo-message') && this.client.has('labeled-response'));
     if (tracked) buffer.outgoing.value = [...buffer.outgoing.peek(), message];
     const parts: string[] = [];
@@ -1831,6 +1846,10 @@ export class Chat {
 
   /** React with `emoji`, or take my reaction back when I already gave it. */
   react(buffer: Buffer, msgid: string, emoji: string): void {
+    if (this.encryption.undecided(buffer)) {
+      void this.encryption.decided(buffer).then(() => this.react(buffer, msgid, emoji));
+      return;
+    }
     const me = this.client.nick.peek();
     const line = buffer.lines.peek().find((l) => l.msgid === msgid);
     const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;

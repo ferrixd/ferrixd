@@ -5409,6 +5409,44 @@ async fn encrypted_messages_show_no_text_to_anyone_who_cannot_read_them() {
     b.expect(&three).await;
 }
 
+/// Text is text, also when it reads like what the history keeps for a
+/// ciphertext.
+#[tokio::test]
+async fn a_text_that_looks_like_a_stored_ciphertext_stays_as_it_is() {
+    for enabled in [true, false] {
+        let ctx = calls_context(60);
+        if !enabled {
+            ctx.server
+                .keys
+                .set_config(ferrixd::config::E2eeConfig::default());
+        }
+        let mut a = Conn::spawn(ctx.clone(), 9996);
+        a.register_caps(
+            "alice",
+            "message-tags server-time batch draft/chathistory draft/multiline",
+        )
+        .await;
+        a.send("JOIN #room").await;
+        a.expect("366").await;
+        let one = format!("ferrix-e2ee:{}", ciphertext("one"));
+        a.send(&format!("PRIVMSG #room :{one}")).await;
+        a.send("BATCH +m draft/multiline #room").await;
+        a.send(&format!("@batch=m PRIVMSG #room :{one}")).await;
+        a.send("@batch=m PRIVMSG #room :and more").await;
+        a.send("BATCH -m").await;
+        a.sync().await;
+        a.send("CHATHISTORY LATEST #room * 10").await;
+        let mut got = a.expect("BATCH +").await;
+        got.push_str(&a.sync().await);
+        assert!(got.matches(&format!(":{one}")).count() >= 2, "{got}");
+        assert!(got.contains(":and more"), "{got}");
+        assert!(
+            !got.contains(SEALED_TEXT) && !got.contains("+ferrix.chat/e2ee"),
+            "{got}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_channel_that_requires_encryption_refuses_plaintext() {
     let ctx = calls_context(60);

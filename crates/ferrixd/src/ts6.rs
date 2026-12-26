@@ -1402,6 +1402,7 @@ pub fn encode_outbound(
         | LinkMessage::KeyMail { .. }
         | LinkMessage::KeyMailData { .. }
         | LinkMessage::KeyMailAck { .. }
+        | LinkMessage::KeptMessage { .. }
         | LinkMessage::CallSync { .. }
         | LinkMessage::CallEnd { .. }
         | LinkMessage::CallParticipant { .. }

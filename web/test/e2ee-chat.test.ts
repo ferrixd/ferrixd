@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { Engine } from '../src/e2ee/engine';
 import { FALLBACK_TEXT, MESSAGE_TAG, type Place, dmPlace } from '../src/e2ee/wire';
-import { dropDatabase, dropLater, finishDrops } from '../src/e2ee/drop';
+import { dropDatabase, dropLater, dropSettled, finishDrops } from '../src/e2ee/drop';
 import { forgetEncryption } from '../src/encryption';
 import type { Message } from '../src/irc/message';
 import type { Chat } from '../src/state';
@@ -417,7 +417,8 @@ describe('keys that are not deleted in time', () => {
     });
     return asked;
   };
-  const left = () => JSON.parse(localStorage.getItem('ferrix.e2ee.drop') ?? '[]') as string[];
+  const noted = 'ferrix.e2ee.drop ';
+  const left = () => Object.keys({ ...localStorage }).filter((k) => k.startsWith(noted)).map((k) => k.slice(noted.length)).sort();
   beforeEach(() => void vi.spyOn(console, 'warn').mockImplementation(() => undefined));
   afterEach(() => {
     vi.useRealTimers();
@@ -456,10 +457,29 @@ describe('keys that are not deleted in time', () => {
     expect(left()).toEqual(['one', 'two']);
     const asked = slow();
     const finished = finishDrops();
-    asked[0]!.done(new Error('no'));
-    asked[1]!.done();
+    asked.find((a) => a.name === 'one')!.done(new Error('no'));
+    asked.find((a) => a.name === 'two')!.done();
     await finished;
     expect(left()).toEqual(['one']);
+  });
+
+  test('stay noted when another tab finishes one at the same moment', () => {
+    dropLater('ours');
+    // Whatever this tab has read of the notes, the other one adds its own
+    // right after.
+    const { getItem } = Storage.prototype;
+    let other = () => {
+      other = () => undefined;
+      dropLater('theirs');
+    };
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
+      const value = getItem.call(this, key);
+      if (key.startsWith('ferrix.e2ee.drop')) other();
+      return value;
+    });
+    dropSettled('ours');
+    other();
+    expect(left()).toEqual(['theirs']);
   });
 
   test('are not noted after a logout that worked, nor once in use again', async () => {
@@ -476,13 +496,24 @@ describe('keys that are not deleted in time', () => {
     expect(left()).toEqual(['of somebody else']);
   });
 
-  test('nonsense in the storage is not deleted', async () => {
+  test('nothing else in the storage is taken for one', async () => {
     const asked = slow();
-    for (const stored of ['7', '{"a":1}', '[1,null]', 'x{']) {
-      localStorage.setItem('ferrix.e2ee.drop', stored);
-      await finishDrops();
-    }
+    for (const key of ['ferrix.e2ee.drop', 'ferrix.e2ee', 'ferrix.e2ee.dropped x', 'x ferrix.e2ee.drop y']) localStorage.setItem(key, '["a"]');
+    await finishDrops();
     expect(asked).toEqual([]);
+  });
+
+  test('are deleted also where nothing can be noted', async () => {
+    const refuse = () => {
+      throw new Error('blocked');
+    };
+    vi.stubGlobal('localStorage', { getItem: refuse, setItem: refuse, removeItem: refuse, key: refuse, get length() { return refuse(); } });
+    const asked = slow();
+    const gone = dropDatabase('one');
+    asked[0]!.done();
+    await gone;
+    await finishDrops();
+    expect(asked).toHaveLength(1);
   });
 });
 
@@ -543,4 +574,185 @@ test('a logout deletes the keys also while the encryption is starting', async ()
   const destroy = vi.spyOn(mine.store, 'destroy');
   expect(await chat.encryption.leave(false)).toBe(true);
   expect(destroy).toHaveBeenCalled();
+});
+
+describe('while the first encrypted message is being read', () => {
+  /** Holds back what the engine reads. */
+  const slow = (mine: Engine) => {
+    const open = mine.open.bind(mine);
+    let go = () => undefined as void;
+    const held = new Promise<void>((resolve) => (go = resolve));
+    vi.spyOn(mine, 'open').mockImplementation(async (...args) => (await held, open(...args)));
+    return () => go();
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  test('nothing goes out readable, and what was written goes out encrypted', async () => {
+    const network = new Network();
+    const bob = await device(network, 'bob');
+    const { chat, feed, hear, out, texts, mine } = await setup(network);
+    feed(':me!u@h JOIN #room', '@account=bob :bob!u@h JOIN #room bob :Bob');
+    const room = chat.find('#room')!;
+    room.members.value = new Map([['bob', { nick: 'bob', prefix: '', account: 'bob' }], ['me', { nick: 'me', prefix: '', account: 'me' }]] as never);
+    feed('@msgid=p;account=bob :bob!u@h PRIVMSG #room :in the open');
+    const go = slow(mine);
+    await hear(bob, 'bob', '#room', 'psst', '#room');
+    chat.say(room, 'top secret');
+    chat.say(room, 'the second one');
+    chat.react(room, 'p', '👍');
+    expect(() => command(chat, room, 'raw PRIVMSG #room :x')).toThrow();
+    await settled();
+    expect(out()).toEqual([]);
+    // It is seen to be on its way.
+    expect(room.outgoing.value.map((o) => o.text)).toEqual(['top secret', 'the second one']);
+    go();
+    await vi.waitFor(() => expect(texts('#room')).toEqual(['in the open', 'open: psst', 'open: top secret', 'open: the second one']));
+    await vi.waitFor(() => expect(out()).toHaveLength(3));
+    for (const line of out()) expect(line).toContain(MESSAGE_TAG);
+    expect(out().join()).not.toMatch(/secret|second|👍/);
+    expect(room.outgoing.value).toEqual([]);
+  });
+
+  test('what was taken back meanwhile does not go out', async () => {
+    const network = new Network();
+    const bob = await device(network, 'bob');
+    const { chat, hear, out, mine } = await setup(network);
+    const buffer = query(chat, 'bob');
+    const go = slow(mine);
+    await hear(bob, 'bob', ME_BOB, 'psst');
+    chat.say(buffer, 'top secret');
+    chat.discard(buffer, buffer.outgoing.value[0]!.id);
+    go();
+    await chat.encryption.idle();
+    await settled();
+    expect(out()).toEqual([]);
+  });
+
+  test('one that is not for here changes nothing: it goes out as before', async () => {
+    const network = new Network();
+    const bob = await device(network, 'bob');
+    const { chat, feed, hear, out, mine } = await setup(network);
+    feed(':me!u@h JOIN #room');
+    const room = chat.find('#room')!;
+    const go = slow(mine);
+    await hear(bob, 'bob', '#elsewhere', 'psst', '#room');
+    chat.say(room, 'good morning');
+    expect(out()).toEqual([]);
+    go();
+    await vi.waitFor(() => expect(out()).toEqual([expect.stringContaining('PRIVMSG #room :good morning')]));
+    expect(chat.encryption.encrypts(room)).toBe(false);
+  });
+});
+
+describe('when the storage of the browser fails', () => {
+  beforeEach(() => void vi.spyOn(console, 'warn').mockImplementation(() => undefined));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  test('a message is shown as unreadable, and read later', async () => {
+    const network = new Network();
+    const bob = await device(network, 'bob');
+    const { chat, feed, hear, out, texts, mine } = await setup(network);
+    vi.useFakeTimers();
+    const open = mine.open.bind(mine);
+    const failing = vi.spyOn(mine, 'open').mockRejectedValue(new Error('IndexedDB failed'));
+    await hear(bob, 'bob', ME_BOB, 'psst');
+    feed('@msgid=q;account=bob :bob!u@h PRIVMSG me :in the open');
+    await vi.waitFor(() => expect(chat.find('bob')?.lines.value.find((l) => l.crypt)?.crypt?.state).toBe('unknown'));
+    // It is encrypted all the same.
+    const buffer = chat.find('bob')!;
+    expect(chat.encryption.encrypts(buffer)).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(texts('bob').some((l) => l.includes('psst'))).toBe(false);
+    failing.mockImplementation(open);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(texts('bob')).toContain('open: psst'));
+    // Read: nothing is tried any more.
+    failing.mockClear();
+    await vi.advanceTimersByTimeAsync(3_000_000);
+    expect(failing).not.toHaveBeenCalled();
+    expect(out()).toEqual([]);
+  });
+
+  test('it is not tried all the time, nor after a logout', async () => {
+    const network = new Network();
+    const bob = await device(network, 'bob');
+    const { chat, hear, mine } = await setup(network);
+    vi.useFakeTimers();
+    const failing = vi.spyOn(mine, 'open').mockRejectedValue(new Error('IndexedDB failed'));
+    await hear(bob, 'bob', ME_BOB, 'psst');
+    await vi.waitFor(() => expect(chat.find('bob')?.lines.value[0]?.crypt?.state).toBe('unknown'));
+    failing.mockClear();
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(failing.mock.calls.length).toBeGreaterThan(5);
+    expect(failing.mock.calls.length).toBeLessThan(40);
+    await chat.encryption.leave(false);
+    failing.mockClear();
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(failing).not.toHaveBeenCalled();
+  });
+});
+
+describe('names', () => {
+  test.each(['constructor', '__proto__', 'toString'])('%s is a nick like any other', async (nick) => {
+    const network = new Network();
+    await device(network, nick.toLowerCase());
+    const { chat, out, texts } = await setup(network, { online: Object.fromEntries([[nick, nick]]) });
+    const buffer = query(chat, nick);
+    expect(chat.encryption.peerOf(buffer)).toBeUndefined();
+    expect(chat.encryption.stranger(buffer)).toBeUndefined();
+    await chat.encryption.turn(buffer, true);
+    chat.say(buffer, 'top secret');
+    await vi.waitFor(() => expect(texts(nick)).toEqual(['open: top secret']));
+    expect(out()).toHaveLength(1);
+    // Remembered, also by the next page.
+    expect(JSON.parse(localStorage.getItem('ferrix.e2ee')!)).toHaveProperty('me');
+    expect(chat.encryption.peerOf(buffer)).toBe(nick.toLowerCase());
+    chat.encryption.renamed(buffer, nick, 'other');
+    chat.encryption.renamed(buffer, 'other', nick);
+    expect(chat.encryption.peerOf(buffer)).toBe(nick.toLowerCase());
+  });
+
+  test('a renamed channel is searched with what was said before', async () => {
+    const network = new Network();
+    const bob = await device(network, 'bob');
+    const { chat, feed, hear, texts } = await setup(network);
+    feed(':me!u@h JOIN #old');
+    await hear(bob, 'bob', '#old', 'the treasure map', '#old');
+    await vi.waitFor(() => expect(texts('#old')).toEqual(['open: the treasure map']));
+    feed(':srv RENAME #old #New :moved');
+    const buffer = chat.find('#new')!;
+    await hear(bob, 'bob', '#new', 'another treasure', '#New');
+    await vi.waitFor(() => expect(texts('#New')).toHaveLength(2));
+    const found = async (where?: typeof buffer, limit = 10) => (await chat.encryption.search(['treasure'], undefined, where, limit)).map(({ name, kept }) => [name, kept.content.text]);
+    const both = [['#New', 'another treasure'], ['#New', 'the treasure map']];
+    expect(new Set(await found(buffer))).toEqual(new Set(both));
+    expect(new Set(await found())).toEqual(new Set(both));
+    expect(await found(buffer, 1)).toHaveLength(1);
+    // Another channel took the name: what is said there is not from here.
+    feed(':me!u@h JOIN #old');
+    expect((await found(buffer)).map(([, text]) => text)).toEqual(['another treasure']);
+  });
+});
+
+test('a message deleted while one was away is forgotten here, too', async () => {
+  const network = new Network();
+  const bob = await device(network, 'bob');
+  const { chat, feed, hear, mine, texts } = await setup(network);
+  const time = new Date(Date.now() - 1000).toISOString();
+  feed(`@time=${time};msgid=before;account=bob :bob!u@h PRIVMSG me :before`);
+  const id = await hear(bob, 'bob', ME_BOB, 'the treasure map');
+  await vi.waitFor(() => expect(texts('bob')).toEqual(['before', 'open: the treasure map']));
+  const later = new Date(Date.now() + 1000).toISOString();
+  feed(
+    ':srv BATCH +h chathistory bob',
+    `@batch=h;time=${time};msgid=before;account=bob :bob!u@h PRIVMSG me :before`,
+    `@batch=h;time=${later};msgid=after;account=bob :bob!u@h PRIVMSG me :after`,
+    ':srv BATCH -h',
+  );
+  await vi.waitFor(() => expect(chat.find('bob')!.lines.value.find((l) => l.msgid === id)?.redacted).toBe(true));
+  await chat.encryption.idle();
+  expect(await mine.search(['treasure'], {}, 10)).toEqual([]);
 });

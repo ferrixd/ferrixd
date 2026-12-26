@@ -95,7 +95,11 @@ impl SearchIndex {
         // Only messages (PRIVMSG = 0, NOTICE = 1), never membership events.
         sql.push_str(" WHERE h.kind IN (0, 1)");
         // End-to-end encrypted bodies are ciphertext: never search results.
-        sql.push_str(" AND substr(h.body, 1, 12) != 'ferrix-e2ee:'");
+        // (Nor are texts in the form that older clients used for it.)
+        sql.push_str(
+            " AND substr(h.body, 1, 13) != char(13) || 'ferrix-e2ee:' \
+             AND substr(h.body, 1, 12) != 'ferrix-e2ee:'",
+        );
         if let Some(expr) = fts {
             sql.push_str(" AND history_fts MATCH ?");
             args.push(Value::Text(expr));
@@ -303,7 +307,10 @@ mod tests {
             .collect();
         assert_eq!(hits, ["m2"]);
 
-        let limited = Query { limit: 1, ..alice };
+        let limited = Query {
+            limit: 1,
+            ..alice.clone()
+        };
         let hits: Vec<String> = index
             .search(&limited)
             .unwrap()
@@ -311,6 +318,33 @@ mod tests {
             .map(|m| m.msgid)
             .collect();
         assert_eq!(hits, ["m4"], "the newest match wins the limit");
+
+        // Ciphertext is no search result, not by its letters either, nor
+        // with no words at all; a text about it is one.
+        let value = format!("1:AAEAAhborrow{}", "A".repeat(60));
+        let sealed = crate::e2ee::stored_text("", Some(&value));
+        for (n, text) in [
+            (6, sealed.as_str()),
+            (7, "borrow ferrix-e2ee: is what it is called"),
+        ] {
+            let m = msg(n, "bob", "#rust", text);
+            assert!(sink.send(crate::history::PersistOp::Store("#rust".to_owned(), m)));
+        }
+        let (ack, done) = tokio::sync::oneshot::channel();
+        assert!(sink.send(crate::history::PersistOp::Flush(ack)));
+        done.await.unwrap();
+        for text in [None, Some("AAEAAhborrow"), Some("ferrix")] {
+            let hits = index
+                .search(&Query {
+                    after_ms: Some(5),
+                    text: text.map(str::to_owned),
+                    ..alice.clone()
+                })
+                .unwrap();
+            assert!(!hits.iter().any(|m| m.msgid == "m6"), "{text:?}");
+            let found = text != Some("AAEAAhborrow");
+            assert_eq!(hits.iter().any(|m| m.msgid == "m7"), found, "{text:?}");
+        }
     }
 
     #[tokio::test]

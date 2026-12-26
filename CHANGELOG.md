@@ -18,7 +18,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   channel mode `+E` for a channel.
 - **`KEYS` has a mailbox** for handshakes (`TO`, `SEND`, `MAIL`, `ACK`), takes long keys in
   pieces (`DATA`), and reports changed devices (`CHANGED`). Linked servers pass
-  handshakes on with `SKMAIL`, `SKDATA` and `SKACK`; older ones ignore them.
+  handshakes on with `SKMAIL`, `SKDATA` and `SKACK`, and with `SKEPT` encrypted direct
+  messages for an account that is away; older ones ignore them.
 
 ### Changed
 

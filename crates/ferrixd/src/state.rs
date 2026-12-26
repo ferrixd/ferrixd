@@ -2399,6 +2399,67 @@ impl Server {
         done.len()
     }
 
+    /// Keep an encrypted message of `message.account` for the account
+    /// `message.target`, to which nobody is logged in, and wake that
+    /// account's devices.
+    pub fn keep_sealed(&self, message: crate::history::StoredMessage, sealed: &str) {
+        let Some(account) = message.account.clone() else {
+            return;
+        };
+        let line = format!(
+            ":{} {} {} :{}",
+            message.source,
+            message.kind.command(),
+            message.target,
+            crate::e2ee::FALLBACK_TEXT
+        );
+        let event = crate::deliver::Event::new(line)
+            .with_time(format_server_time(message.time_ms))
+            .with_account(Some(account.clone()))
+            .with_bot(message.bot)
+            .with_msgid(message.msgid.clone())
+            .with_client_tags(format!("{}={sealed}", crate::e2ee::MESSAGE_TAG));
+        let target = message.target.clone();
+        let wakes = message.kind == crate::history::MessageKind::PrivMsg;
+        self.history
+            .record(&self.kept_key(&account, &target), Arc::new(message));
+        if wakes {
+            let mut caps = crate::cap::CapSet::empty();
+            for cap in [
+                crate::cap::Cap::MessageTags,
+                crate::cap::Cap::ServerTime,
+                crate::cap::Cap::AccountTag,
+            ] {
+                caps.insert(cap);
+            }
+            self.push_to_account(&target, caps, &event, Some(&account));
+        }
+    }
+
+    /// The history of the direct messages between two accounts.
+    fn kept_key(&self, a: &str, b: &str) -> String {
+        let party = |account: &str| format!("a:{}", self.fold(account));
+        crate::history::pair_key(&party(a), &party(b))
+    }
+
+    /// A peer's `SKEPT`. Returns whether it is to be passed on: not one that
+    /// is here already, or that is no ciphertext.
+    pub fn keep_remote_sealed(&self, message: crate::history::StoredMessage, sealed: &str) -> bool {
+        let Some(account) = message.account.as_deref() else {
+            return false;
+        };
+        let key = self.kept_key(account, &message.target);
+        if !crate::e2ee::valid_message(sealed) || self.history.find(&key, &message.msgid).is_some()
+        {
+            return false;
+        }
+        // (An account this server does not know has no history here.)
+        if self.accounts.exists(&message.target) {
+            self.keep_sealed(message, sealed);
+        }
+        true
+    }
+
     /// A peer's `SKACK`. Returns whether it changed anything here.
     pub fn apply_remote_key_ack(&self, device: &str, ids: &str) -> bool {
         let Some(device) = crate::mailbox::parse_device(device) else {
@@ -9231,6 +9292,13 @@ impl Server {
         }
     }
 
+    /// The history of the conversation a peer's redaction is for: also with
+    /// an account nobody is logged in to (see [`Self::keep_sealed`]).
+    fn redacted_dm_key(&self, mask: &str, target: &str) -> String {
+        let nick = mask.split('!').next().unwrap_or(mask);
+        crate::history::pair_key(&self.dm_identity(nick), &self.dm_identity_lookup(target))
+    }
+
     /// Apply a message redaction arriving over a link: delete the message from
     /// local history and tell capable local clients (draft/message-redaction).
     pub fn remote_redact(&self, source: &str, target: &str, msgid: &str, reason: &str) {
@@ -9245,7 +9313,7 @@ impl Server {
         let key = if self.is_channel(base) {
             self.fold(base)
         } else {
-            self.dm_key(mask.split('!').next().unwrap_or(&mask), target)
+            self.redacted_dm_key(&mask, target)
         };
         // Channels renamed away from the name (the peer has not seen the
         // rename yet): the message may be stored under the name one has
@@ -9400,8 +9468,7 @@ impl Server {
         } else {
             // A DM redaction: the pair key is symmetric between the author and
             // the local target.
-            let source_nick = mask.split('!').next().unwrap_or(&mask);
-            let pair = self.dm_key(source_nick, target);
+            let pair = self.redacted_dm_key(&mask, target);
             let ids = shown(self.history.redact_all(&pair, msgid));
             if let Some(dest) = self.find_client(&self.fold(target))
                 && dest.caps().has(crate::cap::Cap::MessageRedaction)
@@ -12423,6 +12490,45 @@ mod tests {
             cloak_key: None,
             sts: None,
         })
+    }
+
+    #[test]
+    fn a_kept_message_of_a_peer_counts_once_and_only_if_it_is_encrypted() {
+        let server = test_server();
+        server
+            .accounts
+            .register("bob", "a-password", None, None)
+            .unwrap();
+        let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+        let take = |msgid: &str, target: &str, account: Option<&str>, sealed: &str| {
+            let message = crate::history::StoredMessage {
+                withheld_from: None,
+                bot: false,
+                msgid: msgid.to_owned(),
+                time_ms: 1,
+                source: "alice!a@h".to_owned(),
+                account: account.map(str::to_owned),
+                kind: crate::history::MessageKind::PrivMsg,
+                target: target.to_owned(),
+                text: crate::e2ee::stored_text("", Some(sealed)),
+            };
+            server.keep_remote_sealed(message, sealed)
+        };
+        let kept = |target: &str| {
+            let key = crate::history::pair_key("a:alice", &format!("a:{target}"));
+            server
+                .history
+                .latest(&key, &crate::history::Selector::Latest, 10, true)
+                .len()
+        };
+        assert!(take("m1", "Bob", Some("Alice"), &sealed));
+        assert!(!take("m1", "bob", Some("alice"), &sealed), "again");
+        assert!(!take("m2", "bob", Some("alice"), "1:cGxhaW4gdGV4dA"));
+        assert!(!take("m3", "bob", None, &sealed), "from nobody");
+        assert_eq!(kept("bob"), 1);
+        // Not known here, but maybe further on.
+        assert!(take("m4", "carol", Some("alice"), &sealed));
+        assert_eq!(kept("carol"), 0);
     }
 
     #[test]

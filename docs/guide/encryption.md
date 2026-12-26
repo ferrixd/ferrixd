@@ -166,7 +166,7 @@ says so and goes on with it when you open it the next time.
 | Search | looks only at what this browser has decrypted, also after encryption was turned off. The server would learn your search words, so it is asked only when you click "Search on the server, too" |
 | Notifications | direct messages: that there is one, without its text. Mentions in channels: only while the app is open |
 | Plugins and filters | see the text above instead of the message |
-| Offline | direct messages to an account with encryption keys wait in the history; devices that are away for more than 30 days miss messages |
+| Offline | direct messages to an account with encryption keys wait in the history, on every server that is linked when they are sent; devices that are away for more than 30 days miss messages |
 | Size | up to 80 devices; more is refused |
 
 **Require it**: `[e2ee] policy = "required"` for the whole server, or channel mode

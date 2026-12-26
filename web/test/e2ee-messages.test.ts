@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { type Bundle, Engine, type Letter, SealError } from '../src/e2ee/engine';
+import { type Bundle, type Directory, Engine, type Letter, SealError } from '../src/e2ee/engine';
 import { certify, newAccountKey, readCode, readCredential, encodeCredential, safetyNumber } from '../src/e2ee/identity';
 import { MAX_MESSAGES } from '../src/e2ee/mls';
 import { MemoryStore, StoreError, alone } from '../src/e2ee/store';
@@ -201,6 +201,65 @@ describe('a channel', () => {
     expect(await bob.open(value, at('alice', '#team'))).toMatchObject({ ok: true });
   });
 
+  describe('a device without usable keys', () => {
+    /** `carol` is listed, but nothing she published can be used. */
+    const setup = async () => {
+      const net = new Network();
+      let now = Date.now();
+      const alice = await device(net, 'alice', { now: () => now });
+      const bob = await device(net, 'bob');
+      const carol = await device(net, 'carol');
+      const [[name, record]] = net.of('carol') as [[string, Bundle]];
+      const good = structuredClone(record);
+      Object.assign(record, { prekeys: [], signed_prekey: 'AAAA' });
+      await say(alice, '#team', 'eins', ['bob', 'carol']);
+      const fetch = vi.spyOn((alice as unknown as { directory: Directory }).directory, 'fetch');
+      return { net, alice, bob, carol, fetch, mend: () => net.records.set(name, structuredClone(good)), wait: (ms: number) => (now += ms) };
+    };
+    const reads = async (who: Awaited<ReturnType<typeof device>>, value: string) => {
+      await who.receive();
+      return (await who.open(value, at('alice', '#team'))).ok;
+    };
+
+    it('is let in once it has new ones, as soon as the server says so', async () => {
+      const { alice, bob, carol, mend } = await setup();
+      mend();
+      alice.published('carol');
+      const value = await say(alice, '#team', 'zwei', ['bob', 'carol']);
+      expect([await reads(bob, value), await reads(carol, value)]).toEqual([true, true]);
+    });
+
+    it('is let in after a while also when nobody says so', async () => {
+      const { alice, carol, mend, wait } = await setup();
+      mend();
+      wait(11 * 60_000);
+      expect(await reads(carol, await say(alice, '#team', 'zwei', ['bob', 'carol']))).toBe(true);
+    });
+
+    it('costs neither a new group nor a question for each message', async () => {
+      const { net, alice, bob, fetch, wait } = await setup();
+      const letters = net.mailbox.get(net.of('bob')[0]![0])!.length;
+      for (let i = 0; i < 5; i++) await say(alice, '#team', `${i}`, ['bob', 'carol']);
+      expect(fetch).not.toHaveBeenCalled();
+      wait(11 * 60_000);
+      for (let i = 0; i < 5; i++) await say(alice, '#team', `${i}`, ['bob', 'carol']);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      // What another account publishes is no reason, either.
+      alice.published('bob');
+      await say(alice, '#team', 'x', ['bob', 'carol']);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(net.mailbox.get(net.of('bob')[0]![0])!.length).toBe(letters);
+      expect(await reads(bob, await say(alice, '#team', 'y', ['bob', 'carol']))).toBe(true);
+    });
+
+    it('stops nobody when it cannot be asked for', async () => {
+      const { alice, bob, fetch, wait } = await setup();
+      wait(11 * 60_000);
+      fetch.mockRejectedValueOnce(new Error('no answer'));
+      expect(await reads(bob, await say(alice, '#team', 'zwei', ['bob', 'carol']))).toBe(true);
+    });
+  });
+
   it('a member cannot speak in another one\'s group', async () => {
     const net = new Network();
     const alice = await device(net, 'alice');
@@ -373,7 +432,9 @@ describe('what is kept on the device', () => {
     await bob.receive();
     await bob.open(value, at('alice', AB, 'gone'));
     expect(await bob.search(['matte', 'SCHLÜSSEL'], {}, 10)).toMatchObject([{ id: 'gone', content: { to: AB } }]);
-    expect(await bob.search(['matte'], { to: '#team' }, 10)).toEqual([]);
+    expect(await bob.search(['matte'], { to: ['#team'] }, 10)).toEqual([]);
+    expect(await bob.search(['matte'], { to: ['#team', AB] }, 10)).toHaveLength(1);
+    expect(await bob.search(['matte'], { to: [] }, 10)).toEqual([]);
     await bob.forget('gone');
     expect(await bob.search(['matte'], {}, 10)).toEqual([]);
   });

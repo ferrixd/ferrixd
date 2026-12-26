@@ -4674,28 +4674,33 @@ impl Session {
                         self.numeric(RPL_AWAY, &[&remote.nick], Some(away));
                     }
                 } else if kept {
-                    // Nobody is there: the message waits in the history, as
-                    // its keys do in the mailbox.
-                    let key = crate::history::pair_key(
-                        &self.server.dm_identity(&nick),
-                        &format!("a:{folded}"),
-                    );
-                    self.record_message(
-                        &key,
-                        HistoryDestination::Private,
-                        StoredMessage {
-                            withheld_from: None,
-                            bot: is_bot,
-                            msgid: msgid.clone(),
-                            time_ms: now_ms,
-                            source: source_mask,
-                            account: account.clone(),
-                            kind,
-                            target: target.to_owned(),
-                            text: crate::e2ee::stored_text(text, sealed),
-                        },
-                        false,
-                    );
+                    // Nobody is there: the message waits in the history of
+                    // every server, as its keys do in the mailbox. The
+                    // account may log in anywhere.
+                    let sealed = sealed.unwrap_or_default();
+                    let message = StoredMessage {
+                        withheld_from: None,
+                        bot: is_bot,
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source_mask.clone(),
+                        account: account.clone(),
+                        kind,
+                        target: target.to_owned(),
+                        text: crate::e2ee::stored_text(text, Some(sealed)),
+                    };
+                    let relayed = crate::s2s::LinkMessage::KeptMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source_mask,
+                        account: account.clone().unwrap_or_default(),
+                        target: target.to_owned(),
+                        notice: is_notice,
+                        bot: is_bot,
+                        sealed: sealed.to_owned(),
+                    };
+                    self.server.propagate_to_links(&relayed.to_line());
+                    self.server.keep_sealed(message, sealed);
                     let mut event = Event::new(
                         Line::user(&nick, &user, &host)
                             .command(command)
@@ -4710,14 +4715,6 @@ impl Session {
                     .with_msgid(msgid);
                     if let Some(tags) = client_tags {
                         event = event.with_client_tags(tags);
-                    }
-                    if !is_notice {
-                        let mut caps = crate::cap::CapSet::empty();
-                        caps.insert(Cap::MessageTags);
-                        caps.insert(Cap::ServerTime);
-                        caps.insert(Cap::AccountTag);
-                        self.server
-                            .push_to_account(target, caps, &event, account.as_deref());
                     }
                     if echo {
                         self.deliver_self(&event);

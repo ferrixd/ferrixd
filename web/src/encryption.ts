@@ -54,8 +54,16 @@ const POLICY = 'ferrix.chat/E2EE';
 const START_MS = 45_000;
 /** How long a logout waits for a browser whose storage hangs. */
 const LEAVE_MS = 10_000;
+/** When to read again what a failing storage did not let one read, at first
+ * and at most. */
+const REREAD_MS = 5000;
+const REREAD_MAX_MS = 5 * 60_000;
 /** Renewed handshakes are not asked for messages older than this. */
 const FRESH_MS = 10 * 60_000;
+
+/** A copy of `entries` with nothing but them in it: nicks are the keys, and
+ * `constructor` is one. */
+const only = <T>(entries: Record<string, T> | undefined): Record<string, T> => Object.assign(Object.create(null) as Record<string, T>, entries);
 
 /** Why a message was not sent, in the user's language. */
 export class Unsendable extends Error {}
@@ -95,6 +103,11 @@ export class Encryption {
   /** Direct conversations with encrypted messages, before it is known whom
    * they are with. */
   private readonly early = new WeakSet<Buffer>();
+  /** Conversations with encrypted messages that are being read. Until that is
+   * done, nobody knows whether they belong there, and nothing goes out. */
+  private readonly reading = new Map<Buffer, Promise<unknown>>();
+  private rereading: ReturnType<typeof setTimeout> | undefined;
+  private rereadMs = REREAD_MS;
   /** Everything that reads or sends goes one after the other: messages keep
    * their order. */
   private chain: Promise<unknown> = Promise.resolve();
@@ -211,6 +224,7 @@ export class Encryption {
 
   private devicesChanged(account: string): void {
     this.version.value++;
+    this.engine?.published(account);
     if (account === this.account) void this.engine?.start().then(() => this.lookForWaiting()).catch(() => undefined);
   }
 
@@ -242,7 +256,7 @@ export class Encryption {
     const stored = all && typeof all === 'object' && Object.hasOwn(all, owner) ? all[owner] : undefined;
     if (stored) this.known.set(owner, stored);
     const mine = stored ?? this.known.get(owner);
-    return { places: { ...mine?.places }, peers: { ...mine?.peers }, names: { ...mine?.names } };
+    return { places: only(mine?.places), peers: only(mine?.peers), names: only(mine?.names) };
   }
 
   private remember(memory: Memory): void {
@@ -320,10 +334,35 @@ export class Encryption {
     return this.encrypts(buffer) || (!!place && places[placeKey(place)] !== undefined);
   }
 
+  /** Note that encrypted messages of `buffer` are being read until `task`,
+   * which says what they make of the conversation (`noticed`), is done. */
+  async whileReading<T>(buffer: Buffer, task: Promise<T>): Promise<T> {
+    const all = Promise.allSettled([this.reading.get(buffer), task]);
+    this.reading.set(buffer, all);
+    try {
+      return await task;
+    } finally {
+      if (this.reading.get(buffer) === all) this.reading.delete(buffer);
+    }
+  }
+
+  /** Whether it is not known yet if this conversation is encrypted. */
+  undecided(buffer: Buffer): boolean {
+    return !this.encrypts(buffer) && this.reading.has(buffer);
+  }
+
+  /** Once `decide` and `undecided` may say something else than before. */
+  async decided(buffer: Buffer): Promise<void> {
+    await this.reading.get(buffer);
+    if (this.decide(buffer) === 'ask' && !this.undecided(buffer)) await this.settle(buffer);
+  }
+
   /** What to do with a message for this conversation: with `ask`, whom it
-   * is with has to be found out first (`settle`). */
+   * is with, or whether it is encrypted, has to be found out first
+   * (`decided`). */
   decide(buffer: Buffer): 'plain' | 'seal' | 'ask' {
     if (this.encrypts(buffer)) return 'seal';
+    if (this.undecided(buffer)) return 'ask';
     const unknown = buffer.kind === 'query' && this.available(buffer) && !this.peerOf(buffer) && !this.looked.has(this.client.fold(buffer.name.peek()));
     return unknown ? 'ask' : 'plain';
   }
@@ -440,14 +479,27 @@ export class Encryption {
       const engine = await this.running();
       const results: { crypt: Crypt; content?: Content }[] = [];
       let fetched = !live;
+      let failed = false;
+      let failing = false;
+      const read = async (engine: Engine, ...args: Parameters<Engine['open']>): Promise<Opened> => {
+        try {
+          return await engine.open(...args);
+        } catch (err) {
+          // Not the message's fault: it stays, to be read later.
+          console.warn('Could not read an encrypted message', err);
+          failed = true;
+          return { ok: false, reason: 'unknown' };
+        }
+      };
       for (const line of lines) {
         const at = { account: line.account && this.client.fold(line.account), to: this.fits(buffer, line), ...(line.msgid ? { id: line.msgid } : {}), time: line.time, nick: line.nick };
-        let result: Opened = engine ? await engine.open(line.value, at) : { ok: false, reason: 'unknown' };
+        let result: Opened = engine ? await read(engine, line.value, at) : { ok: false, reason: 'unknown' };
         if (engine && !result.ok && result.reason === 'unknown' && !fetched) {
           // The handshake went out before the message: it is in the mailbox.
           fetched = true;
           await engine.receive().catch(() => undefined);
-          result = await engine.open(line.value, at);
+          failed = false;
+          result = await read(engine, line.value, at);
         }
         if (result.ok) {
           const stranger = line.account !== undefined && this.isStranger(buffer, line.nick, line.account);
@@ -456,9 +508,24 @@ export class Encryption {
           results.push({ crypt: { value: line.value, state: result.reason, ...(result.group ? { group: result.group } : {}) } });
           if (engine && result.reason === 'unknown' && result.group && at.account && Date.now() - line.time < FRESH_MS) void engine.askAgain(at.account, result.group).catch(() => undefined);
         }
+        failing ||= failed;
+        failed = false;
       }
+      if (failing) this.readAgain();
+      else if (engine && lines.length) this.rereadMs = REREAD_MS;
       return results;
     });
+  }
+
+  /** The storage failed: try again in a while, and less often each time. */
+  private readAgain(): void {
+    if (this.rereading !== undefined || this.ended) return;
+    this.rereading = setTimeout(() => {
+      this.rereading = undefined;
+      if (!this.ended) this.host.unlock(null);
+    }, this.rereadMs);
+    (this.rereading as { unref?: () => void }).unref?.();
+    this.rereadMs = Math.min(this.rereadMs * 2, REREAD_MAX_MS);
   }
 
   private isStranger(buffer: Buffer, nick: string, account: string): boolean {
@@ -549,13 +616,26 @@ export class Encryption {
   async search(words: readonly string[], from: string | undefined, where: Buffer | undefined, limit: number): Promise<{ name: string; kept: Kept }[]> {
     const place = where && this.place(where);
     if (!this.engine || (where && !place)) return [];
-    const found = await this.engine.search(words, { ...(place ? { to: place } : {}), ...(from ? { nick: from } : {}) }, limit);
+    const places = place && [place, ...(typeof place === 'string' ? this.formerNames(place) : [])];
+    const found = await this.engine.search(words, { ...(places ? { to: places } : {}), ...(from ? { nick: from } : {}) }, limit);
     return found.map((kept) => ({ name: this.nameOf(kept.content.to), kept }));
+  }
+
+  private channel(folded: string): Buffer | undefined {
+    return this.host.buffers.peek().find((b) => b.kind === 'channel' && this.client.fold(b.name.peek()) === folded);
+  }
+
+  /** The names a channel had before, but for those another one has now. */
+  private formerNames(folded: string): string[] {
+    return (this.memory().names[folded] ?? []).filter((name) => name !== folded && !this.channel(name));
   }
 
   /** The conversation `place` is shown as. */
   private nameOf(place: Place): string {
-    if (typeof place === 'string') return this.host.buffers.peek().find((b) => b.kind === 'channel' && this.client.fold(b.name.peek()) === place)?.name.peek() ?? place;
+    if (typeof place === 'string') {
+      const renamed = () => this.host.buffers.peek().find((b) => b.kind === 'channel' && this.formerNames(this.client.fold(b.name.peek())).includes(place));
+      return (this.channel(place) ?? renamed())?.name.peek() ?? place;
+    }
     const me = this.owner();
     const other = place.find((a) => a !== me) ?? me;
     return this.host.buffers.peek().find((b) => b.kind === 'query' && this.peerOf(b) === other)?.name.peek() ?? other;

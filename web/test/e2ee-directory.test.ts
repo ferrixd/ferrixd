@@ -159,6 +159,32 @@ describe('the key directory', () => {
       feed('@ferrix.chat/data=abcd :srv KEYS LETTER phone 1 bob 1/1', ':srv KEYS ENDMAIL phone . 7');
       expect((await next).letters).toEqual([{ id: '1', sender: 'bob', data: 'abcd' }]);
     });
+
+    test('nor one that comes slowly, piece by piece', async () => {
+      const { directory, feed } = setup();
+      const slow = directory.mail('phone').catch((err: unknown) => err);
+      for (let i = 1; i < 8; i++) {
+        feed(`@ferrix.chat/data=x${i} :srv KEYS LETTER phone 1 bob ${i}/8`);
+        await vi.advanceTimersByTimeAsync(i < 4 ? 25_000 : 100_000);
+      }
+      // (It counts as failed after a pause that is too long.)
+      expect(await slow).toMatchObject({ code: 'TIMEOUT' });
+      const next = directory.mail('phone');
+      feed('@ferrix.chat/data=x8 :srv KEYS LETTER phone 1 bob 8/8', ':srv KEYS ENDMAIL phone . 7');
+      feed('@ferrix.chat/data=abcd :srv KEYS LETTER phone 1 bob 1/1', ':srv KEYS ENDMAIL phone . 7');
+      expect((await next).letters).toEqual([{ id: '1', sender: 'bob', data: 'abcd' }]);
+    });
+
+    test('an answer that keeps coming is waited for', async () => {
+      const { directory, feed } = setup();
+      const mail = directory.mail('phone');
+      for (let i = 1; i <= 4; i++) {
+        await vi.advanceTimersByTimeAsync(20_000);
+        feed(`@ferrix.chat/data=x${i} :srv KEYS LETTER phone 1 bob ${i}/4`);
+      }
+      feed(':srv KEYS ENDMAIL phone . 7');
+      expect((await mail).letters).toEqual([{ id: '1', sender: 'bob', data: 'x1x2x3x4' }]);
+    });
   });
 
   test('an upload with a bad piece fails with the reason, and once', async () => {

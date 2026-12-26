@@ -128,11 +128,12 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SKEY <account> <device> <updated_ms> :<record\|*>` | an E2EE key-directory device was published, had a prekey consumed, or (`*`) was removed; `record` is the device's JSON bundle. Last writer wins by `updated_ms`; removals are kept as tombstones so an older record cannot revive a device. Devices and tombstones are burst to every new peer. Added in 1.4 |
 | `SKMAIL <id> <time_ms> <account> :<account/device> …` | an encryption handshake from `account` for these devices; its content follows in `SKDATA`. If the devices do not fit one line, there are several `SKMAIL` with the same `id` before the first `SKDATA`. Every server passes it on once and keeps it for 30 days. Added in 1.17 |
 | `SKDATA <id> <+\|.> :<piece>` | a piece of that handshake; `.` marks the last. Added in 1.17 |
-| `SKACK <account/device> :<id> …` | the device has fetched these handshakes; every server deletes them. Added in 1.17 |
+| `SKACK <account/device> :<id> …` | the device has fetched these handshakes: they no longer wait for it, and every server deletes those that wait for no other device. Added in 1.17 |
+| `SKEPT <msgid> <time_ms> <source> <account> <target> <flags> :<ciphertext>` | an encrypted direct message from `account` for the account `target`, to which nobody is logged in. Every server keeps it in its history and passes it on once. `flags`: `n` a `NOTICE`, `b` from a bot, `-` neither. A server that is not linked at that moment does not get it later. Added in 1.17 |
 
 Since 1.17, `SKEY` leaves out one-time prekeys of encrypting clients that are too large
 for a link line; other servers hand out the signed prekey only. A server before 1.17
-ignores the three `SKMAIL` verbs and does not pass them on: encrypted messages work only
+ignores `SKMAIL`, `SKDATA`, `SKACK` and `SKEPT` and does not pass them on: encrypted messages work only
 between servers with a path of 1.17 or later between them.
 
 ### Calls {#calls}

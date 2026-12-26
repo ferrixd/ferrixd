@@ -311,7 +311,8 @@ impl Mailbox {
             }
             return true;
         }
-        if state.partial.len() >= MAX_PARTIAL {
+        // (One that starts again takes the place it has.)
+        if state.partial.len() >= MAX_PARTIAL && !state.partial.contains_key(&key) {
             return false;
         }
         state.partial.insert(
@@ -529,6 +530,25 @@ mod tests {
         assert_eq!(&*mailbox.waiting(&phone, 100).0[0].content, "AABB");
         mailbox.acknowledge(&phone, &["m"]);
         assert!(!mailbox.begin("2BB", mail("m", "a", 1, ""), vec![phone], 0));
+    }
+
+    #[test]
+    fn an_entry_starts_again_also_when_no_more_may_arrive() {
+        let mailbox = Mailbox::default();
+        let phone = device("bob/phone");
+        let begin = |id: &str| mailbox.begin("2BB", mail(id, "a", 1, ""), vec![phone.clone()], 0);
+        for i in 0..MAX_PARTIAL {
+            assert!(begin(&format!("m{i}")));
+        }
+        assert_eq!(mailbox.piece("2BB", "m0", "XX", false), None);
+        // A new one has no room; one that is there takes none.
+        assert!(!begin("new"));
+        assert!(begin("m0"));
+        assert_eq!(mailbox.state.lock().partial.len(), MAX_PARTIAL);
+        assert_eq!(mailbox.piece("2BB", "m0", "AA", false), None);
+        mailbox.piece("2BB", "m0", "BB", true).unwrap();
+        assert_eq!(&*mailbox.waiting(&phone, 100).0[0].content, "AABB");
+        assert!(begin("new"));
     }
 
     #[test]

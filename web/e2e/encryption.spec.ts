@@ -195,7 +195,7 @@ test('keys a logout could not delete are deleted by the next page', async ({ bro
   await tab.close();
   await alice.reload();
   await expect.poll(() => keyStores(alice)).toBe(0);
-  await expect.poll(() => alice.evaluate(() => localStorage.getItem('ferrix.e2ee.drop'))).toBeNull();
+  await expect.poll(() => alice.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('ferrix.e2ee.drop')))).toEqual([]);
   // And the account works here as before.
   await login(alice, server, a);
   await keysPublished(server, a);

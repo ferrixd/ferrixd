@@ -29,8 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::E2eeConfig;
 
-/// Marks the text of an end-to-end encrypted message in the history.
-pub const CIPHERTEXT_PREFIX: &str = "ferrix-e2ee:";
+/// Marks the text of an end-to-end encrypted message in the history. No
+/// message can have such a text: a line never holds a carriage return.
+pub const CIPHERTEXT_PREFIX: &str = "\rferrix-e2ee:";
 
 /// The client tag that carries the ciphertext of an encrypted message:
 /// `1:<base64url of an MLS PrivateMessage>`.
@@ -760,7 +761,15 @@ mod tests {
         assert_eq!(sealed_value("+ferrix.chat/e2eex=1:AAEAAh"), None);
         let stored = stored_text(FALLBACK_TEXT, Some(&body));
         assert_eq!(stored_tag(&stored), Some(format!("{MESSAGE_TAG}={body}")));
-        assert_eq!(stored_tag("ferrix-e2ee:Y2lwaGVy"), None);
+        assert_eq!(stored_tag("\rferrix-e2ee:Y2lwaGVy"), None);
+        // The same as the text of somebody, which no line can start with.
+        let text = stored.trim_start();
+        assert_eq!(stored_text(text, None), text);
+        assert_eq!(stored_tag(text), None);
+        let line = format!("PRIVMSG bob :{stored}");
+        assert!(
+            ferrix_protocol::parse(line.as_bytes(), &ferrix_protocol::Limits::default()).is_err()
+        );
         assert!(!tags_are_plaintext("+typing=active"));
         assert!(!tags_are_plaintext(&tags));
         assert!(tags_are_plaintext("+typing=active;+draft/react=x"));
