@@ -5,6 +5,7 @@ import { formatDate } from '../dates';
 import { t } from '../i18n';
 import { type Ban, ban, bans, lift, loadModes } from '../moderation';
 import type { Buffer, Chat } from '../state';
+import { botSection } from './channel-bots';
 import { openSheet } from './dialog';
 import { type Scope, h, icon } from './dom';
 
@@ -98,7 +99,7 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
       void add(false);
     } }, h('div', { class: 'field' }, h('label', { for: 'channel-ban' }, t('channel.addBan')), h('div', { class: 'row' }, who, h('button', { type: 'submit' }, t('moderation.ban')), h('button', { type: 'button', onclick: () => void add(true) }, t('moderation.mute'))), h('p', { class: 'muted small', id: 'channel-ban-help' }, t('channel.banHelp')))),
   );
-  const sheet = openSheet(t('channel.heading', { channel: name }), 'channel-settings', () => [form, banSection], owner);
+  const sheet = openSheet(t('channel.heading', { channel: name }), 'channel-settings', ({ scope }) => [form, botSection(chat, buffer, scope), banSection], owner);
   let open = true;
   sheet.scope.onCleanup(() => (open = false));
 

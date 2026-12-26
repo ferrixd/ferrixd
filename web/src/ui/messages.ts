@@ -102,9 +102,11 @@ export interface MessageContext {
   markdown: () => boolean;
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
-  /** Open the message search (`/search`) or the list of shortcuts (`/help`). */
+  /** Open the message search (`/search`) or the list of shortcuts (`/help`),
+   * or the bots of the channel (`/bots`). */
   search?: (text: string) => void;
   help?: () => void;
+  bots?: () => void;
 }
 
 function eventText(line: Line): string {
@@ -1129,7 +1131,7 @@ function channelCommand(chat: Chat, buffer: Buffer, verb: string, rest: string[]
   return true;
 }
 
-export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help' | 'channels'> = {}): void {
+export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help' | 'channels' | 'bots'> = {}): void {
   const [verb = '', ...rest] = line.split(' ');
   const arg = rest.join(' ');
   const keepUnsent = () => {
@@ -1196,6 +1198,9 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
       break;
     case 'help':
       ctx.help?.();
+      break;
+    case 'bots':
+      if (buffer.kind === 'channel') ctx.bots?.();
       break;
     default:
       if (channelCommand(chat, buffer, verb.toLowerCase(), rest)) break;

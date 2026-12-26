@@ -13,7 +13,7 @@ TLS-first, with extensive IRCv3 support and federation over mutual TLS.
 [![CI](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
-![IRCv3](https://img.shields.io/badge/IRCv3-37_capabilities-d4581e)
+![IRCv3](https://img.shields.io/badge/IRCv3-38_capabilities-d4581e)
 [![irctest](https://img.shields.io/badge/irctest-results_per_release-d4581e)](https://ferrixd.github.io/ferrixd/reference/conformance)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
@@ -44,7 +44,7 @@ password resets by e-mail, certificates with `dns-01`, and moderation, an
 ignore list and account settings in the web client.
 The 1.x line includes:
 
-- the IRC core with **37 negotiable IRCv3 capabilities**, server-side
+- the IRC core with **38 negotiable IRCv3 capabilities**, server-side
   **message history** with SQLite persistence, **search**, accounts with
   SASL and **passkeys**, channel registration and moderation tools;
 - **federation** over pinned mutual-TLS links in a loop-free tree, and a
@@ -98,7 +98,7 @@ allowed. SASL <code>PLAIN</code>, <code>EXTERNAL</code>,
 </td>
 <td width="33%" valign="top">
 <b>📡 Extensive IRCv3 support</b><br>
-37 negotiable capabilities — 19 ratified, 13 drafts or proposals, and
+38 negotiable capabilities — 19 ratified, 13 drafts or proposals, and
 vendor extensions — from <code>server-time</code> to
 <code>draft/chathistory</code>, checked with irctest in CI
 (<a href="https://ferrixd.github.io/ferrixd/reference/conformance">results per release</a>).

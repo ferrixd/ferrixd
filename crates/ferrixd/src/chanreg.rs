@@ -224,6 +224,14 @@ impl ChanRegStore {
             .context("initialising the server secrets table")?;
         connection
             .execute_batch(
+                "CREATE TABLE IF NOT EXISTS channel_bots (
+                    folded TEXT PRIMARY KEY,
+                    record TEXT NOT NULL
+                 );",
+            )
+            .context("initialising the channel bots table")?;
+        connection
+            .execute_batch(
                 "CREATE TABLE IF NOT EXISTS server_bans (
                     kind       TEXT NOT NULL,
                     folded     TEXT NOT NULL,
@@ -813,6 +821,37 @@ impl ChanRegStore {
             Ok(rows) => rows.flatten().collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Save what the operators of a channel did about bots (`None`: nothing).
+    pub fn save_channel_bots(&self, folded: &str, record: Option<&str>) {
+        let connection = self.connection.lock();
+        let result = match record {
+            Some(record) => connection.execute(
+                "INSERT INTO channel_bots (folded, record) VALUES (?1, ?2)
+                 ON CONFLICT(folded) DO UPDATE SET record = excluded.record",
+                params![folded, record],
+            ),
+            None => connection.execute(
+                "DELETE FROM channel_bots WHERE folded = ?1",
+                params![folded],
+            ),
+        };
+        if let Err(err) = result {
+            warn!(%err, %folded, "saving the bots of a channel failed");
+        }
+    }
+
+    /// The bots of every channel: its folded name, and the record.
+    #[must_use]
+    pub fn load_channel_bots(&self) -> Vec<(String, String)> {
+        let connection = self.connection.lock();
+        let Ok(mut stmt) = connection.prepare("SELECT folded, record FROM channel_bots") else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+        rows.map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// Every account's remembered channels.

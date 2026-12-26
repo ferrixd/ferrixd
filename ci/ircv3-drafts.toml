@@ -190,6 +190,14 @@ status = "vendor"
 pinned = "3881001943935b961d40026ee5304b1edf1e443b"
 
 [[spec]]
+name = "obby.world/channel-bots"
+kind = "cap"
+repo = "obbyworld/extensions"
+path = "channel-bots.md"
+status = "vendor"
+pinned = "3881001943935b961d40026ee5304b1edf1e443b"
+
+[[spec]]
 name = "draft/ACCOUNTREQUIRED"
 kind = "isupport"
 path = "extensions/account-registration.md"

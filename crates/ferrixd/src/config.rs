@@ -1907,6 +1907,10 @@ pub struct BotConfig {
     /// `KILL`.
     #[serde(default = "default_true")]
     pub reconnect: bool,
+    /// Masks of the channels whose operators may bring it in, and out again,
+    /// with `CHANNEL <#channel> BOT ADD`.
+    #[serde(default)]
+    pub offered_in: Vec<String>,
 }
 
 fn default_bot_realname() -> String {

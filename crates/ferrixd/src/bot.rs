@@ -70,6 +70,40 @@ pub enum BotCommand {
     Workflow(Box<Report>),
     /// The description of its commands is a new one.
     CommandsChanged,
+    /// An operator of a channel wants it there, or no longer.
+    Fetch {
+        /// The channel.
+        channel: String,
+        /// Who is told how it went.
+        asker: Arc<ClientEntry>,
+        /// Bring it in, not take it out.
+        bring: bool,
+    },
+}
+
+/// A plugin's bot, and where channel operators may bring it.
+#[derive(Debug, Clone)]
+pub struct Offer {
+    /// The plugin.
+    pub plugin: String,
+    /// The nick it has, or would like while it is away.
+    pub nick: String,
+    /// Its description.
+    pub realname: String,
+    /// Its connection.
+    pub id: Option<u64>,
+    /// Masks of channel names (`offered_in`).
+    masks: Vec<String>,
+}
+
+impl Offer {
+    /// Whether the operators of the channel may have it.
+    #[must_use]
+    pub fn is_for(&self, folded: &str, server: &Server) -> bool {
+        self.masks
+            .iter()
+            .any(|mask| crate::mask::matches(&server.fold(mask), folded))
+    }
 }
 
 /// The running bots, by owning plugin.
@@ -78,6 +112,8 @@ pub struct Bots {
     handles: DashMap<String, mpsc::Sender<BotCommand>>,
     /// The commands each plugin described. They outlast the bot's connection.
     lists: DashMap<String, Arc<List>>,
+    /// What the operator of the server wrote about each, and the connection.
+    known: DashMap<String, (BotConfig, Option<u64>)>,
 }
 
 impl Bots {
@@ -102,6 +138,37 @@ impl Bots {
     #[must_use]
     pub fn list(&self, plugin: &str) -> Option<Arc<List>> {
         self.lists.get(plugin).map(|l| l.value().clone())
+    }
+
+    /// The plugin whose bot is the client `id`.
+    #[must_use]
+    pub fn plugin_of(&self, id: u64) -> Option<String> {
+        self.known
+            .iter()
+            .find(|k| k.1 == Some(id))
+            .map(|k| k.key().clone())
+    }
+
+    /// All bots of plugins, by nick.
+    #[must_use]
+    pub fn offers(&self, server: &Server) -> Vec<Offer> {
+        let mut offers: Vec<Offer> = self
+            .known
+            .iter()
+            .map(|k| {
+                let (config, id) = k.value();
+                let client = id.and_then(|id| server.client_by_id(id));
+                Offer {
+                    plugin: k.key().clone(),
+                    nick: client.map_or_else(|| config.nick.clone(), |c| c.nick()),
+                    realname: config.realname.clone(),
+                    id: *id,
+                    masks: config.offered_in.clone(),
+                }
+            })
+            .collect();
+        offers.sort_by(|a, b| a.nick.cmp(&b.nick));
+        offers
     }
 
     /// Whether `plugin`'s bot is there.
@@ -138,9 +205,14 @@ const SETTLED: Duration = Duration::from_secs(600);
 pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
     let (tx, mut commands) = mpsc::channel(64);
     server.bots.handles.insert(plugin.to_owned(), tx);
+    server
+        .bots
+        .known
+        .insert(plugin.to_owned(), (config.clone(), None));
     let server = server.clone();
     let plugin = plugin.to_owned();
     let mut config = config.clone();
+    let home = config.channels.clone();
     tokio::spawn(async move {
         let mut pause = FIRST_RETURN;
         loop {
@@ -148,12 +220,16 @@ pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
             let end = bot_task(&server, &plugin, &config, commands).await;
             // From here on, commands are refused.
             server.bots.handles.remove(&plugin);
-            for channel in end.channels {
-                if !config.channels.contains(&channel) {
-                    config.channels.push(channel);
-                }
+            if let Some(mut known) = server.bots.known.get_mut(&plugin) {
+                known.1 = None;
             }
             if end.registered {
+                config.channels.clone_from(&home);
+                for channel in end.channels {
+                    if !config.channels.contains(&channel) {
+                        config.channels.push(channel);
+                    }
+                }
                 tell(&server, &plugin, &end.nick, Some(&end.reason));
             }
             if !config.reconnect || server.is_draining() {
@@ -237,10 +313,29 @@ async fn bot_task(
         };
     }
     let nick = entry.nick();
+    if let Some(mut known) = server.bots.known.get_mut(plugin) {
+        known.1 = Some(entry.id);
+    }
     run(&mut session, &format!("MODE {nick} +B"));
+    // The channels whose operators wanted it first: what keeps others out does
+    // not keep it out there.
+    let brought = server.bot_lists.brought_into(plugin);
+    for folded in brought {
+        if config
+            .offered_in
+            .iter()
+            .any(|mask| crate::mask::matches(&server.fold(mask), &folded))
+        {
+            let name = server
+                .channel_registration(&folded)
+                .map_or(folded, |r| r.name);
+            session.join_channel(&name, None, true);
+        }
+    }
     for channel in &config.channels {
         run(&mut session, &format!("JOIN {channel}"));
     }
+    let mut channels = entry.data.lock().channels.clone();
     info!(event = "plugin.bot_up", %plugin, %nick, "plugin bot connected");
     tell(server, plugin, &nick, None);
     let mut asked = HashMap::new();
@@ -260,6 +355,9 @@ async fn bot_task(
             _ = tidy.tick() => {
                 for (target, value) in workflows.expire(Instant::now()) {
                     run(&mut session, &format!("@{}={value} TAGMSG {target}", bottools::TAG));
+                }
+                for channel in crate::botlist::abandoned(server, plugin) {
+                    run(&mut session, &format!("PART {channel} :Nobody is here"));
                 }
             }
             line = mailbox.recv() => {
@@ -291,6 +389,14 @@ async fn bot_task(
         }
         if let Some(reason) = session.quit.take() {
             break reason;
+        }
+        // Where it left or was kicked, it does not go again by itself.
+        let now = entry.data.lock().channels.clone();
+        if now != channels {
+            for folded in channels.difference(&now) {
+                server.bot_lists.left(server, plugin, folded);
+            }
+            channels = now;
         }
     };
     info!(event = "plugin.bot_down", %plugin, %reason, "plugin bot disconnected");
@@ -349,7 +455,13 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
                 Err(problem) => warn!(%plugin, "ferrix.bot_workflow: {problem}"),
             }
         }
+        BotCommand::Fetch {
+            channel,
+            asker,
+            bring,
+        } => crate::botlist::fetch(session, plugin, &channel, &asker, bring),
         BotCommand::CommandsChanged => {
+            session.server.bot_lists.touch();
             let channels = session.entry.data.lock().channels.clone();
             for folded in &channels {
                 if let Some(channel) = session.server.find_channel(folded) {

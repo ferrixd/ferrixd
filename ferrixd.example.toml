@@ -460,6 +460,7 @@ enabled = true
 # nick = "helper"
 # channels = ["#help"]
 # reconnect = true                # come back after a KILL
+# offered_in = ["#team-*"]        # operators of these channels may bring it in
 
 # --- S2S peer links ---
 # Trust is the pinned TLS certificate fingerprint plus the shared password.
