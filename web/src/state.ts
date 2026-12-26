@@ -10,6 +10,7 @@ import { isCallFailure } from './calls/codes';
 import { plainError } from './errors';
 import { type Cursor, type Gap, HISTORY_CONTEXT, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
 import { BOT_CMDS, Bots, CALL_ERROR, type Place, callError, readCall } from './botcmds';
+import { Workflows } from './bottools';
 import { t } from './i18n';
 import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
@@ -62,6 +63,8 @@ export interface Line {
   call?: string;
   /** Only the user sees this in the channel: between them and a bot. */
   whisper?: boolean;
+  /** Stands for the work of a bot that no message here started. */
+  work?: string;
 }
 
 /** A message of ours on its way: shown below the conversation until the
@@ -420,10 +423,12 @@ export class Chat {
   private readonly joinSeen = new Map<string, number>();
 
   readonly bots: Bots;
+  readonly work: Workflows;
 
   constructor(readonly client: IrcClient) {
     this.profiles = new Profiles(client);
     this.bots = new Bots(client);
+    this.work = new Workflows(client);
     this.ignored = new IgnoreList(client);
     this.presence = new Presence(client, () => this.buffers.peek());
     this.server = this.buffer('*', 'server');
@@ -849,6 +854,7 @@ export class Chat {
 
   /** A message or notice. */
   private spoken(msg: Message): void {
+    this.worked(msg);
     const out = this.messageLine(msg);
     if (!out) return;
     out.buffer.setTyping(out.line.nick, false);
@@ -910,6 +916,8 @@ export class Chat {
     // Call signalling is the call manager's, never a conversation.
     if ('+ferrix.chat/call' in msg.tags || this.bots.heard(msg)) return;
     if (this.called(msg)) return;
+    this.worked(msg);
+    if (!['+typing', '+draft/react', '+draft/unreact'].some((tag) => tag in msg.tags)) return;
     const buffer = this.targetBuffer(msg);
     const nick = msg.source?.name ?? '';
     const typing = msg.tags['+typing'];
@@ -918,6 +926,24 @@ export class Chat {
     const unreact = msg.tags['+draft/unreact'];
     const target = replyTag(msg.tags);
     if ((react || unreact) && target) this.reaction(msg, buffer, target, react, unreact);
+  }
+
+  /** A bot says what it is doing. It stands under the message that started
+   * it, or on a line of its own. */
+  private worked(msg: Message): void {
+    // (My own signals to a bot come back, too.)
+    if (!('+draft/bot-tools' in msg.tags) || this.me(msg.source?.name)) return;
+    const buffer = this.targetBuffer(msg);
+    this.work.heard(msg, this.key(buffer.name.peek()), (trigger) => {
+      const lines = [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])];
+      if (trigger && lines.some((l) => l.msgid === trigger || l.call === trigger)) return trigger;
+      const line = this.line(msg, 'action', t('steps.works'));
+      delete line.msgid;
+      line.highlight = false;
+      line.work = line.key;
+      this.deliver(buffer, line);
+      return line.key;
+    });
   }
 
   /** Somebody, maybe me, called a command of a bot: it reads like a message,

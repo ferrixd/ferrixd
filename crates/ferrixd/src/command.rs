@@ -977,10 +977,16 @@ fn render_stored_line(
         out.push_str("bot");
     }
     // A stored TAGMSG keeps its client-only tags (they are the message).
-    if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) && !message.text.is_empty()
-    {
-        sep(&mut out, &mut wrote);
-        out.push_str(&message.text);
+    if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) {
+        let tags = if caps.has(Cap::BotTools) || !crate::bottools::is_in(&message.text) {
+            std::borrow::Cow::Borrowed(message.text.as_str())
+        } else {
+            crate::bottools::strip(&message.text).into()
+        };
+        if !tags.is_empty() {
+            sep(&mut out, &mut wrote);
+            out.push_str(&tags);
+        }
     }
     if wrote {
         out.push(' ');
@@ -2117,8 +2123,13 @@ impl Session {
             let caps = self.caps();
             let multiline_ok =
                 kind == "draft/multiline" && caps.has(Cap::Multiline) && caps.has(Cap::Batch);
-            let bot_cmds = kind == crate::botcmds::BATCH_TYPE && caps.admits(Cap::BotCmds);
-            if !multiline_ok && !bot_cmds {
+            let bot = crate::botcmds::BatchKind::parse(kind, params.get(2..).unwrap_or_default());
+            let bot_cap = if kind == crate::botcmds::BATCH_TYPE {
+                Cap::BotCmds
+            } else {
+                Cap::BotTools
+            };
+            if !multiline_ok && (bot.is_none() || !caps.admits(bot_cap)) {
                 // The type is echoed only as a single valid token.
                 let shown = if !kind.is_empty()
                     && !kind.starts_with(':')
@@ -2168,12 +2179,32 @@ impl Session {
                 self.ignore_batch(name);
                 return;
             }
-            let Some(&target) = params.get(2) else {
+            let bot = match bot {
+                Some(Ok(kind)) => Some(kind),
+                Some(Err(())) => {
+                    self.fail(
+                        "BATCH",
+                        "BOT_TOOLS_INVALID",
+                        &[],
+                        "The batch needs the ID of a workflow, and of a step for one text",
+                    );
+                    self.ignore_batch(name);
+                    return;
+                }
+                None => None,
+            };
+            let commands = matches!(bot, Some(crate::botcmds::BatchKind::Commands));
+            // Steps name their target themselves.
+            let target = match &bot {
+                Some(_) if !commands => Some(""),
+                _ => params.get(2).copied(),
+            };
+            let Some(target) = target else {
                 self.fail("BATCH", "MULTILINE_INVALID_TARGET", &[], "Missing target");
                 self.ignore_batch(name);
                 return;
             };
-            if bot_cmds && self.server.is_channel(split_status(&self.server, target).1) {
+            if commands && self.server.is_channel(split_status(&self.server, target).1) {
                 self.fail(
                     "BATCH",
                     "BOT_CMDS_INVALID",
@@ -2183,7 +2214,9 @@ impl Session {
                 self.ignore_batch(name);
                 return;
             }
-            let bound = self.bind_batch_target(target);
+            let bound = (!target.is_empty())
+                .then(|| self.bind_batch_target(target))
+                .flatten();
             self.multiline = Some(MultilineBatch {
                 reference: name.to_owned(),
                 target: target.to_owned(),
@@ -2198,7 +2231,10 @@ impl Session {
                 opened: std::time::Instant::now(),
                 closed_at: None,
                 bound,
-                bot_cmds: bot_cmds.then(Vec::new),
+                bot: bot.map(|kind| crate::session::BotBatch {
+                    kind,
+                    messages: Vec::new(),
+                }),
             });
         } else if let Some(name) = reference.strip_prefix('-') {
             match self.multiline.take() {
@@ -2227,10 +2263,9 @@ impl Session {
                         }
                         return;
                     }
-                    if batch.bot_cmds.is_some() {
-                        self.flush_bot_cmds(batch);
-                    } else {
-                        self.flush_multiline(batch);
+                    match batch.bot {
+                        Some(bot) => self.flush_bot(bot, batch.label, &batch.target),
+                        None => self.flush_multiline(batch),
                     }
                 }
                 other => {
@@ -2243,34 +2278,36 @@ impl Session {
         }
     }
 
-    /// Deliver a completed batch of `draft/bot-cmds` to its target, in a batch
-    /// again: connections that cannot read one get nothing, because a piece
-    /// of a list is of no use.
-    fn flush_bot_cmds(&mut self, batch: MultilineBatch) {
-        let pieces = batch.bot_cmds.unwrap_or_default();
-        self.under_label(batch.label, |this| {
-            if pieces.is_empty() {
-                this.fail("BATCH", "BOT_CMDS_INVALID", &[], "The batch is empty");
+    /// Deliver a completed batch of a bot to its target, in a batch again:
+    /// connections that cannot read one get nothing of a list of commands,
+    /// because a piece of it is of no use, and steps one by one.
+    fn flush_bot(&mut self, bot: crate::session::BotBatch, label: Option<String>, target: &str) {
+        let crate::session::BotBatch { kind, messages } = bot;
+        self.under_label(label, |this| {
+            if messages.is_empty() {
+                this.fail("BATCH", kind.error(), &[], "The batch is empty");
                 return;
             }
-            let tags = |piece: &String| format!("{}={piece}", crate::botcmds::LIST_TAG);
-            // All or nothing: half a list helps nobody.
+            // All or nothing: half of it helps nobody.
             let nick = this.entry.nick();
-            let target = batch.target.as_str();
-            if !pieces
+            let channel = split_status(&this.server, target).1;
+            let private = !this.server.is_channel(channel);
+            if !messages
                 .iter()
-                .all(|piece| this.plugins_pass_tags(&nick, target, target, &tags(piece), true))
+                .all(|tags| this.plugins_pass_tags(&nick, channel, target, tags, private))
             {
                 return;
             }
             let reference = this.server.history.next_msgid();
-            for (index, piece) in pieces.iter().enumerate() {
+            let count = messages.len();
+            for (index, tags) in messages.into_iter().enumerate() {
                 let part = crate::botcmds::Part {
+                    kind: kind.clone(),
                     reference: reference.clone(),
                     index,
-                    count: pieces.len(),
+                    count,
                 };
-                if !this.send_tags(target, tags(piece), Some(&part)) {
+                if !this.send_tags(target, tags, Some(&part)) {
                     return;
                 }
             }
@@ -2598,7 +2635,7 @@ impl Session {
 
     /// What a multiline batch opened for `target` is bound to (see
     /// [`crate::session::BoundTarget`]).
-    fn bind_batch_target(&self, target: &str) -> Option<crate::session::BoundTarget> {
+    pub(crate) fn bind_batch_target(&self, target: &str) -> Option<crate::session::BoundTarget> {
         let (_, name) = split_status(&self.server, target);
         if self.server.is_channel(name) {
             self.server
@@ -4851,7 +4888,7 @@ impl Session {
                 (d.name.clone(), d.modes.anonymous)
             };
             let wire_target = status_target(status, &display);
-            if !self.plugins_pass_tags(&nick, &display, target, &tagstr, false) {
+            if part.is_none() && !self.plugins_pass_tags(&nick, &display, target, &tagstr, false) {
                 return false;
             }
             // RFC 2811 `+a`: typing notices and reactions must not unmask the
@@ -4869,15 +4906,9 @@ impl Session {
                 .with_account(account)
                 .with_bot(is_bot)
                 .with_oper(is_oper);
-            deliver::to_channel_capped_status(
-                &channel,
-                &event,
-                Cap::MessageTags,
-                status,
-                Some(self.entry.id),
-            );
+            deliver::tags_to_channel(&channel, &event, part, status, Some(self.entry.id));
             if echo && self.caps().has(Cap::MessageTags) {
-                self.deliver_self(&event);
+                self.echo_tags(event, part);
             }
             // Not for STATUSMSG: the whole channel reads the history.
             if persist && status.is_none() && !channel_hides_members(&channel) {
@@ -4902,7 +4933,7 @@ impl Session {
             self.server.relay_tagmsg(
                 &source_mask,
                 &wire_target,
-                &tagstr,
+                &part.map_or_else(|| tagstr.clone(), |part| part.mark(&tagstr)),
                 None,
                 Some((msgid.as_str(), now_ms)),
             );
@@ -5000,7 +5031,7 @@ impl Session {
             None => self.deliver_self(&event),
             Some(part) => {
                 for event in event.in_batch(part) {
-                    self.deliver_own_capped(&event, true, Cap::BotCmds);
+                    self.deliver_self(&event);
                 }
             }
         }
@@ -9705,7 +9736,7 @@ mod batch_recipient_tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: session.bind_batch_target(target),
-            bot_cmds: None,
+            bot: None,
         });
     }
 

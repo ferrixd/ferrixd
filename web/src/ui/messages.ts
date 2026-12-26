@@ -19,6 +19,7 @@ import { COMMANDS, attachCompletion, isOwnCommand } from './complete';
 import { Scope, h, icon } from './dom';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
 import { previewText, previews, previewsOf, renderText } from './format';
+import { stepsOf } from './steps';
 import { avatar, openProfileCard } from './profile';
 import { startUpload, uploadList, uploading } from './uploads';
 import { startRecording } from './voice';
@@ -388,6 +389,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       gutter.append(h('time', { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)));
     }
     content.append(...bodyOf(line, markdown, rowScope));
+    if (line.msgid || line.call || line.work) content.append(stepsOf(rowScope, chat, buffer, line));
     const reactions = Object.entries(line.reactions);
     if (reactions.length) content.append(h('div', { class: 'reactions' }, ...reactions.map(([emoji, who]) => reactionButton(line, emoji, who))));
     if (line.msgid && !line.redacted && buffer.kind !== 'server') li.append(actionsOf(line, line.msgid, moderating));

@@ -3171,6 +3171,7 @@ impl Server {
                     reply_to,
                     notice,
                     context,
+                    workflow,
                 } => {
                     self.audit_plugin_action(&plugin, "bot_say", &target, "queued", false);
                     self.bots.send(
@@ -3181,12 +3182,19 @@ impl Server {
                             reply_to,
                             notice,
                             context,
+                            workflow,
                         },
                     );
                 }
                 Action::BotCommands { plugin, list } => {
                     self.audit_plugin_action(&plugin, "bot_commands", "", "queued", false);
                     self.bots.describe(&plugin, list);
+                }
+                Action::BotWorkflow { plugin, report } => {
+                    let target = report.target().unwrap_or_default();
+                    self.audit_plugin_action(&plugin, "bot_workflow", target, "queued", false);
+                    self.bots
+                        .send(&plugin, crate::bot::BotCommand::Workflow(report));
                 }
             }
         }
@@ -6330,13 +6338,7 @@ impl Server {
                 .with_account(account.clone())
                 .with_bot(bot)
                 .with_oper(oper);
-            crate::deliver::to_channel_capped_status(
-                &channel,
-                &event,
-                crate::cap::Cap::MessageTags,
-                status,
-                None,
-            );
+            crate::deliver::tags_to_channel(&channel, &event, part.as_ref(), status, None);
             // Kept like on the sender's server: reactions, their withdrawal
             // and `+draft/persist` replay to event-playback clients here too
             // (typing and other ephemeral tags do not).
@@ -6361,7 +6363,7 @@ impl Server {
             self.relay_tagmsg(
                 source,
                 &wire_target,
-                tags,
+                marked,
                 Some(origin_sid),
                 Some((msgid.as_str(), now_ms)),
             );
@@ -14023,7 +14025,7 @@ mod tests {
             opened,
             closed_at: None,
             bound: None,
-            bot_cmds: None,
+            bot: None,
         };
         session.multiline = Some(batch(opened));
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
@@ -14081,7 +14083,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
-            bot_cmds: None,
+            bot: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let grown = vec!["é".repeat(crate::plugin::MAX_TEXT_BYTES / 2); lines].join("\n");
@@ -14128,7 +14130,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
-            bot_cmds: None,
+            bot: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let (links, room) = session.multiline_end_room(&end).expect("goes to irc.b");

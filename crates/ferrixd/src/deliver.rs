@@ -187,6 +187,20 @@ pub struct Event {
     /// IRCv3 `draft/oper-tag`: when the source is an IRC operator, a bare
     /// `@draft/oper` tag is added for recipients with that capability.
     oper: bool,
+    /// Whether the client tags hold `+draft/bot-tools`, which only recipients
+    /// with that capability see.
+    bot_tools: bool,
+    /// Who gets the event at all, if not everybody.
+    only: Option<Only>,
+}
+
+/// What a connection needs to get an [`Event`].
+#[derive(Debug, Clone, Copy)]
+enum Only {
+    /// The capability, and all it takes to read a batch of it.
+    Batch(Cap),
+    /// The capability, and tags.
+    Tag(Cap),
 }
 
 impl Event {
@@ -215,6 +229,8 @@ impl Event {
             fallback_tags: None,
             bot: false,
             oper: false,
+            bot_tools: false,
+            only: None,
         }
     }
 
@@ -240,27 +256,39 @@ impl Event {
         self
     }
 
-    /// This event as `part` of a batch of `draft/bot-cmds`, with the start
-    /// and the end of the batch around the first and the last one. For
-    /// connections with [`Cap::BotCmds`] only.
+    /// This event as `part` of a batch of a bot, with the start and the end
+    /// of the batch around the first and the last one. A list of commands is
+    /// only for connections that can read the batch; steps go without one to
+    /// the others.
     #[must_use]
     pub fn in_batch(self, part: &crate::botcmds::Part) -> Vec<Event> {
         let source = self.body.split(' ').next().unwrap_or_default();
         let reference = &part.reference;
+        let cap = part.kind.cap();
+        let only = Some(Only::Batch(cap));
         let start = (part.index == 0).then(|| Event {
-            body: format!("{source} BATCH +{reference} {}", crate::botcmds::BATCH_TYPE),
+            body: format!("{source} BATCH +{reference} {}", part.kind.words(' ')),
             client_tags: None,
+            only,
             ..self.clone()
         });
-        let end = (part.index + 1 == part.count)
-            .then(|| Event::new(format!("{source} BATCH -{reference}")));
-        let line = self.with_batch(Cap::BotCmds, reference.clone());
+        let end = (part.index + 1 == part.count).then(|| Event {
+            only,
+            ..Event::new(format!("{source} BATCH -{reference}"))
+        });
+        let mut line = self.with_batch(cap, reference.clone());
+        if cap == Cap::BotTools {
+            line.fallback_tags.clone_from(&line.client_tags);
+        } else {
+            line.only = only;
+        }
         start.into_iter().chain([line]).chain(end).collect()
     }
 
     /// With a batch: the client tags recipients outside the batch see.
     #[must_use]
     pub fn with_fallback_tags(mut self, tags: Option<String>) -> Self {
+        self.bot_tools |= tags.as_deref().is_some_and(crate::bottools::is_in);
         self.fallback_tags = tags;
         self
     }
@@ -268,6 +296,13 @@ impl Event {
     /// Attach client-only tags (shown to `message-tags` recipients).
     #[must_use]
     pub fn with_client_tags(mut self, tags: String) -> Self {
+        if crate::bottools::is_in(&tags) {
+            self.bot_tools = true;
+            // A `TAGMSG` that says nothing else is no message to the others.
+            if crate::bottools::is_all(&tags) && self.body.split(' ').nth(1) == Some("TAGMSG") {
+                self.only = Some(Only::Tag(Cap::BotTools));
+            }
+        }
         self.client_tags = Some(tags);
         self
     }
@@ -300,6 +335,16 @@ impl Event {
         self
     }
 
+    /// Whether a connection with these capabilities gets this event at all.
+    #[must_use]
+    pub fn reaches(&self, caps: CapSet) -> bool {
+        match self.only {
+            None => true,
+            Some(Only::Batch(cap)) => caps.admits(cap),
+            Some(Only::Tag(cap)) => caps.has(cap) && caps.has(Cap::MessageTags),
+        }
+    }
+
     /// The cap bits that affect this event's rendered form.
     fn variant_mask(&self) -> u64 {
         let mut mask = 0;
@@ -316,6 +361,9 @@ impl Event {
         {
             mask |= Cap::MessageTags.bit();
         }
+        if self.bot_tools {
+            mask |= Cap::BotTools.bit();
+        }
         if self.oper {
             mask |= Cap::OperTag.bit();
         }
@@ -323,8 +371,9 @@ impl Event {
             mask |= cap.bit();
         }
         if let Some((cap, _)) = &self.batch {
-            // `admits` reads `batch` alongside `draft/multiline`.
-            mask |= cap.bit() | Cap::Batch.bit();
+            // `admits` reads `batch` alongside `draft/multiline`, and
+            // `message-tags` for the batches of bots.
+            mask |= cap.bit() | Cap::Batch.bit() | Cap::MessageTags.bit();
         }
         mask
     }
@@ -359,8 +408,17 @@ impl Event {
         };
         if let Some(tags) = client_tags {
             if caps.has(Cap::MessageTags) {
-                sep(&mut out, &mut wrote_tag);
-                out.push_str(tags);
+                let stripped;
+                let tags = if self.bot_tools && !caps.has(Cap::BotTools) {
+                    stripped = crate::bottools::strip(tags);
+                    &stripped
+                } else {
+                    tags
+                };
+                if !tags.is_empty() {
+                    sep(&mut out, &mut wrote_tag);
+                    out.push_str(tags);
+                }
             } else if in_batch && tags.split(';').any(|tag| tag == "draft/multiline-concat") {
                 // Part of the multiline framing, not a client tag: a batch
                 // reader gets it without message-tags too, as on replay.
@@ -416,16 +474,15 @@ impl Event {
 pub fn to_client(entry: &ClientEntry, event: &Event) {
     if entry.has_attached() {
         to_connections(entry, event, None);
-    } else {
+    } else if event.reaches(entry.caps()) {
         entry.send(event.render_for(entry.caps()));
     }
 }
 
-/// [`to_client`] for a `part` of a batch of `draft/bot-cmds`: only to the
-/// connections that can read it.
+/// [`to_client`] for a `part` of a batch of a bot.
 pub fn to_client_in_batch(entry: &ClientEntry, event: &Event, part: &crate::botcmds::Part) {
     for event in event.clone().in_batch(part) {
-        to_client_capped(entry, &event, Cap::BotCmds);
+        to_client(entry, &event);
     }
 }
 
@@ -447,7 +504,7 @@ fn to_connections(entry: &ClientEntry, event: &Event, required: Option<Cap>) {
     let mut cache: SmallVec<[(u64, Bytes); 2]> = SmallVec::new();
     entry.for_each_connection(|conn| {
         let caps = conn.own_caps();
-        if required.is_some_and(|cap| !caps.admits(cap)) {
+        if required.is_some_and(|cap| !caps.admits(cap)) || !event.reaches(caps) {
             return;
         }
         let key = caps.masked(mask).bits();
@@ -509,6 +566,24 @@ pub fn to_channel_capped_status(
     to_channel_filtered(channel, event, except.as_slice(), Some(required), status);
 }
 
+/// A `TAGMSG` to a channel, or a `part` of a batch of them: to the members
+/// with `message-tags`, limited to a STATUSMSG audience if there is one.
+pub fn tags_to_channel(
+    channel: &ChannelEntry,
+    event: &Event,
+    part: Option<&crate::botcmds::Part>,
+    status: Option<bool>,
+    except: Option<u64>,
+) {
+    let send = |event: &Event| {
+        to_channel_capped_status(channel, event, Cap::MessageTags, status, except);
+    };
+    match part {
+        Some(part) => event.clone().in_batch(part).iter().for_each(send),
+        None => send(event),
+    }
+}
+
 fn to_channel_filtered(
     channel: &ChannelEntry,
     event: &Event,
@@ -528,7 +603,7 @@ fn to_channel_filtered(
             continue;
         }
         let caps = member.entry.caps();
-        if required.is_some_and(|cap| !caps.admits(cap)) {
+        if required.is_some_and(|cap| !caps.admits(cap)) || !event.reaches(caps) {
             continue;
         }
         if let Some(op_only) = status
@@ -574,6 +649,7 @@ pub fn filter_tags(line: &Bytes, caps: CapSet) -> Bytes {
             b"batch" => caps.has(Cap::Batch),
             b"label" => caps.has(Cap::LabeledResponse),
             b"draft/oper" => caps.has(Cap::OperTag),
+            b"+draft/bot-tools" => caps.has(Cap::BotTools) && caps.has(Cap::MessageTags),
             _ => caps.has(Cap::MessageTags),
         }
     };

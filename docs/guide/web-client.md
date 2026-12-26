@@ -114,6 +114,8 @@ through. Mind two more things:
 - **Commands of bots**: after `/`, the commands of the bots in the conversation
   are offered, too, with their options. The answer shows the call it belongs to —
   [bot commands](/guide/bot-commands).
+- **Steps of bots**: what a bot does before it answers, folded under your question,
+  with buttons to stop it or to allow a step — [bot steps](/guide/bot-steps).
 - **Finding channels**: the magnifying glass next to *Channels*, or `/list`,
   shows the public channels with topic and number of members. On a network
   with more than 1,000 channels, the server does the searching.
