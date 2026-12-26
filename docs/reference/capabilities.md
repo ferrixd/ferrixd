@@ -116,7 +116,7 @@ rather than `CAP`, so clients never `REQ` them:
 | Web Push key | `ISUPPORT VAPID=<base64url>` | the server's VAPID public key (P-256), for `PushManager.subscribe`; present while Web Push is offered — [guide](/guide/web-push) |
 | Account bans | `ISUPPORT EXTBAN=~,am ACCOUNTEXTBAN=a` | `MODE #chan +b ~a:<account>` bans (or with `+e`/`+I` excepts/invites) by account name (IRCv3 account-extban) |
 | Realname length | `ISUPPORT NAMELEN=150` | the longest realname `USER` keeps and `SETNAME` accepts |
-| Bot mode | `ISUPPORT BOT=B`, umode `+B` | a user sets `MODE <nick> +B` to declare itself a bot; shown in `WHOIS` (`RPL_WHOISBOT`, 335), the `WHO` flags, and a bare `@bot` message tag on its messages (for `message-tags` clients). Synced across S2S links |
+| Bot mode | `ISUPPORT BOT=B`, umode `+B` | a user sets `MODE <nick> +B` to declare itself a bot; shown in `WHOIS` (`RPL_WHOISBOT`, 335), the `WHO` flags, and a bare `@bot` message tag on its messages (for `message-tags` clients), also on the start of a `draft/multiline` batch and in [history](/reference/chathistory#storage-semantics). Synced across S2S links |
 | UTF8ONLY | `ISUPPORT UTF8ONLY` | the wire protocol is UTF-8-validated at parse time, so non-UTF-8 content is never relayed |
 | Network icon | `ISUPPORT draft/ICON=<url>` | set via `[server].icon`; a URL (ideally HTTPS, square) to the network's icon, with an optional `{size}` template |
 | WEBIRC | `WEBIRC` command | trusted gateways (`[[webirc]]`) rewrite a client's apparent host/IP after a constant-time password check and a source-address allow-list |

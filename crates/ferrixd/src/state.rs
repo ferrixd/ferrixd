@@ -369,6 +369,7 @@ impl RemoteMultiline<'_> {
         .with_msgid(self.msgid.to_owned())
         .with_time(time.clone())
         .with_account(self.account.clone())
+        .with_bot(self.bot)
         .with_oper(self.oper);
         if let Some(tags) = self.tags {
             start = start.with_client_tags(tags.to_owned());
@@ -3014,6 +3015,7 @@ impl Server {
             None,
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                bot: false,
                 msgid,
                 time_ms,
                 source: source_mask.to_owned(),
@@ -3739,6 +3741,7 @@ impl Server {
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    bot: false,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: self.info.name.clone(),
@@ -3783,6 +3786,7 @@ impl Server {
                 &self.dm_key(&self.info.name, &folded),
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    bot: false,
                     msgid,
                     time_ms: now_ms,
                     source: self.info.name.clone(),
@@ -5603,6 +5607,7 @@ impl Server {
                 &key,
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    bot,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: source.to_owned(),
@@ -6377,6 +6382,7 @@ impl Server {
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    bot,
                     msgid: msgid.to_owned(),
                     time_ms: batch.time_ms,
                     source: batch.source.clone(),
@@ -6511,6 +6517,7 @@ impl Server {
                 &key,
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    bot,
                     msgid: msgid.to_owned(),
                     time_ms: batch.time_ms,
                     source: batch.source.clone(),
@@ -6739,6 +6746,7 @@ impl Server {
                     Some(&channel),
                     Arc::new(crate::history::StoredMessage {
                         withheld_from: None,
+                        bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source.to_owned(),
@@ -6784,6 +6792,7 @@ impl Server {
                     &self.dm_key(source_nick, &self.fold(target)),
                     Arc::new(crate::history::StoredMessage {
                         withheld_from: None,
+                        bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source.to_owned(),
@@ -10586,6 +10595,7 @@ impl Server {
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    bot,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: source.to_owned(),
@@ -13705,6 +13715,7 @@ mod tests {
         let dm = |account: &str, text: &str| {
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                bot: false,
                 msgid: server.history.next_msgid(),
                 time_ms: now_millis(),
                 source: format!("{account}!u@h"),
@@ -14382,6 +14393,7 @@ mod tests {
             destination: crate::session::HistoryDestination::Private,
             message: crate::history::StoredMessage {
                 withheld_from: None,
+                bot: false,
                 msgid: "B1".to_owned(),
                 time_ms: 1,
                 source: source.to_owned(),
@@ -14771,6 +14783,7 @@ mod tests {
         let stored = |msgid: &str| {
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                bot: false,
                 msgid: msgid.to_owned(),
                 time_ms: 1,
                 source: "n!u@h".to_owned(),
@@ -14865,6 +14878,7 @@ mod tests {
         server.register_link(link);
         let stored = crate::history::StoredMessage {
             withheld_from: None,
+            bot: false,
             msgid: "B".to_owned(),
             time_ms: 1,
             source: "n!u@h".to_owned(),
@@ -14878,6 +14892,7 @@ mod tests {
         // A single-line message names only itself.
         let single = crate::history::StoredMessage {
             withheld_from: None,
+            bot: false,
             text: "one".to_owned(),
             ..stored.clone()
         };
@@ -14888,6 +14903,7 @@ mod tests {
         let line = |id: &str| {
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                bot: false,
                 msgid: id.to_owned(),
                 ..single.clone()
             })
@@ -16225,6 +16241,7 @@ mod tests {
         let msg = |id: &str| {
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                bot: false,
                 msgid: id.to_owned(),
                 time_ms: 1,
                 source: "n!u@h".to_owned(),
