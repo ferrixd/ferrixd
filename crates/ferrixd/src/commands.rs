@@ -34,8 +34,10 @@ enum Needs {
     Verification,
     /// `[reporting.listing]`.
     Listing,
+    /// `[filehost]`.
+    Uploads,
 }
-use Needs::{Always, Cap as Feature, Listing, Never, Oper, Registration, Verification};
+use Needs::{Always, Cap as Feature, Listing, Never, Oper, Registration, Uploads, Verification};
 
 /// Every command, sorted by name.
 static COMMANDS: &[(&str, Needs)] = &[
@@ -105,6 +107,7 @@ static COMMANDS: &[(&str, Needs)] = &[
     ("SUMMON", Never),
     ("TAGMSG", Always),
     ("TIME", Always),
+    ("TOKEN", Uploads),
     ("TOPIC", Always),
     ("TRACE", Always),
     ("UNDLINE", Oper(Privilege::Dline)),
@@ -153,6 +156,7 @@ impl Server {
                 Registration => self.registration_open(),
                 Verification => self.registration.config().verification != VerificationMode::None,
                 Listing => self.reporting.config().listing.enabled,
+                Uploads => self.filehost.get().is_some(),
             }
         };
         COMMANDS

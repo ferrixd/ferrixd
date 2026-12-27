@@ -4265,6 +4265,7 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
             realname: "Help bot".to_owned(),
             channels: vec!["#help".to_owned()],
             reconnect: true,
+            offered_in: vec![],
         },
     );
 
@@ -4293,6 +4294,1480 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
             .map(|v| v.load(std::sync::atomic::Ordering::Relaxed)),
         Some(1)
     );
+}
+
+/// The capabilities a client needs for the commands of bots.
+const BOT_CMDS: &str = "message-tags batch echo-message labeled-response draft/bot-cmds";
+
+fn b64(json: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(json)
+}
+
+/// A server whose bot `helper` in #help knows the command `weather`. The
+/// plugin sends alice what it is called with, and answers "sunny".
+async fn weather_bot() -> ConnContext {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &[]).await;
+    ctx
+}
+
+const WEATHER: &str = r#"{"commands":[{"name":"weather","description":"Look it up","contexts":["public","private"],"options":[{"name":"city","type":"string","required":true}]},{"name":"purge","description":"Clean up","contexts":["private"],"requires":{"min-channel-rank":"op"}}]}"#;
+
+/// As [`weather_bot`], with the commands `list` and for the operators of the
+/// channels `offered_in`.
+async fn weather_bot_on(ctx: &ConnContext, list: &str, offered_in: &[&str]) {
+    use std::collections::HashMap;
+    let say = r##"{"target":"alice","text":"sunny","reply_to":"m1","notice":true,"channel_context":"#help"}"##;
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let wat = format!(
+        r##"(module
+          (import "ferrix" "bot_commands" (func $describe (param i32 i32) (result i32)))
+          (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+          (import "ferrix" "send_notice" (func $tell (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (data (i32.const 1024) "{}")
+          (data (i32.const 2048) "alice")
+          (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+          (func (export "ferrix_on_bot_status") (param i32 i32) (result i32)
+            (drop (call $describe (i32.const 0) (i32.const {})))
+            (i32.const 0))
+          (func (export "ferrix_on_bot_command") (param $p i32) (param $n i32) (result i32)
+            (drop (call $tell (i32.const 2048) (i32.const 5) (local.get $p) (local.get $n)))
+            (drop (call $say (i32.const 1024) (i32.const {})))
+            (i32.const 0)))"##,
+        esc(list),
+        esc(say),
+        list.len(),
+        say.len()
+    );
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&HashMap::from([(
+        "weather".to_owned(),
+        vec!["bot".to_owned(), "send_notice".to_owned()],
+    )]));
+    host.load_bytes("weather", &wat::parse_str(&wat).unwrap())
+        .unwrap();
+    ctx.server.attach_plugins(host);
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "weather",
+        &ferrixd::config::BotConfig {
+            nick: "helper".to_owned(),
+            realname: "Help bot".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: true,
+            offered_in: offered_in.iter().map(|m| (*m).to_owned()).collect(),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// The place to do that is `ferrix_on_load`, before there is a server.
+#[test]
+fn a_plugin_describes_its_bot_s_commands_while_it_is_loaded() {
+    let wat = r#"(module
+      (import "ferrix" "bot_commands" (func $describe (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "{\"commands\":[{\"name\":\"roll\",\"description\":\"Dice\",\"contexts\":[\"pm\"]}]}")
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_load") (param i32 i32) (result i32)
+        (call $describe (i32.const 0) (i32.const 69))))"#;
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&std::collections::HashMap::from([(
+        "dice".to_owned(),
+        vec!["bot".to_owned()],
+    )]));
+    let ctx = test_context();
+    // Also when the bot is away, as it is then.
+    let world: std::sync::Weak<dyn ferrixd::plugin::WorldView> = Arc::downgrade(&ctx.server) as _;
+    host.set_world(world);
+    host.load_bytes("dice", &wat::parse_str(wat).unwrap())
+        .unwrap();
+    ctx.server.attach_plugins(host);
+    assert!(ctx.server.bots.list("dice").is_some_and(|l| l.has("roll")));
+}
+
+#[tokio::test]
+async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
+    let ctx = weather_bot().await;
+    let mut alice = client(&ctx, 9972, "alice", BOT_CMDS, &["#help"]).await;
+    alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
+    let list = alice.expect("+draft/bot-cmds=").await;
+    assert!(list.contains(":helper!"), "{list}");
+    let value = list
+        .rsplit("+draft/bot-cmds=")
+        .next()
+        .and_then(|v| v.split([';', ' ']).next())
+        .unwrap();
+    let json = {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(value);
+        serde_json::from_slice::<serde_json::Value>(&bytes.unwrap()).unwrap()
+    };
+    assert_eq!(json["commands"][0]["name"], "weather");
+
+    // Who asked a moment ago may ask again when there are other commands.
+    let other = r#"{"commands":[{"name":"other","description":"d","contexts":["pm"]}]}"#;
+    let parse = |json: &str| ferrixd::botcmds::List::parse(json).unwrap();
+    ctx.server.bots.describe("weather", parse(other));
+    alice.expect("+draft/bot-cmds-changed").await;
+    alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
+    let list = alice.expect("+draft/bot-cmds=").await;
+    assert!(!list.contains(value), "{list}");
+    ctx.server
+        .bots
+        .describe("weather", parse(&json.to_string()));
+    alice.expect("+draft/bot-cmds-changed").await;
+
+    // A call that fits reaches the plugin, with what the server knows.
+    let call = b64(r#"{"name":"weather","options":{"city":"Berlin"}}"#);
+    alice
+        .send(&format!("@+draft/bot-cmd={call} TAGMSG #help"))
+        .await;
+    let event = alice.expect(r#""command":"weather""#).await;
+    for part in [
+        r#""source":"alice""#,
+        r#""context":"public""#,
+        r##""channel":"#help""##,
+        r#""options":{"city":"Berlin"}"#,
+        r#""msgid":"#,
+    ] {
+        assert!(event.contains(part), "{part}: {event}");
+    }
+    let answer = alice.expect("sunny").await;
+    assert!(
+        answer.contains("+reply=m1") && answer.contains("+draft/channel-context=#help"),
+        "{answer}"
+    );
+
+    // The others get an error and never reach it.
+    for (json, target, code) in [
+        (r#"{"name":"weather"}"#, "#help", "INVALID_OPTIONS"),
+        (r#"{"name":"nope"}"#, "helper", "INVALID_COMMAND"),
+        (
+            r#"{"name":"weather","options":{"city":"x"}}"#,
+            "helper",
+            "BAD_CONTEXT",
+        ),
+        (
+            r##"{"name":"purge","channel":"#help"}"##,
+            "helper",
+            "NOT_PERMITTED",
+        ),
+        (
+            r##"{"name":"purge","channel":"#other"}"##,
+            "helper",
+            "BAD_CONTEXT",
+        ),
+    ] {
+        alice
+            .send(&format!("@+draft/bot-cmd={} TAGMSG {target}", b64(json)))
+            .await;
+        let got = alice.expect(" NOTICE alice ").await;
+        assert!(
+            got.contains(&format!("+draft/bot-cmd-error={code};+reply=")),
+            "{json}: {got}"
+        );
+        assert!(!got.contains(r#""command""#), "{got}");
+    }
+
+    // In a channel, a name the bot does not know may be another bot's.
+    let other = b64(r#"{"name":"nope"}"#);
+    alice
+        .send(&format!("@+draft/bot-cmd={other} TAGMSG #help"))
+        .await;
+    alice.send("PING quiet").await;
+    let got = alice.expect("PONG").await;
+    assert!(!got.contains("bot-cmd-error"), "{got}");
+}
+
+/// Send `pieces` to `target` in a batch of `draft/bot-cmds`.
+async fn send_commands(bot: &mut Conn, target: &str, pieces: &[&str]) {
+    bot.send(&format!("BATCH +l draft/bot-cmds {target}")).await;
+    for piece in pieces {
+        bot.send(&format!("@batch=l;+draft/bot-cmds={piece} TAGMSG {target}"))
+            .await;
+    }
+    bot.send("BATCH -l").await;
+}
+
+/// What a client gets of the pieces "aaaa" and "bbbb": them, in one batch.
+fn assert_in_one_batch(got: &str) {
+    let lines: Vec<&str> = got.lines().filter(|l| l.contains("abot!")).collect();
+    let [start, first, second, end] = lines[..] else {
+        panic!("{got}");
+    };
+    let reference = start.split("BATCH +").nth(1).unwrap();
+    let reference = reference.strip_suffix(" draft/bot-cmds").unwrap();
+    for (line, piece) in [(first, "aaaa"), (second, "bbbb")] {
+        assert!(line.contains(&format!("batch={reference};")), "{got}");
+        assert!(line.contains(&format!("+draft/bot-cmds={piece}")), "{got}");
+        assert!(!line.contains("ferrix.chat/batch"), "{got}");
+    }
+    assert!(end.ends_with(&format!("BATCH -{reference}")), "{got}");
+}
+
+#[tokio::test]
+async fn a_long_list_of_commands_arrives_in_one_batch() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botcmds").await;
+    let mut abot = client(&hub_ctx, 13420, "abot", BOT_CMDS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13421, "here", BOT_CMDS, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13422, "there", BOT_CMDS, &["#t"]).await;
+    // Has the tags, but cannot read a batch: a piece alone is of no use.
+    let mut plain = client(&leaf_ctx, 13423, "plain", "message-tags", &["#t"]).await;
+    abot.expect("plain!").await;
+    for (nick, conn) in [("here", &mut here), ("there", &mut there)] {
+        conn.sync().await;
+        send_commands(&mut abot, nick, &["aaaa", "bbbb"]).await;
+        assert_in_one_batch(&conn.expect("BATCH -").await);
+        // The echo.
+        assert_in_one_batch(&abot.expect("BATCH -").await);
+    }
+    send_commands(&mut abot, "plain", &["aaaa", "bbbb"]).await;
+    abot.send("PRIVMSG plain :done").await;
+    let got = plain.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+}
+
+/// The nick may change hands while the list is on its way.
+#[tokio::test]
+async fn a_list_of_commands_goes_to_the_user_it_was_opened_for() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9976, "abot", BOT_CMDS, &["#t"]).await;
+    let mut bob = client(&ctx, 9977, "bob", BOT_CMDS, &["#t"]).await;
+    let mut eve = client(&ctx, 9978, "eve", BOT_CMDS, &["#t"]).await;
+    abot.expect("eve!").await;
+    let piece = "@batch=l;+draft/bot-cmds=aaaa TAGMSG bob";
+    for step in ["renamed", "gone"] {
+        let open = if step == "gone" { "robert" } else { "bob" };
+        abot.send(&format!("BATCH +l draft/bot-cmds {open}")).await;
+        abot.send(&piece.replace("bob", open)).await;
+        abot.sync().await;
+        if step == "renamed" {
+            bob.send("NICK robert").await;
+            abot.expect("NICK").await;
+            eve.send("NICK bob").await;
+            abot.expect("NICK").await;
+            abot.send("BATCH -l").await;
+            let got = bob.expect("BATCH -").await;
+            assert!(got.contains(" TAGMSG robert\r\n"), "{got}");
+        } else {
+            bob.send("QUIT").await;
+            abot.expect("QUIT").await;
+            eve.send("NICK robert").await;
+            abot.expect("NICK").await;
+            abot.send("BATCH -l").await;
+            abot.expect(" 401 abot robert ").await;
+        }
+    }
+    abot.send("PRIVMSG robert :done").await;
+    let got = eve.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+}
+
+#[tokio::test]
+async fn a_batch_of_commands_is_checked() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9973, "abot", BOT_CMDS, &["#t"]).await;
+    let mut bob = client(&ctx, 9974, "bob", BOT_CMDS, &["#t"]).await;
+    abot.expect("bob!").await;
+    abot.send("BATCH +c draft/bot-cmds #t").await;
+    abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+    abot.send("BATCH -c").await;
+    let long = "a".repeat(3000);
+    let too_much: Vec<&str> = std::iter::repeat_n(long.as_str(), 11).collect();
+    for pieces in [&[][..], &["not*base64"], &too_much] {
+        send_commands(&mut abot, "bob", pieces).await;
+        abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+    }
+    for line in [
+        "@batch=l PRIVMSG bob :x",
+        "@batch=l;+draft/bot-cmds=aaaa TAGMSG abot",
+        "@batch=l;+typing=active TAGMSG bob",
+    ] {
+        abot.send("BATCH +l draft/bot-cmds bob").await;
+        abot.send(line).await;
+        abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+        abot.send("BATCH -l").await;
+    }
+    abot.send("PRIVMSG bob :done").await;
+    let got = bob.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+    // Without the capability, the type is unknown.
+    let mut old = client(&ctx, 9975, "old", "message-tags batch", &[]).await;
+    old.send("BATCH +l draft/bot-cmds bob").await;
+    old.expect("FAIL BATCH UNKNOWN_TYPE l draft/bot-cmds").await;
+}
+
+/// A bot can be behind with its queue. By then the caller has another nick,
+/// and an operator has the one the call came from.
+#[tokio::test]
+async fn a_call_is_of_who_sent_it_not_of_who_has_the_nick() {
+    let ctx = weather_bot().await;
+    let mut caller = client(&ctx, 9977, "caller", BOT_CMDS, &["#help"]).await;
+    let mut op = client(&ctx, 9978, "op", BOT_CMDS, &["#help"]).await;
+    let op_id = ctx.server.find_client("op").unwrap().id;
+    let channel = ctx.server.find_channel("#help").unwrap();
+    let prefix = |id, op| channel.data.lock().members.get_mut(&id).unwrap().prefix.op = op;
+    prefix(op_id, true);
+    let uid = |nick: &str| {
+        ctx.server
+            .local_uid(ctx.server.find_client(nick).unwrap().id)
+    };
+    let call = b64(r##"{"name":"purge","channel":"#help"}"##);
+    let late = |uid: &str, nick: &str| {
+        let line = format!(
+            "@ferrix.chat/sender={uid};msgid=late;+draft/bot-cmd={call} :{nick}!c@h TAGMSG helper\r\n"
+        );
+        ctx.server.find_client("helper").unwrap().send(line.into());
+    };
+    let caller_uid = uid("caller");
+    let op_uid = uid("op");
+    caller.send("NICK before").await;
+    caller.expect("NICK").await;
+    op.send("NICK caller").await;
+    op.expect("NICK :caller").await;
+    late(&caller_uid, "caller");
+    let got = caller.expect(" NOTICE before ").await;
+    assert!(got.contains("+draft/bot-cmd-error=NOT_PERMITTED"), "{got}");
+    assert!(!op.sync().await.contains("bot-cmd-error"));
+
+    // The operator may, whoever has the old nick now. The plugin learns the
+    // nick to answer to.
+    let mut alice = client(&ctx, 9979, "alice", BOT_CMDS, &["#help"]).await;
+    late(&op_uid, "op");
+    let told = alice.expect(r#""command":"purge""#).await;
+    assert!(told.contains(r#""source":"caller""#), "{told}");
+    // Nobody is there any more to have called it.
+    late("1ZZ99", "caller");
+    let quiet = alice.sync().await + &op.sync().await;
+    assert!(
+        !quiet.contains("purge") && !quiet.contains("bot-cmd-error"),
+        "{quiet}"
+    );
+}
+
+/// Clients never see the tag that tells a bot who sent a message.
+#[tokio::test]
+async fn the_id_of_a_sender_is_for_bots_only() {
+    let ctx = weather_bot().await;
+    let mut alice = client(&ctx, 9987, "alice", BOT_CMDS, &["#help"]).await;
+    let mut bob = client(&ctx, 9988, "bob", BOT_CMDS, &["#help"]).await;
+    alice.send("PRIVMSG #help :one").await;
+    alice.send("@+x=1 TAGMSG #help").await;
+    alice.send("@+x=2 TAGMSG bob").await;
+    alice.send("PRIVMSG bob :last").await;
+    let got = bob.expect(":last").await + &alice.sync().await;
+    assert!(
+        got.contains("+x=2") && !got.contains("ferrix.chat/sender"),
+        "{got}"
+    );
+    // Nor can they claim to be somebody.
+    alice.send("CAP REQ :ferrix.chat/sender").await;
+    alice.expect(" NAK ").await;
+    let call = b64(r#"{"name":"weather","options":{"city":"x"}}"#);
+    alice
+        .send(&format!(
+            "@ferrix.chat/sender=1ZZ99;+draft/bot-cmd={call} TAGMSG #help"
+        ))
+        .await;
+    alice.expect(r#""source":"alice""#).await;
+}
+
+/// Questions for commands and their answers are of the moment, even with a
+/// tag that keeps others in the history, here or on a linked server.
+#[tokio::test]
+async fn questions_for_commands_and_calls_are_not_kept() {
+    let (_hub, _leaf, ctx, leaf_ctx) = linked_call_servers("botkeep").await;
+    let caps = "message-tags batch server-time draft/chathistory draft/event-playback";
+    let mut alice = client(&ctx, 13450, "alice", caps, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13451, "there", caps, &["#t"]).await;
+    alice.expect("there!").await;
+    for tag in [
+        "+draft/bot-cmds-query",
+        "+draft/bot-cmds=aaaa",
+        "+draft/bot-cmds-changed",
+        "+draft/bot-cmd=aaaa",
+        "+draft/react=y;+reply=m;+draft/bot-cmd=aaaa",
+    ] {
+        for target in ["#t", "there"] {
+            alice
+                .send(&format!("@+draft/persist;{tag} TAGMSG {target}"))
+                .await;
+        }
+    }
+    for target in ["there", "#t"] {
+        alice
+            .send(&format!("@+draft/persist;+x=kept TAGMSG {target}"))
+            .await;
+    }
+    alice.send("PRIVMSG #t :last").await;
+    alice.sync().await;
+    there.expect(":last").await;
+    for (conn, other) in [(&mut alice, "there"), (&mut there, "alice")] {
+        for target in ["#t", other] {
+            let replay = reply(conn, &format!("CHATHISTORY LATEST {target} * 10")).await;
+            assert!(replay.contains("+x=kept"), "{target}: {replay}");
+            assert!(!replay.contains("draft/bot-cmd"), "{target}: {replay}");
+        }
+    }
+}
+
+/// The capabilities a client needs for the steps of bots.
+const BOT_TOOLS: &str = "message-tags batch echo-message labeled-response draft/event-playback draft/chathistory draft/bot-tools";
+
+const BOT_LISTS: &str =
+    "message-tags batch standard-replies echo-message draft/bot-cmds obby.world/channel-bots";
+
+/// What the bot lists in `got` say: `event nick channels commands`, or
+/// `nick` for a bot whose commands the server does not know.
+fn listed(got: &str) -> Vec<String> {
+    use base64::Engine;
+    got.lines()
+        .filter(|line| line.contains(" TAGMSG *"))
+        .map(|line| {
+            let Some(value) = line.split("obby.world/bot-info=").nth(1) else {
+                let mask = line.split(" :").nth(1).unwrap();
+                return mask.split('!').next().unwrap().to_owned();
+            };
+            let json = base64::engine::general_purpose::STANDARD
+                .decode(value.split([' ', ';']).next().unwrap())
+                .unwrap();
+            let info: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let words = |list: &serde_json::Value, name: Option<&str>| {
+                let list = list.as_array().cloned().unwrap_or_default();
+                let word = |w: &serde_json::Value| name.map_or(w.clone(), |n| w[n].clone());
+                let words: Vec<String> = list
+                    .iter()
+                    .map(|w| word(w).as_str().unwrap().to_owned())
+                    .collect();
+                words.join(",")
+            };
+            format!(
+                "{} {} {} {}",
+                info["event"].as_str().unwrap(),
+                info["nick"].as_str().unwrap(),
+                words(&info["channels"], None),
+                words(&info["commands"], Some("name")),
+            )
+            .trim_end()
+            .to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_client_is_told_which_bots_a_channel_has() {
+    let (_hub, _leaf, ctx, leaf_ctx) = linked_call_servers("botlists").await;
+    let list = WEATHER.replacen("\"private\"]", "\"private\",\"pm\"]", 1);
+    weather_bot_on(&ctx, &list, &[]).await;
+    let mut there = client(&leaf_ctx, 13500, "there", "", &["#c"]).await;
+    there.send("MODE there +B").await;
+    there.sync().await;
+    let mut here = client(&ctx, 13501, "here", "message-tags", &["#c", "#secret"]).await;
+    here.send("MODE #secret +s").await;
+    here.send("MODE here +B").await;
+    here.sync().await;
+
+    // After connecting: the bot anybody can write to, without its channels.
+    let mut alice = Conn::spawn(ctx.clone(), 13502);
+    let welcome = alice.register_caps("alice", BOT_LISTS).await + &alice.sync().await;
+    assert_eq!(listed(&welcome), ["add helper  weather,purge"], "{welcome}");
+    let batch = welcome.split("BATCH +").nth(1).unwrap();
+    let id = batch.split(' ').next().unwrap();
+    assert!(batch.starts_with(&format!("{id} obby.world/bot-list\r\n")));
+    assert!(
+        batch.contains(&format!("@batch={id};draft/bot-cmds=weather,purge;obby")),
+        "{batch}"
+    );
+    assert!(batch.contains(&format!("BATCH -{id}")), "{batch}");
+
+    // After joining: the bots there, also of the other server.
+    let got = reply(&mut alice, "JOIN #c").await;
+    let mut bots = listed(&got);
+    bots.sort();
+    assert_eq!(bots, ["here", "there"], "{got}");
+    assert!(got.find(" JOIN ").unwrap() < got.find("bot-list").unwrap());
+    let got = reply(&mut alice, "JOIN #help").await;
+    assert_eq!(listed(&got), ["add helper #help weather,purge"], "{got}");
+    assert!(!got.contains("secret"));
+
+    // Later changes come by themselves.
+    let mut news = async |what: &str| {
+        let got = alice.expect("BATCH -").await;
+        assert_eq!(listed(&got), [what], "{got}");
+    };
+    here.send("MODE here -B").await;
+    news("remove here").await;
+    here.send("MODE here +B").await;
+    news("here").await;
+    here.send("PART #c").await;
+    news("remove here").await;
+    there.send("PART #c").await;
+    news("remove there").await;
+    there.send("JOIN #c").await;
+    news("there").await;
+    there.send("QUIT").await;
+    news("remove there").await;
+    let list = WEATHER.replace("purge", "clean");
+    ctx.server
+        .bots
+        .describe("weather", ferrixd::botcmds::List::parse(&list).unwrap());
+    news("update helper #help weather,clean").await;
+
+    // Who leaves a channel is told which bots are out of sight.
+    let got = reply(&mut alice, "PART #help").await;
+    assert_eq!(listed(&got), ["remove helper"], "{got}");
+
+    // Others get none of it, and a channel that hides its members says nothing.
+    here.send("PART #help").await;
+    let mut old = client(&ctx, 13503, "old", BOT_CMDS, &["#help"]).await;
+    let got = reply(&mut old, "PRIVMSG #help :x").await;
+    assert!(!got.contains("bot-list") && !got.contains("bot-info"));
+    // Who asks for the lists later gets them then.
+    let got = reply(&mut old, "CAP REQ :obby.world/channel-bots").await;
+    assert_eq!(listed(&got), ["add helper #help weather,clean"], "{got}");
+    reply(&mut here, "JOIN #quiet").await;
+    let oper = ctx.server.find_channel("#quiet").unwrap();
+    oper.data.lock().modes.anonymous = true;
+    let got = reply(&mut alice, "JOIN #quiet").await;
+    assert!(!got.contains("bot-list"), "{got}");
+}
+
+/// More bots than the client's queue has room for: it gets them all, as it
+/// reads.
+#[tokio::test]
+async fn a_long_list_of_bots_comes_in_parts() {
+    let ctx = test_context();
+    let mut bots = Vec::new();
+    for n in 0..60 {
+        let mut bot = client(&ctx, 13520 + n, &format!("bot{n}"), "", &["#c"]).await;
+        bot.send(&format!("MODE bot{n} +B")).await;
+        bot.sync().await;
+        bots.push(bot);
+    }
+    let caps = format!("CAP REQ :{BOT_LISTS}");
+    let (entry, mut queue) = ferrixd::state::ClientEntry::new(99_001, "127.0.0.1".to_owned(), 40);
+    let peer = "127.0.0.1:9".parse().unwrap();
+    let mut session = ferrixd::session::Session::new(ctx.server.clone(), entry.clone(), peer, None);
+    let mut got = String::new();
+    let mut read = |got: &mut String| {
+        while let Ok(ferrixd::state::Outbound::Line(line)) = queue.try_recv() {
+            got.push_str(&String::from_utf8_lossy(&line));
+        }
+    };
+    for line in [
+        "CAP LS 302",
+        &caps,
+        "NICK alice",
+        "USER a 0 * :a",
+        "CAP END",
+        "JOIN #c",
+    ] {
+        let message = ferrix_protocol::Message::parse(line.as_bytes()).unwrap();
+        ferrixd::command::dispatch(&mut session, &message);
+        read(&mut got);
+    }
+    assert!((1..60).contains(&listed(&got).len()), "{got}");
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        read(&mut got);
+    }
+    let mut names = listed(&got);
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 60, "{got}");
+    assert!(entry.take_kill_reason().is_none());
+}
+
+#[tokio::test]
+async fn a_channel_that_is_gone_leaves_no_requests_behind() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub"]).await;
+    let mut op = client(&ctx, 13590, "op", BOT_LISTS, &["#pub"]).await;
+    let mut eve = client(&ctx, 13591, "eve", BOT_LISTS, &[]).await;
+    let got = reply(&mut op, "CHANNEL #pub BOT ASK helper :between us").await;
+    assert!(got.contains("BOT_ASKED"), "{got}");
+    reply(&mut op, "PART #pub").await;
+    reply(&mut eve, "JOIN #pub").await;
+    let got = reply(&mut eve, "CHANNEL #pub BOT").await;
+    assert!(got.contains("BOT #pub helper OFFERED"), "{got}");
+    assert!(!got.contains("between us"), "{got}");
+}
+
+#[tokio::test]
+async fn operators_of_a_channel_bring_in_the_bots_released_for_it() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13510, "op", BOT_LISTS, &["#Public", "#other"]).await;
+    let mut bob = client(&ctx, 13511, "bob", BOT_LISTS, &["#public", "#other"]).await;
+    let mut eve = client(&ctx, 13512, "eve", BOT_LISTS, &[]).await;
+    op.sync().await;
+
+    let got = reply(&mut op, "CHANNEL #other BOT").await;
+    assert!(!got.contains("helper") && got.contains("BOT_END"), "{got}");
+    for (who, line, code) in [
+        (0, "#other BOT ADD helper", "BOT_NOT_OFFERED #other"),
+        (0, "#public BOT ADD nobody", "BOT_NOT_OFFERED"),
+        (0, "#public BOT DEL helper", "BOT_NOT_THERE"),
+        (0, "#public BOT DENY helper", "BOT_NOT_REQUESTED"),
+        (0, "#public BOT EAT helper", "UNKNOWN_SUBCOMMAND"),
+        (1, "#public BOT ADD helper", "OPERATOR_REQUIRED"),
+        (1, "#public BOT DEL helper", "OPERATOR_REQUIRED"),
+        (1, "#public BOT DENY helper", "OPERATOR_REQUIRED"),
+        (2, "#public BOT LIST", "NOT_ON_CHANNEL"),
+        (2, "#public BOT ASK helper", "NOT_ON_CHANNEL"),
+        (2, "#nowhere BOT LIST", "NOT_ON_CHANNEL"),
+    ] {
+        let who = [&mut op, &mut bob, &mut eve].into_iter().nth(who).unwrap();
+        let got = reply(who, &format!("CHANNEL {line}")).await;
+        assert!(
+            got.contains(&format!("FAIL CHANNEL {code}")),
+            "{line}: {got}"
+        );
+    }
+
+    // A member asks, an operator refuses, and that holds for a day.
+    let got = reply(&mut bob, "CHANNEL #public BOT ASK HELPER :for the picnic").await;
+    assert!(
+        got.contains("NOTE CHANNEL BOT_ASKED #Public helper"),
+        "{got}"
+    );
+    let told = op.sync().await;
+    assert!(
+        told.contains("NOTE CHANNEL BOT_REQUESTED #Public helper bob :for the picnic"),
+        "{told}"
+    );
+    let got = reply(&mut bob, "CHANNEL #public BOT ASK helper").await;
+    assert!(got.contains("BOT_ALREADY_REQUESTED"), "{got}");
+    let got = reply(&mut op, "CHANNEL #public BOT").await;
+    assert!(got.contains("BOT #Public helper REQUESTED bob :for the picnic"));
+    let got = reply(&mut bob, "CHANNEL #public BOT").await;
+    assert!(
+        got.contains("BOT #Public helper REQUESTED :Help bot"),
+        "{got}"
+    );
+    reply(&mut op, "CHANNEL #public BOT DENY helper :not here").await;
+    let told = bob.sync().await;
+    assert!(
+        told.contains("NOTE CHANNEL BOT_DENIED #Public helper :not here"),
+        "{told}"
+    );
+    let got = reply(&mut bob, "CHANNEL #public BOT ASK helper").await;
+    assert!(
+        got.contains("BOT_REQUEST_DENIED") && got.contains("24 hour"),
+        "{got}"
+    );
+
+    // What keeps others out does not keep it out once an operator wants it.
+    reply(&mut op, "MODE #public +ik key").await;
+    op.send("CHANNEL #public BOT ADD helper").await;
+    op.expect("NOTE CHANNEL BOT_ADDED #Public helper").await;
+    let joined = bob.expect("BATCH -").await;
+    assert!(joined.contains(":helper!~bot@bot.irc.test JOIN #Public"));
+    assert_eq!(listed(&joined), ["add helper #Public weather,purge"]);
+    let got = reply(&mut op, "CHANNEL #public BOT ADD helper").await;
+    assert!(got.contains("BOT_ALREADY_THERE"), "{got}");
+    assert!(
+        reply(&mut bob, "CHANNEL #public BOT LIST")
+            .await
+            .contains("BOT #Public helper PRESENT")
+    );
+    op.send("CHANNEL #public BOT DEL helper").await;
+    op.expect("NOTE CHANNEL BOT_REMOVED #Public helper").await;
+    bob.expect("PART #Public :Removed by a channel operator")
+        .await;
+
+    // It does not stay behind in a channel nobody is in.
+    op.send("CHANNEL #public BOT ADD helper").await;
+    op.expect("BOT_ADDED").await;
+    assert_eq!(ctx.server.bot_lists.brought_into("weather"), ["#public"]);
+    assert!(ferrixd::botlist::abandoned(&ctx.server, "weather").is_empty());
+    bob.send("PART #public").await;
+    reply(&mut op, "PART #public").await;
+    bob.sync().await;
+    assert_eq!(
+        ferrixd::botlist::abandoned(&ctx.server, "weather"),
+        ["#Public"]
+    );
+}
+
+/// Wait until the bot `helper` is there, or there again.
+async fn helper_is_back(ctx: &ConnContext, before: Option<u64>) {
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let bot = ctx.server.find_client("helper");
+        if bot.is_some_and(|b| Some(b.id) != before && b.data.lock().channels.contains("#help")) {
+            return;
+        }
+    }
+    unreachable!("the bot is away");
+}
+
+#[tokio::test]
+async fn a_bot_kicked_right_before_it_is_killed_stays_out() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13540, "op", BOT_LISTS, &["#pub"]).await;
+    op.send("CHANNEL #pub BOT ADD helper").await;
+    op.expect("BOT_ADDED").await;
+    let bot = ctx.server.find_client("helper").unwrap();
+    // On one thread, the bot sees neither before both have happened.
+    let channel = ctx.server.find_channel("#pub").unwrap();
+    channel.data.lock().members.remove(&bot.id);
+    bot.data.lock().channels.remove("#pub");
+    bot.request_kill("test");
+    helper_is_back(&ctx, Some(bot.id)).await;
+    assert!(ctx.server.bot_lists.brought_into("weather").is_empty());
+    let bot = ctx.server.find_client("helper").unwrap();
+    assert!(!bot.data.lock().channels.contains("#pub"));
+}
+
+#[tokio::test]
+async fn a_bot_is_fetched_only_for_who_still_may() {
+    let ctx = test_context_with_oper("admin", pw("secret"));
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13541, "op", BOT_LISTS, &["#pub"]).await;
+    let mut bob = client(&ctx, 13542, "bob", BOT_LISTS, &["#pub"]).await;
+    let is_in = |name: &str| {
+        let bot = ctx.server.find_client("helper").unwrap();
+        bot.data.lock().channels.contains(name)
+    };
+    let asker = ctx.server.find_client("op").unwrap();
+    let fetch = |channel: &Arc<ferrixd::state::ChannelEntry>, bring: bool| {
+        let command = ferrixd::bot::BotCommand::Fetch {
+            channel: channel.clone(),
+            asker: asker.clone(),
+            bring,
+        };
+        assert!(ctx.server.bots.send("weather", command));
+    };
+    let first = ctx.server.find_channel("#pub").unwrap();
+
+    // The channel goes by another name now, for which the bot is not released.
+    reply(&mut op, "RENAME #pub #new").await;
+    fetch(&first, true);
+    op.expect("FAIL CHANNEL BOT_NOT_OFFERED #new helper").await;
+    reply(&mut op, "RENAME #new #public").await;
+    fetch(&first, true);
+    op.expect("NOTE CHANNEL BOT_ADDED #public helper").await;
+
+    // No longer an operator.
+    reply(&mut op, "MODE #public +o bob").await;
+    reply(&mut bob, "MODE #public -o op").await;
+    fetch(&first, false);
+    op.expect("FAIL CHANNEL OPERATOR_REQUIRED #public helper")
+        .await;
+    assert!(is_in("#public"));
+
+    // Another channel with the same name. (An operator of the server may
+    // bring a bot into any channel, but wanted it in the first one.)
+    reply(&mut op, &format!("OPER admin {}", pw("secret"))).await;
+    reply(&mut bob, "KICK #public helper").await;
+    reply(&mut bob, "PART #public").await;
+    reply(&mut op, "PART #public").await;
+    reply(&mut op, "JOIN #public").await;
+    fetch(&first, true);
+    op.expect("FAIL CHANNEL OPERATOR_REQUIRED").await;
+    assert!(!is_in("#public"));
+}
+
+#[tokio::test]
+async fn a_withdrawn_bot_can_only_be_taken_out() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#x"]).await;
+    let mut op = client(&ctx, 13543, "op", BOT_LISTS, &["#pub"]).await;
+    // It was brought in when it was released for the channel.
+    let brought = r##"{"added":["weather"],"requests":[]}"##;
+    ctx.server.bot_lists.change(&ctx.server, "#pub", |record| {
+        *record = serde_json::from_str(brought).unwrap();
+    });
+    for verb in ["ADD", "ASK"] {
+        let got = reply(&mut op, &format!("CHANNEL #pub BOT {verb} helper")).await;
+        assert!(got.contains("FAIL CHANNEL BOT_NOT_OFFERED"), "{got}");
+    }
+    let got = reply(&mut op, "CHANNEL #pub BOT").await;
+    assert!(!got.contains("helper"), "{got}");
+    // While it is there, it can be sent away.
+    ctx.server
+        .bots
+        .send("weather", ferrixd::bot::BotCommand::Join("#pub".to_owned()));
+    op.expect(" JOIN #pub").await;
+    let got = reply(&mut op, "CHANNEL #pub BOT").await;
+    assert!(got.contains("BOT #pub helper PRESENT"), "{got}");
+    op.send("CHANNEL #pub BOT DEL helper").await;
+    op.expect("NOTE CHANNEL BOT_REMOVED").await;
+    let got = reply(&mut op, "CHANNEL #pub BOT ADD helper").await;
+    assert!(got.contains("FAIL CHANNEL BOT_NOT_OFFERED"), "{got}");
+}
+
+#[tokio::test]
+async fn a_bot_goes_from_the_lists_by_the_id_it_came_with() {
+    use base64::Engine;
+    let ctx = test_context();
+    let mut bot = client(&ctx, 13543, "HelpeR", "", &["#c"]).await;
+    bot.send("MODE HelpeR +B").await;
+    bot.sync().await;
+    let mut alice = client(&ctx, 13544, "alice", BOT_LISTS, &["#c"]).await;
+    alice.sync().await;
+    for (line, was) in [
+        ("NICK HELPER", "helper"),
+        ("NICK Other", "helper"),
+        ("QUIT", "other"),
+    ] {
+        bot.send(line).await;
+        let got = alice.expect("BATCH -").await;
+        let value = got.split("obby.world/bot-info=").nth(1).unwrap();
+        let json = base64::engine::general_purpose::STANDARD
+            .decode(value.split(' ').next().unwrap())
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            (&info["event"], &info["bot_id"]),
+            (&"remove".into(), &was.into()),
+            "{got}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_channel_that_hides_its_members_hides_its_bots() {
+    let ctx = test_context_with_oper("root", pw("pw"));
+    let mut op = client(&ctx, 13546, "op", "", &["#c"]).await;
+    op.send(&format!("OPER root {}", pw("pw"))).await;
+    op.expect(" 381 ").await;
+    let mut bot = client(&ctx, 13547, "robot", "", &["#c"]).await;
+    bot.send("MODE robot +B").await;
+    bot.sync().await;
+    let mut alice = client(&ctx, 13548, "alice", BOT_LISTS, &["#c"]).await;
+    alice.sync().await;
+    op.send("MODE #c +q").await;
+    let got = alice.expect("BATCH -").await;
+    assert!(
+        got.contains(r"bot-info=") && got.contains("MODE #c +q"),
+        "{got}"
+    );
+    assert!(alice.sync().await.find("robot").is_none());
+    op.send("MODE #c -q").await;
+    let got = alice.expect("BATCH -").await;
+    assert!(got.contains("robot"), "{got}");
+    // From another server, and when an older channel of the name takes over.
+    // (Nothing that was on its way before counts.)
+    let settled = Duration::from_secs(3);
+    tokio::time::sleep(settled).await;
+    alice.sync().await;
+    ctx.server.remote_mode("#c", "*", 0, "+q", &[]);
+    alice.expect("BATCH -").await;
+    tokio::time::sleep(settled).await;
+    alice.sync().await;
+    ctx.server.remote_mode("#c", "*", 1, "+n", &[]);
+    let got = alice.expect("BATCH -").await;
+    assert!(got.contains("robot"), "{got}");
+}
+
+/// Who builds the lists has a client locked and looks at the bots; who lists
+/// the bots looks at their clients. Neither waits for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bots_can_be_listed_while_a_client_is_locked() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &[]).await;
+    let bot = ctx.server.find_client("helper").unwrap();
+    let locked = bot.data.lock();
+    let server = ctx.server.clone();
+    let lists = std::thread::spawn(move || server.bots.offers(&server).len());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!lists.is_finished(), "it waits for the client");
+    // Something else changes the bots meanwhile.
+    let (done, changed) = std::sync::mpsc::channel();
+    let (server, runtime) = (ctx.server.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
+        let _in = runtime.enter();
+        let config = serde_json::from_str(r#"{"nick":"helper"}"#).unwrap();
+        ferrixd::bot::spawn(&server, "weather", &config);
+        let _ = done.send(());
+    });
+    let changed = changed.recv_timeout(Duration::from_secs(2));
+    drop(locked);
+    assert!(changed.is_ok(), "the bots stay locked");
+    assert_eq!(lists.join().unwrap(), 1);
+}
+
+/// What does not fit is left out, and the client asks the bot.
+#[tokio::test]
+async fn a_long_description_of_commands_is_not_in_the_lists() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &[]).await;
+    let mut alice = client(&ctx, 13545, "alice", BOT_LISTS, &[]).await;
+    let got = reply(&mut alice, "JOIN #help").await;
+    assert_eq!(listed(&got), ["add helper #help weather,purge"], "{got}");
+    let many: Vec<String> = (0..30)
+        .map(|n| {
+            format!(
+                r#"{{"name":"c{n}","description":"{}","contexts":["public"]}}"#,
+                "x".repeat(150)
+            )
+        })
+        .collect();
+    let long = format!(r#"{{"commands":[{}]}}"#, many.join(","));
+    let long = ferrixd::botcmds::List::parse(&long).unwrap();
+    ctx.server.bots.describe("weather", long);
+    let got = alice.expect("BATCH -").await;
+    assert!(
+        got.contains("draft/bot-cmds=c0,c1,") && !got.contains("bot-info"),
+        "{got}"
+    );
+}
+
+#[tokio::test]
+async fn bots_of_a_registered_channel_come_back_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrixd.db").display().to_string();
+    let start = async |offered: &'static [&'static str]| {
+        let ctx = test_context();
+        let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
+        ctx.server.attach_chanreg(store, records).unwrap();
+        weather_bot_on(&ctx, WEATHER, offered).await;
+        ctx
+    };
+    let is_in = |ctx: &ConnContext, channel: &str| {
+        let bot = ctx.server.find_client("helper").unwrap();
+        bot.data.lock().channels.contains(channel)
+    };
+    let ctx = start(&["#*"]).await;
+    let mut op = account_user(&ctx, 13520, "olga").await;
+    for channel in ["#kept", "#kicked", "#old", "#loose"] {
+        reply(&mut op, &format!("JOIN {channel}")).await;
+        if channel != "#loose" {
+            let got = reply(&mut op, &format!("REGISTER {channel}")).await;
+            assert!(got.contains("SUCCESS"), "{got}");
+        }
+        op.send(&format!("CHANNEL {channel} BOT ADD helper")).await;
+        op.expect("BOT_ADDED").await;
+    }
+    reply(&mut op, "MODE #kept +i").await;
+    reply(&mut op, "KICK #kicked helper").await;
+    let got = reply(&mut op, "RENAME #old #new").await;
+    assert!(!got.contains("FAIL"), "{got}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(op);
+
+    // Withdrawn: it stays away, but is not forgotten.
+    let ctx = start(&["#x"]).await;
+    assert!(!is_in(&ctx, "#kept") && is_in(&ctx, "#help"));
+    let ctx = start(&["#*"]).await;
+    assert!(is_in(&ctx, "#kept") && is_in(&ctx, "#new"));
+    for gone in ["#kicked", "#old", "#loose"] {
+        assert!(!is_in(&ctx, gone), "{gone}");
+    }
+
+    // Disconnected and back: not where it was taken out meanwhile.
+    let mut op = client(&ctx, 13521, "opal", "", &[]).await;
+    let bot = || ctx.server.find_client("helper");
+    ctx.server.bots.send(
+        "weather",
+        ferrixd::bot::BotCommand::Part("#new".into(), "".into()),
+    );
+    op.sync().await;
+    bot().unwrap().request_kill("test");
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if bot().is_some_and(|b| b.data.lock().channels.len() >= 2) {
+            break;
+        }
+    }
+    assert!(is_in(&ctx, "#kept") && !is_in(&ctx, "#new"));
+}
+
+#[tokio::test]
+async fn who_called_a_bot_is_relayed_as_it_is() {
+    let (_hub, _leaf, ctx, leaf_ctx) = linked_call_servers("invokedby").await;
+    let mut bot = client(&ctx, 13530, "abot", "message-tags", &["#c"]).await;
+    let mut there = client(&leaf_ctx, 13531, "there", "message-tags", &["#c"]).await;
+    bot.expect("there!").await;
+    bot.send("@+obby.world/invoked-by=Ac8h2Kd9 PRIVMSG #c :22C")
+        .await;
+    let got = there.expect(":22C").await;
+    assert!(got.contains("+obby.world/invoked-by=Ac8h2Kd9"), "{got}");
+}
+
+/// `+draft/bot-tools` is for those who asked for it, here and on a linked
+/// server; the others get what else a message says, or nothing.
+#[tokio::test]
+async fn steps_of_bots_reach_only_clients_that_want_them() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("bottools").await;
+    let plain_caps = "message-tags batch draft/event-playback draft/chathistory";
+    let mut abot = client(&hub_ctx, 13430, "abot", BOT_TOOLS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13431, "here", BOT_TOOLS, &["#t"]).await;
+    let mut old_here = client(&hub_ctx, 13432, "oldhere", plain_caps, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13433, "there", BOT_TOOLS, &["#t"]).await;
+    let mut old_there = client(&leaf_ctx, 13434, "oldthere", plain_caps, &["#t"]).await;
+    abot.expect("oldthere!").await;
+    abot.send("@+draft/bot-tools=c3RlcA== TAGMSG #t").await;
+    abot.send("@+draft/persist;+draft/bot-tools=a2VlcA== TAGMSG #t")
+        .await;
+    abot.send("@+draft/bot-tools=dHdv;+typing=active TAGMSG #t")
+        .await;
+    abot.send("@+x=1;+draft/bot-tools=ZG9uZQ==;+reply=m PRIVMSG #t :answer")
+        .await;
+    abot.send("@+draft/react=y;+reply=m;+draft/bot-tools=cmVhY3Q= TAGMSG #t")
+        .await;
+    abot.send("PRIVMSG #t :last").await;
+    for conn in [&mut here, &mut there] {
+        let got = conn.expect(":last").await;
+        for value in ["c3RlcA==", "a2VlcA==", "dHdv", "ZG9uZQ==", "cmVhY3Q="] {
+            assert!(got.contains(&format!("+draft/bot-tools={value}")), "{got}");
+        }
+    }
+    for conn in [&mut old_here, &mut old_there] {
+        let got = conn.expect(":last").await;
+        assert!(!got.contains("bot-tools"), "{got}");
+        assert_eq!(got.matches(" TAGMSG #t").count(), 2, "{got}");
+        assert!(got.contains("@+typing=active;"), "{got}");
+        assert!(got.contains("@+x=1;+reply=m;"), "{got}");
+        assert!(got.contains(" PRIVMSG #t :answer"), "{got}");
+    }
+    // The reaction is kept with all its tags, the step is not kept at all.
+    for (new, old) in [(&mut here, &mut old_here), (&mut there, &mut old_there)] {
+        let replay = reply(new, "CHATHISTORY LATEST #t * 10").await;
+        assert!(replay.contains("+draft/bot-tools=cmVhY3Q="), "{replay}");
+        assert!(!replay.contains("a2VlcA=="), "{replay}");
+        let replay = reply(old, "CHATHISTORY LATEST #t * 10").await;
+        assert!(replay.contains("+draft/react=y;+reply=m"), "{replay}");
+        assert!(!replay.contains("bot-tools"), "{replay}");
+        assert_eq!(replay.matches(" TAGMSG #t").count(), 1, "{replay}");
+    }
+    // To a user, too.
+    for (nick, conn) in [("here", &mut here), ("there", &mut there)] {
+        abot.send(&format!("@+draft/bot-tools=cG0= TAGMSG {nick}"))
+            .await;
+        conn.expect("+draft/bot-tools=cG0=").await;
+    }
+    for (nick, conn) in [("oldhere", &mut old_here), ("oldthere", &mut old_there)] {
+        abot.send(&format!("@+draft/bot-tools=cG0= TAGMSG {nick}"))
+            .await;
+        abot.send(&format!("PRIVMSG {nick} :done")).await;
+        let got = conn.expect(":done").await;
+        assert!(!got.contains("TAGMSG"), "{got}");
+    }
+}
+
+/// Send `kind` to a channel with two messages, "aaaa" and "bbbb".
+async fn send_steps(bot: &mut Conn, kind: &str) {
+    bot.send(&format!("BATCH +s {kind}")).await;
+    for value in ["aaaa", "bbbb"] {
+        bot.send(&format!("@batch=s;+draft/bot-tools={value} TAGMSG #t"))
+            .await;
+    }
+    bot.send("BATCH -s").await;
+}
+
+#[tokio::test]
+async fn batches_of_steps_stay_together() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botsteps").await;
+    let mut abot = client(&hub_ctx, 13440, "abot", BOT_TOOLS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13441, "here", BOT_TOOLS, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13442, "there", BOT_TOOLS, &["#t"]).await;
+    let single = "message-tags draft/bot-tools";
+    let mut single = client(&leaf_ctx, 13443, "single", single, &["#t"]).await;
+    let old = "message-tags batch";
+    let mut old = client(&leaf_ctx, 13444, "old", old, &["#t"]).await;
+    abot.expect("old!").await;
+    for kind in [
+        "draft/bot-tools-workflow w1",
+        "draft/bot-tools-content-stream w1 s.1",
+    ] {
+        for conn in [&mut here, &mut there] {
+            conn.sync().await;
+        }
+        send_steps(&mut abot, kind).await;
+        for conn in [&mut here, &mut there, &mut abot] {
+            let got = conn.expect("BATCH -").await;
+            let lines: Vec<&str> = got.lines().filter(|l| l.contains("abot!")).collect();
+            let [start, first, second, end] = lines[..] else {
+                panic!("{got}");
+            };
+            let reference = start.split("BATCH +").nth(1).unwrap();
+            let reference = reference.strip_suffix(&format!(" {kind}")).unwrap();
+            for (line, value) in [(first, "aaaa"), (second, "bbbb")] {
+                assert!(line.contains(&format!("batch={reference};")), "{got}");
+                assert!(
+                    line.contains(&format!("+draft/bot-tools={value} ")),
+                    "{got}"
+                );
+                assert!(!line.contains("ferrix.chat/batch"), "{got}");
+            }
+            assert!(end.ends_with(&format!("BATCH -{reference}")), "{got}");
+        }
+        // Without batches the steps come one by one.
+        let got = single.expect("+draft/bot-tools=bbbb").await;
+        assert!(got.contains("+draft/bot-tools=aaaa"), "{got}");
+        assert!(!got.to_lowercase().contains("batch"), "{got}");
+    }
+    abot.send("PRIVMSG #t :done").await;
+    let got = old.expect(":done").await;
+    assert!(!got.contains("TAGMSG") && !got.contains("BATCH"), "{got}");
+}
+
+#[tokio::test]
+async fn a_batch_of_steps_is_checked() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9980, "abot", BOT_TOOLS, &["#t", "#u"]).await;
+    let mut bob = client(&ctx, 9981, "bob", BOT_TOOLS, &["#t"]).await;
+    for start in [
+        "draft/bot-tools-workflow",
+        "draft/bot-tools-workflow a,b",
+        "draft/bot-tools-workflow w1 w2",
+        "draft/bot-tools-content-stream w1",
+        "draft/bot-tools-content-stream w1 s1 s2",
+    ] {
+        abot.send(&format!("BATCH +s {start}")).await;
+        abot.expect("FAIL BATCH BOT_TOOLS_INVALID").await;
+        abot.send("BATCH -s").await;
+    }
+    for lines in [
+        &[][..],
+        &["@batch=s PRIVMSG #t :x"],
+        &["@batch=s;+typing=active TAGMSG #t"],
+        &["@batch=s;+draft/bot-tools=a*b TAGMSG #t"],
+        &[
+            "@batch=s;+draft/bot-tools=aaaa TAGMSG #t",
+            "@batch=s;+draft/bot-tools=aaaa TAGMSG #u",
+        ],
+        &["@batch=s;+draft/bot-tools=aaaa TAGMSG #t"; 65],
+    ] {
+        abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+        for line in lines {
+            abot.send(line).await;
+        }
+        abot.send("BATCH -s").await;
+        abot.expect("FAIL BATCH BOT_TOOLS_INVALID").await;
+    }
+    // Not for the channel that took the name of the one it was for.
+    let mut eve = client(&ctx, 9986, "eve", BOT_TOOLS, &[]).await;
+    abot.send("JOIN #old").await;
+    abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+    abot.send("@batch=s;+draft/bot-tools=aaaa TAGMSG #old")
+        .await;
+    abot.send("PART #old").await;
+    abot.expect("PART #old").await;
+    eve.send("JOIN #old").await;
+    eve.expect(" 366 ").await;
+    abot.send("BATCH -s").await;
+    abot.expect(" 401 abot #old ").await;
+    // A call cannot hide in it from the rules for calls.
+    abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+    abot.send("@batch=s;+draft/bot-tools=cccc;+ferrix.chat/call=x TAGMSG bob")
+        .await;
+    abot.send("BATCH -s").await;
+    abot.send("PRIVMSG bob :done").await;
+    let got = bob.expect(":done").await;
+    assert!(got.contains("cccc") && !got.contains("aaaa"), "{got}");
+    assert!(!got.contains("ferrix.chat/call"), "{got}");
+}
+
+/// Give a server a bot `helper` in #help that works in steps. Told anything, it
+/// starts the workflow `w` in `place` for that message, with a step that needs approval.
+/// Its plugin sends alice every signal it gets; it obeys `cancel`, and answers
+/// "sunny" to `input`. If it is `strict`, the server blocks that answer.
+async fn working_bot(ctx: &ConnContext, place: &str, strict: bool) {
+    use std::collections::HashMap;
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let start = &r##"{"workflow":"w","state":"start","target":"#help","features":["interactive","approval"],"trigger":"##.replace("#help", place);
+    let step = r#"{"workflow":"w","step":"s1","type":"tool-call","tool":"shell","state":"pending-approval","content":{"cmd":"ls"}}"#;
+    let stop = r#"{"workflow":"w","state":"cancelled"}"#;
+    let say = &r##"{"target":"#help","text":"sunny\nwarm","reply_to":"m1","workflow":"w"}"##
+        .replace("#help", place);
+    let wat = format!(
+        r##"(module
+          (import "ferrix" "bot_workflow" (func $work (param i32 i32) (result i32)))
+          (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+          (import "ferrix" "send_notice" (func $tell (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (data (i32.const 1024) "{}")
+          (data (i32.const 2048) "{}")
+          (data (i32.const 3072) "{}")
+          (data (i32.const 4096) "alice")
+          (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+          (func (export "ferrix_on_bot_message") (param $p i32) (param $n i32) (result i32)
+            (local $to i32)
+            ;; Find `"msgid":` and copy its value behind the start.
+            (block $found (loop $next
+              (br_if $found (i64.eq (i64.load (local.get $p)) (i64.const 0x3a22646967736d22)))
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (br $next)))
+            (local.set $p (i32.add (local.get $p) (i32.const 8)))
+            (local.set $to (i32.const {}))
+            (loop $copy
+              (i32.store8 (local.get $to) (i32.load8_u (local.get $p)))
+              (local.set $to (i32.add (local.get $to) (i32.const 1)))
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (br_if $copy (i32.ne (i32.load8_u (local.get $p)) (i32.const 34))))
+            (i32.store8 (local.get $to) (i32.const 34))
+            (i32.store8 offset=1 (local.get $to) (i32.const 125))
+            (drop (call $work (i32.const 0) (i32.add (local.get $to) (i32.const 2))))
+            (drop (call $work (i32.const 1024) (i32.const {})))
+            (i32.const 0))
+          (func (export "ferrix_on_bot_action") (param $p i32) (param $n i32) (result i32)
+            (local $verb i32)
+            (drop (call $tell (i32.const 4096) (i32.const 5) (local.get $p) (local.get $n)))
+            ;; {{"account":null,"action":"…
+            (local.set $verb (i32.load8_u offset=26 (local.get $p)))
+            (if (i32.eq (local.get $verb) (i32.const 99))
+              (then (drop (call $work (i32.const 2048) (i32.const {})))))
+            (if (i32.eq (local.get $verb) (i32.const 105))
+              (then (drop (call $say (i32.const 3072) (i32.const {})))))
+            (i32.const 0))
+        )"##,
+        esc(start),
+        esc(step),
+        esc(stop),
+        esc(&say.replace('\\', "\\\\")),
+        start.len(),
+        step.len(),
+        stop.len(),
+        say.len(),
+    );
+    let mut host = ferrixd::plugin::PluginHost::new(5_000_000);
+    host.set_grants(&HashMap::from([(
+        "steps".to_owned(),
+        vec!["bot".to_owned(), "send_notice".to_owned()],
+    )]));
+    host.load_bytes("steps", &wat::parse_str(&wat).unwrap())
+        .unwrap();
+    if strict {
+        // Blocks what begins with "s" or "w".
+        let wat = r#"(module
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "ferrix_on_message") (param $p i32) (param $n i32) (result i32)
+            (i32.or
+              (i32.eq (i32.load8_u (local.get $p)) (i32.const 115))
+              (i32.eq (i32.load8_u (local.get $p)) (i32.const 119)))))"#;
+        host.load_bytes("strict", &wat::parse_str(wat).unwrap())
+            .unwrap();
+    }
+    ctx.server.attach_plugins(host);
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "steps",
+        &ferrixd::config::BotConfig {
+            nick: "helper".to_owned(),
+            realname: "Help bot".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: true,
+            offered_in: vec![],
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// The last value of `+draft/bot-tools` in `got`.
+fn last_step(got: &str) -> serde_json::Value {
+    use base64::Engine;
+    let value = got.rsplit("+draft/bot-tools=").next().unwrap();
+    let value = value.split([';', ' ']).next().unwrap();
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .unwrap();
+    serde_json::from_slice(&json).unwrap()
+}
+
+#[tokio::test]
+async fn a_plugin_s_bot_shows_its_steps_and_obeys_those_who_may() {
+    let ctx = test_context();
+    working_bot(&ctx, "#help", false).await;
+    let mut op = client(&ctx, 9982, "op", BOT_TOOLS, &[]).await;
+    // (The bot was in the channel first and is its operator.)
+    let channel = ctx.server.find_channel("#help").unwrap();
+    op.send("JOIN #help").await;
+    op.expect(" 366 ").await;
+    let id = ctx.server.find_client("op").unwrap().id;
+    channel.data.lock().members.get_mut(&id).unwrap().prefix.op = true;
+    let mut alice = client(&ctx, 9983, "alice", BOT_TOOLS, &["#help"]).await;
+    let mut bob = client(&ctx, 9984, "bob", BOT_TOOLS, &["#help"]).await;
+    let signal = signal_to_helper;
+
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let got = alice.expect(" TAGMSG #help").await;
+    let start = last_step(&got);
+    assert_eq!(start["state"], "start");
+    let asked = got.lines().find(|l| l.contains("do it")).unwrap();
+    let msgid = asked.split("msgid=").nth(1).unwrap();
+    assert_eq!(
+        Some(start["trigger"].as_str().unwrap()),
+        msgid.split([';', ' ']).next()
+    );
+    let step = last_step(&alice.expect(" TAGMSG #help").await);
+    assert_eq!(step["wid"], start["id"]);
+    assert_eq!(step["state"], "pending-approval");
+    assert_eq!(step["content"]["cmd"], "ls");
+
+    // Bob only watches; an operator may stop it, but not talk to it.
+    bob.send(&signal("cancel", &start["id"])).await;
+    bob.send(&signal("approve", &step["sid"])).await;
+    let quiet = bob.sync().await;
+    assert!(!quiet.contains("FAIL"), "{quiet}");
+    op.send(&signal("input", &start["id"])).await;
+    op.sync().await;
+    op.send(&signal("approve", &step["sid"])).await;
+    let told = alice.expect(r#""action""#).await;
+    assert!(told.contains(r#""action":"approve""#), "{told}");
+    for part in [
+        r#""source":"op""#,
+        r#""operator":true"#,
+        r#""workflow":"w""#,
+        r#""step":"s1""#,
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    // Once is enough.
+    alice.send(&signal("approve", &step["sid"])).await;
+    alice.send(&signal("input", &start["id"])).await;
+    let got = alice.expect(" :sunny").await;
+    assert!(!got.contains(r#""action":"approve""#), "{got}");
+    assert!(got.contains(r#""content":"go""#), "{got}");
+    // The answer ends the workflow, with its first line.
+    let end = last_step(&got);
+    assert_eq!(
+        (&end["id"], &end["state"]),
+        (&start["id"], &"complete".into())
+    );
+    let rest = alice.expect(" :warm").await;
+    assert!(!rest.contains("bot-tools"), "{rest}");
+
+    // The next one is another one, although the plugin calls it `w` again.
+    alice.send("PRIVMSG #help :helper: again").await;
+    let next = last_step(&alice.expect(" TAGMSG #help").await);
+    assert_ne!(next["id"], start["id"]);
+    op.send(&signal("cancel", &next["id"])).await;
+    let got = bob.expect(&b64_end(&next["id"])).await;
+    assert_eq!(last_step(&got)["cancelled-by"], "op");
+}
+
+/// What a bot does for a user in private goes with that user, not with the nick.
+#[tokio::test]
+async fn private_steps_go_to_the_same_user_under_another_nick() {
+    let ctx = test_context();
+    working_bot(&ctx, "alice", false).await;
+    let mut alice = client(&ctx, 9989, "alice", BOT_TOOLS, &[]).await;
+    let mut eve = client(&ctx, 9990, "eve", BOT_TOOLS, &[]).await;
+    alice.send("PRIVMSG helper :do it").await;
+    let start = last_step(&alice.expect(" TAGMSG alice").await);
+    alice.expect(" TAGMSG alice").await;
+    alice.send("NICK al").await;
+    alice.expect("NICK").await;
+    eve.send("NICK alice").await;
+    eve.expect("NICK :alice").await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" PRIVMSG al :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    // (The plugin of this test tells whoever is called alice of the signal.)
+    let told = eve.sync().await;
+    assert!(told.contains(r#""source":"al""#), "{told}");
+    assert!(
+        !told.contains("sunny") && !told.contains("bot-tools"),
+        "{told}"
+    );
+
+    // Gone for good: neither the steps nor the answer go to somebody else.
+    let mut eve2 = client(&ctx, 9991, "bob", BOT_TOOLS, &[]).await;
+    eve.send("PRIVMSG helper :do it").await;
+    eve.expect(" TAGMSG alice").await;
+    eve.expect(" TAGMSG alice").await;
+    eve.send("QUIT").await;
+    eve.expect("ERROR").await;
+    eve2.send("NICK alice").await;
+    eve2.expect("NICK :alice").await;
+    let say = ferrixd::bot::BotCommand::Say {
+        target: "alice".to_owned(),
+        text: "secret".to_owned(),
+        reply_to: None,
+        notice: false,
+        context: None,
+        workflow: Some(("w".to_owned(), false)),
+    };
+    ctx.server.bots.send("steps", say);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let got = eve2.sync().await;
+    assert!(
+        !got.contains("secret") && !got.contains("bot-tools"),
+        "{got}"
+    );
+}
+
+/// The steps go with the channel, not to another one that has its name now.
+#[tokio::test]
+async fn steps_follow_a_channel_that_is_renamed() {
+    let ctx = test_context();
+    let caps = format!("{BOT_TOOLS} draft/channel-rename");
+    let mut alice = client(&ctx, 9992, "alice", &caps, &["#help"]).await;
+    working_bot(&ctx, "#help", false).await;
+    alice.expect("helper!").await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    alice.expect(" TAGMSG #help").await;
+    alice.send("RENAME #help #new").await;
+    alice.expect("RENAME #help #new").await;
+    let mut eve = client(&ctx, 9993, "eve", BOT_TOOLS, &["#help"]).await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" PRIVMSG #new :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    let told = eve.sync().await;
+    assert!(!told.contains("sunny") && !told.contains("bot-tools"));
+}
+
+/// A signal to the bot `helper`.
+fn signal_to_helper(action: &str, target: &serde_json::Value) -> String {
+    let json = serde_json::json!({"msg":"action","action":action,"target":target,"content":"go"});
+    format!("@+draft/bot-tools={} TAGMSG helper", b64(&json.to_string()))
+}
+
+#[tokio::test]
+async fn an_answer_that_is_blocked_ends_the_workflow_too() {
+    let ctx = test_context();
+    working_bot(&ctx, "#help", true).await;
+    let mut alice = client(&ctx, 9985, "alice", BOT_TOOLS, &["#help"]).await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    alice.expect(" TAGMSG #help").await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" TAGMSG #help").await;
+    let end = last_step(&got);
+    assert_eq!(
+        (&end["id"], &end["state"]),
+        (&start["id"], &"failed".into())
+    );
+    assert!(!got.contains("sunny"), "{got}");
+}
+
+#[tokio::test]
+async fn who_asks_a_bot_from_a_linked_server_steers_it() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botsteps").await;
+    working_bot(&hub_ctx, "#help", false).await;
+    let mut alice = client(&leaf_ctx, 13430, "alice", BOT_TOOLS, &["#help"]).await;
+    let mut bob = client(&leaf_ctx, 13431, "bob", BOT_TOOLS, &["#help"]).await;
+    let mut here = client(&hub_ctx, 13432, "here", BOT_TOOLS, &["#help"]).await;
+    alice.expect("here!").await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    bob.send(&signal_to_helper("cancel", &start["id"])).await;
+    bob.sync().await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = here.expect(" :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    // What tells the bot who it was is for nobody else.
+    assert!(!got.contains("ferrix.chat/sender"), "{got}");
+}
+
+/// The value of the tag that ends the workflow `id`, cancelled by op.
+fn b64_end(id: &serde_json::Value) -> String {
+    b64(
+        &serde_json::json!({"msg":"workflow","id":id,"state":"cancelled","cancelled-by":"op"})
+            .to_string(),
+    )
 }
 
 #[tokio::test]
@@ -5372,6 +6847,12 @@ async fn filehost_uploads_over_http() {
         "{isupport}"
     );
 
+    // Obby looks for its own token, and must not find `draft/FILEHOST`:
+    // there it would upload without a login.
+    let isupport = format!("{welcome}{isupport}");
+    assert!(isupport.contains(&format!("obby.world/FILEHOST={base}/upload")));
+    assert!(!isupport.contains("draft/FILEHOST"));
+
     let auth = format!(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("alice:{}", pw("pw")))
@@ -5530,6 +7011,233 @@ async fn filehost_uploads_over_http() {
         .await
         .unwrap();
     assert_eq!(gone.status, 404);
+}
+
+/// A server with uploads over plain HTTP, and its base address.
+async fn upload_server(
+    ctx: &ConnContext,
+    dir: &std::path::Path,
+    encryption: ferrixd::config::UploadEncryption,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = ferrixd::filehost::FileHost::open(
+        &ferrixd::config::FilehostConfig {
+            enabled: true,
+            max_bytes: 1024,
+            encryption,
+            storage: ferrixd::config::StorageConfig::Local {
+                path: dir.display().to_string(),
+            },
+            ..Default::default()
+        },
+        &base,
+    )
+    .unwrap();
+    ctx.server.filehost.set(host).unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                tls: false,
+                public_url: None,
+                irc: false,
+                client: false,
+                root: String::new(),
+            },
+        ),
+    ));
+    base
+}
+
+#[tokio::test]
+async fn obby_uploads_with_a_token_for_uploads_only() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let mut guest = Conn::spawn(ctx.clone(), 9990);
+    guest.register("guest").await;
+    guest.expect(" 422 ").await;
+    guest.send("TOKEN GENERATE FILEHOST").await;
+    guest.expect("FAIL TOKEN UNKNOWN_SERVICE FILEHOST :").await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let optional = ferrixd::config::UploadEncryption::Optional;
+    let base = upload_server(&ctx, tmp.path(), optional).await;
+
+    // Now clients are told of the command.
+    guest
+        .send("CAP REQ :batch message-tags obsidianirc/cmdslist")
+        .await;
+    guest.expect(" ACK ").await;
+    let all = command_changes(&mut guest).await;
+    assert!(all.iter().any(|c| c == "+token"), "{all:?}");
+
+    // Only for those with a login, and only this one service.
+    guest.send("TOKEN GENERATE FILEHOST").await;
+    guest.expect("FAIL TOKEN ACCOUNT_REQUIRED :").await;
+    guest.send("TOKEN VALIDATE FILEHOST x").await;
+    guest.expect("FAIL TOKEN UNKNOWN_COMMAND VALIDATE :").await;
+    guest.send("TOKEN GENERATE").await;
+    guest.expect(" 461 guest TOKEN ").await;
+
+    let mut alice = Conn::spawn(ctx.clone(), 9991);
+    alice.send("CAP REQ :sasl").await;
+    alice.expect("ACK").await;
+    alice.send("AUTHENTICATE PLAIN").await;
+    alice.expect("AUTHENTICATE +").await;
+    alice
+        .send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("alice", pw("pw"))
+        ))
+        .await;
+    alice.expect("903").await;
+    alice.send("CAP END").await;
+    alice.register("alice").await;
+    alice.expect(" 422 ").await;
+    alice.send("TOKEN GENERATE nothing").await;
+    alice.expect("FAIL TOKEN UNKNOWN_SERVICE nothing :").await;
+    // As Obby asks: in lower case, with the channel the file is for.
+    alice.send("TOKEN GENERATE filehost channel:#c").await;
+    let line = alice.expect("TOKEN GENERATE").await;
+    let (_, token) = line
+        .trim_end()
+        .split_once(&format!("TOKEN GENERATE filehost {base}/upload :"))
+        .unwrap_or_else(|| panic!("{line}"));
+    let bearer = format!("Bearer {token}");
+
+    // The example of the document.
+    let upload = format!("{base}/upload");
+    let sent = request(
+        "POST",
+        &upload,
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "image/jpeg"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"picture.jpeg\"",
+            ),
+        ],
+        Some(b"jpeg"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.status, 201);
+    let location = sent.header("location").unwrap().to_owned();
+    assert!(location.ends_with("/picture.jpeg"), "{location}");
+
+    // The token opens nothing else.
+    let id = location.split('/').nth(4).unwrap();
+    let file = format!("{base}/files/{id}");
+    let refused = request(
+        "DELETE",
+        &file,
+        &[("Authorization", &bearer)],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status, 401);
+
+    // What Obby 0.4.3 really does: it adds its own paths to the address,
+    // sends a form with the file in it twice, and reads the answer as JSON.
+    let info = request(
+        "GET",
+        &format!("{upload}/upload/info"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
+    assert_eq!(info["max_size"], 1024);
+    assert_eq!(info["allowed_extensions"], serde_json::json!([]));
+    let content = "x".repeat(1000);
+    let part = |field: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"cat.png\"\r\n\
+             Content-Type: image/png\r\n\r\n{content}\r\n"
+        )
+    };
+    let form = format!("{}{}--b--\r\n", part("file"), part("image"));
+    let form_type = ("Content-Type", "multipart/form-data; boundary=b");
+    let post = async |auth: &str, body: &str| {
+        request(
+            "POST",
+            &format!("{upload}/upload"),
+            &[("Authorization", auth), form_type],
+            Some(body.as_bytes()),
+            Limits::default(),
+        )
+        .await
+        .unwrap()
+    };
+    let sent = post(&bearer, &form).await;
+    assert_eq!(sent.status, 201);
+    let answer: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    let link = format!("{upload}{}", answer["saved_url"].as_str().unwrap());
+    let got = request("GET", &link, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!((got.status, &got.body[..]), (200, content.as_bytes()));
+    assert_eq!(got.header("content-type"), Some("image/png"));
+    assert_eq!(post("Bearer nonsense", &form).await.status, 401);
+    assert_eq!(post(&bearer, "--b--").await.status, 400);
+    // The limit is for the file, not for the form around it.
+    let big = form.replace(&content, &"x".repeat(1025));
+    assert_eq!(post(&bearer, &big).await.status, 413);
+
+    // Revoked with the other tokens.
+    alice.send("ACCOUNT TOKEN REVOKE").await;
+    alice.expect("TOKEN_REVOKED").await;
+    assert_eq!(post(&bearer, &form).await.status, 401);
+}
+
+#[tokio::test]
+async fn obby_is_told_that_only_encrypted_uploads_are_taken() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let tmp = tempfile::tempdir().unwrap();
+    let required = ferrixd::config::UploadEncryption::Required;
+    let base = upload_server(&ctx, tmp.path(), required).await;
+    let info = request(
+        "GET",
+        &format!("{base}/upload/upload/info"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
+    assert_eq!(info["allowed_extensions"], serde_json::json!([".fxe"]));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (token, _) = ctx.server.web_tokens.issue("alice", 0, now).unwrap();
+    let refused = request(
+        "POST",
+        &format!("{base}/upload"),
+        &[
+            ("Authorization", &format!("Bearer {token}")),
+            ("Content-Type", "image/jpeg"),
+        ],
+        Some(b"jpeg"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status, 415);
+    let text = String::from_utf8(refused.body).unwrap();
+    assert!(text.contains("encrypted"), "{text}");
 }
 
 #[tokio::test]
@@ -12176,6 +13884,7 @@ async fn a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban() {
             realname: "Guard".to_owned(),
             channels: vec!["#help".to_owned()],
             reconnect: true,
+            offered_in: vec![],
         },
     );
     let mut op = client(&ctx, 13300, "op", "", &["#mine"]).await;
@@ -12425,7 +14134,7 @@ async fn a_client_learns_which_commands_it_can_use() {
         assert!(all.iter().any(|c| c == name), "{name} in {all:?}");
     }
     for name in [
-        "kill", "kline", "rehash", "call", "webpush", "pass", "users", "search",
+        "kill", "kline", "rehash", "call", "webpush", "pass", "users", "search", "token",
     ] {
         assert!(!all.contains(&format!("+{name}")), "{name} in {all:?}");
     }
