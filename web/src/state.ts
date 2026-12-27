@@ -15,8 +15,9 @@ import { Workflows } from './bottools';
 import { t } from './i18n';
 import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
-import { type Message, formatTime, parseTime } from './irc/message';
+import { type Message, formatTime, parseTime, replyTag } from './irc/message';
 import { Presence } from './presence';
+import { type LinkPreview, previewOf } from './preview';
 import { type SavedQueries, saveChannels, saveKeys, saveQueries, savedChannels, savedKeys, savedQueries } from './remember';
 import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone } from './irc/split';
 import { Profiles } from './profiles';
@@ -25,7 +26,7 @@ import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
 /** Numerics kept out of the server buffer: machine-readable lines (004
  * server modes, 005 ISUPPORT) and replies other views show (names, channel
  * modes, creation and topic times). */
-const QUIET_NUMERICS = new Set([4, 5, 324, 329, 333, 353, 366]);
+const QUIET_NUMERICS = new Set([4, 5, 324, 329, 333, 353, 366, 964, 965]);
 /** Numerics shown by their text alone (their counts are in it). */
 const TEXT_ONLY = new Set([265, 266]);
 
@@ -66,6 +67,8 @@ export interface Line {
   whisper?: boolean;
   /** Stands for the work of a bot that no message here started. */
   work?: string;
+  /** What the server says about a link in it. */
+  preview?: LinkPreview;
 }
 
 /** A message of ours on its way: shown below the conversation until the
@@ -187,6 +190,8 @@ export class Buffer {
   start: Cursor | null = null;
   end: Cursor | null = null;
   readonly loose = new LooseReactions();
+  /** Previews whose message is not loaded (yet), by its ID. */
+  readonly previews = new Map<string, LinkPreview>();
   /** The newest messages are to be loaded once the request that is out has
    * its answer. */
   latestNext = false;
@@ -318,6 +323,17 @@ export class Buffer {
     this.lines.value = this.lines.peek().map(change);
     const waiting = this.newer.peek();
     if (waiting?.some((l) => l.msgid === key)) this.newer.value = waiting.map(change);
+  }
+
+  /** Show a preview with its message, or keep it until that is loaded. */
+  setPreview(target: string, preview: LinkPreview): void {
+    if (this.holds(target)) {
+      this.update(target, (l) => ({ ...l, preview }));
+      return;
+    }
+    this.previews.set(target, preview);
+    const oldest = this.previews.keys().next().value;
+    if (this.previews.size > MAX_MEANWHILE && oldest !== undefined) this.previews.delete(oldest);
   }
 
   setTyping(nick: string, active: boolean): void {
@@ -763,7 +779,7 @@ export class Chat {
     const handler = this.handlers.get(msg.command);
     if (handler) handler(msg, msg.params);
     // The answer to a question of the client's own is not for the log.
-    else if (/^[0-9]{3}$/.test(msg.command) && !(asked(msg.tags.label) && msg.command < '400')) this.numeric(msg);
+    else if (/^[0-9]{3}$/.test(msg.command) && !(asked(msg.tags.label) && (msg.command < '400' || /^96[0-5]$/.test(msg.command)))) this.numeric(msg);
   }
 
   /** What each command does to the chat; other numerics go to `numeric`. */
@@ -801,6 +817,13 @@ export class Chat {
       if (buffer?.kind !== 'channel') return;
       this.applyModes(buffer, modes);
       buffer.add([this.line(msg, 'mode', modes.join(' '))], false);
+    }],
+    // `MODE` with names. Those we do not know are shown as they are.
+    ['PROP', (msg, [target = '', ...items]) => {
+      const buffer = this.find(target);
+      if (buffer?.kind !== 'channel') return;
+      this.applyNamedModes(buffer, items);
+      buffer.add([this.line(msg, 'mode', items.join(' '))], false);
     }],
     ['AWAY', (msg, params) => this.setMember(msg.source?.name ?? '', (m) => ({ ...m, away: params.length > 0 }))],
     ['ACCOUNT', (msg, [account = '*']) => this.setMember(msg.source?.name ?? '', ({ account: _old, ...m }) => (account === '*' ? m : { ...m, account }))],
@@ -922,12 +945,14 @@ export class Chat {
     this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
   }
 
-  /** A typing notice or a reaction. */
+  /** A typing notice, a reaction, or the preview of a link. */
   private tagged(msg: Message): void {
     // Call signalling is the call manager's, never a conversation.
     if ('+ferrix.chat/call' in msg.tags || this.bots.heard(msg)) return;
     if (this.called(msg)) return;
     this.worked(msg);
+    const found = previewOf(msg);
+    if (found) this.targetBuffer(msg).setPreview(found.target, found.preview);
     if (!['+typing', '+draft/react', '+draft/unreact'].some((tag) => tag in msg.tags)) return;
     const buffer = this.targetBuffer(msg);
     const nick = msg.source?.name ?? '';
@@ -1358,6 +1383,34 @@ export class Chat {
     buffer.modes.value = set;
   }
 
+  /** The same for `+name=value -name`. A mode that has no letter is kept
+   * under its name. */
+  private applyNamedModes(buffer: Buffer, items: string[]): void {
+    let letters = '';
+    const args: string[] = [];
+    const others = new Map<string, string | null>();
+    for (const item of items.flatMap((i) => i.split(' '))) {
+      const [, sign, name, value] = /^([+-])([^=]+)(?:=(.*))?$/.exec(item) ?? [];
+      if (!sign || !name) continue;
+      const mode = this.client.modeNames.get(name);
+      if (!mode?.letter) {
+        // (Lists and the ranks of members are no settings of the channel.)
+        if (mode?.type !== 1 && mode?.type !== 5) others.set(name, sign === '+' ? (value ?? '') : null);
+      } else {
+        letters += sign + mode.letter;
+        if (value !== undefined) args.push(value);
+      }
+    }
+    this.applyModes(buffer, [letters, ...args]);
+    if (!others.size) return;
+    const set = new Map(buffer.modes.peek());
+    for (const [name, value] of others) {
+      if (value === null) set.delete(name);
+      else set.set(name, value);
+    }
+    buffer.modes.value = set;
+  }
+
   /** The channel has another key, or none any more. */
   private keyChanged(buffer: Buffer, key: string | undefined): void {
     const name = this.key(buffer.name.peek());
@@ -1390,12 +1443,20 @@ export class Chat {
       if (this.ignored.has(m.source?.name, m.tags.account)) continue;
       const line = this.storedLine(m);
       if (line) lines.push(line);
+      const found = previewOf(m);
+      if (found) buffer.setPreview(found.target, found.preview);
       const reaction = m.command === 'TAGMSG' ? reactionOf(m) : null;
       if (!reaction || !buffer.loose.first(m.tags.msgid)) continue;
       const time = parseTime(m.tags.time);
       for (const r of buffer.renames) if (r.time >= time && r.from === this.client.fold(reaction.nick)) reaction.nick = r.to;
       reactions.push(reaction);
     }
+    lines.forEach((line, i) => {
+      const preview = line.msgid && buffer.previews.get(line.msgid);
+      if (!preview) return;
+      lines[i] = { ...line, preview };
+      buffer.previews.delete(line.msgid!);
+    });
     const loaded = new Map(lines.flatMap((l, i) => (l.msgid && (restart || !buffer.holds(l.msgid)) ? [[l.msgid, i] as const] : [])));
     const change = (at: number, reaction: Reaction) => (lines[at] = this.withChange(lines[at]!, reaction));
     // What was known of them before, then this page's, then what newer
@@ -1441,6 +1502,7 @@ export class Chat {
       case 'TOPIC':
         return event('topic', second);
       case 'MODE':
+      case 'PROP':
         return event('mode', m.params.slice(1).join(' '));
       default:
         return null;
@@ -2068,12 +2130,6 @@ export function withoutReaction<T extends { reactions: Record<string, string[]> 
   // the object's prototype instead of a key.
   const reactions = Object.fromEntries(Object.entries(line.reactions).filter(([e]) => e !== emoji));
   return { ...line, reactions: rest.length ? { ...reactions, [emoji]: rest } : reactions };
-}
-
-/** The message a line replies to: the ratified `+reply`, the draft name
- * older clients still send, or what a bot says it answers. */
-export function replyTag(tags: Record<string, string>): string | undefined {
-  return tags['+reply'] || tags['+draft/reply'] || tags['+obby.world/invoked-by'] || undefined;
 }
 
 /** Reply tags to send: the ratified `+reply` plus `+draft/reply` for clients

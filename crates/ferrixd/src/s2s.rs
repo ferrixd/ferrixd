@@ -889,7 +889,7 @@ impl LinkMessage {
             _ => Some((
                 star(p.get(3)?),
                 p.get(4)?.parse().ok(),
-                star(p.get(5)?),
+                star(p.get(5)?).and_then(|tags| message_tags(&tags)),
                 (*p.get(6)?).to_owned(),
             )),
         }
@@ -1133,7 +1133,7 @@ impl LinkMessage {
             "STAGMSG" => Some(LinkMessage::TagMessage {
                 source: s(0)?,
                 target: s(1)?,
-                tags: s(2)?,
+                tags: tag_section(p.get(2)?).to_owned(),
                 origin: p.get(3).and_then(|o| {
                     let (msgid, time) = o.split_once(' ')?;
                     let valid = !msgid.is_empty()
@@ -1154,7 +1154,10 @@ impl LinkMessage {
                         target: s(2)?,
                         notice: p.get(3).is_some_and(|f| f.eq_ignore_ascii_case("N")),
                         time_ms: p.get(4)?.parse().ok()?,
-                        tags: p.get(5).filter(|t| **t != "*").map(|t| (*t).to_owned()),
+                        tags: p
+                            .get(5)
+                            .filter(|t| **t != "*")
+                            .and_then(|t| message_tags(t)),
                     })
                 } else {
                     Some(LinkMessage::MultilineEnd {
@@ -1188,6 +1191,21 @@ impl LinkMessage {
             _ => None,
         }
     }
+}
+
+/// A section of tags of a peer. It ends at a space, like the one in front of a
+/// message: what comes after it would be read as something else later.
+fn tag_section(tags: &str) -> &str {
+    tags.split(' ').next().unwrap_or_default()
+}
+
+/// The tags of a relayed message. A link preview is not among them: a user
+/// cannot make one, whatever their server lets through. Nor is a tag with a
+/// leading colon, which is lost on the way and would leave another tag.
+fn message_tags(tags: &str) -> Option<String> {
+    let tags = crate::preview::without_preview(tag_section(tags));
+    let kept: Vec<&str> = tags.split(';').filter(|t| !t.starts_with(':')).collect();
+    Some(kept.join(";")).filter(|tags| !tags.is_empty() && tags != "*")
 }
 
 /// The result of a successful handshake: the peer's identity.
@@ -1308,6 +1326,41 @@ pub trait AsyncNext {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    /// A preview must not come out of tags that did not look like one.
+    #[test]
+    fn a_preview_cannot_hide_in_the_tags_of_a_message() {
+        let read = |line: &str| {
+            LinkMessage::from_message(&Message::parse(line.as_bytes()).unwrap()).unwrap()
+        };
+        let title = "obsidianirc/link-preview-title";
+        for tags in [
+            format!("{title}=x"),
+            format!("{title} ;+a"),
+            format!("+a;{title} =x"),
+            format!(":{title}=x"),
+            format!("{title};:{title}=x"),
+            format!("+a;::{title}=x"),
+            format!("+a {title}=x"),
+        ] {
+            let mut lines = vec![format!("SMULTI +m1 1 #c P 7 :{tags}")];
+            // (No space can be in the tags of this one.)
+            if !tags.contains(' ') {
+                lines.push(format!("SMSG 1 2 P m1 7 +z;{tags} :hi"));
+            }
+            for line in lines {
+                let written = read(&line).to_line();
+                let written = std::str::from_utf8(&written).unwrap();
+                assert!(!written.contains(title), "{line}: {written}");
+                assert_eq!(read(written.trim_end()).to_line(), written.as_bytes());
+            }
+        }
+        let tagmsg = read(&format!("STAGMSG 1 #c :+a;{title} ;+b"));
+        let LinkMessage::TagMessage { tags, .. } = tagmsg else {
+            unreachable!()
+        };
+        assert_eq!(tags, format!("+a;{title}"));
+    }
 
     #[test]
     fn frames_about_local_channels_never_serialise() {

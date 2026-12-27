@@ -90,6 +90,8 @@ pub enum Cap {
     /// `obby.world/whois` — `WHOIS` replies as batches, with the user's
     /// connections.
     WhoisBatch,
+    /// `draft/named-modes` — modes with names, and `PROP` to change them.
+    NamedModes,
 }
 
 impl Cap {
@@ -135,6 +137,7 @@ impl Cap {
         Cap::ChannelBots,
         Cap::CmdsList,
         Cap::WhoisBatch,
+        Cap::NamedModes,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -188,6 +191,7 @@ impl Cap {
             Cap::SenderId => "",
             Cap::CmdsList => "obsidianirc/cmdslist",
             Cap::WhoisBatch => "obby.world/whois",
+            Cap::NamedModes => "draft/named-modes",
         }
     }
 

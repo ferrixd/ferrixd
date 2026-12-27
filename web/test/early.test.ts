@@ -2,7 +2,7 @@
  * then waits for the welcome. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { IrcClient } from '../src/irc/client';
+import { IrcClient, WANTED_CAPS } from '../src/irc/client';
 import { parse } from '../src/irc/message';
 import { Chat } from '../src/state';
 
@@ -68,6 +68,28 @@ describe('before the welcome', () => {
     client.connect({ url: 'wss://x/irc', nick: 'me', credentials: { account: 'me', password: 'secret' } });
     return { client, chat, socket: Socket.all.at(-1)! };
   }
+
+  it('asks for many capabilities in lines the server can read', () => {
+    const { client, socket } = connecting();
+    socket.onopen?.();
+    const offered = WANTED_CAPS.map((c) => (c === 'sasl' ? 'sasl=PLAIN' : c));
+    const half = offered.length / 2;
+    socket.says(`:srv CAP * LS * :${offered.slice(0, half).join(' ')}`, `:srv CAP * LS :${offered.slice(half).join(' ')}`);
+    const requests = socket.sent.filter((l) => l.startsWith('CAP REQ'));
+    // With room for the names of the server and the user in the answer.
+    expect(requests.length).toBeGreaterThan(1);
+    for (const line of requests) expect(line.trim().length).toBeLessThanOrEqual(410);
+    const asked = requests.flatMap((l) => parse(l)!.params[1]!.split(' '));
+    expect(asked).toEqual(WANTED_CAPS.filter((c) => c !== 'draft/metadata-2'));
+    // The login begins once all are answered, also when one is refused.
+    const answer = (l: string, verb: string) => socket.says(`:srv CAP * ${verb} :${parse(l)!.params[1]}`);
+    requests.slice(0, -1).forEach((l) => answer(l, 'ACK'));
+    expect(socket.sent.some((l) => /^(AUTHENTICATE|CAP END)/.test(l))).toBe(false);
+    answer(requests.at(-1)!, 'NAK');
+    expect(socket.sent.at(-1)).toMatch(/^AUTHENTICATE /);
+    expect(client.caps.has('sasl')).toBe(true);
+    expect(client.caps.has(asked.at(-1)!)).toBe(false);
+  });
   const asked = ['MARKREAD zoe', 'CHATHISTORY LATEST zoe * 50'];
   const read = 'MARKREAD zoe timestamp=2026-01-01T00:00:00.000Z';
   const reconnected = async () => {

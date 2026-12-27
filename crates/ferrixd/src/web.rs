@@ -11,6 +11,7 @@
 //! | `POST /upload/upload`, `GET /upload/upload/info`, `GET /upload/files/…` | the same for Obby, which adds these paths to the upload address (a form upload, answered with JSON) |
 //! | `HEAD`/`OPTIONS /upload` | discovery: `Accept-Post` lists the accepted types |
 //! | `GET`/`HEAD /files/<id>[/<name>]` | download (an encrypted upload opened in a browser tab gets the decrypting viewer) |
+//! | `GET /previews/<id>.jpg` | the picture of a link preview |
 //! | `DELETE /files/<id>` | delete your own upload |
 //!
 //! Downloads are served with `X-Content-Type-Options: nosniff` and a
@@ -276,11 +277,24 @@ impl WebService {
             ("OPTIONS", ["files", ..]) => preflight("GET, HEAD, DELETE, OPTIONS"),
             ("GET" | "HEAD", ["files", id] | ["files", id, _]) => self.download(&request, id).await,
             ("DELETE", ["files", id]) => self.delete(&request, id).await,
+            ("GET" | "HEAD", ["previews", name]) => self.preview_picture(name).await,
             (_, ["files", ..]) => Response::text(405, "method not allowed"),
             ("GET" | "HEAD", ["config.json"]) => self.client_config(),
             ("GET" | "HEAD", _) if self.config.client => self.client_file(&request, &path).await,
             _ => Response::text(404, "not found"),
         }
+    }
+
+    /// A picture of a link preview (see [`crate::preview`]).
+    async fn preview_picture(&self, name: &str) -> Response {
+        let Some(picture) = self.server.previews.picture(name).await else {
+            return Response::text(404, "not found");
+        };
+        cors(Response::new(200, "image/jpeg", picture))
+            .with("X-Content-Type-Options", "nosniff")
+            .with("Content-Security-Policy", "default-src 'none'; sandbox")
+            .with("Cache-Control", "public, max-age=31536000, immutable")
+            .with("Cross-Origin-Resource-Policy", "cross-origin")
     }
 
     /// What Obby asks before an upload. Where only encrypted uploads are

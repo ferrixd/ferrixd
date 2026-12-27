@@ -163,3 +163,9 @@ export function parseTime(value: string | undefined): number {
 export function formatTime(ms: number): string {
   return new Date(ms).toISOString();
 }
+
+/** The message a line replies to: the ratified `+reply`, the draft name
+ * older clients still send, or what a bot says it answers. */
+export function replyTag(tags: Record<string, string>): string | undefined {
+  return tags['+reply'] || tags['+draft/reply'] || tags['+obby.world/invoked-by'] || undefined;
+}
