@@ -48,6 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   as well, and once the servers are linked, all of them keep the same one of the two.
   Whoever is logged in to the other one is logged out; until now such a login went on,
   with the rights of the account that took its place.
+  Nor does the deletion of one, arriving late from another server, delete the other.
   Accounts from before 1.17 have no such number, and an older server in the network does
   not pass it on when it is linked: for those, the time decides as before.
 

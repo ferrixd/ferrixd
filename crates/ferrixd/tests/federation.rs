@@ -732,6 +732,55 @@ async fn accounts_registered_at_the_same_time_become_one_on_every_server() {
     }
 }
 
+/// The deletion of an account that is still on its way when another account
+/// has the name on the next server is not for that one. (Servers before 1.17
+/// do not say which one it is for.)
+#[tokio::test]
+async fn a_late_deletion_spares_another_account_of_the_name() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    for (case, other_ms, legacy, spared) in [
+        ("another", Some(2_000), false, true),
+        ("another of the same time", Some(1_000), false, true),
+        ("the same", None, false, false),
+        ("from an older server", Some(2_000), true, false),
+    ] {
+        let first = &net.nodes[0].server;
+        let make = |created_ms: u64| {
+            let accounts = &first.accounts;
+            let password = pw("secret-pass-1");
+            accounts.register("zoe", password, None, None).unwrap();
+            let mut record = accounts.record("zoe").unwrap();
+            assert!(first.drop_account("zoe", None, false));
+            (record.created_ms, record.updated_ms) = (created_ms, created_ms);
+            record
+        };
+        let deleted = make(1_000);
+        let there = other_ms.map_or_else(|| deleted.clone(), make);
+        first.accounts.restore_record(deleted);
+        // (Not announced: the first server has not heard of it yet.)
+        for node in &net.nodes[1..] {
+            node.server.accounts.restore_record(there.clone());
+        }
+        if legacy {
+            assert!(first.drop_account("zoe", None, false));
+            let line = format!("SACCTDEL zoe {}\r\n", ferrixd::state::now_millis());
+            first.propagate_to_links(&line.into());
+        } else {
+            assert!(first.drop_account("zoe", None, true));
+        }
+        net.converged().await;
+        for node in &net.nodes[1..] {
+            let accounts = &node.server.accounts;
+            let id = accounts.record("zoe").map(|r| r.id);
+            let name = &node.server.info.name;
+            assert_eq!(id, spared.then_some(there.id), "{case} {name}");
+            node.server.drop_account("zoe", None, false);
+        }
+    }
+}
+
 /// A profile comes and goes with its user on another server: at a join, a
 /// login, a logout, and when a link brings many users at once.
 #[tokio::test]

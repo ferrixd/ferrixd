@@ -7117,7 +7117,22 @@ impl Server {
         older_than: Option<u64>,
         propagate: bool,
     ) -> AccountDrop {
-        self.drop_account_inner(name, older_than, None, propagate)
+        self.drop_account_inner(name, older_than, |_| true, propagate)
+    }
+
+    /// Apply a drop from a linked server. `of`: when the account it is about
+    /// was registered, and its id; another one of that name stays. (Servers
+    /// before 1.17 do not say.)
+    pub fn drop_remote_account(
+        &self,
+        name: &str,
+        older_than: u64,
+        of: Option<(u64, Option<u64>)>,
+    ) -> AccountDrop {
+        let meant = |record: &crate::account::AccountRecord| {
+            of.is_none_or(|(created_ms, id)| record.is_of(id, created_ms))
+        };
+        self.drop_account_inner(name, Some(older_than), meant, false)
     }
 
     /// A self-service drop ([`Server::drop_account`], propagated): with
@@ -7128,17 +7143,18 @@ impl Server {
         name: &str,
         checked: Option<&crate::account::CheckedPassword>,
     ) -> AccountDrop {
-        self.drop_account_inner(name, None, checked, true)
+        self.drop_account_inner(name, None, |r| checked.is_none_or(|c| c.holds(r)), true)
     }
 
     fn drop_account_inner(
         &self,
         name: &str,
         older_than: Option<u64>,
-        checked: Option<&crate::account::CheckedPassword>,
+        meant: impl Fn(&crate::account::AccountRecord) -> bool,
         propagate: bool,
     ) -> AccountDrop {
         let mut outcome = AccountDrop::Dropped;
+        let of;
         let folded = self.fold(name);
         let updated_ms = self
             .accounts
@@ -7151,9 +7167,10 @@ impl Server {
             let _io = self.account_io.lock();
             // The record as removed (under its entry lock), so a failed
             // delete restores exactly that one.
-            let Some(record) = self.accounts.take_managed_if(name, older_than, checked) else {
+            let Some(record) = self.accounts.take_managed_if(name, older_than, meant) else {
                 return AccountDrop::Refused;
             };
+            of = (record.created_ms, record.id);
             // Only a deletion that is stored counts: otherwise the account
             // (with its login tokens) would come back at the next start.
             // It stays, and the drop can be retried.
@@ -7230,6 +7247,7 @@ impl Server {
             let msg = crate::s2s::LinkMessage::AccountDrop {
                 account: name.to_owned(),
                 updated_ms,
+                of: Some(of),
             };
             self.propagate_to_links(&msg.to_line());
         }
@@ -13235,6 +13253,30 @@ mod tests {
             LinkHandle::new(sid.to_owned(), name.to_owned(), "d".to_owned(), tx),
             rx,
         )
+    }
+
+    /// `ACCOUNT DROP` deletes the account whose password was given, with that
+    /// password, and no other one that has the name by then.
+    #[test]
+    fn a_checked_deletion_is_for_the_account_that_was_checked() {
+        let server = test_server();
+        let accounts = &server.accounts;
+        let password = pw("secret");
+        let check = || accounts.verify_login_checked("bob", password).unwrap().1;
+        accounts.register("bob", password, None, None).unwrap();
+        let checked = check();
+        assert!(checked.is_some());
+        accounts.change_password("bob", pw("changed")).unwrap();
+        let drop = |checked| server.drop_account_checked("bob", checked);
+        assert_eq!(drop(checked.as_ref()), AccountDrop::Refused);
+        accounts.change_password("bob", password).unwrap();
+        let checked = check();
+        assert!(server.drop_account("bob", None, false));
+        accounts.register("bob", password, None, None).unwrap();
+        assert_eq!(drop(checked.as_ref()), AccountDrop::Refused);
+        assert!(accounts.exists("bob"));
+        assert_eq!(drop(check().as_ref()), AccountDrop::Dropped);
+        assert!(!accounts.exists("bob"));
     }
 
     #[test]

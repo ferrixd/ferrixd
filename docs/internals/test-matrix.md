@@ -95,6 +95,7 @@ it came back.
 | 1.17.0 | The start of a bot's multiline batch, and its messages in history, had no `bot` tag | `integration::a_multiline_batch_of_a_bot_is_tagged_like_a_single_message`, `integration::a_multiline_batch_of_a_bot_is_tagged_on_linked_servers` |
 | 1.17.0 | With `[multiclient] rejoin`, whoever registered the name of a deleted account was put into its channels | `integration::rejoin_does_not_hand_the_channels_of_a_deleted_account_to_its_successor`, `integration::a_user_of_a_deleted_account_leaves_no_channels_to_its_successor`, `integration::rejoin_forgets_accounts_taken_out_of_the_configuration`, `integration::rejoin_goes_on_with_what_an_earlier_version_stored`, `state::deleting_an_account_spares_the_channels_of_the_next_one` |
 | 1.17.0 | Two accounts of one name, registered in the same millisecond on servers that were not linked, stayed apart with two passwords and counted as the same account | `federation::accounts_registered_at_the_same_time_become_one_on_every_server`, `account::servers_agree_on_one_of_two_accounts_registered_at_the_same_time`, `account::an_account_stays_the_same_with_servers_that_do_not_know_its_id`, `account::a_linked_server_sets_no_key_that_is_not_an_id`, `integration::a_replaced_account_ends_its_logins_only`, `chanreg::the_row_of_another_account_made_at_the_same_time_is_left_alone` |
+| 1.17.0 | The deletion of an account, arriving late from a linked server, deleted another account that had the name by then | `federation::a_late_deletion_spares_another_account_of_the_name` |
 
 ## Keeping it current
 

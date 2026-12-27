@@ -323,8 +323,15 @@ pub enum LinkMessage {
         updated_ms: u64,
         record: String,
     },
-    /// `SACCTDEL <account> <updated_ms>` — the account was dropped.
-    AccountDrop { account: String, updated_ms: u64 },
+    /// `SACCTDEL <account> <updated_ms> [<created_ms> [<id>]]` — the account
+    /// was dropped. `of` says which one of that name: when it was registered,
+    /// and its id (see [`crate::account::AccountRecord::is_of`]). Added in
+    /// 1.17; older peers ignore it and do not send it.
+    AccountDrop {
+        account: String,
+        updated_ms: u64,
+        of: Option<(u64, Option<u64>)>,
+    },
     /// `SNICKHOLD <nick> <secs> <account|*>` — RFC 2811 nick delay: a user
     /// left involuntarily (ping timeout), hold the nick network-wide for
     /// `secs` (capped by each receiver). Added in 1.4; older peers ignore it.
@@ -744,11 +751,20 @@ impl LinkMessage {
             LinkMessage::AccountDrop {
                 account,
                 updated_ms,
-            } => Line::bare()
-                .command("SACCTDEL")
-                .param(account)
-                .param(&updated_ms.to_string())
-                .build(),
+                of,
+            } => {
+                let mut line = Line::bare()
+                    .command("SACCTDEL")
+                    .param(account)
+                    .param(&updated_ms.to_string());
+                if let Some((created_ms, id)) = of {
+                    line = line.param(&created_ms.to_string());
+                    if let Some(id) = id {
+                        line = line.param(&id.to_string());
+                    }
+                }
+                line.build()
+            }
             LinkMessage::CallSync { id, channel, state } => Line::bare()
                 .command("SCALL")
                 .param(id)
@@ -1014,6 +1030,14 @@ impl LinkMessage {
             "SACCTDEL" => Some(LinkMessage::AccountDrop {
                 account: s(0)?,
                 updated_ms: s(1)?.parse().ok()?,
+                of: match s(2) {
+                    // (What cannot be read must not become "any account".)
+                    Some(created_ms) => Some((
+                        created_ms.parse().ok()?,
+                        s(3).map(|id| id.parse()).transpose().ok()?,
+                    )),
+                    None => None,
+                },
             }),
             "SCALL" => Some(LinkMessage::CallSync {
                 id: s(0)?,
@@ -1617,15 +1641,23 @@ mod tests {
             updated_ms: 7,
             fields: "ph=$argon2id$v=19$m=19456,t=2,p=1$x$y;v=1".to_owned(),
         });
+        for of in [None, Some((5, None)), Some((5, Some(u64::MAX >> 1)))] {
+            roundtrip(LinkMessage::AccountDrop {
+                account: "Alice".to_owned(),
+                updated_ms: 7,
+                of,
+            });
+        }
+        // One that names no account that can be read is for none.
+        for line in ["SACCTDEL a 7 x", "SACCTDEL a 7 5 x", "SACCTDEL a 7 -5"] {
+            let msg = Message::parse(line.as_bytes()).unwrap();
+            assert_eq!(LinkMessage::from_message(&msg), None, "{line}");
+        }
         roundtrip(LinkMessage::KeySync {
             account: "alice".to_owned(),
             device: "phone".to_owned(),
             updated_ms: 3,
             record: "{\"identity_key\":\"x\"}".to_owned(),
-        });
-        roundtrip(LinkMessage::AccountDrop {
-            account: "Alice".to_owned(),
-            updated_ms: 8,
         });
         roundtrip(LinkMessage::NickHold {
             nick: "alice".to_owned(),
