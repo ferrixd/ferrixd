@@ -85,6 +85,8 @@ pub enum Cap {
     /// the ID of who sent a message ([`crate::deliver::SENDER_TAG`]). It is
     /// not in [`Cap::ALL`], so nobody can ask for it.
     SenderId,
+    /// `obsidianirc/cmdslist` — which commands the client can use.
+    CmdsList,
 }
 
 impl Cap {
@@ -128,6 +130,7 @@ impl Cap {
         Cap::BotCmds,
         Cap::BotTools,
         Cap::ChannelBots,
+        Cap::CmdsList,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -179,6 +182,7 @@ impl Cap {
             Cap::BotTools => "draft/bot-tools",
             Cap::ChannelBots => "obby.world/channel-bots",
             Cap::SenderId => "",
+            Cap::CmdsList => "obsidianirc/cmdslist",
         }
     }
 

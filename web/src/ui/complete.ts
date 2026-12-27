@@ -24,32 +24,33 @@ export interface Completions {
   items: Completion[];
 }
 
-/** The slash commands, with what they take. */
-export const COMMANDS: { name: string; args: string }[] = [
-  { name: 'join', args: '#channel [key]' },
-  { name: 'part', args: '[reason]' },
-  { name: 'msg', args: 'nick text' },
-  { name: 'me', args: 'text' },
-  { name: 'topic', args: '[text]' },
-  { name: 'nick', args: 'nick' },
-  { name: 'list', args: '[text]' },
+/** The slash commands, with what they take, and the IRC command they send:
+ * one the server does not offer is not suggested. */
+export const COMMANDS: { name: string; args: string; irc?: string }[] = [
+  { name: 'join', args: '#channel [key]', irc: 'JOIN' },
+  { name: 'part', args: '[reason]', irc: 'PART' },
+  { name: 'msg', args: 'nick text', irc: 'PRIVMSG' },
+  { name: 'me', args: 'text', irc: 'PRIVMSG' },
+  { name: 'topic', args: '[text]', irc: 'TOPIC' },
+  { name: 'nick', args: 'nick', irc: 'NICK' },
+  { name: 'list', args: '[text]', irc: 'LIST' },
   { name: 'bots', args: '' },
-  { name: 'invite', args: 'nick [#channel]' },
+  { name: 'invite', args: 'nick [#channel]', irc: 'INVITE' },
   { name: 'ignore', args: 'nick' },
   { name: 'unignore', args: 'nick' },
-  { name: 'kick', args: 'nick [reason]' },
-  { name: 'ban', args: 'nick' },
-  { name: 'unban', args: 'nick' },
-  { name: 'mute', args: 'nick' },
-  { name: 'unmute', args: 'nick' },
-  { name: 'op', args: 'nick' },
-  { name: 'deop', args: 'nick' },
-  { name: 'voice', args: 'nick' },
-  { name: 'devoice', args: 'nick' },
-  { name: 'mode', args: '[modes]' },
-  { name: 'away', args: '[text]' },
-  { name: 'back', args: '' },
-  { name: 'search', args: '[text]' },
+  { name: 'kick', args: 'nick [reason]', irc: 'KICK' },
+  { name: 'ban', args: 'nick', irc: 'MODE' },
+  { name: 'unban', args: 'nick', irc: 'MODE' },
+  { name: 'mute', args: 'nick', irc: 'MODE' },
+  { name: 'unmute', args: 'nick', irc: 'MODE' },
+  { name: 'op', args: 'nick', irc: 'MODE' },
+  { name: 'deop', args: 'nick', irc: 'MODE' },
+  { name: 'voice', args: 'nick', irc: 'MODE' },
+  { name: 'devoice', args: 'nick', irc: 'MODE' },
+  { name: 'mode', args: '[modes]', irc: 'MODE' },
+  { name: 'away', args: '[text]', irc: 'AWAY' },
+  { name: 'back', args: '', irc: 'AWAY' },
+  { name: 'search', args: '[text]', irc: 'SEARCH' },
   { name: 'quote', args: 'line' },
   { name: 'help', args: '' },
 ];
@@ -96,12 +97,17 @@ export function completionsAt(chat: Chat, buffer: Buffer, text: string, caret: n
 
   if (start === 0 && /^\/[^/\s]*$/.test(word)) {
     const typed = word.slice(1).toLowerCase();
-    const own = COMMANDS.filter((c) => c.name.startsWith(typed)).map((c) => ({ value: `/${c.name}${c.args ? ' ' : ''}`, label: `/${c.name} ${c.args}`.trim(), hint: t(`commands.${c.name}`) }));
+    const own = COMMANDS.filter((c) => c.name.startsWith(typed) && (!c.irc || chat.client.offers(c.irc))).map((c) => ({ value: `/${c.name}${c.args ? ' ' : ''}`, label: `/${c.name} ${c.args}`.trim(), hint: t(`commands.${c.name}`) }));
     const bots = offersIn(chat, buffer)
       .filter((o) => o.written.toLowerCase().startsWith(typed))
       .map((o) => ({ value: `/${o.written}${o.command.options.length ? ' ' : ''}`, label: `/${o.written} ${usage(o.command)}`.trim(), hint: `${o.command.description} · ${from(o)}` }));
     // Both have a place in the list, however many the client has.
     return result([...own.slice(0, MAX - Math.min(bots.length, MAX / 2)), ...bots]);
+  }
+  if (word && /^\/(quote|raw) \S+$/i.test(before) && chat.client.commands) {
+    const typed = word.toLowerCase();
+    const names = [...chat.client.commands].filter((name) => name.startsWith(typed)).sort();
+    return result(names.map((name) => ({ value: `${name.toUpperCase()} `, label: name.toUpperCase() })));
   }
   const options = optionsAt(chat, buffer, before, word, tab);
   if (options.length) return result(options);
