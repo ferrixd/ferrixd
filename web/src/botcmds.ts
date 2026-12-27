@@ -241,7 +241,12 @@ export class Bots {
   /** Our calls, by message ID, with the conversation they were made in. */
   private readonly calls = new Map<string, string>();
 
-  constructor(private readonly client: IrcClient) {}
+  /** `readable` says why nothing may go out readable to a conversation: it is
+   * encrypted, and bots cannot read that. */
+  constructor(
+    private readonly client: IrcClient,
+    private readonly readable: (target: string) => string | null = () => null,
+  ) {}
 
   /** (Without `echo-message` a call would not be seen, nor its answer find
    * its place.) */
@@ -257,7 +262,7 @@ export class Bots {
   private ask(target: string): void {
     const key = this.client.fold(target);
     const last = this.asked.get(key);
-    if (!this.on || (last !== undefined && Date.now() - last < FRESH_MS)) return;
+    if (!this.on || (last !== undefined && Date.now() - last < FRESH_MS) || this.readable(target)) return;
     // (What does not get into the queue is tried again the next time.)
     if (this.client.send('TAGMSG', [target], { [QUERY]: '' })) this.asked.set(key, Date.now());
   }
@@ -372,6 +377,8 @@ export class Bots {
       if (several.length) throw new Error(t('bots.sayWhich', { commands: several.map((o) => `/${o.written}`).join(', ') }));
       return false;
     }
+    const refused = this.readable(place.name);
+    if (refused) throw new Error(refused);
     const { bot, command } = offer;
     const where = context(command, place);
     const call: Record<string, unknown> = { name: command.name, options: readOptions(command, text) };

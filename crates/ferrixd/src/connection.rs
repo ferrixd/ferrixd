@@ -140,7 +140,9 @@ impl Waiting {
 /// honours those must not be slowed down as a flooder.
 fn line_cost(session: &Session, line: &[u8], limits: &Limits) -> f64 {
     match Message::parse_with(line, limits) {
-        Ok(message) if session.is_multiline_line(&message) => MULTILINE_LINE_COST,
+        Ok(message) if session.is_multiline_line(&message) || session.is_upload_piece(&message) => {
+            MULTILINE_LINE_COST
+        }
         _ => 1.0,
     }
 }

@@ -82,6 +82,9 @@ self.addEventListener('fetch', (event) => {
 // IRC formatting codes (bold, colour, reset, ...) are dropped from previews.
 const FORMATTING = /\x03(\d{1,2}(,\d{1,2})?)?|\x04[0-9a-fA-F]{0,6}(,[0-9a-fA-F]{6})?|[\x02\x0f\x11\x16\x1d\x1e\x1f]/g;
 
+/** What the server puts in the place of an encrypted message's text. */
+const SEALED = '[Encrypted message: this client cannot show it]';
+
 /** A notification ({title, body, tag, target}) for one pushed IRC line, or
  * null for anything that is not a PRIVMSG. */
 function pushNotification(line) {
@@ -106,6 +109,9 @@ function pushNotification(line) {
   const action = /^\x01ACTION /.exec(text);
   text = action ? `* ${nick} ${text.slice(8).replace(/\x01$/, '')}` : text;
   text = text.replace(FORMATTING, '').trim();
+  // Only the open app has the keys: the text is the server's stand-in. (The
+  // tag with the ciphertext is mostly too long for a push.)
+  if (text === SEALED) text = /^de\b/i.test(self.navigator?.language ?? '') ? 'Verschlüsselte Nachricht' : 'Encrypted message';
   if (!nick || !text) return null;
   const buffer = channel ? target : nick;
   return {

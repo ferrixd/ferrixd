@@ -33,6 +33,7 @@ Each layer knows only the ones below it.
 | `src/state.ts` | `Chat` with its `Buffer`s: the conversations |
 | `src/history.ts`, `src/moderation.ts`, `src/ignore.ts`, `src/account.ts` | parts of the model: what older lines and playback change, modes and bans, the ignore list, the `ACCOUNT` commands |
 | `src/calls/` | `manager.ts` runs calls; `peer.ts` one WebRTC connection, `sfu.ts` the LiveKit session, `media.ts` devices, `platform.ts` wake lock and media keys, `e2ee.ts` keys and frame encryption |
+| `src/e2ee/`, `src/encryption.ts` | [encrypted messages](/internals/message-encryption): `engine.ts` decides whom to encrypt to and keeps the groups, `mls.ts` wraps the MLS library, `identity.ts` keys and codes, `wire.ts` the formats, `directory.ts` the `KEYS` command, `store.ts` the browser's database. Loaded only where the server offers it. `encryption.ts` connects it with the conversations |
 | `src/ui/` | the views; `dom.ts` has the building blocks |
 | `src/i18n.ts` | every text, in English and German |
 | `src/styles.css` | the design tokens (first part) and all styles |

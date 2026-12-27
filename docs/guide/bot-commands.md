@@ -36,6 +36,10 @@ completes commands, options and choices.
 - The description of a command comes from the bot. The list names the bot, and says
   so if it is not marked as one (user mode `+B`).
 
+Commands do not work in an
+[encrypted conversation](/guide/encryption#end-to-end-encryption-of-messages): a bot could
+not read them, and the web client does not send them unencrypted.
+
 Calls are not kept in the [message history](/guide/history). The answers are
 ordinary messages and are kept like any other.
 

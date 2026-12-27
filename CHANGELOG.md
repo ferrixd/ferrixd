@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **End-to-end encrypted messages** (#259, experimental). With `[e2ee] enabled = true`,
+  the web client encrypts direct messages and channels, including replies, reactions,
+  voice messages and the links to files. The server and linked servers keep and
+  forward ciphertext. The lock in the header turns it on and shows who can read; people
+  compare a safety number, and a changed key stops sending until it is accepted. Nobody
+  independent has [reviewed the design](https://ferrixd.github.io/ferrixd/internals/message-encryption) yet.
+- **Encryption can be required**: `[e2ee] policy = "required"` for the whole server,
+  channel mode `+E` for a channel.
+- **`KEYS` has a mailbox** for handshakes (`TO`, `SEND`, `MAIL`, `ACK`), takes long keys in
+  pieces (`DATA`), and reports changed devices (`CHANGED`). Linked servers pass
+  handshakes on with `SKMAIL`, `SKDATA` and `SKACK`, and with `SKEPT` encrypted direct
+  messages for an account that is away; older ones ignore them.
 - **Servers only for people with an account** (#261): with
   `[account_registration] required = true`, a connection without a login ends
   with `FAIL * ACCOUNT_REQUIRED`. Clients learn it from
@@ -67,6 +79,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`[e2ee] fetches_per_minute`** is 120 by default instead of 30, and also counts
+  handshakes sent.
 - With `draft/event-playback`, a reaction whose message is in the same answer moves
   to that message. Other reactions keep their place.
 - A client with `draft/event-playback` but without `message-tags` no longer gets
@@ -117,6 +131,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,
   but the start of the batch, which carries the tags of the whole message, did
   not. The same went for messages from linked servers.
+- **Search finds ordinary messages that start with `ferrix-e2ee:`.** It only leaves out
+  those without spaces, the form in which older clients sent encrypted text.
 - **History keeps the `bot` tag.** `CHATHISTORY` and `SEARCH` return a bot's
   messages with it, as they were delivered. Messages stored before this version
   stay without it. The database gets a new column by itself, and an older server
@@ -126,6 +142,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "Loading messages…" with several `You have not registered` errors, or looked empty.
   Its history and read marker are now requested once connected, also after a lost
   connection, and only registration commands go out before that.
+- **Web client: scrolling no longer marks a message as deleted that is still there.**
+  It could happen to one with the same time as the last message of a loaded page.
+- **A device is only told of a deletion if it asked for that.** With `[multiclient]`, the
+  `REDACT` of a direct message went to all devices of the recipient as soon as one of
+  them had `draft/message-redaction`. The sender's other devices got it only if the one
+  that deleted the message had asked for it, and then all of them.
 - **Only the registration whose code could not be sent is undone.** If somebody else had
   registered the name by then, that account was deleted, and so was one that had been
   verified all the same. The same went for registrations that nobody completed in time.

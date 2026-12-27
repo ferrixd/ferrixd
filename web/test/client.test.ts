@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { joinMultiline } from '../src/irc/client';
+import { type IrcClient, joinMultiline, WANTED_CAPS } from '../src/irc/client';
 import { parse } from '../src/irc/message';
 import { fakeChat } from './helpers';
 
@@ -15,6 +15,45 @@ describe('client', () => {
     expect(msg.params).toEqual(['#c', 'first half\nsecond']);
     expect(msg.tags.msgid).toBe('m1');
     expect(msg.source?.name).toBe('a');
+  });
+});
+
+describe('capabilities', () => {
+  /** A guest in the registration. */
+  function registering() {
+    const { chat, feed, sent } = fakeChat();
+    const raw = chat.client as unknown as { capListing: boolean; caps: Set<string>; options: Parameters<IrcClient['connect']>[0] };
+    raw.capListing = true;
+    raw.caps.clear();
+    raw.options = { url: 'ws://irc.test', nick: 'me' };
+    const requests = () => sent.filter((l) => l.startsWith('CAP REQ ')).map((l) => l.slice('CAP REQ '.length).replace(/^:/, ''));
+    return { feed, sent, requests };
+  }
+  const all = WANTED_CAPS.map((c) => (c === 'sasl' ? 'sasl=PLAIN' : c)).join(' ');
+
+  it('ends the negotiation once, also with nothing to ask for', () => {
+    const { feed, sent, requests } = registering();
+    feed(`:irc.test CAP * LS :${all}`);
+    for (const names of requests()) {
+      expect(sent).not.toContain('CAP END');
+      feed(`:irc.test CAP * ACK :${names}`);
+    }
+    // What is new later is asked for, and its answer ends nothing.
+    feed(':irc.test CAP me DEL :batch', ':irc.test CAP me NEW :batch', ':irc.test CAP me ACK :batch');
+    expect(requests().at(-1)).toBe('batch');
+    expect(sent.filter((l) => l === 'CAP END')).toHaveLength(1);
+
+    const bare = registering();
+    bare.feed(':irc.test CAP * LS :example/unknown');
+    expect(bare.sent).toEqual(['CAP END']);
+  });
+
+  it('waits for what became available during the registration', () => {
+    const { feed, sent } = registering();
+    feed(':irc.test CAP * LS :batch', ':irc.test CAP * NEW :setname', ':irc.test CAP * ACK :batch');
+    expect(sent).not.toContain('CAP END');
+    feed(':irc.test CAP * ACK :setname');
+    expect(sent.at(-1)).toBe('CAP END');
   });
 });
 
