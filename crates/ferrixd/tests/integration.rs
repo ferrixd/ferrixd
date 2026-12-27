@@ -14506,8 +14506,8 @@ async fn modes_have_names_for_clients_that_ask_for_them() {
         ("PROP", " 461 "),
         ("PROP #none", " 403 "),
         (
-            "PROP #m +obsidianirc/nocolor",
-            " 472 alice obsidianirc/nocolor ",
+            "PROP #m +obsidianirc/stripcolor",
+            " 472 alice obsidianirc/stripcolor ",
         ),
         ("PROP #m +key", " 696 alice #m key "),
         ("PROP #m secret", " 696 alice #m secret "),
@@ -17076,4 +17076,100 @@ async fn one_server_of_a_network_makes_the_preview() {
     let seen = dora.expect("forged").await;
     assert!(seen.contains("+reply=x"), "{seen}");
     assert!(!seen.contains("Fake"), "{seen}");
+}
+
+/// `+c`: a message with a color code is refused, with an answer also to a
+/// `NOTICE`. Other formatting is not affected.
+#[tokio::test]
+async fn a_channel_can_refuse_colors() {
+    let ctx = test_context();
+    let caps = "batch draft/multiline message-tags draft/named-modes";
+    let mut op = client(&ctx, 13810, "opal", caps, &["#c"]).await;
+    let mut bob = client(&ctx, 13811, "bob", caps, &["#c", "#other"]).await;
+    let changed = reply(&mut op, "PROP #c +obsidianirc/nocolor").await;
+    assert!(
+        changed.contains(" PROP #c +obsidianirc/nocolor\r\n"),
+        "{changed}"
+    );
+    bob.sync().await;
+
+    let refusal =
+        |nick: &str| format!(" 404 {nick} #c :Cannot send to channel (+c: no color codes)");
+    for command in ["PRIVMSG #c", "NOTICE #c", "PRIVMSG @#c", "NOTICE @#c"] {
+        for text in [
+            "\x0304red",
+            "red at the \x034,12end",
+            "\x04ff0000exactly red",
+            "\x03",
+            "\x02bold\x02 and \x0304red",
+            "\x01ACTION is \x0304red\x01",
+        ] {
+            let refused = reply(&mut bob, &format!("{command} :{text}")).await;
+            assert_eq!(refused.matches(&refusal("bob")).count(), 1, "{refused}");
+        }
+        // Behind the first line of a batch. The whole batch is refused, once.
+        let (verb, target) = command.split_once(' ').unwrap();
+        bob.send(&format!("BATCH +1 draft/multiline {target}"))
+            .await;
+        bob.send(&format!("@batch=1 {verb} {target} :plain")).await;
+        bob.send(&format!("@batch=1 {verb} {target} :\x0304red"))
+            .await;
+        bob.send("BATCH -1").await;
+        let refused = bob.sync().await;
+        assert_eq!(refused.matches(&refusal("bob")).count(), 1, "{refused}");
+    }
+    let seen = op.sync().await;
+    assert!(!seen.contains("bob"), "{seen}");
+    // An operator is held to it, too.
+    let refused = reply(&mut op, "PRIVMSG #c :\x0304red").await;
+    assert!(refused.contains(&refusal("opal")), "{refused}");
+
+    // Bold, italic, underline, strikethrough, fixed width, reverse, reset;
+    // and a color that is only named.
+    for text in [
+        "plain",
+        "\x02b\x02 \x1di\x1d \x1fu\x1f \x1es\x1e \x11m\x11 \x16r\x16 \x0f.",
+        "^C04 \\x0304 #ff0000",
+    ] {
+        for command in ["PRIVMSG", "NOTICE"] {
+            let answer = reply(&mut bob, &format!("{command} #c :{text}")).await;
+            assert!(!answer.contains(" 404 "), "{answer}");
+            let seen = op.sync().await;
+            assert!(
+                seen.contains(&format!("{command} #c :{text}\r\n")),
+                "{seen}"
+            );
+        }
+    }
+    // Only in this channel, and only as long as it is set.
+    for line in ["PRIVMSG #other :\x0304red", "PRIVMSG opal :\x0304red"] {
+        assert!(!reply(&mut bob, line).await.contains(" 404 "), "{line}");
+    }
+    // Another reason still answers no NOTICE.
+    reply(&mut op, "MODE #c +m").await;
+    let answer = reply(&mut bob, "NOTICE #c :\x0304red").await;
+    assert!(!answer.contains(" 404 "), "{answer}");
+    reply(&mut op, "MODE #c -mc").await;
+    let answer = reply(&mut bob, "PRIVMSG #c :\x0304red").await;
+    assert!(!answer.contains(" 404 "), "{answer}");
+    op.expect("PRIVMSG #c :\x0304red").await;
+}
+
+/// What the server cannot read it does not judge, whatever stands in the text
+/// next to it, which nobody gets.
+#[tokio::test]
+async fn no_colors_lets_encrypted_messages_through() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 13812, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 13813, "bob", "phone").await;
+    reply(&mut a, "JOIN #room").await;
+    reply(&mut b, "JOIN #room").await;
+    reply(&mut a, "MODE #room +c").await;
+    let sealed = ciphertext("room");
+    b.send(&format!(
+        "@+ferrix.chat/e2ee={sealed} PRIVMSG #room :\x0304red"
+    ))
+    .await;
+    let got = a.expect("PRIVMSG #room").await;
+    assert!(got.contains(&sealed) && !got.contains('\x03'), "{got}");
 }

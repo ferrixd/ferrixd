@@ -76,6 +76,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Modes with names** (#309, `draft/named-modes`). `PROP #chan +moderated` does what
   `MODE #chan +m` does. Clients with the capability get a list of all names, and mode
   changes with them; others and linked servers see `MODE` as before.
+- **Channel mode `+c`** (#320): messages with color codes are refused with `404`, a
+  `NOTICE` and multi-line messages included. Bold and italic are allowed. The web client
+  says why. Every server of a network needs this version to hold its users to it.
 
 ### Changed
 

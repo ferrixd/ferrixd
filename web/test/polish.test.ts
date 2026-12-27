@@ -74,6 +74,21 @@ describe('messages on their way', () => {
     expect(document.querySelector('.line.outgoing')).toBeNull();
   });
 
+  it('says that a channel takes no colors', () => {
+    const { sent, feed, type, key, chat } = open();
+    type('\x0304red');
+    key('Enter');
+    const text = '#rust takes no messages with colors. Send it without them.';
+    feed(`@label=${label(sent.find((l) => l.includes('PRIVMSG #rust')))} :srv 404 me #rust :Cannot send to channel (+c: no color codes)`);
+    expect(failed()?.textContent).toContain(text);
+    // Without a label it is a toast, as other errors.
+    feed(':srv 404 me #rust :Cannot send to channel (+c: no color codes)');
+    expect(chat.toasts.peek().at(-1)?.text).toBe(text);
+    // `+C` is another mode.
+    feed(':srv 404 me #rust :Cannot send to channel (+C)');
+    expect(chat.toasts.peek().at(-1)?.text).toBe('You cannot write to #rust.');
+  });
+
   it('marks a message unconfirmed when the connection closes, and drops it when the history has it', () => {
     const { chat, feed, type, key, buffer } = open();
     type('did it go out?');

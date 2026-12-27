@@ -42,6 +42,7 @@ MODE #forge -o+v alice   # …swap for voice
 | `i` | flag | invite-only — join requires `INVITE` or a `+I` match |
 | `a` | flag | anonymous — `&` channels only; everyone appears as `anonymous` |
 | `C` | flag | no CTCP, except `/me` |
+| `c` | flag | no messages with color codes |
 | `W` | flag | no [link previews](/guide/link-previews) |
 | `m` | flag | moderated — only `+o`/`+v` may speak |
 | `n` | flag | no external messages (default on) |
@@ -57,7 +58,7 @@ MODE #forge -o+v alice   # …swap for voice
 
 Up to 6 mode changes are accepted per `MODE` command (`MODES=6`). The
 machine-readable summary clients get is
-`CHANMODES=beI,k,l,CWaimnpqst` — see [Modes & ISUPPORT](/reference/modes).
+`CHANMODES=beI,k,l,CWacimnpqst` — see [Modes & ISUPPORT](/reference/modes).
 
 ## Local and modeless channels
 

@@ -161,7 +161,7 @@ case mapping. `WHO` supports mask queries (globs against nick, user, host,
 and realname) and **WHOX** field selectors; `WHO`/`WHOIS` resolve users
 anywhere on the network. **`MONITOR`** provides presence notifications for up
 to 100 targets. Channel modes `+i/+k/+l/+m/+n/+s/+p/+t`, `+C` (no CTCP),
-`+q` (quiet) and `+a` (anonymous), member status `+o/+v`, and the lists
+`+c` (no colors), `+q` (quiet) and `+a` (anonymous), member status `+o/+v`, and the lists
 `+b/+e/+I`.
 
 *Docs: [Channels](https://ferrixd.github.io/ferrixd/guide/channels)*
