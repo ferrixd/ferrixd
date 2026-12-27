@@ -61,6 +61,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the picture. Readers' clients do not have to ask the site. The channel mode
   `+W` switches previews off, and each user can hide them in the web client.
   The server never asks itself, nor what `blocked_hosts` names.
+- **Modes with names** (#309, `draft/named-modes`). `PROP #chan +moderated` does what
+  `MODE #chan +m` does. Clients with the capability get a list of all names, and mode
+  changes with them; others and linked servers see `MODE` as before.
 
 ### Changed
 
