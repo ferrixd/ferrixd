@@ -1481,6 +1481,8 @@ pub struct Server {
     pub mailbox: crate::mailbox::Mailbox,
     /// Web Push subscriptions and the VAPID key (`[webpush]`).
     pub webpush: crate::webpush::WebPush,
+    /// Previews of the links in channel messages (`[link_previews]`).
+    pub previews: crate::preview::Previews,
     /// The check for newer releases (`[updates]`).
     pub updates: crate::update::Updates,
     /// Reports to a directory service (`[reporting]`).
@@ -1740,6 +1742,7 @@ impl Server {
             keys: crate::e2ee::KeyDirectory::default(),
             mailbox: crate::mailbox::Mailbox::default(),
             webpush: crate::webpush::WebPush::default(),
+            previews: crate::preview::Previews::default(),
             updates: crate::update::Updates::default(),
             reporting: crate::reporting::Reporting::default(),
             passkeys: crate::passkey::Passkeys::default(),
@@ -6854,6 +6857,17 @@ impl Server {
         tags: &str,
         origin: Option<(String, u64)>,
     ) {
+        // A user cannot make a preview, whatever their server lets through.
+        let cleaned;
+        let tags = if self.server_source_sid(source).is_none() {
+            cleaned = crate::preview::without_preview(tags);
+            cleaned.as_str()
+        } else {
+            tags
+        };
+        if tags.is_empty() {
+            return;
+        }
         let (account, bot, oper, sender) = self.remote_source_meta(source);
         let marked = tags;
         let (part, tags) = crate::botcmds::Part::unmark(tags);
@@ -6903,6 +6917,18 @@ impl Server {
             if self.channel_requires_encryption(&channel) && crate::e2ee::tags_are_plaintext(tags) {
                 return;
             }
+            // A link preview may cross the deletion of its message. In the
+            // history order: a deletion comes before this, or after it.
+            let preview = crate::preview::is_preview(tags);
+            let _order = preview.then(|| self.history_order(&folded));
+            let gone = |tag: &str| {
+                tag.split_once('=').is_some_and(|(key, msgid)| {
+                    matches!(key, "+reply" | "+draft/reply") && self.history.was_redacted(msgid)
+                })
+            };
+            if preview && tags.split(';').any(gone) {
+                return;
+            }
             // The origin's id and time where it sent them (a 1.8 server), so a
             // redaction of the event finds this copy too.
             let (msgid, now_ms) = origin
@@ -6921,8 +6947,9 @@ impl Server {
             // Kept like on the sender's server: reactions, their withdrawal
             // and `+draft/persist` replay to event-playback clients here too
             // (typing and other ephemeral tags do not).
+            // So are link previews; a server's name gives no member away.
             let persist = crate::history::tags_are_kept(tags);
-            if persist && !hides_members && status.is_none() {
+            if (preview || (persist && !hides_members)) && status.is_none() {
                 self.record_channel_history(
                     &folded,
                     Some(&channel),
@@ -7005,6 +7032,101 @@ impl Server {
             };
             self.send_towards(&remote.server_sid, msg.to_line());
         }
+    }
+
+    /// Send the preview of the first link in a local user's message to
+    /// `channel`, once the page has been read. `user` is whom the limit is
+    /// counted for. Only the server a message was sent on does this.
+    pub fn preview_link(
+        self: &Arc<Self>,
+        channel: &Arc<ChannelEntry>,
+        msgid: &str,
+        text: &str,
+        user: &str,
+    ) {
+        if !self.previews.enabled() || channel.data.lock().modes.no_previews {
+            return;
+        }
+        let Some((link, place)) = self.previews.admit(user, text) else {
+            return;
+        };
+        let stored = |server: &Self| {
+            let folded = server.fold(&channel.data.lock().name);
+            server.history.find(&folded, msgid).is_some()
+        };
+        let was_stored = stored(self);
+        let (server, channel, msgid) = (self.clone(), channel.clone(), msgid.to_owned());
+        tokio::spawn(async move {
+            let preview = server.previews.preview(&link).await;
+            drop(place);
+            if let Some(preview) = preview {
+                server.publish_preview(&channel, &msgid, was_stored, &preview);
+            }
+        });
+    }
+
+    /// Send `preview` to `channel` unless message `msgid`, which `was_stored`
+    /// when the page was asked for, is deleted by now. From that check to the
+    /// relay in the channel's history order, as a deletion is: it comes
+    /// either before the check, or after the preview.
+    fn publish_preview(
+        &self,
+        channel: &Arc<ChannelEntry>,
+        msgid: &str,
+        was_stored: bool,
+        preview: &crate::preview::Preview,
+    ) {
+        let (display, folded, _order) = loop {
+            let display = channel.data.lock().name.clone();
+            let folded = self.fold(&display);
+            let order = self.history_order(&folded);
+            // (A rename holds the orders of both names.)
+            if channel.data.lock().name == display {
+                break (display, folded, order);
+            }
+        };
+        let unwanted = channel.data.lock().modes.no_previews;
+        let live = self
+            .find_channel(&folded)
+            .is_some_and(|now| Arc::ptr_eq(&now, channel));
+        // (A quick deletion may have come before `was_stored`.)
+        let deleted = self.history.was_redacted(msgid)
+            || (was_stored && self.history.find(&folded, msgid).is_none());
+        // Nor is one sent that was being read when previews were turned off.
+        if unwanted || !live || deleted || !self.previews.enabled() {
+            return;
+        }
+        let tags = self.previews.tags(preview, msgid);
+        let source = self.info.name.clone();
+        let (id, now_ms) = (self.history.next_msgid(), now_millis());
+        let event = crate::deliver::Event::new(format!(":{source} TAGMSG {display}"))
+            .with_client_tags(tags.clone())
+            .with_time(format_server_time(now_ms))
+            .with_msgid(id.clone());
+        // Recorded first, like messages.
+        self.record_channel_history(
+            &folded,
+            Some(channel),
+            Arc::new(crate::history::StoredMessage {
+                withheld_from: None,
+                bot: false,
+                msgid: id.clone(),
+                time_ms: now_ms,
+                source: source.clone(),
+                account: None,
+                kind: crate::history::MessageKind::Tagmsg,
+                target: display.clone(),
+                text: tags.clone(),
+            }),
+        );
+        crate::deliver::to_channel_capped_status(
+            channel,
+            &event,
+            crate::cap::Cap::MessageTags,
+            None,
+            None,
+        );
+        self.relay_tagmsg(&source, &display, &tags, None, Some((&id, now_ms)));
     }
 
     /// Relay a `TAGMSG` to each peer that has a member of `channel_display`
@@ -7255,6 +7377,18 @@ impl Server {
         self.calls.set_config(config.calls.clone());
         self.keys.set_config(config.e2ee.clone());
         self.webpush.set_config(config.webpush.clone());
+        self.previews.set_config(
+            config.link_previews.clone(),
+            config
+                .web
+                .as_ref()
+                .map(|web| web.base_url(&config.server.name)),
+            std::iter::once(&config.server.name)
+                .chain(config.tls.acme.iter().flat_map(|acme| &acme.domains))
+                .filter(|name| !name.contains('*'))
+                .cloned()
+                .collect(),
+        );
         self.updates.set_config(config.updates.clone());
         self.reporting.set_config(config.reporting.clone());
         // With persistence, the key is loaded (or created and saved) once
@@ -12441,6 +12575,8 @@ pub struct ChannelModes {
     pub no_ctcp: bool,
     /// `+E`: only end-to-end encrypted messages (see [`crate::e2ee`]).
     pub encrypted: bool,
+    /// `+W`: no link previews.
+    pub no_previews: bool,
     /// `+k`: channel key (password).
     pub key: Option<String>,
     /// `+l`: member limit.
@@ -12460,6 +12596,7 @@ impl Default for ChannelModes {
             anonymous: false,
             no_ctcp: false,
             encrypted: false,
+            no_previews: false,
             key: None,
             limit: None,
         }
@@ -12507,6 +12644,12 @@ pub(crate) const BOOL_MODES: &[BoolMode] = &[
         get: |m| m.encrypted,
         set: |m, v| m.encrypted = v,
         persist_bit: chanreg::MODE_ENCRYPTED,
+    },
+    BoolMode {
+        letter: 'W',
+        get: |m| m.no_previews,
+        set: |m, v| m.no_previews = v,
+        persist_bit: chanreg::MODE_NO_PREVIEWS,
     },
     BoolMode {
         letter: 'a',
@@ -12573,7 +12716,7 @@ pub(crate) fn bool_mode_allowed(name: &str, letter: char) -> bool {
     letter != 'a' || crate::casemap::is_local_channel(name)
 }
 
-/// The boolean channel-mode letters as a string (e.g. `CEaimnpqst`), for the
+/// The boolean channel-mode letters as a string (e.g. `CEWaimnpqst`), for the
 /// `ISUPPORT CHANMODES` type-D group and `RPL_MYINFO`.
 #[must_use]
 pub(crate) fn bool_mode_letters() -> String {
@@ -14457,7 +14600,10 @@ mod tests {
     fn bool_mode_table_drives_letters_and_render() {
         // Single source of truth: the advertised letters and a full render match
         // the table exactly, so ISUPPORT/MYINFO/apply/render cannot drift.
-        assert_eq!(bool_mode_letters(), "CEaimnpqst");
+        assert_eq!(bool_mode_letters(), "CEWaimnpqst");
+        // Each is stored in a bit of its own.
+        let bits = BOOL_MODES.iter().fold(0, |all, m| all | m.persist_bit);
+        assert_eq!(bits.count_ones() as usize, BOOL_MODES.len());
         // Explicit all-off state (channels default to +nt, so don't use Default).
         let mut modes = ChannelModes {
             no_external: false,
@@ -14470,6 +14616,7 @@ mod tests {
             anonymous: false,
             no_ctcp: false,
             encrypted: false,
+            no_previews: false,
             key: None,
             limit: None,
         };
@@ -14478,7 +14625,7 @@ mod tests {
             assert!((bm.get)(&modes), "get/set mismatch for +{}", bm.letter);
         }
         let (flags, _) = modes.render(false);
-        assert_eq!(flags, "+CEaimnpqst");
+        assert_eq!(flags, "+CEWaimnpqst");
     }
 
     #[test]

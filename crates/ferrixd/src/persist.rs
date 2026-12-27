@@ -994,6 +994,18 @@ fn write_batch(
                         i64::try_from(lines.chars().count()).unwrap_or(i64::MAX),
                         lines
                     ])?;
+                    // And its link preview (`StoredMessage::previews`).
+                    tx.prepare_cached(
+                        "DELETE FROM history WHERE folded = ?1 AND kind = ?2
+                         AND instr(';' || body, ';obsidianirc/link-preview-') > 0
+                         AND (instr(';' || body || ';', ';+reply=' || ?3 || ';') > 0
+                              OR instr(';' || body || ';', ';+draft/reply=' || ?3 || ';') > 0)",
+                    )?
+                    .execute(params![
+                        folded,
+                        kind_to_i64(crate::history::MessageKind::Tagmsg),
+                        msgid
+                    ])?;
                 }
                 PersistOp::Rename { old, new, .. } => {
                     // A deferred erasure of the destination (its earlier
@@ -1697,6 +1709,71 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(left, ["#a BX/1", "#b B/1"]);
+    }
+
+    /// On disk and in memory alike.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_delete_takes_the_link_preview_of_the_message() {
+        use crate::history::{History, MessageKind, Selector, StoredMessage};
+        let title = crate::preview::TITLE_TAG;
+        let row = |target: &str, msgid: &str, kind, text: String| {
+            let message = StoredMessage {
+                withheld_from: None,
+                bot: false,
+                msgid: msgid.to_owned(),
+                time_ms: 1,
+                source: "x".to_owned(),
+                account: None,
+                kind,
+                target: target.to_owned(),
+                text,
+            };
+            (target.to_owned(), Arc::new(message))
+        };
+        let tags = MessageKind::Tagmsg;
+        let rows = [
+            row("#a", "B", MessageKind::PrivMsg, "https://a.b/".to_owned()),
+            row("#a", "p1", tags, format!("+reply=B;{title}=T")),
+            row("#a", "p2", tags, format!("{title}=T;+draft/reply=B")),
+            row("#a", "other", tags, format!("+reply=BX;{title}=T")),
+            row("#a", "react", tags, "+reply=B;+draft/react=y".to_owned()),
+            row(
+                "#a",
+                "said",
+                MessageKind::PrivMsg,
+                format!("+reply=B;{title}=T"),
+            ),
+            row("#b", "there", tags, format!("+reply=B;{title}=T")),
+        ];
+        let connection = history_with(&[]);
+        let history = History::new(100, 100);
+        let mut batch = Vec::new();
+        for (folded, message) in rows {
+            history.record(&folded, message.clone());
+            batch.push(PersistOp::Store(folded, message));
+        }
+        batch.push(PersistOp::Delete {
+            folded: "#a".to_owned(),
+            msgid: "B".to_owned(),
+        });
+        write_batch(&connection, &batch, &HashMap::new(), &[]).unwrap();
+        let left: Vec<String> = connection
+            .prepare("SELECT msgid FROM history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, ["other", "react", "said", "there"]);
+
+        // Only the message itself is named to clients.
+        assert_eq!(history.redact_all("#a", "B").len(), 1);
+        assert!(history.was_redacted("B") && !history.was_redacted("BX"));
+        let left = history.latest("#a", &Selector::Latest, 10, true);
+        let left: Vec<&str> = left.iter().map(|m| m.msgid.as_str()).collect();
+        assert_eq!(left, ["other", "react", "said"]);
+        assert_eq!(history.latest("#b", &Selector::Latest, 10, true).len(), 1);
     }
 
     #[allow(clippy::unwrap_used)]

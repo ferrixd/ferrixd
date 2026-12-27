@@ -399,6 +399,24 @@ test('a reply shows what it answers once that is decrypted', async () => {
   scope.dispose();
 });
 
+test('a server cannot put a link preview under an encrypted message', async () => {
+  const network = new Network();
+  const bob = await device(network, 'bob');
+  const { chat, feed, hear, texts } = await setup(network);
+  const buffer = query(chat, 'bob');
+  const scope = new Scope();
+  const pane = messagePane(scope, { chat, showEvents: () => true, markdown: () => false, canUpload: () => false, uploadTarget: () => null }, buffer);
+  const secret = await hear(bob, 'bob', ME_BOB, 'see https://bank.test/');
+  await vi.waitFor(() => expect(texts('bob')).toEqual(['open: see https://bank.test/']));
+  feed('@msgid=plain;account=bob :bob!u@h PRIVMSG me :https://site.test/');
+  for (const id of [secret, 'plain']) buffer.setPreview(id, { title: `About ${id}`, snippet: '', image: '' });
+  expect(buffer.lines.value.map((l) => l.preview?.title)).toEqual([`About ${secret}`, 'About plain']);
+  // The readable one has its preview: both were drawn.
+  await vi.waitFor(() => expect(pane.querySelector('.link-preview')).toBeTruthy());
+  expect([...pane.querySelectorAll('.link-preview')].map((card) => card.textContent)).toEqual(['About plain']);
+  scope.dispose();
+});
+
 test('the server is asked for encrypted words only when the user says so', async () => {
   const network = new Network();
   const bob = await device(network, 'bob');

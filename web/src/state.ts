@@ -18,8 +18,9 @@ import { Workflows } from './bottools';
 import { t } from './i18n';
 import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
-import { type Message, formatTime, parseTime } from './irc/message';
+import { type Message, formatTime, parseTime, replyTag } from './irc/message';
 import { Presence } from './presence';
+import { type LinkPreview, previewOf } from './preview';
 import { type SavedQueries, saveChannels, saveKeys, saveQueries, savedChannels, savedKeys, savedQueries } from './remember';
 import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone } from './irc/split';
 import { Profiles } from './profiles';
@@ -71,6 +72,8 @@ export interface Line {
   whisper?: boolean;
   /** Stands for the work of a bot that no message here started. */
   work?: string;
+  /** What the server says about a link in it. */
+  preview?: LinkPreview;
 }
 
 /** A message of ours on its way: shown below the conversation until the
@@ -196,6 +199,8 @@ export class Buffer {
   start: Cursor | null = null;
   end: Cursor | null = null;
   readonly loose = new LooseReactions();
+  /** Previews whose message is not loaded (yet), by its ID. */
+  readonly previews = new Map<string, LinkPreview>();
   /** The newest messages are to be loaded once the request that is out has
    * its answer. */
   latestNext = false;
@@ -327,6 +332,17 @@ export class Buffer {
     this.lines.value = this.lines.peek().map(change);
     const waiting = this.newer.peek();
     if (waiting?.some((l) => l.msgid === key)) this.newer.value = waiting.map(change);
+  }
+
+  /** Show a preview with its message, or keep it until that is loaded. */
+  setPreview(target: string, preview: LinkPreview): void {
+    if (this.holds(target)) {
+      this.update(target, (l) => ({ ...l, preview }));
+      return;
+    }
+    this.previews.set(target, preview);
+    const oldest = this.previews.keys().next().value;
+    if (this.previews.size > MAX_MEANWHILE && oldest !== undefined) this.previews.delete(oldest);
   }
 
   setTyping(nick: string, active: boolean): void {
@@ -1052,12 +1068,14 @@ export class Chat {
     this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
   }
 
-  /** A typing notice or a reaction. */
+  /** A typing notice, a reaction, or the preview of a link. */
   private tagged(msg: Message): void {
     // Call signalling is the call manager's, never a conversation.
     if ('+ferrix.chat/call' in msg.tags || this.bots.heard(msg)) return;
     if (this.called(msg)) return;
     this.worked(msg);
+    const found = previewOf(msg);
+    if (found) this.targetBuffer(msg).setPreview(found.target, found.preview);
     if (!['+typing', '+draft/react', '+draft/unreact', MESSAGE_TAG].some((tag) => tag in msg.tags)) return;
     const buffer = this.targetBuffer(msg);
     if (msg.tags[MESSAGE_TAG]) {
@@ -1535,12 +1553,20 @@ export class Chat {
       if (this.ignored.has(m.source?.name, m.tags.account)) continue;
       const line = this.storedLine(m);
       if (line) lines.push(line);
+      const found = previewOf(m);
+      if (found) buffer.setPreview(found.target, found.preview);
       const reaction = m.command === 'TAGMSG' ? reactionOf(m) : null;
       if (!reaction || !buffer.loose.first(m.tags.msgid)) continue;
       const time = parseTime(m.tags.time);
       for (const r of buffer.renames) if (r.time >= time && r.from === this.client.fold(reaction.nick)) reaction.nick = r.to;
       reactions.push(reaction);
     }
+    lines.forEach((line, i) => {
+      const preview = line.msgid && buffer.previews.get(line.msgid);
+      if (!preview) return;
+      lines[i] = { ...line, preview };
+      buffer.previews.delete(line.msgid!);
+    });
     const loaded = new Map(lines.flatMap((l, i) => (l.msgid && (restart || !buffer.holds(l.msgid)) ? [[l.msgid, i] as const] : [])));
     const change = (at: number, reaction: Reaction) => (lines[at] = this.withChange(lines[at]!, reaction));
     // What was known of them before, then this page's, then what newer
@@ -2283,12 +2309,6 @@ export function withoutReaction<T extends { reactions: Record<string, string[]> 
   // the object's prototype instead of a key.
   const reactions = Object.fromEntries(Object.entries(line.reactions).filter(([e]) => e !== emoji));
   return { ...line, reactions: rest.length ? { ...reactions, [emoji]: rest } : reactions };
-}
-
-/** The message a line replies to: the ratified `+reply`, the draft name
- * older clients still send, or what a bot says it answers. */
-export function replyTag(tags: Record<string, string>): string | undefined {
-  return tags['+reply'] || tags['+draft/reply'] || tags['+obby.world/invoked-by'] || undefined;
 }
 
 /** Reply tags to send: the ratified `+reply` plus `+draft/reply` for clients

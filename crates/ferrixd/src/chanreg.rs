@@ -34,8 +34,10 @@ pub const MODE_QUIET: u32 = 64;
 pub const MODE_ANONYMOUS: u32 = 128;
 /// `+C` (no CTCP).
 pub const MODE_NO_CTCP: u32 = 256;
+/// `+W` (no link previews).
+pub const MODE_NO_PREVIEWS: u32 = 512;
 /// `+E` (only end-to-end encrypted messages).
-pub const MODE_ENCRYPTED: u32 = 512;
+pub const MODE_ENCRYPTED: u32 = 1024;
 
 /// A stored JSON value; the default for a row from before the column, or
 /// one that cannot be read.
