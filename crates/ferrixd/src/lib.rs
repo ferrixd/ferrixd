@@ -27,6 +27,7 @@ pub mod commands;
 pub mod config;
 pub mod connection;
 pub mod control;
+pub mod crossing;
 pub mod deliver;
 pub mod dnsbl;
 pub mod e2ee;

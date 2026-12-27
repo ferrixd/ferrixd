@@ -52,7 +52,13 @@ handshake, both sides **burst** (below), then exchange deltas.
   implementation sends `0` there and ignores the received value; no
   conflict rule depends on it. Receivers must accept any value.
 - **Nick collisions** are resolved by network UID (the smaller UID wins),
-  which both sides compute identically — no clock involved.
+  which both sides compute identically — no clock involved. Whoever finds
+  the loser on their side sends its `KILL` on every link (since 1.17; before,
+  only towards the loser's server), as another server may see no collision.
+  What the loser did before its own server heard of it still counts and is
+  passed on in the name of that server, except its joins.
+- **Crossing changes** of a topic or mode are settled by one side of the link,
+  [see below](#crossing-changes) (since 1.17).
 - **Channel conflicts** use the channel creation timestamp carried by
   `SJOIN`/`SMODE` (Unix seconds, from the creating server's wall clock): the
   older channel wins a netjoin, as in TS6. Servers should run NTP.
@@ -227,12 +233,67 @@ it restates it (`STOPIC`/`SMODE` with source `*`) to that peer and to its
 other links, so a peer from before 1.12, which takes whatever it is sent,
 ends up with it too.
 
+A burst can also be about a channel that is gone by the time it arrives: all
+its members on that side lost a nick collision, so that side drops it as soon
+as it reads the other's burst. The receiver therefore ignores the topic, modes,
+lists and invitations of a burst for a channel that has no member from that
+link (since 1.17). TS6 servers are excepted, as they can keep an empty channel.
+
+The other side may only learn of such a collision after it has merged the
+burst: a user changes the nick on a third server while the two are linking. If a
+`NICK` or `KILL` from the peer removes a user before the peer has confirmed
+the burst (`PONG` for the `PING` at its end), the server therefore restates the
+channels of that user that still have members (since 1.17).
+
 A server that recreates a channel from a registration it holds (registered
 channels are kept per server) restates the saved topic and modes the same
 way right after the first `SJOIN`. If that `SJOIN` gives operator status to an
 account that is neither the founder nor on the access list with `OP`, the
 server takes it back with an `SMODE` in its own name (since 1.16). A burst is
 taken as it is.
+
+### Channels that become empty {#emptied-channels}
+
+A server drops a channel when the last member leaves. Somebody on another
+server may have joined it just before hearing of that. Since 1.17:
+
+- A server remembers what a dropped channel was like for two minutes. If an
+  `SJOIN` with the timestamp of that channel arrives after the burst, the
+  channel was never empty: the server restores it and restates it on every
+  link (`STOPIC`/`SMODE` with source `*`).
+- A new channel of the same name gets a later timestamp than the dropped one,
+  even within the same second. So it is the younger one if the old one lives on.
+- A server that finds its own channel to be the younger one, outside a burst,
+  starts over with `+nt`, as the older channel did, and restates that to the
+  peer, which may have dropped its own by then.
+
+## Crossing changes
+
+If a setting is changed on both ends of a link before either has read the
+other's change, each server applies the other's last, and the two have
+swapped. Since 1.17, servers notice and settle this:
+
+1. After an `STOPIC` or `SMODE`, a server sends `PING settings:<n>`. The change
+   is on its way until the `PONG` with that number arrives. Only one such
+   question is open per link at a time; it covers all changes before it.
+2. If a change of the same setting (the topic, a flag, the key, the limit, one
+   list entry, one member's status) to another value arrives in the meantime,
+   the two have crossed. The same goes for any change by a user of the peer
+   that arrives before the peer has read the whole burst, that is, before the
+   `PONG` for the `PING` at its end.
+3. One server of the link then sends what it has now, as an `STOPIC` or `SMODE`
+   in its own name. So the change from the other server stands. It is the
+   server on whose side the **smallest SID of the whole network** is: the
+   server with that SID, or the one that reaches it without this link. The
+   other server does nothing.
+
+What is settled thus only travels away from the server with the smallest SID.
+With a rule for each link by itself, two servers linked through a third could
+correct each other for ever.
+
+An older server only has to answer `PING`, which all of them do. If the older
+one is the one that would settle, crossing changes on that link are not
+settled. TS6 links are not covered.
 
 ## Routing & security invariants
 

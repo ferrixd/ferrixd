@@ -470,6 +470,36 @@ impl Conn {
         self.send("PING :sync-barrier").await;
         self.expect("sync-barrier").await
     }
+
+    /// Send `line`, unless the server has closed the connection.
+    async fn send_if_open(&mut self, line: &str) {
+        let _ = self
+            .writer
+            .write_all(format!("{line}\r\n").as_bytes())
+            .await;
+    }
+
+    /// Wait until the server has processed what was sent, or has closed the
+    /// connection over a nick collision (and for no other reason).
+    async fn settle_or_collide(&mut self) {
+        self.send_if_open("PING :sync-barrier").await;
+        let mut last = String::new();
+        loop {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
+                .await
+                .expect("neither an answer nor the end")
+                .expect("read error");
+            if n == 0 {
+                assert!(last.contains("Nick collision"), "closed after {last:?}");
+                return;
+            }
+            if line.contains("sync-barrier") {
+                return;
+            }
+            last = line;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,18 +1205,11 @@ async fn random_partitions(seed: u64) {
                 10 => format!("NICK n{}", rng.next(6)),
                 _ => [format!("AWAY :gone {step}"), "AWAY".to_owned()][rng.next(2)].clone(),
             };
-            clients[who].send(&line).await;
+            clients[who].send_if_open(&line).await;
         }
-        for (i, conn) in clients.iter_mut().enumerate() {
-            // A client killed by an earlier collision is replaced.
-            let alive = net.nodes[i % 4]
-                .server
-                .clients_snapshot()
-                .iter()
-                .any(|c| c.data.lock().realname == format!("Real u{i}"));
-            if alive {
-                conn.run("PING x").await;
-            }
+        // A nick change may collide on this side of the cut as well.
+        for conn in &mut clients {
+            conn.settle_or_collide().await;
         }
         // Heal through a random link between the two parts.
         let mut left = BTreeSet::from([a]);
@@ -1327,4 +1350,35 @@ async fn a_stopping_server_splits_with_its_reason() {
     assert!(quit.contains("bob"), "{quit}");
     let a = net.nodes[0].server.clone();
     wait_for("the link to end", || a.link_count() == 0).await;
+}
+
+/// Users were lost here with 1.16.1.
+#[tokio::test]
+async fn random_partitions_converge_seed_102() {
+    random_partitions(102).await;
+}
+
+/// A user stayed who was gone here with 1.16.1.
+#[tokio::test]
+async fn random_partitions_converge_seed_109() {
+    random_partitions(109).await;
+}
+
+/// Ban lists differed here with 1.16.1.
+#[tokio::test]
+async fn random_partitions_converge_seed_125() {
+    random_partitions(125).await;
+}
+
+/// Creation times differed here with 1.16.1.
+#[tokio::test]
+async fn random_partitions_converge_seed_157() {
+    random_partitions(157).await;
+}
+
+/// Two servers behind a third corrected each other for ever here while
+/// crossing changes were settled by the smaller SID of each link.
+#[tokio::test]
+async fn random_partitions_converge_seed_116() {
+    random_partitions(116).await;
 }

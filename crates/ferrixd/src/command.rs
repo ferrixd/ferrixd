@@ -3991,6 +3991,7 @@ impl Session {
         // `_join_guard` keeps the channel unreapable until this JOIN finishes
         // inserting its member, closing the create/reap race (see `begin_join`).
         let (channel, created, _join_guard) = self.server.begin_join(&folded, name);
+        let created_at = channel.data.lock().created_at;
 
         // Enforce join restrictions (never for the creator of a fresh channel;
         // one that comes back from its registration has those saved with it,
@@ -4062,14 +4063,16 @@ impl Session {
             Some(account) if !modeless => self.server.channel_access(&folded, &account),
             _ => MemberPrefix::default(),
         };
-        let prefix = MemberPrefix {
-            op: prefix.op || (created && !registered),
-            voice: prefix.voice,
-        };
+        // The member and its relay are one ordered step (see
+        // `Server::relay_ordered`).
+        let order = self.server.relay_order();
+        let mut prefix = prefix;
         let display = {
             let mut data = channel.data.lock();
             // Used up by this join, not by one a plugin refused.
             data.invited.remove(&folded_nick);
+            // Unless a linked server's older channel has taken its place.
+            prefix.op |= created && !registered && data.created_at == created_at;
             data.members.insert(
                 self.entry.id,
                 Member {
@@ -4080,6 +4083,13 @@ impl Session {
             data.name.clone()
         };
         self.entry.data.lock().channels.insert(folded);
+        // Tell linked peers a local user joined this channel (with its prefix,
+        // so a creator/founder's op status is visible network-wide).
+        self.server.propagate_sjoin(self.entry.id, &display, prefix);
+        if created {
+            self.server.propagate_created_channel(&channel, None);
+        }
+        drop(order);
 
         // Broadcast JOIN, with the `extended-join` suffix for capable recipients.
         let (nick, user, host, account, realname, oper) = {
@@ -4146,12 +4156,6 @@ impl Session {
         }
         self.sync_metadata_on_join(&channel);
 
-        // Tell linked peers a local user joined this channel (with its prefix,
-        // so a creator/founder's op status is visible network-wide).
-        self.server.propagate_sjoin(self.entry.id, &display, prefix);
-        if created {
-            self.server.propagate_created_channel(&channel, None);
-        }
         if self.entry.data.lock().bot {
             self.server.bot_lists.touch();
         }
@@ -4231,11 +4235,13 @@ impl Session {
             reason.unwrap_or("").to_owned(),
         );
 
-        channel.data.lock().members.remove(&self.entry.id);
-        self.entry.data.lock().channels.remove(&folded);
-        self.server
-            .propagate_spart(self.entry.id, &display, reason.unwrap_or("Leaving"));
-        self.server.reap_channel(&folded);
+        self.server.relay_ordered(|| {
+            channel.data.lock().members.remove(&self.entry.id);
+            self.entry.data.lock().channels.remove(&folded);
+            self.server
+                .propagate_spart(self.entry.id, &display, reason.unwrap_or("Leaving"));
+            self.server.reap_channel(&folded);
+        });
         if self.entry.data.lock().bot {
             self.server.bot_lists.touch();
         }
@@ -4328,9 +4334,8 @@ impl Session {
                 } else {
                     self.entry.nick()
                 };
-                {
-                    let mut d = channel.data.lock();
-                    d.topic = if new_topic.is_empty() {
+                self.server.relay_ordered(|| {
+                    channel.data.lock().topic = if new_topic.is_empty() {
                         None
                     } else {
                         Some(Topic {
@@ -4339,7 +4344,9 @@ impl Session {
                             set_at,
                         })
                     };
-                }
+                    self.server
+                        .propagate_topic(self.entry.id, &display, &nick, set_at, new_topic);
+                });
                 let (nick, user, host) = if anonymous {
                     let (n, u, h) = state::ANONYMOUS;
                     (n.to_owned(), u.to_owned(), h.to_owned())
@@ -4372,8 +4379,6 @@ impl Session {
                     now_ms,
                 );
                 self.server.persist_registered(&folded);
-                self.server
-                    .propagate_topic(self.entry.id, &display, &nick, set_at, new_topic);
             }
         }
     }
@@ -6298,6 +6303,9 @@ impl Session {
         // server here. Read before taking the channel lock.
         let is_oper = self.may(Privilege::Override);
 
+        // The change and its relay are one ordered step (see
+        // `Server::relay_ordered`).
+        let order = self.server.relay_order();
         {
             let mut data = channel.data.lock();
             for (at, c) in modestr.char_indices() {
@@ -6493,6 +6501,9 @@ impl Session {
         if accum.is_empty() {
             return false;
         }
+        self.server
+            .propagate_mode(self.entry.id, display, &accum.flags, wire_args);
+        drop(order);
         self.server.bot_lists.modes_changed(&accum.flags);
         let (nick, user, host) = self.identity();
         let mut line = Line::user(&nick, &user, &host)
@@ -6546,8 +6557,6 @@ impl Session {
             mode_text,
         );
         self.server.persist_registered(&self.server.fold(display));
-        self.server
-            .propagate_mode(self.entry.id, display, &accum.flags, wire_args);
         true
     }
 
