@@ -89,6 +89,9 @@ export const WANTED_CAPS = [
   'draft/metadata-2',
   'draft/webpush',
   'ferrix.chat/e2ee',
+  'draft/bot-cmds',
+  'draft/bot-tools',
+  'obby.world/channel-bots',
 ];
 
 /** Batch types whose lines are processed individually when the batch ends. */

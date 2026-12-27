@@ -166,6 +166,7 @@ says so and goes on with it when you open it the next time.
 | Search | looks only at what this browser has decrypted, also after encryption was turned off. The server would learn your search words, so it is asked only when you click "Search on the server, too" |
 | Notifications | direct messages: that there is one, without its text. Mentions in channels: only while the app is open |
 | Plugins and filters | see the text above instead of the message |
+| Bots | cannot read or write here. The web client does not send [commands](/guide/bot-commands) or texts to a bot from an encrypted conversation, as they would go out readable |
 | Offline | direct messages to an account with encryption keys wait in the history, on every server that is linked when they are sent; devices that are away for more than 30 days miss messages |
 | Size | up to 80 devices; more is refused |
 

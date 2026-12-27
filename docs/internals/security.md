@@ -115,6 +115,10 @@ plaintext never needs to touch a production config.
   synced between linked servers); each is bound to the
   account's creation time, so it never authenticates a later account
   registered under the same name.
+- `TOKEN GENERATE FILEHOST` gives out a narrower token: it is good for
+  uploads only, for 15 minutes, and at most 32 are live per account. What
+  ends an `ACCOUNT TOKEN` ends it too. No other part of the web server
+  takes it.
 - Passkey origins are compared as browsers serialize them (lower-case, no
   default port); `[passkeys] origins` with a path are refused at load.
 

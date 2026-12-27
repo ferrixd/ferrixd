@@ -104,6 +104,7 @@ behaviour is solid, but the name and details follow upstream.
 | Web client | Beta | 1.4, reworked 1.14 | tested in [three engines](/reference/browser-compatibility), not on physical phones |
 | Admin dashboard | Beta | 1.4, rebuilt 1.8 | |
 | File uploads (`soju.im/FILEHOST`), local or S3 | Beta | 1.4 | |
+| [Uploads for Obby](/guide/uploads#obby) (`obby.world/FILEHOST`) | Beta | 1.17 | follows the client, which differs from its own description |
 | End-to-end encrypted uploads | Beta | 1.7 | [scope](/guide/encryption#encrypted-file-storage) |
 | Web Push (`draft/webpush`) | Beta | 1.7 | follows an unmerged upstream proposal |
 | Voice and video calls — 1:1, channel (mesh or SFU), across links, screen sharing | Beta | 1.4–1.6 | quality [measured](/reference/media-quality) on emulated networks only |

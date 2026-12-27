@@ -7,11 +7,14 @@ import { FALLBACK_TEXT, MESSAGE_TAG, type Place, dmPlace } from '../src/e2ee/wir
 import { dropDatabase, dropLater, dropSettled, finishDrops } from '../src/e2ee/drop';
 import { forgetEncryption } from '../src/encryption';
 import type { Message } from '../src/irc/message';
-import type { Chat } from '../src/state';
+import { toBase64 } from '../src/irc/sasl';
+import type { Buffer, Chat } from '../src/state';
+import { completionsAt } from '../src/ui/complete';
 import { Scope } from '../src/ui/dom';
 import { command, messagePane } from '../src/ui/messages';
 import { encryptionNote } from '../src/ui/encryption';
 import { openSearch } from '../src/ui/search';
+import { stepsOf } from '../src/ui/steps';
 import { Network, device } from './e2ee-network';
 import { fakeChat, serve, settled } from './helpers';
 
@@ -281,6 +284,65 @@ describe('what is encrypted stays so', () => {
     await settled();
     expect(chat.encryption.engine).toBeNull();
     expect(chat.encryption.status.value).toBe('closed');
+  });
+
+  test('for a command of a bot, which could not read it', async () => {
+    const network = new Network();
+    await device(network, 'bob');
+    const { chat, feed, out } = await setup(network, { online: { bob: 'bob', helper: '' } });
+    const raw = chat.client as unknown as { caps: Set<string> };
+    raw.caps.add('draft/bot-cmds').add('echo-message').add('message-tags').add('batch');
+    for (const name of ['#room', '#open']) feed(`:me!u@h JOIN ${name}`, `:srv 353 me = ${name} :me helper`, `:srv 366 me ${name} :End`);
+    const list = toBase64(JSON.stringify({ commands: ['weather', 'whisper', 'talk'].map((name, i) => ({ name, contexts: [['public'], ['private'], ['pm']][i], options: [{ name: 'city', type: 'string' }] })) }));
+    feed(`@bot;+draft/bot-cmds=${list} :helper!b@h TAGMSG me`);
+    const [room, open] = [chat.find('#room')!, chat.find('#open')!];
+    const offered = (buffer: Buffer, typed: string) => completionsAt(chat, buffer, typed, typed.length)?.items.length ?? 0;
+    // Turned on by the user, or demanded by the channel.
+    await chat.encryption.turn(room, true);
+    feed(':srv MODE #open +E');
+    for (const buffer of [room, open]) {
+      expect(offered(buffer, '/weath')).toBe(0);
+      chat.bots.want(chat.placeOf(buffer));
+      // (To the bot alone is as readable for the server.)
+      for (const line of ['weather Berlin', 'weather@helper Berlin', 'whisper Berlin']) expect(() => command(chat, buffer, line), line).toThrow('encrypted');
+      expect(() => command(chat, buffer, 'nothing Berlin')).toThrow('/nothing');
+    }
+    expect(out()).toEqual([]);
+    feed(':srv MODE #open -E');
+    expect(offered(open, '/weath')).toBe(1);
+    command(chat, open, 'weather Berlin');
+    expect(out()).toHaveLength(1);
+    expect(out()[0]).toContain('+draft/bot-cmd=');
+    // In a direct conversation it may not be known yet.
+    const talk = query(chat, 'helper');
+    expect(chat.encryption.decide(talk)).toBe('ask');
+    expect(() => command(chat, talk, 'talk Berlin')).toThrow('not known yet');
+    await vi.waitFor(() => expect(chat.encryption.decide(talk)).toBe('plain'));
+    command(chat, talk, 'talk Berlin');
+    expect(out()).toHaveLength(2);
+  });
+
+  test('for what is told to a bot at work', async () => {
+    const network = new Network();
+    const { chat, feed, out } = await setup(network);
+    feed(':me!u@h JOIN #room', ':srv 353 me = #room :@me helper', ':srv 366 me #room :End', '@msgid=q1;account=me :me!u@h PRIVMSG #room :helper: do it');
+    const room = chat.find('#room')!;
+    const flow = { msg: 'workflow', id: 'w1', state: 'start', name: 'Research', trigger: 'q1', features: ['interactive'] };
+    feed(`@bot;+draft/bot-tools=${toBase64(JSON.stringify(flow))} :helper!b@h TAGMSG #room`);
+    const el = stepsOf(new Scope(), chat, room, room.lines.value.find((l) => l.msgid === 'q1')!);
+    const field = el.querySelector<HTMLInputElement>('.steps-input input')!;
+    const tell = () => {
+      field.value = 'top secret';
+      el.querySelector('.steps-input')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    };
+    await chat.encryption.turn(room, true);
+    tell();
+    expect(out()).toEqual([]);
+    expect(field.value).toBe('top secret');
+    await chat.encryption.turn(room, false);
+    tell();
+    expect(out()).toHaveLength(1);
+    expect(field.value).toBe('');
   });
 
   test('for /raw, however the target is written', async () => {
