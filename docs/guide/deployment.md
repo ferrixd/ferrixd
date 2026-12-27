@@ -44,8 +44,8 @@ What these are based on, larger networks, and disk for history and uploads:
   checks and conflict resolution between linked servers depend on it.
 - **Network.** A public DNS name that resolves to the host, and the ports
   under [Firewalling](#firewalling). Outbound connections are only made for
-  what you configure: links, ACME, DNSBLs, SMTP, S3, Web Push, plugins, the
-  [update check](/guide/updates).
+  what you configure: links, ACME, DNSBLs, SMTP, S3, Web Push, plugins,
+  [link previews](/guide/link-previews), the [update check](/guide/updates).
 - **Open files.** Every client needs a file descriptor, and systemd starts
   services with a limit of 1,024. ferrixd does not raise it by itself: at
   the limit, new connections fail while existing ones continue. The unit

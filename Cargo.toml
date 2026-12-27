@@ -63,6 +63,8 @@ ml-kem = { version = "0.3", default-features = false, features = ["hazmat", "zer
 dns-lookup = "4"
 # gzip for the answers of the dashboard API (in Rust: miniz_oxide).
 flate2 = "1"
+# Pictures of link previews are decoded and encoded anew (pure Rust decoders).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 # Listening sockets that can share a port between IPv4 and IPv6 — already in
 # the tree through tokio.
 socket2 = "0.6"

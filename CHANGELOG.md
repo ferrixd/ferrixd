@@ -44,6 +44,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   encryption, certificate, idle time. Only the user and operators with `inspect` see
   them; others see how many there are, unless `[multiclient] whois_sessions` is off.
   The web client lists your connected devices in Settings → Security → Devices.
+- **Previews of links** (#306), off by default. With `[link_previews]`, the server
+  reads the page a channel message links to and sends title, description and a small
+  copy of the picture. Readers' clients do not have to ask the site. The channel mode
+  `+W` switches previews off, and each user can hide them in the web client.
+  The server never asks itself, nor what `blocked_hosts` names.
 
 ### Changed
 

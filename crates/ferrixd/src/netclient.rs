@@ -234,27 +234,202 @@ pub async fn request_public(
     limits: Limits,
 ) -> std::io::Result<Response> {
     let parsed = Url::parse(url)?;
-    let refused =
-        |what: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, what.to_owned());
-    if !parsed.tls {
-        return Err(refused("only https:// URLs are allowed"));
-    }
-    tokio::time::timeout(limits.timeout, async {
-        let addrs: Vec<std::net::SocketAddr> =
-            tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
-                .await?
-                .collect();
-        if addrs.is_empty() || !addrs.iter().all(|a| crate::dnsbl::is_public(a.ip())) {
-            return Err(refused(
-                "the host does not resolve to public addresses only",
-            ));
-        }
-        let tcp = tokio::net::TcpStream::connect(addrs.as_slice()).await?;
+    within(limits.timeout, async {
+        let tcp = connect_public(&parsed).await?;
         let tls = connect_tls(&parsed.host, tcp).await?;
         exchange(tls, method, &parsed, headers, body, limits.max_body).await
     })
     .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP request timed out"))?
+}
+
+/// How long the addresses of our own names are used again.
+const OWN_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+/// How long to wait for the addresses of one of our names.
+const OWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What [`fetch_public`] never asks: this server, also where it is reached
+/// through NAT or a proxy and does not have its public address itself, and
+/// what its operator blocked.
+#[derive(Debug, Default)]
+pub struct OffLimits {
+    /// Names (or addresses) of this server.
+    own: Vec<String>,
+    /// Addresses, ranges, and masks of host names.
+    blocked: Vec<String>,
+    /// The addresses of `own`, and since when.
+    known: tokio::sync::Mutex<Option<(std::time::Instant, Vec<std::net::IpAddr>)>>,
+}
+
+/// `host` as names are compared.
+fn plain_name(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// What the DNS says about one of our names.
+enum Own {
+    Has(Vec<std::net::IpAddr>),
+    /// There is no such name, or it has no address.
+    Nothing,
+    /// It did not answer.
+    Unknown,
+}
+
+/// Whether a lookup failed because the name has no address. The standard
+/// library passes on only the text of `getaddrinfo`: glibc, musl, the BSDs with
+/// macOS, and Windows.
+fn no_such_name(error: &std::io::Error) -> bool {
+    let text = error.to_string();
+    [
+        "Name or service not known",
+        "No address associated with",
+        "Name does not resolve",
+        "Name has no usable address",
+        "nodename nor servname provided",
+        "No such host is known",
+    ]
+    .iter()
+    .any(|known| text.contains(known))
+}
+
+impl OffLimits {
+    /// This server is called `own`, and `blocked` is not to be asked, either.
+    #[must_use]
+    pub fn new(own: &[String], blocked: &[String]) -> Self {
+        let plain = |list: &[String]| list.iter().map(|n| plain_name(n)).collect();
+        Self {
+            own: plain(own),
+            blocked: plain(blocked),
+            known: tokio::sync::Mutex::default(),
+        }
+    }
+
+    /// The addresses our names have in the DNS; `None` if it did not answer
+    /// for one of them and never did before.
+    async fn own_addresses(&self) -> Option<Vec<std::net::IpAddr>> {
+        let mut known = self.known.lock().await;
+        if let Some((since, addresses)) = &*known
+            && since.elapsed() < OWN_FOR
+        {
+            return Some(addresses.clone());
+        }
+        let mut lookups = tokio::task::JoinSet::new();
+        for name in self.own.clone() {
+            lookups.spawn(async move {
+                let lookup = tokio::net::lookup_host((name, 443));
+                let found = tokio::time::timeout(OWN_WAIT, lookup).await;
+                match found {
+                    Ok(Ok(all)) => Own::Has(all.map(|a| a.ip().to_canonical()).collect()),
+                    Ok(Err(e)) if no_such_name(&e) => Own::Nothing,
+                    _ => Own::Unknown,
+                }
+            });
+        }
+        let mut addresses = Vec::new();
+        let (mut failed, mut unknown) = (false, false);
+        while let Some(found) = lookups.join_next().await {
+            match found.unwrap_or(Own::Unknown) {
+                Own::Has(found) => addresses.extend(found),
+                Own::Nothing => failed = true,
+                Own::Unknown => (failed, unknown) = (true, true),
+            }
+        }
+        match known.take() {
+            // What a name had before counts while the DNS does not answer.
+            Some((_, before)) if failed => addresses.extend(before),
+            None if unknown => return None,
+            _ => {}
+        }
+        addresses.sort();
+        addresses.dedup();
+        *known = Some((std::time::Instant::now(), addresses.clone()));
+        Some(addresses)
+    }
+
+    /// Whether `host`, which has the addresses `addrs`, is not to be asked.
+    async fn refuses(&self, host: &str, addrs: &[std::net::SocketAddr]) -> bool {
+        let host = plain_name(host);
+        let mut ips = addrs.iter().map(|a| a.ip());
+        let blocked = self.blocked.iter().any(|entry| {
+            crate::mask::Cidr::parse(entry).map_or_else(
+                || crate::mask::matches(entry, &host),
+                |range| ips.clone().any(|ip| range.contains(ip)),
+            )
+        });
+        if blocked || self.own.contains(&host) {
+            return true;
+        }
+        // Not knowing where this server is, nobody is asked.
+        self.own_addresses()
+            .await
+            .is_none_or(|own| ips.any(|ip| own.contains(&ip.to_canonical())))
+    }
+}
+
+/// `GET` a page or picture a user linked to: like [`request_public`], also
+/// not from this machine itself or what is `off_limits`, and with a body
+/// longer than `limits.max_body` cut off there.
+///
+/// # Errors
+///
+/// Fails like [`request_public`].
+pub async fn fetch_public(
+    url: &str,
+    headers: &[(&str, &str)],
+    limits: Limits,
+    off_limits: &OffLimits,
+) -> std::io::Result<Response> {
+    let parsed = Url::parse(url)?;
+    within(limits.timeout, async {
+        let addrs = public_addresses(&parsed).await?;
+        if off_limits.refuses(&parsed.host, &addrs).await {
+            return Err(refused("the host is off limits"));
+        }
+        let tcp = tokio::net::TcpStream::connect(addrs.as_slice()).await?;
+        // A public address of our own reaches services meant for this
+        // machine only.
+        if tcp.local_addr()?.ip() == tcp.peer_addr()?.ip() {
+            return Err(refused("the host is this machine"));
+        }
+        let mut tls = connect_tls(&parsed.host, tcp).await?;
+        send_request(&mut tls, "GET", &parsed, headers, None).await?;
+        read_response(tls, "GET", limits.max_body, true).await
+    })
+    .await
+}
+
+fn refused(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, what.to_owned())
+}
+
+async fn within<T>(
+    limit: std::time::Duration,
+    work: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP request timed out"))?
+}
+
+/// Connect to the host of an `https://` URL if all its addresses are public:
+/// to an address that was checked.
+async fn connect_public(url: &Url) -> std::io::Result<tokio::net::TcpStream> {
+    tokio::net::TcpStream::connect(public_addresses(url).await?.as_slice()).await
+}
+
+/// The addresses of the host of an `https://` URL, if all are public.
+async fn public_addresses(url: &Url) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if !url.tls {
+        return Err(refused("only https:// URLs are allowed"));
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((url.host.as_str(), url.port))
+        .await?
+        .collect();
+    if addrs.is_empty() || !addrs.iter().all(|a| crate::dnsbl::is_public(a.ip())) {
+        return Err(refused(
+            "the host does not resolve to public addresses only",
+        ));
+    }
+    Ok(addrs)
 }
 
 /// Run one request over an established stream (also the test entry point).
@@ -273,9 +448,25 @@ pub async fn exchange<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let invalid =
-        |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
+    send_request(&mut stream, method, url, headers, body).await?;
+    read_response(stream, method, max_body, false).await
+}
+
+fn invalid(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned())
+}
+
+async fn send_request<S>(
+    stream: &mut S,
+    method: &str,
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         url.path,
@@ -306,18 +497,39 @@ where
     if let Some(body) = body {
         stream.write_all(body).await?;
     }
-    stream.flush().await?;
+    stream.flush().await
+}
 
+/// Read a response. One longer than `max_body` is an error, or with `cut`,
+/// is cut off there.
+async fn read_response<S>(
+    mut stream: S,
+    method: &str,
+    max_body: usize,
+    cut: bool,
+) -> std::io::Result<Response>
+where
+    S: AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     // Read everything (the server closes); bound the total size.
     loop {
-        let n = stream.read(&mut buf).await?;
+        let n = match stream.read(&mut buf).await {
+            Ok(n) => n,
+            // Many sites end TLS without saying so.
+            Err(_) if cut && !raw.is_empty() => 0,
+            Err(err) => return Err(err),
+        };
         if n == 0 {
             break;
         }
         raw.extend_from_slice(&buf[..n]);
         if raw.len() > max_body + 64 * 1024 {
+            if cut {
+                break;
+            }
             return Err(invalid("HTTP response too large"));
         }
     }
@@ -342,7 +554,7 @@ where
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
     if chunked {
-        body = dechunk(&body).ok_or_else(|| invalid("malformed chunked body"))?;
+        body = dechunk(&body, cut).ok_or_else(|| invalid("malformed chunked body"))?;
     } else if let Some(len) = headers
         .iter()
         .find(|(k, _)| k == "content-length")
@@ -352,12 +564,14 @@ where
         // object-store download would otherwise be served truncated).
         let bodiless =
             method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304);
-        if body.len() < len && !bodiless {
+        if body.len() < len && !bodiless && !cut {
             return Err(invalid("truncated HTTP response body"));
         }
         body.truncate(len);
     }
-    if body.len() > max_body {
+    if cut {
+        body.truncate(max_body);
+    } else if body.len() > max_body {
         return Err(invalid("HTTP response too large"));
     }
     Ok(Response {
@@ -367,19 +581,30 @@ where
     })
 }
 
-/// Decode a `Transfer-Encoding: chunked` body.
-fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
+/// Decode a `Transfer-Encoding: chunked` body; with `cut`, as much as is
+/// there of one that was cut off.
+fn dechunk(mut data: &[u8], cut: bool) -> Option<Vec<u8>> {
     let mut out = Vec::new();
+    let cut_off = |out: Vec<u8>| cut.then_some(out);
     loop {
-        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+        let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else {
+            return cut_off(out);
+        };
         let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
         let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
         data = &data[line_end + 2..];
         if size == 0 {
             return Some(out);
         }
-        out.extend_from_slice(data.get(..size)?);
-        data = data.get(size + 2..)?;
+        let Some(chunk) = data.get(..size) else {
+            out.extend_from_slice(data);
+            return cut_off(out);
+        };
+        out.extend_from_slice(chunk);
+        match data.get(size.checked_add(2)?..) {
+            Some(rest) => data = rest,
+            None => return cut_off(out),
+        }
     }
 }
 
@@ -388,6 +613,83 @@ fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn this_server_and_what_is_blocked_are_not_asked() {
+        let list =
+            |entries: &[&str]| -> Vec<String> { entries.iter().map(|e| (*e).to_owned()).collect() };
+        // (An address is its own name, so that no test needs the DNS.)
+        let off = OffLimits::new(
+            &list(&["Chat.Example", "9.9.9.9", "2620:fe::9"]),
+            &list(&[
+                "8.8.0.0/16",
+                "2001:4860::/32",
+                "1.0.0.1",
+                "*.intern.example",
+            ]),
+        );
+        let at = |ips: &[&str]| -> Vec<std::net::SocketAddr> {
+            ips.iter()
+                .map(|ip| (ip.parse::<std::net::IpAddr>().unwrap(), 443).into())
+                .collect()
+        };
+        for (host, ips) in [
+            ("chat.example", ["1.1.1.1"].as_slice()),
+            ("CHAT.example.", &["1.1.1.1"]),
+            // Another name for us, as seen from outside a NAT.
+            ("evil.example", &["9.9.9.9"]),
+            ("evil.example", &["1.1.1.1", "2620:fe::9"]),
+            ("evil.example", &["::ffff:9.9.9.9"]),
+            ("evil.example", &["1.1.1.1", "8.8.4.4"]),
+            ("evil.example", &["2001:4860::8888"]),
+            ("evil.example", &["1.0.0.1"]),
+            ("wiki.Intern.example.", &["1.1.1.1"]),
+        ] {
+            assert!(off.refuses(host, &at(ips)).await, "{host} {ips:?}");
+        }
+        assert!(
+            !off.refuses("site.example", &at(&["1.1.1.1", "2606::1"]))
+                .await
+        );
+        // The whole way, before any connection is made.
+        for url in ["https://9.9.9.9/x", "https://1.0.0.1/x"] {
+            let err = fetch_public(url, &[], Limits::default(), &off).await;
+            let err = err.unwrap_err();
+            assert_eq!(err.to_string(), "the host is off limits", "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn own_addresses_outlast_a_failure_of_the_dns() {
+        let ago = std::time::Instant::now().checked_sub(OWN_FOR);
+        let before: std::net::IpAddr = "9.9.9.9".parse().unwrap();
+        // No lookup of this name can succeed, and none says it has no address.
+        let off = OffLimits::new(&["no\0name".to_owned()], &[]);
+        *off.known.lock().await = ago.map(|then| (then, vec![before]));
+        assert_eq!(off.own_addresses().await, Some(vec![before]));
+    }
+
+    #[tokio::test]
+    async fn nobody_is_asked_while_our_own_addresses_are_unknown() {
+        let other = ["9.9.9.9:443".parse().unwrap()];
+        let off = OffLimits::new(&["192.0.2.1".to_owned(), "no\0name".to_owned()], &[]);
+        assert!(off.refuses("a.example", &other).await);
+        assert!(off.known.lock().await.is_none(), "it is asked again");
+        let off = OffLimits::new(&["192.0.2.1".to_owned()], &[]);
+        assert!(!off.refuses("a.example", &other).await);
+    }
+
+    #[test]
+    fn a_name_without_an_address_is_told_from_a_silent_dns() {
+        let failed = |why: &str| {
+            let text = format!("failed to lookup address information: {why}");
+            no_such_name(&std::io::Error::other(text))
+        };
+        assert!(failed("Name or service not known"));
+        assert!(failed("nodename nor servname provided, or not known"));
+        assert!(!failed("Temporary failure in name resolution"));
+        assert!(!failed("Try again"));
+    }
 
     #[tokio::test]
     async fn public_requests_refuse_plain_http_and_private_addresses() {
@@ -403,6 +705,14 @@ mod tests {
             "https://localhost:9/x",
         ] {
             let err = request_public("POST", url, &[], None, limits)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{url}: {err}"
+            );
+            let err = fetch_public(url, &[], limits, &OffLimits::default())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -481,6 +791,21 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn a_page_is_cut_off_at_the_limit() {
+        let page = "x".repeat(200_000);
+        let sized = format!("HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n{page}");
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n30d40\r\n{page}\r\n0\r\n\r\n"
+        );
+        for answer in [sized, chunked] {
+            let read = read_response(answer.as_bytes(), "GET", 1000, true).await;
+            assert_eq!(read.unwrap().body.len(), 1000);
+            let read = read_response(answer.as_bytes(), "GET", 1000, false).await;
+            assert!(read.is_err(), "too large where nothing may be left out");
+        }
     }
 
     #[test]
