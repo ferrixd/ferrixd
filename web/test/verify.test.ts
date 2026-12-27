@@ -24,6 +24,22 @@ describe('verification step', () => {
     expect(error.hidden).toBe(true);
   });
 
+  it('has no field left when there is no code to come, only the way back', () => {
+    const submit = vi.fn();
+    const later = vi.fn();
+    const { view, undelivered } = verifyView('alice', submit, later);
+    document.body.replaceChildren(view);
+    undelivered();
+    expect(view.querySelector('input')).toBeNull();
+    expect(view.querySelector('[role=alert]')!.textContent).toContain('alice was not created');
+    const [back, ...more] = view.querySelectorAll('button');
+    expect(more).toEqual([]);
+    expect(document.activeElement).toBe(back);
+    back!.click();
+    expect(later).toHaveBeenCalledOnce();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
   it('can be left to verify later', () => {
     const later = vi.fn();
     const { view } = verifyView('alice', () => undefined, later);

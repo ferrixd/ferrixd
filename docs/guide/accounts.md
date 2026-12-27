@@ -238,8 +238,13 @@ VERIFY alice K7PQ2M9X
 
 Until it is verified the account cannot log in (SASL refuses it). Codes are
 random, stored only as a SHA-256 hash, compared in constant time, and a
-connection gets five wrong guesses. If the mail cannot be sent the user is
-told and the registration is rolled back.
+connection gets five wrong guesses.
+
+If the mail cannot be sent, the registration is rolled back and the name is free
+again. The user is told: `FAIL VERIFY DELIVERY_FAILED <account>` for clients with
+`standard-replies`, else a `NOTICE`. A connection that is still registering stays
+open until then. The web client shows it in place of the field for the code. (After
+`ACCOUNT EMAIL`, only the new address is not confirmed. The account stays.)
 
 With `verification = "command"` ferrixd runs your program instead of
 speaking SMTP — a mailer script, a webhook, an SMS gateway. It receives
@@ -258,6 +263,39 @@ The server greets the relay with its own name (`EHLO irc.example.org`). Some
 relays refuse a name that does not exist in the DNS: set `helo_name` in
 `[account_registration.smtp]`. Failed deliveries are in the log.
 :::
+
+### Only with an account
+
+<Maturity since="1.17" />
+
+For a private network, make an account the condition for connecting:
+
+```toml
+[account_registration]
+required = true
+```
+
+- Whoever does not log in is refused with `FAIL * ACCOUNT_REQUIRED` when the
+  connection would be complete.
+- **New accounts** can still be registered, and verified, before connecting. To
+  decide yourself who gets one, close the registration with
+  `ferrixd ctl set registration off` and add accounts as
+  [`[[accounts]]`](/reference/config). (`before_connect = false` is not enough
+  while guests from before are connected: they can still register.)
+- **Clients** learn it from `ISUPPORT draft/ACCOUNTREQUIRED`: with
+  `draft/extended-isupport` before they register, and with `REHASH` when the
+  setting changes. The [web client](/guide/web-client) then offers login and
+  registration only. A code from the e-mail can also be entered later, from its
+  login screen.
+- **Who is connected already** without an account stays when you turn the
+  setting on. Who loses their account later has to leave, on every device:
+  because it is deleted, or because you took it out of `[[accounts]]` and
+  reloaded the configuration with [`REHASH`](/guide/operators#rehash).
+- **Services, plugin bots and linked servers** need no account. The setting
+  counts for one server: users of a linked server without it can still talk to
+  yours, so set it on all of them.
+
+`ferrixd check` warns when nobody could get an account.
 
 ### Forgotten password
 

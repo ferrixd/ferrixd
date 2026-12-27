@@ -7,7 +7,7 @@
 //! effect network-wide. Operators manage other accounts with `ACCOUNT SET`.
 
 use super::*;
-use crate::account::{MAX_FINGERPRINTS, PendingVerification};
+use crate::account::{AccountRecord, MAX_FINGERPRINTS, PendingVerification};
 use crate::verify::{self, CodeMessage};
 
 /// Failed `VERIFY` attempts a connection may make before it is refused.
@@ -204,7 +204,7 @@ impl Session {
                             "Account created; a verification code was sent to {email}"
                         )),
                 );
-                self.spawn_code_delivery(&name, &email, code, true);
+                self.spawn_code_delivery(&name, &email, code, Some(key));
             }
             _ => {
                 if !self.log_in_registered("REGISTER", &name, key) {
@@ -222,11 +222,18 @@ impl Session {
     }
 
     /// Send `code` to `email` in the background. If delivery fails the user
-    /// is told; a fresh registration is then rolled back so the name is free
-    /// again.
-    fn spawn_code_delivery(&self, account: &str, email: &str, code: String, rollback: bool) {
+    /// is told; a fresh registration (`registered`: which account it is) is then rolled back
+    /// so the name is free again. (Not with `FAIL REGISTER`: clients count the answers to it.)
+    fn spawn_code_delivery(
+        &self,
+        account: &str,
+        email: &str,
+        code: String,
+        registered: Option<crate::account::AccountKey>,
+    ) {
         let server = self.server.clone();
-        let entry = self.entry.clone();
+        // The user may have other devices: the answer is for this one.
+        let (entry, conn) = (self.entry.clone(), self.conn.clone());
         let policy = server.registration.config();
         let message = CodeMessage {
             network: server.info.network.clone(),
@@ -236,6 +243,7 @@ impl Session {
             email: email.to_owned(),
             code,
         };
+        let running = self.deliveries.clone();
         tokio::spawn(async move {
             if let Err(err) = verify::deliver(&policy, &message).await {
                 tracing::warn!(
@@ -244,19 +252,33 @@ impl Session {
                     %err,
                     "verification code delivery failed"
                 );
-                if rollback {
-                    server.drop_account(&message.account, None, true);
+                let mut verified = false;
+                if let Some(key) = registered {
+                    // Only that one, and not if its code came all the same.
+                    let same = |r: &AccountRecord| r.key() == key;
+                    server.drop_account_if(&message.account, |r| same(r) && !r.verified);
+                    let now = server.accounts.record(&message.account);
+                    verified = now.is_some_and(|r| same(&r) && r.verified);
                 }
-                entry.send_line(
-                    Line::server(&server.info.name)
-                        .command("NOTICE")
-                        .param(&entry.nick())
-                        .trailing(&format!(
-                            "Could not send the verification code for {}; please try again later",
-                            message.account
-                        )),
-                );
+                if verified {
+                    return;
+                }
+                let line = Line::server(&server.info.name);
+                let line = if conn.own_caps().has(Cap::StandardReplies) {
+                    line.command("FAIL")
+                        .param("VERIFY")
+                        .param("DELIVERY_FAILED")
+                        .param(&message.account)
+                } else {
+                    line.command("NOTICE").param(&entry.nick())
+                };
+                let line = line.trailing(&format!(
+                    "Could not send the verification code for {}; please try again later",
+                    message.account
+                ));
+                conn.send_direct(line.build());
             }
+            drop(running);
         });
     }
 
@@ -310,6 +332,8 @@ impl Session {
             invalid(self);
             return;
         };
+        #[cfg(test)]
+        self.server.race_hook.call_outer("code");
         let new_email = pending.and_then(|p| p.new_email);
         let registration = new_email.is_none();
         // (The code was for the account that had the name then.)
@@ -515,6 +539,7 @@ impl Session {
             &[&format!("{nick}!{user}@{host}")],
             Some("You are now logged out"),
         );
+        self.leave_without_account();
     }
 
     /// `ACCOUNT <subcommand> …` — self-service account management.
@@ -1833,7 +1858,7 @@ impl Session {
                     "A verification code was sent to {addr}; confirm with VERIFY {account} <code>"
                 ),
             );
-            self.spawn_code_delivery(account, addr, code, false);
+            self.spawn_code_delivery(account, addr, code, None);
             return;
         }
         self.server

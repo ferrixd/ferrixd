@@ -66,7 +66,7 @@ as the server offers them:
 | Path | What it is |
 | --- | --- |
 | `/` | the web client (`client = true`) |
-| `/config.json` | discovery for the client: network and server name, version, WebSocket path, the least length of a password, whether forgotten ones can be reset, upload URL and upload encryption mode (`"filehost_encryption"`), and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
+| `/config.json` | discovery for the client: network and server name, version, WebSocket path, the least length of a password, whether forgotten ones can be reset, upload URL and upload encryption mode (`"filehost_encryption"`), whether connecting takes an account (`"account_required"`), and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
 | `/irc` | IRC over WebSocket (`irc = true`) |
 | `/upload`, `/files/…` | file uploads and downloads (`[filehost]`); a browser tab opening an encrypted upload gets the decrypting viewer `view.html` |
 
