@@ -12,7 +12,7 @@ fn subscription(endpoint: &str, updated_ms: u64) -> Subscription {
         p256dh: vec![4; 65],
         auth: vec![5; 16],
         updated_ms,
-        account_created: 42,
+        account_created: 42.into(),
     }
 }
 
@@ -195,6 +195,6 @@ fn a_pre_release_push_table_gains_the_account_incarnation_once() {
         let (store, _) = ChanRegStore::open(path).unwrap();
         let rows = store.load_pushes().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1.account_created, 0);
+        assert_eq!(rows[0].1.account_created, 0.into());
     }
 }
