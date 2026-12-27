@@ -729,6 +729,73 @@ fn boot_id() -> String {
 /// The longest link line (including CRLF) a native peer accepts.
 pub const LINK_LINE_LIMIT: usize = 16_384;
 
+/// The longest piece of an encryption handshake in one `SKDATA` line.
+const LINK_KEY_PIECE: usize = 12_000;
+
+/// The recipients of an encryption handshake in one `SKMAIL` line, in bytes.
+const LINK_KEY_RECIPIENTS: usize = 12_000;
+
+/// Encryption handshakes sent in a burst, in bytes: a client whose device
+/// misses an older one asks the sender to start again.
+const MAX_BURST_KEY_MAIL: usize = 8 * 1024 * 1024;
+
+/// A mailbox entry as link lines: `SKMAIL` (several if its recipients do not
+/// fit one), then its content in pieces.
+fn key_mail_lines(
+    mail: &crate::mailbox::Mail,
+    recipients: &[crate::mailbox::Device],
+) -> Vec<Bytes> {
+    use crate::s2s::LinkMessage;
+    let mut lists = vec![String::new()];
+    for name in recipients.iter().map(crate::mailbox::device_name) {
+        match lists.last_mut() {
+            Some(list) if list.is_empty() => *list = name,
+            Some(list) if list.len() + 1 + name.len() <= LINK_KEY_RECIPIENTS => {
+                list.push(' ');
+                list.push_str(&name);
+            }
+            _ => lists.push(name),
+        }
+    }
+    let mut lines: Vec<Bytes> = lists
+        .into_iter()
+        .map(|recipients| {
+            LinkMessage::KeyMail {
+                id: mail.id.clone(),
+                time_ms: mail.time_ms,
+                sender: mail.sender.clone(),
+                recipients,
+            }
+            .to_line()
+        })
+        .collect();
+    let mut rest: &str = &mail.content;
+    loop {
+        // The content is base64url: any cut is a character boundary.
+        let (piece, after) = rest.split_at_checked(LINK_KEY_PIECE).unwrap_or((rest, ""));
+        rest = after;
+        lines.push(
+            LinkMessage::KeyMailData {
+                id: mail.id.clone(),
+                last: rest.is_empty(),
+                piece: piece.to_owned(),
+            }
+            .to_line(),
+        );
+        if rest.is_empty() {
+            return lines;
+        }
+    }
+}
+
+fn key_ack_line(device: &crate::mailbox::Device, ids: &[String]) -> Bytes {
+    crate::s2s::LinkMessage::KeyMailAck {
+        device: crate::mailbox::device_name(device),
+        ids: ids.join(" "),
+    }
+    .to_line()
+}
+
 /// Free queue slots a link's read loop waits for on every other link before
 /// it applies its next line (see [`Server::room_on_other_links`]): more than
 /// one inbound line ever fans out into.
@@ -1431,6 +1498,8 @@ pub struct Server {
     pub calls: crate::calls::Calls,
     /// The E2EE key directory (`[e2ee]`).
     pub keys: crate::e2ee::KeyDirectory,
+    /// End-to-end encryption handshakes waiting for their devices.
+    pub mailbox: crate::mailbox::Mailbox,
     /// Web Push subscriptions and the VAPID key (`[webpush]`).
     pub webpush: crate::webpush::WebPush,
     /// Previews of the links in channel messages (`[link_previews]`).
@@ -1578,6 +1647,9 @@ pub struct Server {
     /// order their snapshots were taken, and none can bring back an account
     /// dropped after its snapshot.
     account_io: parking_lot::Mutex<()>,
+    /// Held from a change of the mailbox until it is in the database: an
+    /// acknowledgement must not be overtaken by the save of what it deletes.
+    key_mail_io: parking_lot::Mutex<()>,
     /// Network account drops this server applied but could not delete from
     /// its store yet (folded name → the dropped account): retried by housekeeping, and only ever for that registration.
     pending_account_deletes: DashMap<String, crate::account::AccountRecord>,
@@ -1701,6 +1773,7 @@ impl Server {
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
+            mailbox: crate::mailbox::Mailbox::default(),
             webpush: crate::webpush::WebPush::default(),
             previews: crate::preview::Previews::default(),
             updates: crate::update::Updates::default(),
@@ -1753,6 +1826,7 @@ impl Server {
             last_registration: AtomicU64::new(0),
             chanreg: OnceLock::new(),
             account_io: parking_lot::Mutex::new(()),
+            key_mail_io: parking_lot::Mutex::new(()),
             pending_account_deletes: DashMap::new(),
             history_move: RwLock::new(()),
             plugins: OnceLock::new(),
@@ -1813,7 +1887,7 @@ impl Server {
         match cap {
             crate::cap::Cap::Search => self.search.get().is_some(),
             crate::cap::Cap::Calls => self.calls.config().enabled,
-            crate::cap::Cap::E2ee => self.keys.config().enabled,
+            crate::cap::Cap::E2ee => self.keys.config().offered(),
             crate::cap::Cap::WebPush => self.webpush.available(),
             _ => true,
         }
@@ -1823,6 +1897,45 @@ impl Server {
     #[must_use]
     pub fn multiclient_policy(&self) -> crate::config::MulticlientConfig {
         self.multiclient.read().clone()
+    }
+
+    /// The user logged in to the account `folded`, here or on a linked server.
+    #[must_use]
+    pub fn user_of_account(&self, folded: &str) -> (Option<Arc<ClientEntry>>, Option<RemoteUser>) {
+        let local = self
+            .clients
+            .iter()
+            .find(|entry| self.is_user_of(entry, folded))
+            .map(|entry| entry.clone());
+        let remote = local.is_none().then(|| {
+            self.remote_users
+                .iter()
+                .find(|user| {
+                    user.account
+                        .as_deref()
+                        .is_some_and(|a| self.fold(a) == folded)
+                })
+                .map(|user| user.clone())
+        });
+        (local, remote.flatten())
+    }
+
+    /// Everyone on this server who is logged in to the account `folded`:
+    /// several users if they have different nicks.
+    fn local_users_of_account(&self, folded: &str) -> Vec<Arc<ClientEntry>> {
+        self.clients
+            .iter()
+            .filter(|entry| self.is_user_of(entry, folded))
+            .map(|entry| entry.clone())
+            .collect()
+    }
+
+    fn is_user_of(&self, entry: &ClientEntry, folded: &str) -> bool {
+        if entry.was_killed() || entry.torn_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let d = entry.data.lock();
+        d.registered && !d.service && d.account.as_deref().is_some_and(|a| self.fold(a) == folded)
     }
 
     /// Set the `[multiclient]` policy (config apply, tests).
@@ -1951,6 +2064,7 @@ impl Server {
         }
         self.calls.forget_client(user.id);
         self.keys.forget_client(user.id);
+        self.mailbox.forget_client(user.id);
         if self.multiclient.read().rejoin {
             let (account, key, channels) = {
                 let d = user.data.lock();
@@ -2263,9 +2377,328 @@ impl Server {
                 account: account.to_owned(),
                 device: device.to_owned(),
                 updated_ms,
-                record: json.unwrap_or_else(|| "*".to_owned()),
+                record: record
+                    .and_then(crate::e2ee::DeviceRecord::synced_json)
+                    .unwrap_or_else(|| "*".to_owned()),
             };
             self.propagate_to_links(&msg.to_line());
+        }
+        if record.is_none() {
+            self.forget_device_mail(account, device);
+        }
+        self.announce_device_changes();
+    }
+
+    /// Store a device whose keys changed only on this server: a one-time key
+    /// that no peer has was handed out or added.
+    pub fn save_device(&self, account: &str, device: &str, record: &crate::e2ee::DeviceRecord) {
+        if let Some(store) = self.chanreg.get()
+            && let Ok(json) = serde_json::to_string(record)
+        {
+            store.save_device(account, device, Some(&json), record.updated_ms);
+        }
+    }
+
+    /// Tell those who asked for an account's devices that they changed:
+    /// `KEYS CHANGED <account>`.
+    fn announce_device_changes(&self) {
+        let changed: HashSet<String> = self.keys.take_changed().into_iter().collect();
+        for account in changed {
+            let watchers = self.keys.watchers(&account);
+            self.tell_key_users(&watchers, "CHANGED", &account);
+        }
+    }
+
+    /// Send `KEYS <verb> <param>` to every connection of `users` that
+    /// negotiated `ferrix.chat/e2ee`.
+    fn tell_key_users(&self, users: &[u64], verb: &str, param: &str) {
+        let line = Line::server(&self.info.name)
+            .command("KEYS")
+            .param(verb)
+            .param(param)
+            .build();
+        for id in users {
+            let user = self.by_id.get(id).map(|e| e.value().clone());
+            if let Some(user) = user {
+                user.for_each_connection(|conn| {
+                    if conn.own_caps().has(crate::cap::Cap::E2ee) {
+                        conn.send_direct(line.clone());
+                    }
+                });
+            }
+        }
+    }
+
+    /// Keep an encryption handshake for `recipients` and pass it on to the
+    /// other servers. Returns its id and the number of devices it waits for.
+    pub fn send_key_mail(
+        &self,
+        sender: &str,
+        content: &str,
+        recipients: Vec<crate::mailbox::Device>,
+    ) -> (String, usize) {
+        let mail = crate::mailbox::Mail {
+            id: format!("{}{}", boot_id(), boot_id()),
+            time_ms: now_millis(),
+            sender: sender.to_owned(),
+            content: content.into(),
+        };
+        let id = mail.id.clone();
+        let lines = key_mail_lines(&mail, &recipients);
+        // Stored first: a link that comes up now gets it with the burst.
+        let io = self.key_mail_io.lock();
+        let stored = self.mailbox.store(mail, recipients);
+        self.save_key_mail(&id, &stored);
+        drop(io);
+        if !self.links.is_empty() {
+            for line in &lines {
+                self.propagate_to_links(line);
+            }
+        }
+        self.announce_key_mail(&stored);
+        (id, stored.recipients.len())
+    }
+
+    /// Write a new mailbox entry to the database. The caller holds
+    /// `key_mail_io` since it stored the entry.
+    fn save_key_mail(&self, id: &str, stored: &crate::mailbox::Stored) {
+        if let Some(store) = self.chanreg.get() {
+            for (dropped, device) in &stored.dropped {
+                store.delete_key_mail(dropped, device.as_ref());
+            }
+            if let Some((mail, waiting)) = self.mailbox.get(id) {
+                store.save_key_mail(&mail, &waiting);
+            }
+        }
+    }
+
+    /// Tell the recipients of a new mailbox entry.
+    fn announce_key_mail(&self, stored: &crate::mailbox::Stored) {
+        for device in &stored.recipients {
+            let listeners = self.mailbox.listeners(device);
+            // A user that logged in to another account since is not told.
+            let listeners: Vec<u64> = listeners
+                .into_iter()
+                .filter(|id| self.user_has_account(*id, &device.0))
+                .collect();
+            self.tell_key_users(&listeners, "WAITING", &device.1);
+        }
+    }
+
+    fn user_has_account(&self, id: u64, folded: &str) -> bool {
+        self.by_id.get(&id).is_some_and(|user| {
+            let account = user.data.lock().account.clone();
+            account.is_some_and(|a| self.fold(&a) == folded)
+        })
+    }
+
+    /// `device` has fetched these mailbox entries.
+    pub fn acknowledge_key_mail(&self, device: &crate::mailbox::Device, ids: &[&str]) -> usize {
+        let io = self.key_mail_io.lock();
+        let done = self.mailbox.acknowledge(device, ids);
+        if let Some(store) = self.chanreg.get() {
+            for id in &done {
+                store.delete_key_mail(id, Some(device));
+            }
+        }
+        drop(io);
+        if !done.is_empty() && !self.links.is_empty() {
+            self.propagate_to_links(&key_ack_line(device, &done));
+        }
+        done.len()
+    }
+
+    /// Keep an encrypted message of `message.account` for the account
+    /// `message.target`, to which nobody was logged in when it was sent, and
+    /// wake that account's devices. Under the [`Self::history_order`] of
+    /// [`Self::kept_key`].
+    fn keep_sealed(&self, mut message: crate::history::StoredMessage, sealed: &str) {
+        let Some(account) = message.account.clone() else {
+            return;
+        };
+        let folded = self.fold(&message.target);
+        let silences =
+            |user: &ClientEntry, source: &str| user.silences(source, self.info.casemapping);
+        // (Users of one account share its history: it is withheld only if
+        // all of them ignore the sender.)
+        let users = self.local_users_of_account(&folded);
+        message.withheld_from = users
+            .first()
+            .filter(|_| users.iter().all(|user| silences(user, &message.source)))
+            .map(|user| self.client_dm_identity(user));
+        let message = Arc::new(message);
+        self.history
+            .record(&self.kept_key(&account, &folded), message.clone());
+        let event_to = |to: &str| {
+            crate::deliver::Event::new(format!(
+                ":{} {} {to} :{}",
+                message.source,
+                message.kind.command(),
+                crate::e2ee::FALLBACK_TEXT
+            ))
+            .with_time(format_server_time(message.time_ms))
+            .with_account(Some(account.clone()))
+            .with_bot(message.bot)
+            .with_msgid(message.msgid.clone())
+            .with_client_tags(format!("{}={sealed}", crate::e2ee::MESSAGE_TAG))
+        };
+        // Whoever has logged in since gets it now. (Looked up once it is
+        // stored: who comes later finds it in the history.)
+        for user in self.local_users_of_account(&folded) {
+            if !silences(&user, &message.source) {
+                crate::deliver::to_client(&user, &event_to(&user.nick()));
+            }
+        }
+        if message.kind == crate::history::MessageKind::PrivMsg && message.withheld_from.is_none() {
+            let mut caps = crate::cap::CapSet::empty();
+            for cap in [
+                crate::cap::Cap::MessageTags,
+                crate::cap::Cap::ServerTime,
+                crate::cap::Cap::AccountTag,
+            ] {
+                caps.insert(cap);
+            }
+            self.push_to_account(
+                &message.target,
+                caps,
+                &event_to(&message.target),
+                Some(&account),
+            );
+        }
+    }
+
+    /// The history of the direct messages between two accounts.
+    fn kept_key(&self, a: &str, b: &str) -> String {
+        let party = |account: &str| format!("a:{}", self.fold(account));
+        crate::history::pair_key(&party(a), &party(b))
+    }
+
+    /// [`Self::keep_sealed`] here and on every other server. A redaction
+    /// comes before all of it or after.
+    pub fn keep_sealed_everywhere(
+        &self,
+        message: crate::history::StoredMessage,
+        sealed: &str,
+        line: &bytes::Bytes,
+    ) {
+        let account = message.account.as_deref().unwrap_or_default();
+        let _order = self.history_order(&self.kept_key(account, &message.target));
+        self.propagate_to_links(line);
+        self.keep_sealed(message, sealed);
+    }
+
+    /// A peer's `SKEPT` (`line`), kept and passed on, unless it is here
+    /// already or no ciphertext. A redaction comes before that or after.
+    /// Returns whether it was passed on.
+    pub fn keep_remote_sealed(
+        &self,
+        peer_sid: &str,
+        message: crate::history::StoredMessage,
+        sealed: &str,
+        line: &bytes::Bytes,
+    ) -> bool {
+        let Some(account) = message.account.as_deref() else {
+            return false;
+        };
+        let key = self.kept_key(account, &message.target);
+        let _order = self.history_order(&key);
+        if !crate::e2ee::valid_message(sealed) || self.history.find(&key, &message.msgid).is_some()
+        {
+            return false;
+        }
+        // (An account this server does not know has no history here.)
+        if self.accounts.exists(&message.target) {
+            self.keep_sealed(message, sealed);
+        }
+        self.forward_to_links(peer_sid, line);
+        true
+    }
+
+    /// A peer's `SKACK`. Returns whether it changed anything here.
+    pub fn apply_remote_key_ack(&self, device: &str, ids: &str) -> bool {
+        let Some(device) = crate::mailbox::parse_device(device) else {
+            return false;
+        };
+        let ids: Vec<&str> = ids.split(' ').collect();
+        let _io = self.key_mail_io.lock();
+        let done = self.mailbox.acknowledge(&device, &ids);
+        if let Some(store) = self.chanreg.get() {
+            for id in &done {
+                store.delete_key_mail(id, Some(&device));
+            }
+        }
+        !done.is_empty()
+    }
+
+    /// A peer's `SKMAIL`: an entry begins to arrive.
+    pub fn begin_remote_key_mail(
+        &self,
+        peer_sid: &str,
+        id: &str,
+        time_ms: u64,
+        sender: &str,
+        recipients: &str,
+    ) {
+        let recipients: Vec<_> = recipients
+            .split(' ')
+            .filter_map(crate::mailbox::parse_device)
+            .collect();
+        let now = now_millis();
+        // The peer does not know yet that some have it (they were connected
+        // here while the servers were apart).
+        for device in &recipients {
+            if self.mailbox.settled(id, device) {
+                self.send_to_link(peer_sid, key_ack_line(device, &[id.to_owned()]));
+            }
+        }
+        let mail = crate::mailbox::Mail {
+            id: id.to_owned(),
+            time_ms: time_ms.min(now),
+            sender: sender.to_owned(),
+            content: "".into(),
+        };
+        self.mailbox.begin(peer_sid, mail, recipients, now);
+    }
+
+    /// A peer's `SKDATA`: a piece of an arriving entry. A complete one is
+    /// stored, then passed on: never in part, or a link that comes up in the
+    /// middle would miss its start.
+    pub fn remote_key_mail_piece(&self, peer_sid: &str, id: &str, last: bool, piece: &str) {
+        let io = self.key_mail_io.lock();
+        let Some(stored) = self.mailbox.piece(peer_sid, id, piece, last) else {
+            return;
+        };
+        self.save_key_mail(id, &stored);
+        drop(io);
+        if let Some((mail, waiting)) = self.mailbox.get(id) {
+            for line in key_mail_lines(&mail, &waiting) {
+                self.forward_to_links(peer_sid, &line);
+            }
+        }
+        self.announce_key_mail(&stored);
+    }
+
+    /// Delete the mail of a removed device. The other servers do the same
+    /// when they hear of the removal.
+    fn forget_device_mail(&self, account: &str, device: &str) {
+        let device = (account.to_owned(), device.to_owned());
+        let _io = self.key_mail_io.lock();
+        let ids = self.mailbox.forget_device(&device);
+        if let Some(store) = self.chanreg.get() {
+            for id in ids {
+                store.delete_key_mail(&id, Some(&device));
+            }
+        }
+    }
+
+    /// Delete mailbox entries nobody fetched in time (housekeeping).
+    pub fn expire_key_mail(&self) {
+        let _io = self.key_mail_io.lock();
+        let old = self.mailbox.expire(now_millis());
+        if let Some(store) = self.chanreg.get() {
+            for id in old {
+                store.delete_key_mail(&id, None);
+            }
         }
     }
 
@@ -2446,16 +2879,30 @@ impl Server {
         let Some(account) = account else {
             return;
         };
-        let folded = self.fold(&account);
-        if sender_account.is_some_and(|s| self.fold(s) == folded) || !self.webpush.has(&folded) {
-            return;
-        }
-        let incarnation = self.account_incarnation(&account);
         // A session left over from a replaced account of the same name
         // does not wake its successor's devices; their subscriptions stay.
-        if login != incarnation {
+        if login == self.account_incarnation(&account) {
+            self.push_to_account(&account, dest.caps(), event, sender_account);
+        }
+    }
+
+    /// [`Server::push_to`] for the account itself, logged in or not.
+    /// `caps` decide what the pushed line carries.
+    pub fn push_to_account(
+        &self,
+        account: &str,
+        caps: crate::cap::CapSet,
+        event: &crate::deliver::Event,
+        sender_account: Option<&str>,
+    ) {
+        let folded = self.fold(account);
+        if !self.webpush.available()
+            || sender_account.is_some_and(|s| self.fold(s) == folded)
+            || !self.webpush.has(&folded)
+        {
             return;
         }
+        let incarnation = self.account_incarnation(account);
         let (mut targets, mut stale) = self.webpush.take_targets(&folded, now_millis());
         // A subscription made for another account of the same name (one
         // deleted since, whose clean-up failed to reach the database) is
@@ -2482,7 +2929,7 @@ impl Server {
         let Some(server) = self.self_ref.upgrade() else {
             return;
         };
-        let rendered = event.render_for(dest.caps());
+        let rendered = event.render_for(caps);
         let payload = crate::webpush::fit_payload(&String::from_utf8_lossy(&rendered));
         let subject = self
             .webpush
@@ -2556,6 +3003,10 @@ impl Server {
         except: Option<u64>,
         sender_account: Option<&str>,
     ) {
+        // Whom an encrypted message mentions, only its readers know.
+        if event.is_sealed() {
+            return;
+        }
         if !self.webpush.available() || !self.webpush.any() {
             return;
         }
@@ -2611,18 +3062,24 @@ impl Server {
                 Err(_) => return false,
             }
         };
+        let removed = parsed.is_none();
         if !self.keys.apply(account, device, parsed, updated_ms) {
             return false;
         }
         if let Some(store) = self.chanreg.get() {
-            store.save_device(
-                account,
-                device,
-                (record != "*").then_some(record),
-                updated_ms,
-            );
+            // What is held here now: with the one-time keys only this server
+            // has.
+            let json = self
+                .keys
+                .record(account, device)
+                .and_then(|r| serde_json::to_string(&r).ok());
+            store.save_device(account, device, json.as_deref(), updated_ms);
         }
         self.forget_evicted_devices();
+        if removed {
+            self.forget_device_mail(account, device);
+        }
+        self.announce_device_changes();
         true
     }
 
@@ -5155,7 +5612,7 @@ impl Server {
 
         // 1c. The E2EE key directory.
         for (account, device, record) in self.keys.snapshot() {
-            if let Ok(json) = serde_json::to_string(&record) {
+            if let Some(json) = record.synced_json() {
                 link.send(
                     LinkMessage::KeySync {
                         account,
@@ -5177,6 +5634,13 @@ impl Server {
                 }
                 .to_line(),
             );
+        }
+        // Encryption handshakes nobody fetched yet: a server that was away
+        // did not get those sent meanwhile.
+        for (mail, waiting) in self.mailbox.newest(MAX_BURST_KEY_MAIL) {
+            for line in key_mail_lines(&mail, &waiting) {
+                link.send(line);
+            }
         }
 
         // 1b. Network-wide services we know of (ours and those we route),
@@ -5465,12 +5929,16 @@ impl Server {
     ) {
         let folded_target = self.fold(target);
         let source_nick = source.split('!').next().unwrap_or(source);
+        let sealed = tags.as_deref().and_then(crate::e2ee::sealed_value);
         if let Some(client) = self.find_client(&folded_target) {
             let target_nick = client.nick();
+            if sealed.is_none() && self.refuse_remote_plaintext(source, &target_nick, notice) {
+                return;
+            }
             let Some(text) = self.relayed_private_policy(source, &target_nick, notice, text) else {
                 return;
             };
-            let text = text.as_str();
+            let text = sealed.map_or(text.as_str(), |_| crate::e2ee::FALLBACK_TEXT);
             let (account, bot, oper, sender) = self.remote_source_meta(source);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
@@ -5504,7 +5972,7 @@ impl Server {
                         crate::history::MessageKind::PrivMsg
                     },
                     target: target_nick.clone(),
-                    text: text.to_owned(),
+                    text: crate::e2ee::stored_text(text, sealed),
                 }),
             );
             let command = if notice { "NOTICE" } else { "PRIVMSG" };
@@ -5537,6 +6005,37 @@ impl Server {
             };
             self.send_towards(&remote.server_sid, msg.to_line());
         }
+    }
+
+    /// Whether only end-to-end encrypted messages may go to `channel`: its
+    /// mode `+E`, or the policy of this server.
+    #[must_use]
+    pub fn channel_requires_encryption(&self, channel: &ChannelEntry) -> bool {
+        channel.data.lock().modes.encrypted || self.keys.config().required()
+    }
+
+    /// Whether a plaintext message from a user of another server is refused,
+    /// because this server requires encryption. The sender is told.
+    fn refuse_remote_plaintext(&self, source: &str, target_nick: &str, notice: bool) -> bool {
+        if !self.keys.config().required() || self.server_source_sid(source).is_some() {
+            return false;
+        }
+        let nick = source.split('!').next().unwrap_or(source);
+        if !notice && let Some(user) = self.find_remote_user(&self.fold(nick)) {
+            let msg = crate::s2s::LinkMessage::UserMessage {
+                source: self.info.name.clone(),
+                target: user.nick.clone(),
+                notice: true,
+                msgid: Some(self.history.next_msgid()),
+                time_ms: Some(now_millis()),
+                tags: None,
+                text: format!(
+                    "Your message to {target_nick} was not delivered: its server accepts only end-to-end encrypted messages"
+                ),
+            };
+            self.send_towards(&user.server_sid, msg.to_line());
+        }
+        true
     }
 
     /// The plugin policy on a private message relayed to the local user
@@ -6163,6 +6662,13 @@ impl Server {
             self.remote_batches.lock().remove(msgid);
             return;
         };
+        // A batch is never encrypted (see `deliver_channel_message`).
+        if self.server_source_sid(&snapshot.source).is_none()
+            && self.channel_requires_encryption(&bound)
+        {
+            self.remote_batches.lock().remove(msgid);
+            return;
+        }
         let base_name = bound.data.lock().name.clone();
         let source_nick = snapshot
             .source
@@ -6305,6 +6811,16 @@ impl Server {
             self.remote_batches.lock().remove(msgid);
             return;
         };
+        if matches!(recipient, BatchRecipient::Local(_))
+            && self.refuse_remote_plaintext(
+                &snapshot.source,
+                &self.remote_batch_target(snapshot),
+                snapshot.notice,
+            )
+        {
+            self.remote_batches.lock().remove(msgid);
+            return;
+        }
         let policed = matches!(recipient, BatchRecipient::Local(_)).then(|| {
             let target_nick = self.remote_batch_target(snapshot);
             snapshot
@@ -6568,6 +7084,9 @@ impl Server {
             if !self.relayed_tags_pass(source, &display, tags, false) {
                 return;
             }
+            if self.channel_requires_encryption(&channel) && crate::e2ee::tags_are_plaintext(tags) {
+                return;
+            }
             // A link preview may cross the deletion of its message. In the
             // history order: a deletion comes before this, or after it.
             let preview = crate::preview::is_preview(tags);
@@ -6625,6 +7144,9 @@ impl Server {
                 Some((msgid.as_str(), now_ms)),
             );
         } else if let Some(client) = self.find_client(&self.fold(target)) {
+            if self.keys.config().required() && crate::e2ee::tags_are_plaintext(tags) {
+                return;
+            }
             if client.silences(source, self.info.casemapping)
                 || !self.relayed_tags_pass(source, target, tags, true)
             {
@@ -7615,7 +8137,9 @@ impl Server {
             if let Some(store) = self.chanreg.get() {
                 store.save_device(&folded, &device, None, clock);
             }
+            self.forget_device_mail(&folded, &device);
         }
+        self.announce_device_changes();
         // Log sessions out first, then remove push subscriptions under the
         // subscription lock: a concurrent WEBPUSH REGISTER either finished
         // before (and is removed here) or sees the pending logout.
@@ -8619,6 +9143,10 @@ impl Server {
                 self.keys.apply(&account, &device, Some(record), updated_ms);
             }
         }
+        let _ = self.keys.take_changed();
+        for (mail, waiting) in store.load_key_mail() {
+            self.mailbox.store(mail, waiting);
+        }
         for record in records {
             self.note_registration(&record.folded);
             self.registered_channels
@@ -9265,7 +9793,8 @@ impl Server {
 
     /// Propagate a local message redaction to all peers (S2S). Flooded like
     /// WALLOPS: every server holding replayable history for the target must
-    /// delete the message.
+    /// delete the message. `sealed_for`: the account an encrypted direct
+    /// message was for.
     pub fn propagate_redact(
         &self,
         client_id: u64,
@@ -9273,16 +9802,20 @@ impl Server {
         msgid: &str,
         reason: &str,
         removed: &[Arc<crate::history::StoredMessage>],
+        sealed_for: Option<&str>,
     ) {
         let mut lines = self.relayed_lines.lock().take(msgid);
         if self.links.is_empty() {
             return;
         }
+        let sealed = removed.iter().any(|m| crate::e2ee::is_sealed(m));
         // Not remembered (relayed before a restart, or long ago): a
         // multiline message was relayed in the pieces its stored text cuts
         // into, so the line msgids follow from it. The first line is the
         // batch msgid itself; a message of one piece has no others.
+        // (An encrypted one is always relayed whole.)
         if lines.is_empty()
+            && !sealed
             && let Some(message) = removed
                 .iter()
                 .find(|m| m.msgid == msgid && m.kind.is_message())
@@ -9312,6 +9845,7 @@ impl Server {
                 target: target.to_owned(),
                 msgid,
                 reason: reason.to_owned(),
+                sealed_for: sealed_for.map(str::to_owned),
             };
             self.propagate_to_links(&msg.to_line());
         }
@@ -9365,6 +9899,7 @@ impl Server {
                 target: target.to_owned(),
                 msgid: line,
                 reason: reason.to_owned(),
+                sealed_for: None,
             };
             self.propagate_to_links(&msg.to_line());
         }
@@ -9382,9 +9917,36 @@ impl Server {
         }
     }
 
+    /// The users here to tell, besides the sender, that the direct messages
+    /// to `target` were redacted: the one with that nick. Encrypted ones are
+    /// for an account (`sealed_for`): all its users, who may have them under
+    /// another nick (see [`Self::keep_sealed`]), or from the history. Whoever
+    /// else has the nick by now is not told.
+    pub(crate) fn redaction_recipients(
+        &self,
+        target: &str,
+        sealed_for: Option<&str>,
+    ) -> Vec<Arc<ClientEntry>> {
+        let mut users = match sealed_for {
+            Some(account) => self.local_users_of_account(&self.fold(account)),
+            None => self.find_client(&self.fold(target)).into_iter().collect(),
+        };
+        users.retain(|user| user.caps().has(crate::cap::Cap::MessageRedaction));
+        users
+    }
+
     /// Apply a message redaction arriving over a link: delete the message from
     /// local history and tell capable local clients (draft/message-redaction).
-    pub fn remote_redact(&self, source: &str, target: &str, msgid: &str, reason: &str) {
+    /// `sealed_for`: the peer says that it is an encrypted direct message for
+    /// that account.
+    pub fn remote_redact(
+        &self,
+        source: &str,
+        target: &str,
+        msgid: &str,
+        reason: &str,
+        sealed_for: Option<&str>,
+    ) {
         let mask = self.remote_source_mask(source);
         // In the history order of the conversation (see
         // [`Self::history_order`]): a multiline message from a peer being
@@ -9393,10 +9955,17 @@ impl Server {
             Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
             _ => ("", target),
         };
+        // A direct message was to that account, else to who has the nick
+        // (also an account nobody is logged in to, see [`Self::keep_sealed`]).
+        let party = match sealed_for {
+            Some(account) => format!("a:{}", self.fold(account)),
+            None => self.dm_identity_lookup(target),
+        };
         let key = if self.is_channel(base) {
             self.fold(base)
         } else {
-            self.dm_key(mask.split('!').next().unwrap_or(&mask), target)
+            let nick = mask.split('!').next().unwrap_or(&mask);
+            crate::history::pair_key(&self.dm_identity(nick), &party)
         };
         // Channels renamed away from the name (the peer has not seen the
         // rename yet): the message may be stored under the name one has
@@ -9551,14 +10120,25 @@ impl Server {
         } else {
             // A DM redaction: the pair key is symmetric between the author and
             // the local target.
-            let source_nick = mask.split('!').next().unwrap_or(&mask);
-            let pair = self.dm_key(source_nick, target);
-            let ids = shown(self.history.redact_all(&pair, msgid));
-            if let Some(dest) = self.find_client(&self.fold(target))
-                && dest.caps().has(crate::cap::Cap::MessageRedaction)
-            {
+            let removed = self.history.redact_all(&key, msgid);
+            let named = self.fold(target);
+            let sealed = sealed_for.is_some() || removed.iter().any(|m| crate::e2ee::is_sealed(m));
+            let account = party.strip_prefix("a:").filter(|_| sealed);
+            let users = self.redaction_recipients(target, account);
+            let ids = shown(removed);
+            for user in users {
+                let nick = user.nick();
+                let to = if self.fold(&nick) == named {
+                    target
+                } else {
+                    &nick
+                };
                 for id in &ids {
-                    crate::deliver::to_client(&dest, &build(target, id));
+                    crate::deliver::to_client_capped(
+                        &user,
+                        &build(to, id),
+                        crate::cap::Cap::MessageRedaction,
+                    );
                 }
             }
         }
@@ -10696,6 +11276,16 @@ impl Server {
         let Some(channel) = self.find_channel(&folded) else {
             return;
         };
+        let sealed = tags.as_deref().and_then(crate::e2ee::sealed_value);
+        // Another server (an older one, or a TS6 one) may let through what is
+        // not allowed here: it is not kept, shown or passed on.
+        if sealed.is_none()
+            && self.server_source_sid(source).is_none()
+            && self.channel_requires_encryption(&channel)
+        {
+            tracing::debug!(channel = %base_name, "dropping a plaintext message from another server");
+            return;
+        }
         let source_nick = source.split('!').next().unwrap_or(source);
         // Server-originated output (another node's plugin) does not re-enter the
         // hooks — the same rule that keeps a plugin from feeding itself locally,
@@ -10727,6 +11317,7 @@ impl Server {
             ),
             None => text,
         };
+        let text = sealed.map_or(text, |_| crate::e2ee::FALLBACK_TEXT);
         let display = channel.data.lock().name.clone();
         let (account, bot, oper, sender) = self.remote_source_meta(source);
         let push_account = account.clone();
@@ -10753,7 +11344,7 @@ impl Server {
                         crate::history::MessageKind::PrivMsg
                     },
                     target: display.clone(),
-                    text: text.to_owned(),
+                    text: crate::e2ee::stored_text(text, sealed),
                 }),
             );
         }
@@ -12395,6 +12986,8 @@ pub struct ChannelModes {
     pub anonymous: bool,
     /// `+C`: no CTCP, except `ACTION`.
     pub no_ctcp: bool,
+    /// `+E`: only end-to-end encrypted messages (see [`crate::e2ee`]).
+    pub encrypted: bool,
     /// `+W`: no link previews.
     pub no_previews: bool,
     /// `+k`: channel key (password).
@@ -12415,6 +13008,7 @@ impl Default for ChannelModes {
             quiet: false,
             anonymous: false,
             no_ctcp: false,
+            encrypted: false,
             no_previews: false,
             key: None,
             limit: None,
@@ -12460,6 +13054,13 @@ pub(crate) const BOOL_MODES: &[BoolMode] = &[
         get: |m| m.no_ctcp,
         set: |m, v| m.no_ctcp = v,
         persist_bit: chanreg::MODE_NO_CTCP,
+    },
+    BoolMode {
+        letter: 'E',
+        name: "ferrix.chat/encrypted",
+        get: |m| m.encrypted,
+        set: |m, v| m.encrypted = v,
+        persist_bit: chanreg::MODE_ENCRYPTED,
     },
     BoolMode {
         letter: 'W',
@@ -12541,7 +13142,7 @@ pub(crate) fn bool_mode_allowed(name: &str, letter: char) -> bool {
     letter != 'a' || crate::casemap::is_local_channel(name)
 }
 
-/// The boolean channel-mode letters as a string (e.g. `CWaimnpqst`), for the
+/// The boolean channel-mode letters as a string (e.g. `CEWaimnpqst`), for the
 /// `ISUPPORT CHANMODES` type-D group and `RPL_MYINFO`.
 #[must_use]
 pub(crate) fn bool_mode_letters() -> String {
@@ -12660,6 +13261,213 @@ mod tests {
             cloak_key: None,
             sts: None,
         })
+    }
+
+    #[test]
+    fn a_kept_message_of_a_peer_counts_once_and_only_if_it_is_encrypted() {
+        let server = test_server();
+        server
+            .accounts
+            .register("bob", "a-password", None, None)
+            .unwrap();
+        let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+        let take = |msgid: &str, target: &str, account: Option<&str>, sealed: &str| {
+            let message = crate::history::StoredMessage {
+                withheld_from: None,
+                bot: false,
+                msgid: msgid.to_owned(),
+                time_ms: 1,
+                source: "alice!a@h".to_owned(),
+                account: account.map(str::to_owned),
+                kind: crate::history::MessageKind::PrivMsg,
+                target: target.to_owned(),
+                text: crate::e2ee::stored_text("", Some(sealed)),
+            };
+            server.keep_remote_sealed("2BB", message, sealed, &Bytes::new())
+        };
+        let kept = |target: &str| {
+            let key = crate::history::pair_key("a:alice", &format!("a:{target}"));
+            server
+                .history
+                .latest(&key, &crate::history::Selector::Latest, 10, true)
+                .len()
+        };
+        assert!(take("m1", "Bob", Some("Alice"), &sealed));
+        assert!(!take("m1", "bob", Some("alice"), &sealed), "again");
+        assert!(!take("m2", "bob", Some("alice"), "1:cGxhaW4gdGV4dA"));
+        assert!(!take("m3", "bob", None, &sealed), "from nobody");
+        assert_eq!(kept("bob"), 1);
+        // Not known here, but maybe further on.
+        assert!(take("m4", "carol", Some("alice"), &sealed));
+        assert_eq!(kept("carol"), 0);
+    }
+
+    fn kept_message(msgid: &str, sealed: &str) -> crate::history::StoredMessage {
+        crate::history::StoredMessage {
+            withheld_from: None,
+            bot: false,
+            msgid: msgid.to_owned(),
+            time_ms: 1,
+            source: "alice!a@h".to_owned(),
+            account: Some("alice".to_owned()),
+            kind: crate::history::MessageKind::PrivMsg,
+            target: "bob".to_owned(),
+            text: crate::e2ee::stored_text("", Some(sealed)),
+        }
+    }
+
+    #[test]
+    fn a_kept_message_is_stored_and_passed_on_as_one_step_for_a_redaction() {
+        let server = test_server();
+        server
+            .accounts
+            .register("bob", "a-password", None, None)
+            .unwrap();
+        let (link, mut rx) = link_handle("3CC", "irc.c");
+        server.register_link(link);
+        let key = server.kept_key("alice", "bob");
+        let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+        for own in [true, false] {
+            let id = format!("m{own}");
+            // A redaction (or anything else in this conversation) is at work.
+            let order = server.history_order(&key);
+            let keeping = {
+                let (server, sealed) = (server.clone(), sealed.clone());
+                let message = kept_message(&id, &sealed);
+                std::thread::spawn(move || {
+                    let line = Bytes::from_static(b"the line\r\n");
+                    if own {
+                        server.keep_sealed_everywhere(message, &sealed, &line);
+                    } else {
+                        server.keep_remote_sealed("2BB", message, &sealed, &line);
+                    }
+                })
+            };
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(server.history.find(&key, &id).is_none(), "{id}");
+            assert!(rx.try_recv().is_err(), "{id}");
+            drop(order);
+            keeping.join().unwrap();
+            assert!(server.history.find(&key, &id).is_some(), "{id}");
+            assert_eq!(&*rx.try_recv().unwrap(), b"the line\r\n", "{id}");
+        }
+    }
+
+    #[test]
+    fn a_kept_message_reaches_whoever_has_logged_in_since() {
+        let server = test_server();
+        server
+            .accounts
+            .register("bob", "a-password", None, None)
+            .unwrap();
+        let (robert, mut rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        {
+            let mut d = robert.data.lock();
+            d.nick = "robert".to_owned();
+            d.registered = true;
+            d.account = Some("Bob".to_owned());
+        }
+        let mut caps = CapSet::empty();
+        caps.insert(crate::cap::Cap::MessageTags);
+        robert.set_caps(caps);
+        server.claim_nick("robert", &robert);
+        let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+        let line = Bytes::new();
+        server.keep_remote_sealed("2BB", kept_message("m1", &sealed), &sealed, &line);
+        // Another link brings it as well: once is enough.
+        server.keep_remote_sealed("3CC", kept_message("m1", &sealed), &sealed, &line);
+        server.keep_sealed_everywhere(kept_message("m2", &sealed), &sealed, &line);
+        let got = drain_mailbox(&mut rx);
+        for id in ["m1", "m2"] {
+            assert_eq!(got.matches(&format!("msgid={id}")).count(), 1, "{got}");
+        }
+        assert_eq!(got.matches(&sealed).count(), 2, "{got}");
+        assert!(got.contains(":alice!a@h PRIVMSG robert :"), "{got}");
+        // From somebody who is ignored: neither now nor later.
+        robert.data.lock().silence.insert("alice!*@*".to_owned());
+        server.keep_remote_sealed("2BB", kept_message("m3", &sealed), &sealed, &line);
+        assert!(!drain_mailbox(&mut rx).contains(&sealed));
+        let stored = server.history.find(&server.kept_key("alice", "bob"), "m3");
+        assert_eq!(stored.unwrap().withheld_from.as_deref(), Some("a:bob"));
+    }
+
+    #[test]
+    fn a_kept_message_reaches_every_user_of_the_account() {
+        let server = test_server();
+        server
+            .accounts
+            .register("bob", "a-password", None, None)
+            .unwrap();
+        let login = |id: u64, nick: &str, account: &str| {
+            let (user, rx) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
+            {
+                let mut d = user.data.lock();
+                d.nick = nick.to_owned();
+                d.registered = true;
+                d.account = Some(account.to_owned());
+            }
+            let mut caps = CapSet::empty();
+            caps.insert(crate::cap::Cap::MessageTags);
+            user.set_caps(caps);
+            server.claim_nick(nick, &user);
+            (user, rx)
+        };
+        let (phone, mut phone_rx) = login(1, "bob-phone", "bob");
+        let (desk, mut desk_rx) = login(2, "bob-desk", "Bob");
+        let (_carol, mut carol_rx) = login(3, "carol", "carol");
+        let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+        let keep = |id: &str| {
+            server.keep_remote_sealed("2BB", kept_message(id, &sealed), &sealed, &Bytes::new());
+            let stored = server.history.find(&server.kept_key("alice", "bob"), id);
+            stored.unwrap().withheld_from.clone()
+        };
+        assert_eq!(keep("m1"), None);
+        for (rx, nick) in [(&mut phone_rx, "bob-phone"), (&mut desk_rx, "bob-desk")] {
+            let got = drain_mailbox(rx);
+            assert_eq!(got.matches("msgid=m1").count(), 1, "{nick}: {got}");
+            assert!(got.contains(&format!("PRIVMSG {nick} :")), "{got}");
+        }
+        // One of them ignores the sender: the other one still gets it, also
+        // from the history.
+        phone.data.lock().silence.insert("alice!*@*".to_owned());
+        assert_eq!(keep("m2"), None);
+        assert!(!drain_mailbox(&mut phone_rx).contains("msgid=m2"));
+        assert!(drain_mailbox(&mut desk_rx).contains("msgid=m2"));
+        // Both do.
+        desk.data.lock().silence.insert("alice!*@*".to_owned());
+        assert_eq!(keep("m3").as_deref(), Some("a:bob"));
+        for rx in [&mut phone_rx, &mut desk_rx, &mut carol_rx] {
+            assert!(!drain_mailbox(rx).contains(&sealed));
+        }
+    }
+
+    #[test]
+    fn an_acknowledged_handshake_stays_deleted_in_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, records) =
+            ChanRegStore::open(&dir.path().join("chanreg.sqlite3").display().to_string()).unwrap();
+        let server = test_server();
+        server.attach_chanreg(store, records).unwrap();
+        let phone = ("bob".to_owned(), "phone".to_owned());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The other side fetches as fast as it can.
+                while !done.load(std::sync::atomic::Ordering::Relaxed)
+                    || !server.mailbox.waiting(&phone, 1).0.is_empty()
+                {
+                    let (mail, _) = server.mailbox.waiting(&phone, usize::MAX);
+                    let ids: Vec<&str> = mail.iter().map(|m| m.id.as_str()).collect();
+                    server.acknowledge_key_mail(&phone, &ids);
+                }
+            });
+            for _ in 0..200 {
+                server.send_key_mail("alice", "AAAA", vec![phone.clone()]);
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let left = server.chanreg.get().unwrap().load_key_mail();
+        assert!(left.is_empty(), "{} came back", left.len());
     }
 
     fn remote(sid: &str, uid: &str, nick: &str) -> RemoteUser {
@@ -14479,7 +15287,10 @@ mod tests {
     fn bool_mode_table_drives_letters_and_render() {
         // Single source of truth: the advertised letters and a full render match
         // the table exactly, so ISUPPORT/MYINFO/apply/render cannot drift.
-        assert_eq!(bool_mode_letters(), "CWaimnpqst");
+        assert_eq!(bool_mode_letters(), "CEWaimnpqst");
+        // Each is stored in a bit of its own.
+        let bits = BOOL_MODES.iter().fold(0, |all, m| all | m.persist_bit);
+        assert_eq!(bits.count_ones() as usize, BOOL_MODES.len());
         // Explicit all-off state (channels default to +nt, so don't use Default).
         let mut modes = ChannelModes {
             no_external: false,
@@ -14491,6 +15302,7 @@ mod tests {
             quiet: false,
             anonymous: false,
             no_ctcp: false,
+            encrypted: false,
             no_previews: false,
             key: None,
             limit: None,
@@ -14500,7 +15312,7 @@ mod tests {
             assert!((bm.get)(&modes), "get/set mismatch for +{}", bm.letter);
         }
         let (flags, _) = modes.render(false);
-        assert_eq!(flags, "+CWaimnpqst");
+        assert_eq!(flags, "+CEWaimnpqst");
     }
 
     #[test]
@@ -15269,7 +16081,7 @@ mod tests {
         // one from another server.
         server.history.record("#a", stored("1AA-5"));
         server.history.record("#a", stored("2BB-9"));
-        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone");
+        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone", None);
         let sent: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|line| String::from_utf8_lossy(&line).trim_end().to_owned())
             .collect();
@@ -15278,10 +16090,10 @@ mod tests {
         // From the server itself: every server takes it, from either side.
         assert!(sent.iter().all(|l| l.contains("SREDACT * #a ")), "{sent:?}");
         // Once: the message is gone now.
-        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone");
+        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone", None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 0);
         // Another server's batch is that server's to name.
-        server.remote_redact("2BBaaa", "#a", "2BB-9", "gone");
+        server.remote_redact("2BBaaa", "#a", "2BB-9", "gone", None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 0);
     }
 
@@ -15299,11 +16111,11 @@ mod tests {
             server.note_relayed_line("1AA-5", line, "#a");
         }
         // A REDACT naming it in another channel names none of them.
-        server.remote_redact("2BBaaa", "#b", "1AA-5", "");
+        server.remote_redact("2BBaaa", "#b", "1AA-5", "", None);
         assert!(sredact_ids(&mut rx).is_empty());
         // In its own channel, under its new name too, it names them.
         assert!(server.rename_channel("#a", "#c").is_ok());
-        server.remote_redact("2BBaaa", "#c", "1AA-5", "");
+        server.remote_redact("2BBaaa", "#c", "1AA-5", "", None);
         assert_eq!(sredact_ids(&mut rx), ["1AA-5/1c", "1AA-5/2"]);
     }
 
@@ -15317,7 +16129,7 @@ mod tests {
             server.note_relayed_line("B", line, "#a");
         }
         server.note_relayed_line("C", "C/1", "#a");
-        server.propagate_redact(7, "#a", "B", "oops", &[]);
+        server.propagate_redact(7, "#a", "B", "oops", &[], None);
         let mut sent = Vec::new();
         while let Ok(line) = rx.try_recv() {
             sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
@@ -15326,10 +16138,10 @@ mod tests {
         assert_eq!(ids, ["B", "B/1c", "B/2"], "{sent:?}");
         assert!(sent.iter().all(|l| l.contains("SREDACT")), "{sent:?}");
         // Named once: a second REDACT of the batch sends only its msgid.
-        server.propagate_redact(7, "#a", "B", "oops", &[]);
+        server.propagate_redact(7, "#a", "B", "oops", &[], None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
         // A plain message has no lines to name.
-        server.propagate_redact(7, "#a", "X", "", &[]);
+        server.propagate_redact(7, "#a", "X", "", &[], None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
     }
 
@@ -15359,7 +16171,7 @@ mod tests {
             target: "#a".to_owned(),
             text: "one\n\nthree".to_owned(),
         };
-        server.propagate_redact(7, "#a", "B", "", &[Arc::new(stored.clone())]);
+        server.propagate_redact(7, "#a", "B", "", &[Arc::new(stored.clone())], None);
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2"]);
         // A single-line message names only itself.
         let single = crate::history::StoredMessage {
@@ -15368,7 +16180,7 @@ mod tests {
             text: "one".to_owned(),
             ..stored.clone()
         };
-        server.propagate_redact(7, "#a", "B", "", &[Arc::new(single.clone())]);
+        server.propagate_redact(7, "#a", "B", "", &[Arc::new(single.clone())], None);
         assert_eq!(sredact_ids(&mut rx), ["B"]);
         // A batch stored line by line here (it came through a server older
         // than 1.9.1): every line removed is named.
@@ -15380,7 +16192,14 @@ mod tests {
                 ..single.clone()
             })
         };
-        server.propagate_redact(7, "#a", "B", "", &[line("B"), line("B/1"), line("B/2c")]);
+        server.propagate_redact(
+            7,
+            "#a",
+            "B",
+            "",
+            &[line("B"), line("B/1"), line("B/2c")],
+            None,
+        );
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2c"]);
     }
 
@@ -15412,7 +16231,7 @@ mod tests {
         assert!(server.remote_batch_line("2BB", "2BBaaa", "#A", false, Some("B/3"), "four"));
         server.remote_batch_close("2BB", "B", "2BBaaa", "#a");
         let _ = sredact_ids(&mut rx);
-        server.propagate_redact(7, "#a", "B", "", &[]);
+        server.propagate_redact(7, "#a", "B", "", &[], None);
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1c", "B/2", "B/3"]);
     }
 
@@ -15517,7 +16336,7 @@ mod tests {
             );
             assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some(msgid), "one"));
             if redact {
-                server.remote_redact("2BBaaa", "#A", msgid, "");
+                server.remote_redact("2BBaaa", "#A", msgid, "", None);
             }
             // Its other lines are still taken in, not shown on their own.
             let line = format!("{msgid}/1");
@@ -15842,7 +16661,7 @@ mod tests {
                 if redact {
                     // A peer that has not seen the rename yet redacts under
                     // `#old`.
-                    server.remote_redact("2BBaaa", "#OLD", msgid, "");
+                    server.remote_redact("2BBaaa", "#OLD", msgid, "", None);
                 }
                 server.remote_batch_close("2BB", msgid, "n!u@h", target);
                 assert_eq!(server.remote_batch_frames(msgid), 0);
@@ -15868,14 +16687,14 @@ mod tests {
         drain_mailbox(&mut bob_rx);
         drain_mailbox(&mut carol_rx);
         // A peer that has not seen the rename redacts under `#old`.
-        server.remote_redact("2BBaaa", "#old", "B", "");
+        server.remote_redact("2BBaaa", "#old", "B", "", None);
         assert!(server.history.find("#new", "B").is_none());
         let got = drain_mailbox(&mut bob_rx);
         assert!(got.contains("REDACT #new B"), "{got}");
         assert!(drain_mailbox(&mut carol_rx).is_empty());
         // The channel under the name now keeps its own message.
         assert!(server.history.find("#old", "C").is_some());
-        server.remote_redact("2BBaaa", "#old", "C", "");
+        server.remote_redact("2BBaaa", "#old", "C", "", None);
         assert!(server.history.find("#old", "C").is_none());
         drain_mailbox(&mut bob_rx);
         drain_mailbox(&mut carol_rx);
@@ -15883,14 +16702,14 @@ mod tests {
         // another channel has the old name: no telling whose it was, so
         // neither channel sees the redaction (its source and reason).
         carol.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
-        server.remote_redact("2BBaaa", "#old", "Z", "private reason");
+        server.remote_redact("2BBaaa", "#old", "Z", "private reason", None);
         assert!(drain_mailbox(&mut bob_rx).is_empty());
         assert!(drain_mailbox(&mut carol_rx).is_empty());
         // With the old name free, it is the renamed channel's.
         let reused = server.find_channel("#old").expect("#old");
         reused.data.lock().members.clear();
         server.reap_channel("#old");
-        server.remote_redact("2BBaaa", "#old", "Y", "private reason");
+        server.remote_redact("2BBaaa", "#old", "Y", "private reason", None);
         assert!(drain_mailbox(&mut bob_rx).contains("REDACT #new Y :private reason"));
     }
 
@@ -15909,17 +16728,17 @@ mod tests {
         drain_mailbox(&mut bob_rx);
         drain_mailbox(&mut carol_rx);
         // A peer that saw neither rename redacts under `#a`.
-        server.remote_redact("2BBaaa", "#a", "B", "private reason");
+        server.remote_redact("2BBaaa", "#a", "B", "private reason", None);
         assert!(server.history.find("#b", "B").is_none());
         assert!(drain_mailbox(&mut bob_rx).contains("REDACT #b B :private reason"));
         assert!(drain_mailbox(&mut carol_rx).is_empty());
-        server.remote_redact("2BBaaa", "#a", "C", "");
+        server.remote_redact("2BBaaa", "#a", "C", "", None);
         assert!(server.history.find("#c", "C").is_none());
         assert!(drain_mailbox(&mut carol_rx).contains("REDACT #c C"));
         assert!(drain_mailbox(&mut bob_rx).is_empty());
         // One in no history in memory: either may have held it, so
         // neither sees its source and reason.
-        server.remote_redact("2BBaaa", "#a", "Z", "private reason");
+        server.remote_redact("2BBaaa", "#a", "Z", "private reason", None);
         assert!(drain_mailbox(&mut bob_rx).is_empty());
         assert!(drain_mailbox(&mut carol_rx).is_empty());
     }
@@ -15942,7 +16761,7 @@ mod tests {
         assert!(server.history.find("#new", "B").is_some());
         // A peer that has not seen the rename redacts under `#old`: the
         // next JOIN of `#new` does not replay it.
-        server.remote_redact("2BBaaa", "#old", "B", "");
+        server.remote_redact("2BBaaa", "#old", "B", "", None);
         assert!(server.history.find("#new", "B").is_none());
         // Again, but `#new` is joined again (a new entry) and renamed on
         // before the redaction comes: its route follows the history.
@@ -15951,7 +16770,7 @@ mod tests {
         relay_batch_from_peer(&server, "E", "#new", &["kept"]);
         assert!(server.rename_channel("#new", "#later").is_ok());
         drain_mailbox(&mut carol_rx);
-        server.remote_redact("2BBaaa", "#old", "E", "");
+        server.remote_redact("2BBaaa", "#old", "E", "", None);
         assert!(server.history.find("#later", "E").is_none());
         assert!(drain_mailbox(&mut carol_rx).contains("REDACT #later E"));
         drop(channel);
@@ -15972,7 +16791,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let redacting = {
             let server = server.clone();
-            std::thread::spawn(move || server.remote_redact("2BBaaa", "#a", "B", ""))
+            std::thread::spawn(move || server.remote_redact("2BBaaa", "#a", "B", "", None))
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
         drop(order);

@@ -61,7 +61,7 @@ const MAX = 8;
 const OTHER_NAMES = new Set(['j', 'leave', 'query', 'raw']);
 export const isOwnCommand = (name: string): boolean => OTHER_NAMES.has(name) || COMMANDS.some((c) => c.name === name);
 
-const offersIn = (chat: Chat, buffer: Buffer): Offer[] => (buffer.kind === 'server' ? [] : chat.bots.offers(chat.placeOf(buffer), isOwnCommand));
+const offersIn = (chat: Chat, buffer: Buffer): Offer[] => (buffer.kind === 'server' || chat.encryption.encrypts(buffer) ? [] : chat.bots.offers(chat.placeOf(buffer), isOwnCommand));
 
 /** Whose command it is, and what that is worth. */
 const from = ({ bot }: Offer): string => t(bot.marked ? 'bots.from' : 'bots.fromUnmarked', { nick: bot.nick });

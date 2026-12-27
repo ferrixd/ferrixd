@@ -93,9 +93,9 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **Vendor features need ferrixd-aware clients.** Calls (`ferrix.chat/calls`)
   and encrypted uploads are usable in the first-party web client; other
   clients cannot join calls and see encrypted uploads as links (opened by
-  the viewer page only while the web client is served). The key directory
-  (`ferrix.chat/e2ee`) needs a client implementation — the first-party web
-  client does not use it.
+  the viewer page only while the web client is served). [Encrypted
+  messages](/guide/encryption#end-to-end-encryption-of-messages) show a placeholder in
+  other clients.
 - **Some lengths are not advertised.** User names are cut to 10 characters, and
   no ISUPPORT token says so.
 - **Third-party upload clients** cannot upload while
@@ -142,15 +142,19 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 
 ## Encryption and privacy
 
-- **No end-to-end encrypted messages** in ferrixd's own clients: the server
-  and its operator can read all messages, including direct messages and
-  their history.
+- **Messages are readable for the server** and its operator, including direct
+  messages and their history, unless a conversation is
+  [encrypted end to end](/guide/encryption#end-to-end-encryption-of-messages).
 - **Encrypted uploads** hide files from the upload store, not from the chat
-  server: the link with its key is in a chat message.
+  server: the link with its key is in a chat message (unless that is encrypted).
 - **E2EE call keys** can be substituted by a malicious server unless
   participants compare the safety code.
-- **The key directory** (`ferrix.chat/e2ee`) is experimental and not used by
-  any first-party client.
+- **Encrypted messages** are experimental and off by default. New devices see no
+  older messages, a conversation can have at most 80 devices, and mentions in encrypted
+  channels cause no push. Nobody independent has reviewed the design.
+  [Threat model](/internals/message-encryption#threat-model)
+- **A message to an account that is away waits on one server**: the one the
+  sender uses. History is not copied between linked servers.
 - **No independent security audit** has been done yet; one is
   [prepared](/internals/security-assessment), not commissioned.
   [Security Reviews](/internals/security-reviews)

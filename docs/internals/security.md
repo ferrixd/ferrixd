@@ -84,8 +84,8 @@ plaintext never needs to touch a production config.
 - Decrypted content reaches the page only as `blob:` URLs of raster image,
   audio or video types; every other type (HTML, SVG, …) is a download, so
   a malicious encrypted file cannot run script in the server's origin.
-- The link (with its key) is part of a chat message: message
-  confidentiality against the server needs end-to-end encrypted messages.
+- The link (with its key) is part of a chat message. It is hidden from the
+  server only in an [encrypted conversation](/internals/message-encryption).
 
 ## Web Push
 
