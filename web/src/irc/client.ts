@@ -100,6 +100,21 @@ export interface NamedMode {
   letter: string | undefined;
 }
 
+/** Longest list in a `CAP REQ`, in bytes: the server repeats it in its answer,
+ * after its own name and my nick, in a line of 512 bytes. */
+const MAX_CAP_REQUEST = 400;
+
+/** `words` in as few lines of at most `max` characters as it takes. */
+function inLines(words: readonly string[], max: number): string[] {
+  const lines: string[] = [];
+  for (const word of words) {
+    const last = lines.at(-1);
+    if (last !== undefined && last.length + 1 + word.length <= max) lines[lines.length - 1] = `${last} ${word}`;
+    else lines.push(word);
+  }
+  return lines;
+}
+
 /** Batch types whose lines are processed individually when the batch ends. */
 const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport', 'obsidianirc/cmdslist']);
 /** One connection of a user in a `WHOIS` answer: a batch, and a tag with its
@@ -230,6 +245,8 @@ export class IrcClient {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private lastSeen = 0;
+  /** Requests for capabilities that are not answered yet. */
+  private capRequests = 0;
   private capListing = false;
   private scram: ScramSha256 | null = null;
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
@@ -686,6 +703,7 @@ export class IrcClient {
       this.state.value = 'registering';
       this.lastSeen = Date.now();
       this.capListing = true;
+      this.capRequests = 0;
       this.send('CAP', ['LS', '302']);
       this.send('NICK', [this.chosenNick.peek() ?? options.nick]);
       this.send('USER', [options.nick.toLowerCase().replace(/[^a-z0-9]/g, '') || 'web', '0', '*', options.realname ?? options.nick]);
@@ -1124,8 +1142,10 @@ export class IrcClient {
           if (c === 'draft/metadata-2') return !this.available.has('draft/metadata-3');
           return c !== 'sasl' || this.options?.credentials;
         });
-        if (request.length) this.send('CAP', ['REQ', request.join(' ')]);
-        else if (sub === 'LS') this.finishCap();
+        const lines = inLines(request, MAX_CAP_REQUEST);
+        if (this.capListing) this.capRequests += lines.length;
+        for (const line of lines) this.send('CAP', ['REQ', line]);
+        if (!lines.length && sub === 'LS') this.finishCap();
         break;
       }
       case 'ACK': {
@@ -1133,11 +1153,11 @@ export class IrcClient {
           if (cap.startsWith('-')) this.dropCap(cap.slice(1));
           else this.caps.add(cap);
         }
-        if (this.capListing) this.finishCap();
+        if (!more) this.capAnswered();
         break;
       }
       case 'NAK':
-        if (this.capListing) this.finishCap();
+        if (!more) this.capAnswered();
         break;
       case 'DEL':
         for (const cap of list.split(' ')) {
@@ -1146,6 +1166,11 @@ export class IrcClient {
         }
         break;
     }
+  }
+
+  /** One of our requests was answered; the last answer ends the negotiation. */
+  private capAnswered(): void {
+    if (this.capListing && --this.capRequests <= 0) this.finishCap();
   }
 
   private dropCap(cap: string): void {
