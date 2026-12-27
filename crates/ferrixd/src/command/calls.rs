@@ -10,7 +10,7 @@ use crate::calls::{
     Binding, CALL_ID_TAG, CALL_TAG, Call, GroupMode, JoinError, Participant, Privacy, Role,
 };
 use crate::config::ChannelLevel;
-use crate::e2ee::{DeviceRecord, PublishError};
+use crate::e2ee::{DATA_TAG, DeviceRecord, MAX_PIECE, PublishError, UPLOAD_TAG};
 
 /// What the `TAGMSG` handler should do after the call policy ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1506,18 +1506,30 @@ impl Session {
         crate::calls::finish_group(&self.server, &call.id, "ended", true);
     }
 
-    /// `KEYS <subcommand> …` — the E2EE key directory:
+    /// `KEYS <subcommand> …` — the E2EE key directory and mailbox:
     ///
     /// - `KEYS PUBLISH <device> :<json>` — publish/replace this account's
     ///   device bundle (`identity_key`, `signed_prekey`, `signature`, optional
     ///   `prekeys`); answered with `KEYS PUBLISHED <device> <prekeys>`;
     /// - `KEYS PREKEYS <device> <key> [<key>…]` — top up one-time prekeys;
-    /// - `KEYS DEVICES <account>` — `KEYS DEVICE <account> <device>
-    ///   <identity_key> <prekeys-left>` per device, then `KEYS ENDDEVICES`;
+    /// - `KEYS DEVICES <account> [<account>…]` — `KEYS DEVICE <account>
+    ///   <device> <identity_key> <prekeys-left>` per device, then `KEYS
+    ///   ENDDEVICES <account>`; from then on `KEYS CHANGED <account>` when
+    ///   they change;
     /// - `KEYS FETCH <account> <device>` — `KEYS BUNDLE <account> <device>
     ///   :<json>` with at most one one-time prekey, which is consumed;
-    /// - `KEYS REMOVE <device>` — withdraw one of this account's devices.
-    pub(super) fn cmd_keys(&mut self, params: &[&str]) {
+    /// - `KEYS REMOVE <device>` — withdraw one of this account's devices;
+    /// - `@+ferrix.chat/data=<base64url> KEYS DATA` — a piece of an upload.
+    ///   `PUBLISH` and `PREKEYS` take it with `@` as their value (it is
+    ///   decoded), `SEND` sends it. Without the tag the upload is discarded;
+    /// - `KEYS TO <account>/<device> …` — recipients of the next `SEND`;
+    /// - `KEYS SEND` — keep the upload for them: `KEYS SENT <id> <devices>`;
+    /// - `KEYS MAIL <device>` — `KEYS LETTER <device> <id> <sender> <n>/<m>`
+    ///   per piece, then `KEYS ENDMAIL <device> <+|.> <prekeys-left>` (`+`:
+    ///   there is more); from then on `KEYS WAITING <device>` for new ones;
+    /// - `KEYS ACK <device> <id> [<id>…]` — the device has these.
+    pub(super) fn cmd_keys(&mut self, msg: &Message<'_>) {
+        let params = msg.params.as_slice();
         if !self.server.cap_available(Cap::E2ee) {
             self.numeric(ERR_UNKNOWNCOMMAND, &["KEYS"], Some("Unknown command"));
             return;
@@ -1529,11 +1541,13 @@ impl Session {
         let rest = &params[1..];
         // Account and device names are echoed back as middle parameters, so
         // they must be single tokens (no space, no leading ':').
-        let echoed = rest
-            .get(..if sub == "FETCH" { 2 } else { 1 })
-            .unwrap_or(rest);
+        let echoed = match sub.as_str() {
+            "FETCH" => rest.get(..2).unwrap_or(rest),
+            "DEVICES" => rest,
+            _ => rest.get(..1).unwrap_or(rest),
+        };
         if std::iter::once(&sub.as_str())
-            .chain(echoed)
+            .chain(echoed.iter().filter(|_| sub != "TO"))
             .any(|p| p.is_empty() || p.starts_with(':') || p.contains(' '))
         {
             self.fail(
@@ -1550,12 +1564,206 @@ impl Session {
             "DEVICES" => self.keys_devices(rest),
             "FETCH" => self.keys_fetch(rest),
             "REMOVE" => self.keys_remove(rest),
+            "DATA" => self.keys_data(msg),
+            "TO" => self.keys_to(rest),
+            "SEND" => self.keys_send(),
+            "MAIL" => self.keys_mail(rest),
+            "ACK" => self.keys_ack(rest),
             other => self.fail(
                 "KEYS",
                 "INVALID_PARAMS",
                 &[other],
                 "Unknown KEYS subcommand",
             ),
+        }
+    }
+
+    /// `KEYS DATA`: collect a piece of an upload.
+    fn keys_data(&mut self, msg: &Message<'_>) {
+        if self.keys_account("DATA").is_none() {
+            return;
+        }
+        let Some(piece) = msg.tag(UPLOAD_TAG).flatten() else {
+            self.key_upload = crate::session::KeyUpload::default();
+            return;
+        };
+        if !crate::e2ee::is_base64url(piece)
+            || self.key_upload.data.len() + piece.len() > crate::e2ee::MAX_UPLOAD
+        {
+            self.key_upload = crate::session::KeyUpload::default();
+            self.fail(
+                "KEYS",
+                "INVALID_DATA",
+                &["DATA"],
+                "Not base64url, or the upload is too long",
+            );
+            return;
+        }
+        self.key_upload.data.push_str(piece);
+    }
+
+    /// The upload as text, if `value` stands for it (`@`); `value` itself
+    /// otherwise. `None` if the upload is not base64url of text.
+    fn keys_value(&mut self, value: &str) -> Option<String> {
+        if value != "@" {
+            return Some(value.to_owned());
+        }
+        let upload = std::mem::take(&mut self.key_upload);
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(upload.data)
+            .ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// `KEYS TO`: name devices the next `KEYS SEND` is for.
+    fn keys_to(&mut self, rest: &[&str]) {
+        if rest.is_empty() {
+            self.need_more_params("KEYS");
+            return;
+        }
+        if self.keys_account("TO").is_none() {
+            return;
+        }
+        for name in rest.iter().flat_map(|p| p.split_whitespace()) {
+            let device = crate::mailbox::parse_device(name)
+                .map(|(account, device)| (self.server.fold(&account), device));
+            match device {
+                Some(device) if self.key_upload.to.len() < crate::mailbox::MAX_RECIPIENTS => {
+                    self.key_upload.to.push(device);
+                }
+                Some(_) => {
+                    self.fail(
+                        "KEYS",
+                        "TOO_MANY_RECIPIENTS",
+                        &["TO"],
+                        "Too many devices for one message",
+                    );
+                    return;
+                }
+                None => {
+                    self.fail("KEYS", "INVALID_PARAMS", &["TO"], "Not an account/device");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `KEYS SEND`: put the upload in the mailbox of the devices named.
+    fn keys_send(&mut self) {
+        let Some(account) = self.keys_account("SEND") else {
+            return;
+        };
+        let upload = std::mem::take(&mut self.key_upload);
+        if upload.data.is_empty() || upload.to.is_empty() {
+            self.fail(
+                "KEYS",
+                "NOTHING_TO_SEND",
+                &["SEND"],
+                "Name the devices and upload the content first",
+            );
+            return;
+        }
+        if !self.server.keys.allow_fetch(self.entry.id) {
+            self.fail(
+                "KEYS",
+                "RATE_LIMITED",
+                &["SEND"],
+                "Too many key messages, try again later",
+            );
+            return;
+        }
+        // Whom it is for as the directory knows them now: a device removed
+        // meanwhile gets nothing.
+        let to: Vec<_> = upload
+            .to
+            .into_iter()
+            .filter(|(account, device)| self.server.keys.has_device(account, device))
+            .collect();
+        let (id, count) = self.server.send_key_mail(&account, &upload.data, to);
+        self.keys_reply("SENT", &[&id, &count.to_string()], None);
+    }
+
+    /// The device `rest` names, if it is one of this account.
+    fn keys_own_device(&mut self, sub: &str, rest: &[&str]) -> Option<crate::mailbox::Device> {
+        let Some(&device) = rest.first() else {
+            self.need_more_params("KEYS");
+            return None;
+        };
+        let account = self.keys_account(sub)?;
+        if !self.server.keys.has_device(&account, device) {
+            self.fail("KEYS", "NO_SUCH_DEVICE", &[sub, device], "No such device");
+            return None;
+        }
+        Some((account, device.to_owned()))
+    }
+
+    /// `KEYS MAIL`: hand out what waits for a device of this account.
+    fn keys_mail(&mut self, rest: &[&str]) {
+        let Some(device) = self.keys_own_device("MAIL", rest) else {
+            return;
+        };
+        self.server.mailbox.listen(self.entry.id, device.clone());
+        let (letters, more) = self
+            .server
+            .mailbox
+            .waiting(&device, crate::e2ee::MAX_UPLOAD);
+        let mut lines = Vec::new();
+        for letter in &letters {
+            lines.extend(self.keys_pieces(
+                "LETTER",
+                &[&device.1, &letter.id, &letter.sender],
+                &letter.content,
+            ));
+        }
+        let left = self.server.keys.prekeys_left(&device.0, &device.1);
+        lines.push(
+            Line::server(self.server_name())
+                .command("KEYS")
+                .param("ENDMAIL")
+                .param(&device.1)
+                .param(if more { "+" } else { "." })
+                .param(&left.to_string())
+                .build(),
+        );
+        self.keys_send_lines(lines);
+    }
+
+    fn keys_ack(&mut self, rest: &[&str]) {
+        let Some(device) = self.keys_own_device("ACK", rest) else {
+            return;
+        };
+        self.server.acknowledge_key_mail(&device, &rest[1..]);
+    }
+
+    /// A long value as `KEYS <verb> <params…> <n>/<m>` lines, each with a
+    /// piece of it in [`DATA_TAG`].
+    fn keys_pieces(&self, verb: &str, params: &[&str], data: &str) -> Vec<bytes::Bytes> {
+        let total = data.len().div_ceil(MAX_PIECE).max(1);
+        (0..total)
+            .map(|n| {
+                let start = n * MAX_PIECE;
+                let piece = data
+                    .get(start..data.len().min(start + MAX_PIECE))
+                    .unwrap_or_default();
+                let mut line = Line::server(self.server_name()).command("KEYS").param(verb);
+                for p in params {
+                    line = line.param(p);
+                }
+                let line = line.param(&format!("{}/{total}", n + 1)).build();
+                crate::session::prepend_tag(&line, &format!("{DATA_TAG}={piece}"))
+            })
+            .collect()
+    }
+
+    /// Send a reply of many lines: as the client reads it if it does not fit
+    /// the send queue.
+    fn keys_send_lines(&self, lines: Vec<bytes::Bytes>) {
+        if lines.len() + 32 > self.conn.send_room() {
+            self.stream_reply(None, lines, None);
+            return;
+        }
+        for line in lines {
+            self.send_bytes(line);
         }
     }
 
@@ -1605,7 +1813,10 @@ impl Session {
         let Some(account) = self.keys_account("PUBLISH") else {
             return;
         };
-        let Ok(record) = serde_json::from_str::<DeviceRecord>(json) else {
+        let record = self
+            .keys_value(json)
+            .and_then(|json| serde_json::from_str::<DeviceRecord>(&json).ok());
+        let Some(record) = record else {
             self.keys_publish_error("PUBLISH", device, PublishError::Invalid);
             return;
         };
@@ -1632,11 +1843,19 @@ impl Session {
             return;
         };
         // Accept the keys space-separated in one trailing parameter as well.
-        let keys: Vec<&str> = keys.iter().flat_map(|k| k.split_whitespace()).collect();
+        let Some(keys) = self.keys_value(&keys.join(" ")) else {
+            self.keys_publish_error("PREKEYS", device, PublishError::Invalid);
+            return;
+        };
+        let keys: Vec<&str> = keys.split_whitespace().collect();
         match self.server.keys.add_prekeys(&account, device, &keys) {
             Ok(stored) => {
-                self.server
-                    .sync_device(&account, device, Some(&stored), stored.updated_ms);
+                if stored.has_local_keys() {
+                    self.server.save_device(&account, device, &stored);
+                } else {
+                    self.server
+                        .sync_device(&account, device, Some(&stored), stored.updated_ms);
+                }
                 self.keys_reply(
                     "PUBLISHED",
                     &[device, &stored.prekeys.len().to_string()],
@@ -1648,19 +1867,23 @@ impl Session {
     }
 
     fn keys_devices(&mut self, rest: &[&str]) {
-        let Some(&account) = rest.first() else {
+        if rest.is_empty() {
             self.need_more_params("KEYS");
             return;
-        };
-        let folded = self.server.fold(account);
-        for (device, identity, left) in self.server.keys.devices(&folded) {
-            self.keys_reply(
-                "DEVICE",
-                &[account, &device, &identity, &left.to_string()],
-                None,
-            );
         }
-        self.keys_reply("ENDDEVICES", &[account], None);
+        for &account in rest {
+            let folded = self.server.fold(account);
+            // Before the list, so that no change falls between the two.
+            self.server.keys.watch(self.entry.id, &folded);
+            for (device, identity, left) in self.server.keys.devices(&folded) {
+                self.keys_reply(
+                    "DEVICE",
+                    &[account, &device, &identity, &left.to_string()],
+                    None,
+                );
+            }
+            self.keys_reply("ENDDEVICES", &[account], None);
+        }
     }
 
     fn keys_fetch(&mut self, rest: &[&str]) {
@@ -1672,7 +1895,7 @@ impl Session {
             self.fail(
                 "KEYS",
                 "RATE_LIMITED",
-                &["FETCH"],
+                &["FETCH", account, device],
                 "Too many key fetches, try again later",
             );
             return;
@@ -1687,10 +1910,24 @@ impl Session {
             );
             return;
         };
-        self.server
-            .sync_device(&folded, device, Some(&updated), updated.updated_ms);
+        if let Some(updated) = updated {
+            if handed.has_local_keys() {
+                self.server.save_device(&folded, device, &updated);
+            } else {
+                self.server
+                    .sync_device(&folded, device, Some(&updated), updated.updated_ms);
+            }
+        }
         let json = serde_json::to_string(&handed).unwrap_or_default();
-        self.keys_reply("BUNDLE", &[account, device], Some(&json));
+        let params = [account, device];
+        // Too long for one line: in pieces, for whoever can read them.
+        let overhead = self.server_name().len() + account.len() + device.len() + 24;
+        if json.len() + overhead > crate::cap::MAX_LINE && self.caps().has(Cap::MessageTags) {
+            let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+            self.keys_send_lines(self.keys_pieces("BUNDLE", &params, &data));
+        } else {
+            self.keys_reply("BUNDLE", &params, Some(&json));
+        }
     }
 
     fn keys_remove(&mut self, rest: &[&str]) {

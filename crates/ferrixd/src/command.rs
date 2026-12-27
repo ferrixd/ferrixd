@@ -208,7 +208,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("TOKEN") => session.cmd_token(params),
         Some("SEARCH") => session.cmd_search(params),
         Some("CALL") => session.cmd_call(params),
-        Some("KEYS") => session.cmd_keys(params),
+        Some("KEYS") => session.cmd_keys(msg),
         Some("WEBPUSH") => session.cmd_webpush(params),
         Some("JOIN") => session.cmd_join(params),
         Some("PART") => session.cmd_part(params),
@@ -540,8 +540,8 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "KEYS",
         &[
-            "KEYS PUBLISH|PREKEYS|DEVICES|FETCH|REMOVE ...",
-            "The end-to-end encryption key directory (ferrix.chat/e2ee).",
+            "KEYS PUBLISH|PREKEYS|DEVICES|FETCH|REMOVE|DATA|TO|SEND|MAIL|ACK ...",
+            "The end-to-end encryption key directory and mailbox (ferrix.chat/e2ee).",
         ],
     ),
     (
@@ -872,7 +872,15 @@ fn render_stored_line(
     with_msgid: bool,
     concat: bool,
 ) -> Bytes {
-    let mut out = String::with_capacity(text.len() + 96);
+    // An encrypted message is replayed as it was sent: the ciphertext in its
+    // tag, and a text that says so.
+    let sealed = message
+        .kind
+        .is_message()
+        .then(|| crate::e2ee::stored_tag(&message.text))
+        .flatten();
+    let text = sealed.as_ref().map_or(text, |_| crate::e2ee::FALLBACK_TEXT);
+    let mut out = String::with_capacity(text.len() + 96 + sealed.as_ref().map_or(0, String::len));
     let mut wrote = false;
     let sep = |out: &mut String, w: &mut bool| {
         out.push(if *w { ';' } else { '@' });
@@ -903,6 +911,12 @@ fn render_stored_line(
         sep(&mut out, &mut wrote);
         out.push_str("account=");
         out.push_str(account);
+    }
+    if let Some(tag) = &sealed
+        && caps.has(Cap::MessageTags)
+    {
+        sep(&mut out, &mut wrote);
+        out.push_str(tag);
     }
     if message.bot && caps.has(Cap::MessageTags) {
         sep(&mut out, &mut wrote);
@@ -1010,7 +1024,7 @@ pub(crate) fn status_target(status: Option<bool>, channel: &str) -> String {
 /// too long for the wire continues it (`draft/multiline-concat`). `None`
 /// for a message that is one line.
 fn stored_lines(message: &StoredMessage) -> Option<Vec<(&str, bool)>> {
-    if !message.kind.is_message() {
+    if !message.kind.is_message() || crate::e2ee::stored_tag(&message.text).is_some() {
         return None;
     }
     let max = crate::history::line_text_max(
@@ -2496,10 +2510,19 @@ impl Session {
         // Any line: those without the cap get each as a message of its own.
         let ctcp = batch.lines.iter().any(|(line, _)| is_blocked_ctcp(line));
         if let Some(channel) = &batch_channel
-            && let Some((display, reason)) = self.channel_send_refusal(channel, ctcp)
+            && let Some((display, reason)) = self
+                .channel_send_refusal(channel, ctcp)
+                .or_else(|| self.encryption_refusal(channel, true, false))
         {
             if !batch.is_notice {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
+            }
+            return;
+        }
+        // A batch is never encrypted: an encrypted message is one line.
+        if batch_channel.is_none() && self.server.keys.config().required() {
+            if !batch.is_notice {
+                self.encryption_required("PRIVMSG", &batch.target);
             }
             return;
         }
@@ -3053,11 +3076,49 @@ impl Session {
         Some((data.name.clone(), reason))
     }
 
+    /// Refuse a private message that must be encrypted and is not.
+    fn encryption_required(&self, command: &str, target: &str) {
+        self.fail(
+            command,
+            "ENCRYPTION_REQUIRED",
+            &[target],
+            "This server accepts only end-to-end encrypted messages",
+        );
+    }
+
+    /// Why a message may not go to `channel` because it is not encrypted
+    /// (`plain`), or because it is (`sealed`).
+    fn encryption_refusal(
+        &self,
+        channel: &ChannelEntry,
+        plain: bool,
+        sealed: bool,
+    ) -> Option<(String, &'static str)> {
+        let reason = if plain && self.server.channel_requires_encryption(channel) {
+            "Cannot send to channel (+E: only end-to-end encrypted messages)"
+        } else if sealed && channel.data.lock().modes.anonymous {
+            // Its readers learn from the message itself who wrote it.
+            "Cannot send to channel (+a: an encrypted message names its sender)"
+        } else {
+            return None;
+        };
+        Some((channel.data.lock().name.clone(), reason))
+    }
+
     /// The identity a message of ours to `dest` is withheld from: the
     /// recipient's, if it silenced us (`SILENCE`).
     fn withheld_from(&self, dest: &ClientEntry, source_mask: &str) -> Option<String> {
         dest.silences(source_mask, self.server.info.casemapping)
             .then(|| self.server.client_dm_identity(dest))
+    }
+
+    /// Whether an encrypted message of ours to `folded`, under which nobody
+    /// is online, is kept for later: between two accounts, the other of
+    /// which has published encryption keys.
+    fn keeps_sealed(&self, folded: &str) -> bool {
+        self.account().is_some()
+            && self.server.accounts.exists(folded)
+            && !self.server.keys.devices(folded).is_empty()
     }
 
     fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
@@ -4414,6 +4475,20 @@ impl Session {
             }
             return;
         };
+        // An encrypted message is only its ciphertext: the text says that
+        // there is one, whatever the client wrote there, and other tags would
+        // tell the server more than it must know.
+        let sealed = client_tags
+            .as_deref()
+            .filter(|_| batch_ref.is_none() && self.server.cap_available(Cap::E2ee))
+            .and_then(crate::e2ee::sealed_value)
+            .map(str::to_owned);
+        let sealed = sealed.as_deref();
+        let client_tags = match sealed {
+            Some(value) => Some(format!("{}={value}", crate::e2ee::MESSAGE_TAG)),
+            None => client_tags,
+        };
+        let text = sealed.map_or(text, |_| crate::e2ee::FALLBACK_TEXT);
         crate::metrics::Metrics::incr(&self.server.metrics.messages_total);
         let command = if is_notice { "NOTICE" } else { "PRIVMSG" };
         let kind = if is_notice {
@@ -4478,8 +4553,9 @@ impl Session {
                 }
                 return;
             };
-            if let Some((display, reason)) =
-                self.channel_send_refusal(&channel, is_blocked_ctcp(text))
+            if let Some((display, reason)) = self
+                .channel_send_refusal(&channel, is_blocked_ctcp(text))
+                .or_else(|| self.encryption_refusal(&channel, sealed.is_none(), sealed.is_some()))
             {
                 if !is_notice {
                     self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
@@ -4514,7 +4590,11 @@ impl Session {
                 None => None,
             };
             // A plugin's rewrite fits the frame too.
-            let text = truncate_to(plugin_replacement.as_deref().unwrap_or(text), text_max);
+            // An encrypted message has no text to rewrite.
+            let text = match plugin_replacement.as_deref().filter(|_| sealed.is_none()) {
+                Some(replacement) => truncate_to(replacement, text_max),
+                None => text,
+            };
 
             // RFC 2811 `+a`: everyone — the sender's own echo and the history
             // included — sees the message as from the anonymous identity, with
@@ -4553,7 +4633,7 @@ impl Session {
                         account: account.clone(),
                         kind,
                         target: display.clone(),
-                        text: text.to_owned(),
+                        text: crate::e2ee::stored_text(text, sealed),
                     },
                     batch_ref.is_some(),
                 );
@@ -4672,6 +4752,12 @@ impl Session {
                 self.preview_link(&channel, &msgid, text, client_tags.as_deref());
             }
         } else {
+            if sealed.is_none() && self.server.keys.config().required() {
+                if !is_notice {
+                    self.encryption_required(command, target);
+                }
+                return;
+            }
             // Private messages reach plugins only when the operator opted in
             // via `expose_private_messages` (a privacy decision the plugin
             // author never makes); then they may veto or rewrite like any
@@ -4695,9 +4781,22 @@ impl Session {
                 None => None,
             };
             // A plugin's rewrite fits the frame too.
-            let text = truncate_to(plugin_replacement.as_deref().unwrap_or(text), text_max);
+            // An encrypted message has no text to rewrite.
+            let text = match plugin_replacement.as_deref().filter(|_| sealed.is_none()) {
+                Some(replacement) => truncate_to(replacement, text_max),
+                None => text,
+            };
             let folded = self.server.fold(target);
-            let (local, remote) = self.dm_destination(batch_ref, &folded);
+            let (mut local, mut remote) = self.dm_destination(batch_ref, &folded);
+            // Encrypted for an account, whatever nick it has at the moment,
+            // and also if it has none.
+            let kept = sealed.is_some()
+                && local.is_none()
+                && remote.is_none()
+                && self.keeps_sealed(&folded);
+            if kept {
+                (local, remote) = self.server.user_of_account(&folded);
+            }
             let Some(dest) = local else {
                 // Not local: relay to a remote user over the S2S link if known.
                 if let Some(remote) = remote {
@@ -4718,7 +4817,7 @@ impl Session {
                             account: account.clone(),
                             kind,
                             target: remote.nick.clone(),
-                            text: text.to_owned(),
+                            text: crate::e2ee::stored_text(text, sealed),
                         },
                         batch_ref.is_some(),
                     );
@@ -4777,6 +4876,54 @@ impl Session {
                     if !is_notice && let Some(away) = &remote.away {
                         self.numeric(RPL_AWAY, &[&remote.nick], Some(away));
                     }
+                } else if kept {
+                    // Nobody is there: the message waits in the history of
+                    // every server, as its keys do in the mailbox. The
+                    // account may log in anywhere.
+                    let sealed = sealed.unwrap_or_default();
+                    let message = StoredMessage {
+                        withheld_from: None,
+                        bot: is_bot,
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source_mask.clone(),
+                        account: account.clone(),
+                        kind,
+                        target: target.to_owned(),
+                        text: crate::e2ee::stored_text(text, Some(sealed)),
+                    };
+                    let relayed = crate::s2s::LinkMessage::KeptMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source_mask,
+                        account: account.clone().unwrap_or_default(),
+                        target: target.to_owned(),
+                        notice: is_notice,
+                        bot: is_bot,
+                        sealed: sealed.to_owned(),
+                    };
+                    self.server
+                        .keep_sealed_everywhere(message, sealed, &relayed.to_line());
+                    let mut event = Event::new(
+                        Line::user(&nick, &user, &host)
+                            .command(command)
+                            .param(target)
+                            .trailing(text)
+                            .body(),
+                    )
+                    .with_time(state::format_server_time(now_ms))
+                    .with_account(account.clone())
+                    .with_bot(is_bot)
+                    .with_oper(is_oper)
+                    .with_msgid(msgid);
+                    if let Some(tags) = client_tags {
+                        event = event.with_client_tags(tags);
+                    }
+                    if echo {
+                        self.deliver_self(&event);
+                    } else {
+                        self.deliver_siblings(&event);
+                    }
                 } else if !is_notice {
                     self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
                 }
@@ -4806,7 +4953,7 @@ impl Session {
                     account: account.clone(),
                     kind,
                     target: dest_nick.clone(),
-                    text: text.to_owned(),
+                    text: crate::e2ee::stored_text(text, sealed),
                 },
                 batch_ref.is_some(),
             );
@@ -4960,6 +5107,11 @@ impl Session {
         let Some(tagstr) = client_tag_string(msg) else {
             return; // no client tags to relay — nothing to do
         };
+        let tagstr = if self.server.cap_available(Cap::E2ee) {
+            crate::e2ee::without_plaintext(tagstr)
+        } else {
+            tagstr
+        };
         if self.call_policy(msg, target) == calls::CallVerdict::Done {
             return;
         }
@@ -5000,7 +5152,15 @@ impl Session {
             };
             // The same rules as for PRIVMSG: tags are shown to the channel
             // and hold text, so whoever may not speak may not send them.
-            if let Some((display, reason)) = self.channel_send_refusal(&channel, false) {
+            if let Some((display, reason)) =
+                self.channel_send_refusal(&channel, false).or_else(|| {
+                    self.encryption_refusal(
+                        &channel,
+                        crate::e2ee::tags_are_plaintext(&tagstr),
+                        crate::e2ee::sealed_value(&tagstr).is_some(),
+                    )
+                })
+            {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
                 return false;
             }
@@ -5060,6 +5220,10 @@ impl Session {
                 Some((msgid.as_str(), now_ms)),
             );
         } else {
+            if self.server.keys.config().required() && crate::e2ee::tags_are_plaintext(&tagstr) {
+                self.encryption_required("TAGMSG", target);
+                return false;
+            }
             if part.is_none() && !self.plugins_pass_tags(&nick, target, target, &tagstr, true) {
                 return false;
             }
@@ -9485,20 +9649,17 @@ impl Session {
                     Cap::MessageRedaction,
                     Some(self.entry.id),
                 );
-                if self.caps().has(Cap::MessageRedaction) {
-                    self.deliver_self(&event);
-                }
+                // (This user's devices are asked one by one.)
+                self.deliver_own_capped(&event, true, Cap::MessageRedaction);
             }
             self.server
-                .propagate_redact(self.entry.id, &display, msgid, reason, &removed);
+                .propagate_redact(self.entry.id, &display, msgid, reason, &removed, None);
         } else {
             // A direct message: history lives under the symmetric pair key, and
             // only the author may redact.
             let folded_target = self.server.fold(target);
-            let pair = pair_key(
-                &self.server.dm_identity(&self.entry.nick()),
-                &self.server.dm_identity_lookup(target),
-            );
+            let party = self.server.dm_identity_lookup(target);
+            let pair = pair_key(&self.server.dm_identity(&self.entry.nick()), &party);
             // In the conversation's history order (see the channel case).
             let server = self.server.clone();
             let _order = server.history_order(&pair);
@@ -9525,27 +9686,41 @@ impl Session {
                 // Removed meanwhile by another REDACT: still named.
                 removed.push(stored);
             }
+            let sealed = removed.iter().any(|m| crate::e2ee::is_sealed(m));
+            let sealed_for = party.strip_prefix("a:").filter(|_| sealed);
+            let recipients = self.server.redaction_recipients(target, sealed_for);
             for shown in removed.iter().map(|m| m.msgid.as_str()) {
-                let mut line = Line::user(&nick, &user, &host)
-                    .command("REDACT")
-                    .param(target)
-                    .param(shown);
-                if !reason.is_empty() {
-                    line = line.trailing(reason);
+                let event_to = |to: &str| {
+                    let mut line = Line::user(&nick, &user, &host)
+                        .command("REDACT")
+                        .param(to)
+                        .param(shown);
+                    if !reason.is_empty() {
+                        line = line.trailing(reason);
+                    }
+                    self.event(line.body())
+                };
+                let event = event_to(target);
+                for dest in recipients.iter().filter(|d| d.id != self.entry.id) {
+                    let to = dest.nick();
+                    let event = if self.server.fold(&to) == folded_target {
+                        &event
+                    } else {
+                        &event_to(&to)
+                    };
+                    deliver::to_client_capped(dest, event, Cap::MessageRedaction);
                 }
-                let event = self.event(line.body());
-                if let Some(dest) = self.server.find_client(&folded_target)
-                    && dest.id != self.entry.id
-                    && dest.caps().has(Cap::MessageRedaction)
-                {
-                    deliver::to_client(&dest, &event);
-                }
-                if self.caps().has(Cap::MessageRedaction) {
-                    self.deliver_self(&event);
-                }
+                // (This user's devices are asked one by one.)
+                self.deliver_own_capped(&event, true, Cap::MessageRedaction);
             }
-            self.server
-                .propagate_redact(self.entry.id, target, msgid, reason, &removed);
+            self.server.propagate_redact(
+                self.entry.id,
+                target,
+                msgid,
+                reason,
+                &removed,
+                sealed_for,
+            );
         }
     }
 
@@ -9884,8 +10059,10 @@ impl Session {
     /// Tell co-members with `account-notify` that this client's login state
     /// changed: `:nick!user@host ACCOUNT <account|*>`.
     fn announce_account(&mut self, account: Option<&str>) {
-        // A passkey challenge belongs to the login that asked for it.
+        // A passkey challenge belongs to the login that asked for it, and so
+        // does what it uploaded for others.
         self.passkey_reg = None;
+        self.key_upload = crate::session::KeyUpload::default();
         match account {
             Some(account) => self.load_profile(account),
             None => self.unload_profile(),

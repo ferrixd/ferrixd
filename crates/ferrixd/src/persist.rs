@@ -1124,11 +1124,25 @@ mod tests {
             .len()
     }
 
+    /// Open the database and close it again. The writer closes it on its own
+    /// thread, and locks it for a moment: this waits until that is done.
+    #[allow(clippy::unwrap_used)]
+    fn start_and_stop(path: &std::path::Path) {
+        let (_, sink) = open(&path.display().to_string(), 10).unwrap();
+        let progress = sink.progress().clone();
+        drop(sink);
+        let started = std::time::Instant::now();
+        while !progress.writer_stopped.load(Ordering::SeqCst) {
+            assert!(started.elapsed() < Duration::from_secs(30), "still open");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn an_old_database_is_indexed_on_first_open() {
         let (_dir, path) = pre_search_database();
-        let _ = open(&path.display().to_string(), 10).unwrap();
+        start_and_stop(&path);
         assert_eq!(needles(&path), 2);
     }
 
@@ -1149,10 +1163,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(needles(&path), 0, "the broken state finds nothing");
-        let _ = open(&path.display().to_string(), 10).unwrap();
+        start_and_stop(&path);
         assert_eq!(needles(&path), 2, "the next start repairs the index");
         // A complete index is not rebuilt again (and stays correct).
-        let _ = open(&path.display().to_string(), 10).unwrap();
+        start_and_stop(&path);
         assert_eq!(needles(&path), 2);
     }
 
@@ -1179,7 +1193,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(needles(&path), 1, "only the later message is found");
-        let _ = open(&path.display().to_string(), 10).unwrap();
+        start_and_stop(&path);
         assert_eq!(needles(&path), 3, "the next start indexes all of them");
     }
 

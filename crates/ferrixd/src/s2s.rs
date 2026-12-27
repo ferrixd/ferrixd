@@ -178,12 +178,16 @@ pub enum LinkMessage {
     /// `SREDACT <source> <target> <msgid> :<reason>` — a message redaction
     /// (draft/message-redaction). `target` is a channel display name or a nick;
     /// every server deletes the message from its history and tells capable
-    /// local clients.
+    /// local clients. The message tag `sealed` names the account that an
+    /// encrypted direct message was for: a server that has the message no more
+    /// could not tell, and the nick may be somebody else's by now. A server
+    /// that does not know the tag ignores it.
     Sredact {
         source: String,
         target: String,
         msgid: String,
         reason: String,
+        sealed_for: Option<String>,
     },
     /// `SMULTI +<msgid> <source> <target> <P|N> <time_ms> <tags|*>` — a
     /// `draft/multiline` message starts. Its lines follow as ordinary
@@ -322,6 +326,38 @@ pub enum LinkMessage {
         device: String,
         updated_ms: u64,
         record: String,
+    },
+    /// `SKMAIL <id> <time_ms> <account> :<account/device> …` — an encryption
+    /// handshake for these devices begins; `SKDATA` lines with its content
+    /// follow. Added in 1.17; older peers ignore it.
+    KeyMail {
+        id: String,
+        time_ms: u64,
+        sender: String,
+        recipients: String,
+    },
+    /// `SKDATA <id> <+|.> :<base64url>` — the next piece of the content of
+    /// a `SKMAIL`; `.` marks the last one.
+    KeyMailData {
+        id: String,
+        last: bool,
+        piece: String,
+    },
+    /// `SKACK <account/device> :<id> …` — the device has these handshakes.
+    KeyMailAck { device: String, ids: String },
+    /// `SKEPT <msgid> <time_ms> <source mask> <account> <target account>
+    /// <flags> :<ciphertext>` — an encrypted direct message for an account
+    /// nobody is logged in to: every server keeps it. `flags`: `n` a NOTICE,
+    /// `b` from a bot, `-` neither. Added in 1.17; older peers ignore it.
+    KeptMessage {
+        msgid: String,
+        time_ms: u64,
+        source: String,
+        account: String,
+        target: String,
+        notice: bool,
+        bot: bool,
+        sealed: String,
     },
     /// `SACCTDEL <account> <updated_ms> [<created_ms> [<id>]]` — the account
     /// was dropped. Added in 1.4. `of` says which one of that name: when it
@@ -680,8 +716,15 @@ impl LinkMessage {
                 target,
                 msgid,
                 reason,
+                sealed_for,
             } => Line::bare()
-                .command("SREDACT")
+                .command(&match sealed_for {
+                    Some(account) => format!(
+                        "@sealed={} SREDACT",
+                        ferrix_protocol::tags::escape_value(account)
+                    ),
+                    None => "SREDACT".to_owned(),
+                })
                 .param(source)
                 .param(target)
                 .param(msgid)
@@ -747,6 +790,53 @@ impl LinkMessage {
                 .param(device)
                 .param(&updated_ms.to_string())
                 .trailing(record)
+                .build(),
+            LinkMessage::KeyMail {
+                id,
+                time_ms,
+                sender,
+                recipients,
+            } => Line::bare()
+                .command("SKMAIL")
+                .param(id)
+                .param(&time_ms.to_string())
+                .param(sender)
+                .trailing(recipients)
+                .build(),
+            LinkMessage::KeyMailData { id, last, piece } => Line::bare()
+                .command("SKDATA")
+                .param(id)
+                .param(if *last { "." } else { "+" })
+                .trailing(piece)
+                .build(),
+            LinkMessage::KeyMailAck { device, ids } => Line::bare()
+                .command("SKACK")
+                .param(device)
+                .trailing(ids)
+                .build(),
+            LinkMessage::KeptMessage {
+                msgid,
+                time_ms,
+                source,
+                account,
+                target,
+                notice,
+                bot,
+                sealed,
+            } => Line::bare()
+                .command("SKEPT")
+                .param(msgid)
+                .param(&time_ms.to_string())
+                .param(source)
+                .param(account)
+                .param(target)
+                .param(match (notice, bot) {
+                    (true, true) => "nb",
+                    (true, false) => "n",
+                    (false, true) => "b",
+                    (false, false) => "-",
+                })
+                .trailing(sealed)
                 .build(),
             LinkMessage::AccountDrop {
                 account,
@@ -1027,6 +1117,34 @@ impl LinkMessage {
                 updated_ms: s(2)?.parse().ok()?,
                 record: s(3)?,
             }),
+            "SKMAIL" => Some(LinkMessage::KeyMail {
+                id: s(0)?,
+                time_ms: s(1)?.parse().ok()?,
+                sender: s(2)?,
+                recipients: s(3)?,
+            }),
+            "SKDATA" => Some(LinkMessage::KeyMailData {
+                id: s(0)?,
+                last: s(1)? == ".",
+                piece: s(2)?,
+            }),
+            "SKACK" => Some(LinkMessage::KeyMailAck {
+                device: s(0)?,
+                ids: s(1)?,
+            }),
+            "SKEPT" => {
+                let flags = s(5)?;
+                Some(LinkMessage::KeptMessage {
+                    msgid: s(0)?,
+                    time_ms: s(1)?.parse().ok()?,
+                    source: s(2)?,
+                    account: s(3)?,
+                    target: s(4)?,
+                    notice: flags.contains('n'),
+                    bot: flags.contains('b'),
+                    sealed: s(6)?,
+                })
+            }
             "SACCTDEL" => Some(LinkMessage::AccountDrop {
                 account: s(0)?,
                 updated_ms: s(1)?.parse().ok()?,
@@ -1172,6 +1290,11 @@ impl LinkMessage {
                 target: s(1)?,
                 msgid: s(2)?,
                 reason: s(3).unwrap_or_default(),
+                sealed_for: (msg.tags.iter())
+                    .find(|tag| tag.key == "sealed")
+                    .and_then(|tag| tag.value.as_deref())
+                    .filter(|account| !account.is_empty())
+                    .map(str::to_owned),
             }),
             "SRENAME" => Some(LinkMessage::Srename {
                 source: s(0)?,
@@ -1654,12 +1777,15 @@ mod tests {
             tags: "+draft/react=x;+draft/reply=m1".into(),
             origin: Some(("42F-00000000000000ff".into(), 1_720_000_000_456)),
         });
-        roundtrip(LinkMessage::Sredact {
-            source: "42BAAAAAA".into(),
-            target: "#global".into(),
-            msgid: "42F-00000000000000ff".into(),
-            reason: "oops".into(),
-        });
+        for sealed_for in [None, Some("bob".to_owned()), Some("a;b\\c".to_owned())] {
+            roundtrip(LinkMessage::Sredact {
+                source: "42BAAAAAA".into(),
+                target: "#global".into(),
+                msgid: "42F-00000000000000ff".into(),
+                reason: "oops".into(),
+                sealed_for,
+            });
+        }
         roundtrip(LinkMessage::Srename {
             source: "42BAAAAAA".into(),
             old: "#global".into(),
@@ -1712,6 +1838,18 @@ mod tests {
             updated_ms: 3,
             record: "{\"identity_key\":\"x\"}".to_owned(),
         });
+        for (notice, bot) in [(false, false), (true, false), (false, true), (true, true)] {
+            roundtrip(LinkMessage::KeptMessage {
+                msgid: "10A-1".to_owned(),
+                time_ms: 4,
+                source: "alice!~a@example.org".to_owned(),
+                account: "alice".to_owned(),
+                target: "bob".to_owned(),
+                notice,
+                bot,
+                sealed: "1:AAEAAh".to_owned(),
+            });
+        }
         roundtrip(LinkMessage::NickHold {
             nick: "alice".to_owned(),
             secs: 60,

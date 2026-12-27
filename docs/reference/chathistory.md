@@ -97,7 +97,9 @@ Live messages can arrive between the lines of a long answer. They are newer than
 answer: a reaction taken back live stays away, even if the answer still has it.
 :::
 
-`SEARCH` answers have no context messages.
+`SEARCH` answers have no context messages. Neither are encrypted reactions: the server
+cannot tell which message they belong to. They come in their own place, with
+`draft/event-playback`.
 
 ## Errors (`standard-replies`)
 

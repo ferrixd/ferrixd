@@ -18,6 +18,7 @@ import type { AccountEvents } from './account-settings';
 import { openBots } from './channel-bots';
 import { askForKey, openChannelSettings } from './channel-settings';
 import { openChannels } from './channels';
+import { lockButton } from './encryption';
 import { memberList } from './members';
 import { messagePane } from './messages';
 import { openSearch } from './search';
@@ -308,7 +309,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     offline.hidden = state === 'connected' || !wasConnected;
     offline.lastElementChild!.textContent = t(state === 'disconnected' ? 'state.offline' : 'state.recovering');
   });
-  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reason, reconnect, calling, searchButton, manageButton, membersButton, leaveButton);
+  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reason, reconnect, calling, lockButton(scope, chat, () => active.value), searchButton, manageButton, membersButton, leaveButton);
 
   // ----- members ------------------------------------------------------------
 
@@ -406,6 +407,8 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   // ----- settings -----------------------------------------------------------
 
   const settings = h('dialog', { class: 'settings', 'aria-label': t('settings.heading') });
+  chat.encryption.onSettings = () => openSettings('security');
+  scope.onCleanup(() => (chat.encryption.onSettings = null));
   let trap: ReturnType<typeof trapFocus> | null = null;
   let settingsScope: Scope | null = null;
   const openSettings = (tab?: SettingsTab) => {

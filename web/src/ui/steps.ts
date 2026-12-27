@@ -42,6 +42,8 @@ function workflow(scope: Scope, chat: Chat, buffer: Buffer, line: Line, flow: Si
     if (!sent) chat.toast(t('chat.notSent'), 'error');
     return sent;
   };
+  // (Only a text says something; the buttons name a step.)
+  const kept = () => chat.keptFromBots(buffer.name.peek());
   const name = h('strong', {}, nick);
   const about = h('span', { class: 'steps-about' });
   const list = h('ol', { class: 'steps' });
@@ -52,6 +54,7 @@ function workflow(scope: Scope, chat: Chat, buffer: Buffer, line: Line, flow: Si
     const text = field.value.trim();
     // What is not sent stays in the field.
     if (new TextEncoder().encode(text).length > MAX_INPUT) chat.toast(t('steps.tooLong'), 'error');
+    else if (text && kept()) chat.toast(kept()!, 'error');
     else if (text && tell('input', id, text)) field.value = '';
   } }, field, h('button', { type: 'submit', class: 'small' }, t('chat.send')));
   const details = h(
