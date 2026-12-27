@@ -7,6 +7,28 @@ before registration receive `451 ERR_NOTREGISTERED`.
 Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 **@** requires channel operator (context-dependent).
 
+## Which commands you can use
+
+A client with the capabilities `batch` and `obsidianirc/cmdslist`
+(<Maturity since="1.17" />) is told which of these commands its user can use now.
+After the welcome it gets the whole list, later only what changed:
+
+```irc
+:irc.example.org BATCH +abc obsidianirc/cmdslist
+@batch=abc :irc.example.org CMDSLIST +account +admin +away …
+:irc.example.org BATCH -abc
+```
+
+- `+` adds a command, `-` takes it away. Names are in lower case.
+- Commands of features that are off are missing: `CALL` without
+  [`[calls]`](/reference/config#calls-optional), for example. So is what only
+  works while connecting, such as `PASS`.
+- Operator commands are listed for operators whose
+  [class](/guide/operators#operator-classes) allows them.
+- Changes come when an operator status, the configuration (`REHASH`) or a
+  runtime setting changes the list.
+- The list says nothing about channel rights: `KICK` is listed for everyone.
+
 ## Connection & registration
 
 | Command | Who | Description |
@@ -53,6 +75,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `LIST [filters]` | | channel directory; `+s` channels hidden from non-members; `SAFELIST`; ELIST filters: `>n`/`<n` member counts, `C<n`/`C>n` creation age, `T<n`/`T>n` topic age (minutes), name masks and `!mask`; several names or filters are separated by commas. A long list is sent as fast as you read it |
 | `REGISTER <#chan>` | @ | register the channel to your account (founder, persisted topic/modes, auto-op) — [details](/guide/channels#channel-registration) |
 | `CHANNEL <#chan> ACCESS [LIST]` / `ACCESS ADD <account> <OP\|VOICE>` / `ACCESS DEL <account>` | | who gets `+o` or `+v` when joining your registered channel (founder; operators with `accounts`) — [details](/guide/channels#sharing-and-handing-over) |
+| `CHANNEL <#chan> BOT [LIST]` / `BOT ASK <nick> [:<why>]` / `BOT ADD <nick>` / `BOT DEL <nick>` / `BOT DENY <nick> [:<reason>]` | | the bots of the channel: members list them and ask, channel operators decide — [details](/guide/channel-bots) |
 | `CHANNEL <#chan> TRANSFER <account>` | | make another account the founder |
 | `CHANNEL <#chan> DROP`, `UNREGISTER <#chan>` | | end the registration |
 
@@ -97,6 +120,35 @@ Status-targeted messages are not recorded in the shared channel history.
 | `REDACT <target> <msgid> [:<reason>]` | | delete a sent message from history (`draft/message-redaction`); channel ops may redact anything, everyone else only their own (sent from the same account, or without one from the same `nick!user@host`); federated over S2S |
 | `RENAME <#old> <#new> [:<reason>]` | | rename a channel in place (`draft/channel-rename`, op-only); members, modes, topic, history, registration and read markers follow; non-supporting members get a PART/JOIN resync; the channel type (its prefix) cannot change (`CANNOT_RENAME`) |
 
+### WHOIS in batches
+
+A client with [`obby.world/whois`](/reference/capabilities) and `batch` gets the
+reply to `WHOIS`, up to and including `318`, in one batch per user:
+
+```text
+:irc.example.org BATCH +a obby.world/whois alice
+@batch=a :irc.example.org 311 alice alice ~alice host.example * :Alice
+@batch=a;obby.world/since=2026-12-26T10:00:00.000Z :irc.example.org BATCH +b obby.world/whois-session 1 2
+@batch=b :irc.example.org 378 alice alice :is connecting from ~alice@192.0.2.10 192.0.2.10
+@batch=b :irc.example.org 671 alice alice :is using a secure connection
+@batch=b :irc.example.org 317 alice alice 12 1798279200 :seconds idle, signon time
+@batch=a :irc.example.org BATCH -b
+…
+@batch=a :irc.example.org 318 alice alice :End of /WHOIS list
+:irc.example.org BATCH -a
+```
+
+- Each connection of the user has a batch of its own: its number, how many there
+  are, and since when it is connected. Inside are its address (`378`), its
+  encryption (`671`), the fingerprint of its client certificate (`276`) and its
+  idle time (`317`). `PING` and `PONG`, which clients send by themselves, do not
+  count for it.
+- Only the user and operators with the [`inspect` privilege](/guide/operators#operator-classes)
+  see the connections. Everyone else gets one `671` and `317` for the user, and
+  `320 … :is connected from 2 sessions` if there are several. To hide that number,
+  set [`[multiclient] whois_sessions = false`](/reference/config#multiclient-optional).
+- The connection that asks has the tag `ferrix.chat/this-connection`.
+- The connections of a user on another server are not shown.
 
 ### Metadata
 
@@ -160,6 +212,7 @@ differs with the old one:
 | `ACCOUNT LOGINTOKEN [REVOKE <token\|*>]` | | a 30-day "stay logged in" token, used as the SASL `PLAIN` password — [details](/guide/accounts#staying-logged-in-account-logintoken) |
 | `ACCOUNT RESET <account> [<code> <new password>]` | ○ | forgotten password: have a code sent to the account's address, then set a new password with it — [details](/guide/accounts#forgotten-password) |
 | `ACCOUNT TOKEN` | | a 12-hour bearer token for the HTTP endpoints (uploads) for sessions logged in without a password — [details](/guide/accounts#upload-tokens-account-token) |
+| `TOKEN GENERATE FILEHOST` | | a 15-minute bearer token for uploads only, for clients such as Obby — [details](/guide/uploads#obby) |
 | `OPER <name> <password>` | | authenticate as an IRC operator; the block's optional `hosts` list gates by hostmask/IP (491), then the password is checked (464/381). An unknown name answers 464, too |
 
 *(Both spellings of `REGISTER` — channel and account — are distinguished by
@@ -198,12 +251,12 @@ arrive as `FAIL <command> <code> [context] :<description>`; without the
 cap, the same content falls back to a server `NOTICE`. Commands whose
 specification requires standard replies (`BATCH`, `CHATHISTORY`,
 `MARKREAD`, `METADATA`, `REDACT`, `REGISTER`, `RENAME`, `SEARCH`,
-`VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. So does any
+`TOKEN`, `VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. So does any
 command that is not valid UTF-8 (`INVALID_UTF8`). The other codes ferrixd emits:
 
 | Command | Codes |
 | --- | --- |
-| `CHANNEL` | `NEED_MORE_PARAMS`, `NOT_REGISTERED`, `FOUNDER_REQUIRED`, `NO_SUCH_ACCOUNT`, `INVALID_LEVEL`, `ACCESS_FULL`, `NOT_LISTED`, `UNKNOWN_SUBCOMMAND` |
+| `CHANNEL` | `NEED_MORE_PARAMS`, `NOT_REGISTERED`, `FOUNDER_REQUIRED`, `NO_SUCH_ACCOUNT`, `INVALID_LEVEL`, `ACCESS_FULL`, `NOT_LISTED`, `UNKNOWN_SUBCOMMAND`; for `BOT`: `NOT_ON_CHANNEL`, `OPERATOR_REQUIRED`, `BOT_NOT_OFFERED`, `BOT_NOT_THERE`, `BOT_ALREADY_THERE`, `BOT_ALREADY_REQUESTED`, `BOT_REQUEST_DENIED`, `BOT_NOT_REQUESTED`, `BOT_OFFLINE`, `BOT_NOT_ADDED`, `BOT_NOT_REMOVED` |
 | `BATCH` | `INVALID_REFTAG`, `UNKNOWN_TYPE`, `TIMEOUT` (client-batch: the batch's lines are dropped); `MULTILINE_INVALID_TARGET`, `MULTILINE_INVALID`, `MULTILINE_MAX_LINES`, `MULTILINE_MAX_BYTES` |
 | `CHATHISTORY` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `INVALID_PARAMS` |
 | `SETNAME` | `INVALID_REALNAME`, `CANNOT_CHANGE_REALNAME` |
@@ -219,6 +272,7 @@ command that is not valid UTF-8 (`INVALID_UTF8`). The other codes ferrixd emits:
 | `REGISTER` | `NEED_MORE_PARAMS`, `COMPLETE_CONNECTION_REQUIRED`, `BAD_ACCOUNT_NAME`, `WEAK_PASSWORD`, `ACCOUNT_EXISTS`, `ALREADY_AUTHENTICATED`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
 | `VERIFY` | `NEED_MORE_PARAMS`, `INVALID_CODE`, `TEMPORARILY_UNAVAILABLE` |
 | `SEARCH` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `INTERNAL_ERROR` |
+| `TOKEN` | `UNKNOWN_COMMAND`, `UNKNOWN_SERVICE`, `ACCOUNT_REQUIRED`, `INTERNAL_ERROR` |
 | `TAGMSG` | `MSG_BLOCKED` (plugin veto); `INVALID_CALL`, `CALL_NOT_ALLOWED`, `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`, `ACCOUNT_REQUIRED`, `RATE_LIMITED` (call signalling) |
 | `CALL` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `NOT_ON_CHANNEL`, `NO_SUCH_CALL`, `CALL_NOT_ALLOWED`, `NOT_PERMITTED`, `ALREADY_ACTIVE`, `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`, `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`, `CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED`, `RELAY_UNAVAILABLE` (`ICE`, or a mesh `START`/`JOIN`, under `relay_only` without TURN) |
 | `WEBPUSH` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `MAX_REGISTRATIONS`, `INTERNAL_ERROR` |

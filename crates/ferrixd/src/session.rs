@@ -93,6 +93,9 @@ pub struct Session {
     /// Whether `RPL_ISUPPORT` has already been sent (draft/extended-isupport
     /// sends it during CAP negotiation; the registration burst then skips it).
     pub isupport_sent: bool,
+    /// This command may have changed which commands the client can use:
+    /// see [`Session::sync_commands`].
+    pub(crate) commands_changed: bool,
     /// When this connection's recent `SETNAME` changes happened (rate limit,
     /// see [`crate::command::SETNAME_BURST`]).
     pub setname_times: Vec<std::time::Instant>,
@@ -109,6 +112,9 @@ pub struct Session {
     /// [`MAX_IGNORED_BATCHES`]: when full, no new batch is opened until a
     /// close frees room (none is forgotten early).
     pub ignored_batches: std::collections::VecDeque<String>,
+    /// How many `PRIVMSG` and `NOTICE` lines of this session went out, and
+    /// were not refused or blocked.
+    pub messages_accepted: u64,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
     /// The history record of the multiline batch being delivered: its lines
@@ -172,6 +178,17 @@ pub struct MultilineBatch {
     /// and never to another that took the name meanwhile (see
     /// [`BoundTarget`]). `None` for a channel that did not exist then.
     pub bound: Option<BoundTarget>,
+    /// What a bot sends in it, if it is not of `draft/multiline`.
+    pub bot: Option<BotBatch>,
+}
+
+/// An inbound batch of `TAGMSG`s of a bot.
+#[derive(Debug)]
+pub struct BotBatch {
+    /// Which batch.
+    pub kind: crate::botcmds::BatchKind,
+    /// The client tags of each message.
+    pub messages: Vec<String>,
 }
 
 /// The channel or user a multiline batch was opened for.
@@ -395,11 +412,13 @@ impl Session {
             account_created_ms: None,
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
+            commands_changed: false,
             setname_times: Vec::new(),
             quit: None,
             first_command_received: false,
             multiline: None,
             ignored_batches: std::collections::VecDeque::new(),
+            messages_accepted: 0,
             multiline_send: None,
             multiline_history: None,
             label: RefCell::new(None),
@@ -514,11 +533,13 @@ impl Session {
             .server
             .plugins()
             .map_or(0, |_| crate::plugin::MAX_TEXT_BYTES);
-        let lines = 2 + batch
-            .lines
-            .iter()
-            .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
-            .sum::<usize>();
+        let lines = 2
+            + batch
+                .lines
+                .iter()
+                .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
+                .sum::<usize>()
+            + batch.bot.as_ref().map_or(0, |bot| bot.messages.len());
         let links = self.multiline_links();
         (!links.is_empty()).then_some((links, lines))
     }
@@ -618,6 +639,10 @@ impl Session {
         let Command::Named(name) = msg.command else {
             return false;
         };
+        if multiline.bot.is_some() {
+            self.accumulate_bot(name, msg);
+            return true;
+        }
         let is_notice = name.eq_ignore_ascii_case("NOTICE");
         if !is_notice && !name.eq_ignore_ascii_case("PRIVMSG") {
             if multiline.failed {
@@ -691,6 +716,62 @@ impl Session {
         multiline.bytes += usize::from(!multiline.lines.is_empty() && !concat) + text.len();
         multiline.lines.push(((*text).to_owned(), concat));
         true
+    }
+
+    /// A message in the open batch of a bot: a `TAGMSG` to the batch's target
+    /// (for steps the target of the first one) with the tag it is about. Other
+    /// tags are ignored.
+    fn accumulate_bot(&mut self, command: &str, msg: &Message<'_>) {
+        let casemapping = self.server.info.casemapping;
+        let target = msg.params.first().copied().unwrap_or_default();
+        let bound = match &self.multiline {
+            Some(batch) if batch.target.is_empty() => self.bind_batch_target(target),
+            _ => None,
+        };
+        let Some(batch) = self.multiline.as_mut().filter(|b| !b.failed) else {
+            return;
+        };
+        let Some(bot) = &mut batch.bot else {
+            return;
+        };
+        if batch.target.is_empty() {
+            target.clone_into(&mut batch.target);
+            batch.bound = bound;
+        }
+        let value = msg.tag(bot.kind.tag()).flatten();
+        let problem = match value {
+            _ if !command.eq_ignore_ascii_case("TAGMSG") => "The batch may only contain TAGMSG",
+            _ if target.is_empty() => "A message has no target",
+            _ if casemapping.fold(target) != casemapping.fold(&batch.target) => {
+                "Every message goes to the target of the batch"
+            }
+            Some(value) => {
+                // base64: it stands in a tag as it is.
+                if value.is_empty()
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                {
+                    "The value must be base64"
+                } else if bot.messages.len() >= crate::botcmds::MAX_PARTS
+                    || batch.bytes + value.len() > crate::botcmds::MAX_BATCH_BYTES
+                {
+                    "The batch is too long"
+                } else {
+                    batch.bytes += value.len();
+                    bot.messages.push(format!("{}={value}", bot.kind.tag()));
+                    return;
+                }
+            }
+            None => "A message has not the tag of this batch",
+        };
+        batch.failed = true;
+        bot.messages = Vec::new();
+        let code = bot.kind.error();
+        let label = batch.label.take();
+        self.under_label(label, |this| {
+            this.fail("BATCH", code, &[], problem);
+        });
     }
 
     /// Take the active label away from the current command (its response is
@@ -862,7 +943,9 @@ impl Session {
     /// A multiclient user's other connections see it too (it is the user's
     /// own action, done from another device).
     pub fn deliver_self(&self, event: &crate::deliver::Event) {
-        self.emit(event.render_for(self.caps()));
+        if event.reaches(self.caps()) {
+            self.emit(event.render_for(self.caps()));
+        }
         self.deliver_siblings(event);
     }
 
@@ -874,7 +957,7 @@ impl Session {
             return;
         }
         for conn in self.entry.connections() {
-            if conn.id != self.conn.id {
+            if conn.id != self.conn.id && event.reaches(conn.own_caps()) {
                 conn.send_direct(event.render_for(conn.own_caps()));
             }
         }
@@ -1095,6 +1178,37 @@ impl Session {
         );
     }
 
+    /// Open a batch inside the open reply batch; the replies that follow
+    /// belong to it. `tag` goes on its opening line. Returns what
+    /// [`Session::close_nested_batch`] needs, `None` without an open batch.
+    #[must_use]
+    pub fn open_nested_batch(&self, kind: &str, params: &[&str], tag: &str) -> Option<String> {
+        let outer = self.reply_batch.borrow().clone()?;
+        let reference = self.server.history.next_msgid();
+        let mut line = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param(kind);
+        for param in params {
+            line = line.param(param);
+        }
+        self.emit(prepend_tag(&line.build(), tag));
+        *self.reply_batch.borrow_mut() = Some(reference);
+        Some(outer)
+    }
+
+    /// Close the innermost batch and go on in `outer`.
+    pub fn close_nested_batch(&self, outer: String) {
+        let Some(reference) = self.reply_batch.borrow_mut().replace(outer) else {
+            return;
+        };
+        self.send(
+            Line::server(self.server_name())
+                .command("BATCH")
+                .param(&format!("-{reference}")),
+        );
+    }
+
     /// The client's logged-in account name, if any.
     #[must_use]
     pub fn account(&self) -> Option<String> {
@@ -1277,6 +1391,7 @@ impl Session {
                 | "METADATA"
                 | "SEARCH"
                 | "WEBPUSH"
+                | "TOKEN"
         );
         // The setname spec defines `FAIL SETNAME` itself: a client that
         // negotiated `setname` handles it without `standard-replies`.
@@ -1456,6 +1571,8 @@ impl Session {
             self.server.apply_plugin_actions(outcome.actions);
         }
 
+        crate::botlist::show(self, None);
+
         // `[multiclient] rejoin`: back into the channels the account was in.
         if let Some(account) = &account
             && self.server.multiclient_policy().rejoin
@@ -1555,6 +1672,16 @@ impl Session {
             let server = self.server_name();
             self.send_bytes(crate::metadata::sync_later(server, &nick, "*ALL", 0));
         }
+        crate::botlist::show(self, None);
+    }
+
+    /// Tell the client which commands it can use now, if that may have
+    /// changed (`obsidianirc/cmdslist`). Runs after the answer to a command:
+    /// this is no part of it.
+    pub fn sync_commands(&mut self) {
+        if std::mem::take(&mut self.commands_changed) {
+            self.server.sync_commands(&self.entry);
+        }
     }
 
     /// The registration burst: 001–005, LUSERS and MOTD.
@@ -1643,6 +1770,7 @@ impl Session {
             self.close_reply_batch();
         }
         self.send_motd();
+        self.commands_changed = true;
     }
 
     /// `RPL_CHMODELIST` and `RPL_UMODELIST`: the names of all modes
@@ -1728,10 +1856,11 @@ impl Session {
         }
         // soju.im/filehost: where to upload files.
         if let Some(host) = self.server.filehost.get() {
-            tokens.push(format!(
-                "soju.im/FILEHOST={}",
-                isupport_value(&host.upload_url())
-            ));
+            let url = isupport_value(&host.upload_url());
+            tokens.push(format!("soju.im/FILEHOST={url}"));
+            // The same for Obby. `draft/FILEHOST` is not sent: there it
+            // means that anyone may upload without a login.
+            tokens.push(format!("obby.world/FILEHOST={url}"));
             // Whether uploads must be end-to-end encrypted (zero knowledge).
             tokens.push(format!(
                 "ferrix.chat/FILEHOST-E2EE={}",
@@ -1962,6 +2091,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
+            bot: None,
         }
     }
 

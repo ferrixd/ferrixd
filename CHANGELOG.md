@@ -13,6 +13,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draft/chathistory-context`, also when they are newer than the page. They do not
   count towards the limit. For clients with `message-tags`; `draft/event-playback`
   is no longer needed for reactions. The web client uses them.
+- **Commands of bots** (#303, `draft/bot-cmds`). A bot says which commands it has;
+  clients complete them, check the options, and show the answer with the call.
+  Works across linked servers. The web client offers them after `/`.
+- **Steps of bots** (#304, `draft/bot-tools`). A bot shows what it is doing before it
+  answers, and the person who asked or a channel operator can stop it, or allow or
+  refuse a step. Works across linked servers. The steps are not kept in the history.
+- **Bots in channels** (#305, `obby.world/channel-bots`). `offered_in` releases the bot of
+  a plugin for channels; their operators bring it in with `CHANNEL <#chan> BOT ADD`, and
+  members can ask for it. In registered channels it is there again after a restart. The
+  server tells clients which bots there are, with their commands. In the web client:
+  `/bots` and the channel settings.
+- **Plugin ABI 6**: the bot of a plugin has commands, too (`bot_commands`, hook
+  `ferrix_on_bot_command`). The server checks each call before the plugin sees it.
+  `bot_say` takes a `channel_context`. The bot also reports its steps (`bot_workflow`)
+  and gets the decisions of those who may decide (`ferrix_on_bot_action`). Older
+  plugins run unchanged.
+- **Uploads for Obby** (#308). With `[filehost]`, the server also names its upload
+  address as `obby.world/FILEHOST`, gives tokens for it with
+  `TOKEN GENERATE FILEHOST` (15 minutes, for uploads only), and takes the form
+  uploads that Obby sends. Obby cannot encrypt files the way ferrixd asks for, so it
+  needs `encryption = "optional"`.
+- **Clients learn which commands they can use** (#301). With
+  `obsidianirc/cmdslist` and `batch`, the server lists them after the welcome and
+  sends the changes when an operator status, the configuration or a runtime setting
+  changes them. The web client completes `/quote` with them and does not suggest its
+  own commands that the server does not offer.
+- **`WHOIS` shows each connection** (#302). With `obby.world/whois` and `batch`, a
+  reply is one batch, and every connection of a user has its own inside: address,
+  encryption, certificate, idle time. Only the user and operators with `inspect` see
+  them; others see how many there are, unless `[multiclient] whois_sessions` is off.
+  The web client lists your connected devices in Settings → Security → Devices.
+- **Previews of links** (#306), off by default. With `[link_previews]`, the server
+  reads the page a channel message links to and sends title, description and a small
+  copy of the picture. Readers' clients do not have to ask the site. The channel mode
+  `+W` switches previews off, and each user can hide them in the web client.
+  The server never asks itself, nor what `blocked_hosts` names.
 - **Modes with names** (#309, `draft/named-modes`). `PROP #chan +moderated` does what
   `MODE #chan +m` does. Clients with the capability get a list of all names, and mode
   changes with them; others and linked servers see `MODE` as before.
@@ -23,6 +59,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to that message. Other reactions keep their place.
 - A client with `draft/event-playback` but without `message-tags` no longer gets
   `TAGMSG` lines without their tags in the history.
+- The idle time in `WHOIS` and `ferrixd ctl clients` no longer starts anew with every
+  `PING` or `PONG`, which clients send by themselves (#302).
 
 ### Fixed
 

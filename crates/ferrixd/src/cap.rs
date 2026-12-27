@@ -74,6 +74,22 @@ pub enum Cap {
     OperTag,
     /// `draft/metadata-3` — metadata on users and channels.
     Metadata3,
+    /// `draft/bot-cmds` — commands of bots (see [`crate::botcmds`]).
+    BotCmds,
+    /// `draft/bot-tools` — the steps of bots at work (see [`crate::bottools`]).
+    BotTools,
+    /// `obby.world/channel-bots` — which bots a channel has (see
+    /// [`crate::botlist`]).
+    ChannelBots,
+    /// Not on the wire: the bots of plugins, which run in this process, learn
+    /// the ID of who sent a message ([`crate::deliver::SENDER_TAG`]). It is
+    /// not in [`Cap::ALL`], so nobody can ask for it.
+    SenderId,
+    /// `obsidianirc/cmdslist` — which commands the client can use.
+    CmdsList,
+    /// `obby.world/whois` — `WHOIS` replies as batches, with the user's
+    /// connections.
+    WhoisBatch,
     /// `draft/named-modes` — modes with names, and `PROP` to change them.
     NamedModes,
 }
@@ -116,6 +132,11 @@ impl Cap {
         Cap::E2ee,
         Cap::WebPush,
         Cap::OperTag,
+        Cap::BotCmds,
+        Cap::BotTools,
+        Cap::ChannelBots,
+        Cap::CmdsList,
+        Cap::WhoisBatch,
         Cap::NamedModes,
     ];
 
@@ -164,6 +185,12 @@ impl Cap {
             Cap::E2ee => "ferrix.chat/e2ee",
             Cap::WebPush => "draft/webpush",
             Cap::OperTag => "draft/oper-tag",
+            Cap::BotCmds => "draft/bot-cmds",
+            Cap::BotTools => "draft/bot-tools",
+            Cap::ChannelBots => "obby.world/channel-bots",
+            Cap::SenderId => "",
+            Cap::CmdsList => "obsidianirc/cmdslist",
+            Cap::WhoisBatch => "obby.world/whois",
             Cap::NamedModes => "draft/named-modes",
         }
     }
@@ -259,10 +286,19 @@ impl CapSet {
     /// Can a client with this set take what `cap` gates? Like [`Self::has`],
     /// but `draft/multiline` framing also needs `batch`: a client that
     /// negotiated only the former cannot read a `BATCH` line, so it is
-    /// treated as one without either and gets the lines one by one.
+    /// treated as one without either and gets the lines one by one. A batch of
+    /// one of the capabilities for bots consists of tags, so it needs
+    /// `message-tags` as well.
     #[must_use]
     pub const fn admits(self, cap: Cap) -> bool {
-        self.has(cap) && (!matches!(cap, Cap::Multiline) || self.has(Cap::Batch))
+        self.has(cap)
+            && match cap {
+                Cap::Multiline => self.has(Cap::Batch),
+                Cap::BotCmds | Cap::BotTools | Cap::ChannelBots => {
+                    self.has(Cap::Batch) && self.has(Cap::MessageTags)
+                }
+                _ => true,
+            }
     }
 
     /// Does this client get metadata, in either version's format?
@@ -707,8 +743,17 @@ mod tests {
             "the matrix needs exactly one `sts` row"
         );
 
+        // Names with the prefix that are not from IRCv3 have to say so.
+        let tracked = include_str!("../../../ci/ircv3-drafts.toml");
+        let from_elsewhere = |name: &str| {
+            tracked
+                .split("[[spec]]")
+                .any(|s| s.contains(&format!("name = \"{name}\"\n")) && s.contains("\nrepo = "))
+        };
         for (name, status, spec) in &matrix {
-            let expected: &[&str] = if name.starts_with("draft/") {
+            let expected: &[&str] = if from_elsewhere(name) {
+                &["vendor"]
+            } else if name.starts_with("draft/") {
                 &["draft", "proposed"]
             } else if name.contains('/') {
                 &["vendor"]

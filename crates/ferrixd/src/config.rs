@@ -83,6 +83,9 @@ pub struct Config {
     /// End-to-end encryption key directory (`ferrix.chat/e2ee`).
     #[serde(default)]
     pub e2ee: E2eeConfig,
+    /// Previews of the links in channel messages.
+    #[serde(default)]
+    pub link_previews: LinkPreviewConfig,
     /// Web Push notifications (`draft/webpush`, `soju.im/webpush`).
     #[serde(default)]
     pub webpush: WebPushConfig,
@@ -1297,6 +1300,63 @@ fn default_sfu_token_ttl() -> u64 {
     600
 }
 
+/// Previews of links (`[link_previews]`), see [`crate::preview`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPreviewConfig {
+    /// Read the pages that channel messages link to. The sites see this
+    /// server's address.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Previews one user may cause per minute.
+    #[serde(default = "default_previews_per_minute")]
+    pub per_minute: u32,
+    /// What is never asked: addresses, ranges, and names of hosts (`*` and
+    /// `?` stand for any text and character). This server is not, anyway.
+    #[serde(default)]
+    pub blocked_hosts: Vec<String>,
+    /// How long a preview is used again for the same link.
+    #[serde(default = "default_preview_cache_minutes")]
+    pub cache_minutes: u64,
+    /// Where copies of the pictures are kept; without it, previews have
+    /// none. Needs `[web]`, which serves them.
+    #[serde(default)]
+    pub image_dir: Option<PathBuf>,
+    /// The most bytes of pictures kept; the oldest go first.
+    #[serde(default = "default_preview_image_quota")]
+    pub image_quota_bytes: u64,
+    /// Delete pictures after this many days (0 = only at the quota).
+    #[serde(default = "default_preview_image_days")]
+    pub image_days: u64,
+}
+
+impl Default for LinkPreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            per_minute: default_previews_per_minute(),
+            blocked_hosts: Vec::new(),
+            cache_minutes: default_preview_cache_minutes(),
+            image_dir: None,
+            image_quota_bytes: default_preview_image_quota(),
+            image_days: default_preview_image_days(),
+        }
+    }
+}
+
+fn default_previews_per_minute() -> u32 {
+    6
+}
+fn default_preview_cache_minutes() -> u64 {
+    60
+}
+fn default_preview_image_quota() -> u64 {
+    256 * 1024 * 1024
+}
+fn default_preview_image_days() -> u64 {
+    30
+}
+
 /// Web Push notifications (`[webpush]`), see [`crate::webpush`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1401,6 +1461,10 @@ pub struct MulticlientConfig {
     /// restart).
     #[serde(default)]
     pub rejoin: bool,
+    /// Tell others in `WHOIS` how many connections a user has
+    /// (`obby.world/whois`).
+    #[serde(default = "default_true")]
+    pub whois_sessions: bool,
 }
 
 impl Default for MulticlientConfig {
@@ -1412,6 +1476,7 @@ impl Default for MulticlientConfig {
             always_on_expiry_secs: default_always_on_expiry(),
             auto_away_message: default_auto_away(),
             rejoin: false,
+            whois_sessions: true,
         }
     }
 }
@@ -1907,6 +1972,10 @@ pub struct BotConfig {
     /// `KILL`.
     #[serde(default = "default_true")]
     pub reconnect: bool,
+    /// Masks of the channels whose operators may bring it in, and out again,
+    /// with `CHANNEL <#channel> BOT ADD`.
+    #[serde(default)]
+    pub offered_in: Vec<String>,
 }
 
 fn default_bot_realname() -> String {
@@ -2916,6 +2985,22 @@ impl Config {
                 "[webpush] subject must be a mailto: or https:// URL".to_owned(),
             ));
         }
+        let no_host = |h: &&String| {
+            let named = h
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"/:@[]".contains(&b));
+            h.is_empty() || !(named || crate::mask::Cidr::parse(h).is_some())
+        };
+        if let Some(bad) = self.link_previews.blocked_hosts.iter().find(no_host) {
+            return Err(ConfigError::Invalid(format!(
+                "[link_previews] blocked_hosts: {bad:?} is not an address, a range or a host name"
+            )));
+        }
+        if self.link_previews.image_dir.is_some() && self.web.is_none() {
+            return Err(ConfigError::Invalid(
+                "[link_previews] image_dir needs a [web] listener".to_owned(),
+            ));
+        }
         if self.filehost.enabled {
             if self.web.is_none() {
                 return Err(ConfigError::Invalid(
@@ -3371,6 +3456,26 @@ mod tests {
             "x:99999",
         ] {
             assert!(HostPort::try_from(bad.to_owned()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn blocked_hosts_of_link_previews_are_checked() {
+        let with = |host: &str| {
+            let text = format!("{BASE}\n[link_previews]\nblocked_hosts = [{host:?}]");
+            Config::from_toml(&text)
+        };
+        for good in [
+            "203.0.113.0/24",
+            "2001:db8::/32",
+            "::1",
+            "*.intern.example.org",
+        ] {
+            assert!(with(good).is_ok(), "{good}: {:?}", with(good).err());
+        }
+        for bad in ["", "203.0.113.0/33", "https://a.b/", "a.b:443", "a b"] {
+            let err = with(bad).unwrap_err().to_string();
+            assert!(err.contains("blocked_hosts"), "{bad}: {err}");
         }
     }
 

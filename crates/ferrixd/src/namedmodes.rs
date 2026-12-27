@@ -234,6 +234,7 @@ mod tests {
         assert_eq!(by_name(true, "obsidianirc/noctcp"), None);
         assert!(advertised(true).contains(&"5:op=o".to_owned()));
         assert!(advertised(true).contains(&"4:noctcp=C".to_owned()));
+        assert!(advertised(true).contains(&"4:ferrix.chat/nolinkpreviews=W".to_owned()));
         assert!(advertised(false).contains(&"3:snomask=s".to_owned()));
     }
 

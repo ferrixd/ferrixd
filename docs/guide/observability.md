@@ -134,6 +134,7 @@ instead of on the human-readable `message` (which may be reworded):
 | `oper.up` / `oper.failed` | info / warn | `oper`, `mask` |
 | `oper.kill` / `oper.override` | info / warn | `oper`, `target`, `reason` / `oper`, `channel`, `change` (`SAMODE`, `SAJOIN`) |
 | `ban.added` / `ban.removed` / `ban.expired` | info | `kind` (`kline`, `gline`, `dline`), `mask`; `oper` unless it expired; `reason`, `affected` when added |
+| `channel.bot_added` / `channel.bot_removed` | info | `channel`, `nick`, `by` — a channel operator changed the [bots](/guide/channel-bots) |
 | `channel.oper_change` | info | `oper`, `channel`, `change` — an operator changed a registration |
 | `rehash` | info / warn | `oper`, `ok`, `err` |
 | `server.rehash` / `server.rehash_failed` | info / error | `cause` (`sighup`), `err` |

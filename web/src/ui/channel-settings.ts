@@ -5,14 +5,15 @@ import { formatDate } from '../dates';
 import { t } from '../i18n';
 import { type Ban, ban, bans, lift, loadModes } from '../moderation';
 import type { Buffer, Chat } from '../state';
+import { botSection } from './channel-bots';
 import { openSheet } from './dialog';
 import { type Scope, h, icon } from './dom';
 
 /** The switches, in this order (`docs/reference/modes.md`). */
-const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C'] as const;
+const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C', 'W'] as const;
 /** Their names, if the server has names: a letter can mean something else there. */
 const NAMES: Record<string, (typeof SWITCHES)[number]> = {
-  inviteonly: 'i', moderated: 'm', noextmsg: 'n', topiclock: 't', secret: 's', private: 'p', noctcp: 'C',
+  inviteonly: 'i', moderated: 'm', noextmsg: 'n', topiclock: 't', secret: 's', private: 'p', noctcp: 'C', 'ferrix.chat/nolinkpreviews': 'W',
 };
 /** Not for operators of a channel, or not for most channels. */
 const HIDDEN = new Set(['ferrix.chat/quiet', 'ferrix.chat/anonymous']);
@@ -21,7 +22,9 @@ const HIDDEN = new Set(['ferrix.chat/quiet', 'ferrix.chat/anonymous']);
  * (`named`), and the label. Those we do not know are shown with their name. */
 function switchesOf(chat: Chat): { mode: string; named: boolean; label: string }[] {
   const names = [...chat.client.modeNames].filter(([, { type }]) => type === 4);
-  if (!names.length) return SWITCHES.map((mode) => ({ mode, named: false, label: t(`channel.mode_${mode}`) }));
+  // (Not every server has link previews to switch off.)
+  const offered = SWITCHES.filter((mode) => mode !== 'W' || chat.client.isupport.get('CHANMODES')?.includes('W'));
+  if (!names.length) return offered.map((mode) => ({ mode, named: false, label: t(`channel.mode_${mode}`) }));
   const order = (name: string) => (name in NAMES ? SWITCHES.indexOf(NAMES[name]!) : SWITCHES.length);
   return names
     .filter(([name]) => !HIDDEN.has(name))
@@ -122,7 +125,7 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
       void add(false);
     } }, h('div', { class: 'field' }, h('label', { for: 'channel-ban' }, t('channel.addBan')), h('div', { class: 'row' }, who, h('button', { type: 'submit' }, t('moderation.ban')), h('button', { type: 'button', onclick: () => void add(true) }, t('moderation.mute'))), h('p', { class: 'muted small', id: 'channel-ban-help' }, t('channel.banHelp')))),
   );
-  const sheet = openSheet(t('channel.heading', { channel: name }), 'channel-settings', () => [form, banSection], owner);
+  const sheet = openSheet(t('channel.heading', { channel: name }), 'channel-settings', ({ scope }) => [form, botSection(chat, buffer, scope), banSection], owner);
   let open = true;
   sheet.scope.onCleanup(() => (open = false));
 

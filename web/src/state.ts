@@ -9,11 +9,15 @@ import { batch, effect, persistedSignal, signal, type Signal } from '@bquery/bqu
 import { isCallFailure } from './calls/codes';
 import { plainError } from './errors';
 import { type Cursor, type Gap, HISTORY_CONTEXT, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
+import { type BotNews, readBotNews } from './channelbots';
+import { BOT_CMDS, Bots, CALL_ERROR, type Place, callError, readCall } from './botcmds';
+import { Workflows } from './bottools';
 import { t } from './i18n';
 import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
-import { type Message, formatTime, parseTime } from './irc/message';
+import { type Message, formatTime, parseTime, replyTag } from './irc/message';
 import { Presence } from './presence';
+import { type LinkPreview, previewOf } from './preview';
 import { type SavedQueries, saveChannels, saveKeys, saveQueries, savedChannels, savedKeys, savedQueries } from './remember';
 import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone } from './irc/split';
 import { Profiles } from './profiles';
@@ -56,6 +60,15 @@ export interface Line {
   redacted: boolean;
   /** A voice message's duration and waveform (`+ferrix.chat/voice`). */
   voice?: VoiceMeta;
+  /** The ID of a call of a bot's command: answers point to it, but the
+   * server does not keep it. */
+  call?: string;
+  /** Only the user sees this in the channel: between them and a bot. */
+  whisper?: boolean;
+  /** Stands for the work of a bot that no message here started. */
+  work?: string;
+  /** What the server says about a link in it. */
+  preview?: LinkPreview;
 }
 
 /** A message of ours on its way: shown below the conversation until the
@@ -177,6 +190,8 @@ export class Buffer {
   start: Cursor | null = null;
   end: Cursor | null = null;
   readonly loose = new LooseReactions();
+  /** Previews whose message is not loaded (yet), by its ID. */
+  readonly previews = new Map<string, LinkPreview>();
   /** The newest messages are to be loaded once the request that is out has
    * its answer. */
   latestNext = false;
@@ -310,6 +325,17 @@ export class Buffer {
     if (waiting?.some((l) => l.msgid === key)) this.newer.value = waiting.map(change);
   }
 
+  /** Show a preview with its message, or keep it until that is loaded. */
+  setPreview(target: string, preview: LinkPreview): void {
+    if (this.holds(target)) {
+      this.update(target, (l) => ({ ...l, preview }));
+      return;
+    }
+    this.previews.set(target, preview);
+    const oldest = this.previews.keys().next().value;
+    if (this.previews.size > MAX_MEANWHILE && oldest !== undefined) this.previews.delete(oldest);
+  }
+
   setTyping(nick: string, active: boolean): void {
     clearTimeout(this.typingTimers.get(nick));
     const others = this.typing.peek().filter((n) => n !== nick);
@@ -413,8 +439,15 @@ export class Chat {
   private readonly reactSeen = new Map<string, number>();
   private readonly joinSeen = new Map<string, number>();
 
+  readonly bots: Bots;
+  /** The last thing the server said about the bots of a channel. */
+  readonly botNews: Signal<BotNews | null> = signal(null);
+  readonly work: Workflows;
+
   constructor(readonly client: IrcClient) {
     this.profiles = new Profiles(client);
+    this.bots = new Bots(client);
+    this.work = new Workflows(client);
     this.ignored = new IgnoreList(client);
     this.presence = new Presence(client, () => this.buffers.peek());
     this.server = this.buffer('*', 'server');
@@ -443,6 +476,8 @@ export class Chat {
   /** The connection closed: nothing asked on it is answered any more. */
   private connectionGone(): void {
     this.presence.reset();
+    this.bots.reset();
+    this.work.reset();
     this.joining.clear();
     this.caughtUp = false;
     for (const { buffer, id } of this.sending.values()) this.outgoingUnconfirmed(buffer, id);
@@ -660,7 +695,21 @@ export class Chat {
     const line = this.lineOf(msg);
     // The history does not keep what was not for everybody.
     if (line && this.wholeChannel(msg.params[0] ?? '') !== msg.params[0]) delete line.msgid;
-    return line && { buffer: this.targetBuffer(msg), line };
+    if (!line) return null;
+    const answered = this.answerOf(msg, line);
+    return { buffer: answered ?? this.targetBuffer(msg), line };
+  }
+
+  /** The channel in which `line`, sent to me alone, answers a call of mine. */
+  private answerOf(msg: Message, line: Line): Buffer | null {
+    const place = this.bots.placeOf(line.replyTo);
+    if (place === undefined || line.self) return null;
+    const error = msg.tags[CALL_ERROR];
+    if (error) line.text = callError(error, line.text);
+    const buffer = this.find(place);
+    if (!buffer || buffer.kind !== 'channel' || !this.me(msg.params[0]) || !buffer.members.peek().has(this.client.fold(line.nick))) return null;
+    line.whisper = true;
+    return buffer;
   }
 
   private lineOf(msg: Message): Line | null {
@@ -827,11 +876,18 @@ export class Chat {
    * by itself (a token among them, which is nobody's to read). */
   private noted(msg: Message, params: string[]): void {
     if (asked(msg.tags.label) || (params[0] === 'ACCOUNT' && /TOKEN/.test(params[1] ?? ''))) return;
+    const news = readBotNews(params);
+    if (news) {
+      this.botNews.value = news;
+      this.info(news.text, 'info', this.find(news.channel) ?? this.server);
+      return;
+    }
     this.info(params.at(-1) ?? '');
   }
 
   /** A message or notice. */
   private spoken(msg: Message): void {
+    this.worked(msg);
     const out = this.messageLine(msg);
     if (!out) return;
     out.buffer.setTyping(out.line.nick, false);
@@ -881,6 +937,7 @@ export class Chat {
     // An unset profile key is an empty field, not an error: the
     // profile store clears it (see `Profiles`).
     if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET') return;
+    if (p[0] === 'CHANNEL' && p[1]?.startsWith('BOT_')) this.botNews.value = { channel: p[2] ?? '', text: '' };
     if (p[0] === 'CHATHISTORY') {
       for (const b of this.buffers.peek()) if (b.loadingHistory.peek() && p.some((x) => this.key(x) === this.key(b.name.peek()))) b.setLoading('failed');
     }
@@ -888,10 +945,15 @@ export class Chat {
     this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
   }
 
-  /** A typing notice or a reaction. */
+  /** A typing notice, a reaction, or the preview of a link. */
   private tagged(msg: Message): void {
     // Call signalling is the call manager's, never a conversation.
-    if ('+ferrix.chat/call' in msg.tags) return;
+    if ('+ferrix.chat/call' in msg.tags || this.bots.heard(msg)) return;
+    if (this.called(msg)) return;
+    this.worked(msg);
+    const found = previewOf(msg);
+    if (found) this.targetBuffer(msg).setPreview(found.target, found.preview);
+    if (!['+typing', '+draft/react', '+draft/unreact'].some((tag) => tag in msg.tags)) return;
     const buffer = this.targetBuffer(msg);
     const nick = msg.source?.name ?? '';
     const typing = msg.tags['+typing'];
@@ -900,6 +962,51 @@ export class Chat {
     const unreact = msg.tags['+draft/unreact'];
     const target = replyTag(msg.tags);
     if ((react || unreact) && target) this.reaction(msg, buffer, target, react, unreact);
+  }
+
+  /** A bot says what it is doing. It stands under the message that started
+   * it, or on a line of its own. */
+  private worked(msg: Message): void {
+    // (My own signals to a bot come back, too.)
+    if (!('+draft/bot-tools' in msg.tags) || this.me(msg.source?.name)) return;
+    const buffer = this.targetBuffer(msg);
+    this.work.heard(msg, this.key(buffer.name.peek()), (trigger) => {
+      const lines = [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])];
+      if (trigger && lines.some((l) => l.msgid === trigger || l.call === trigger)) return trigger;
+      const line = this.line(msg, 'action', t('steps.works'));
+      delete line.msgid;
+      line.highlight = false;
+      line.work = line.key;
+      this.deliver(buffer, line);
+      return line.key;
+    });
+  }
+
+  /** Somebody, maybe me, called a command of a bot: it reads like a message,
+   * but the server does not keep it. */
+  private called(msg: Message): boolean {
+    const call = readCall(msg);
+    if (!call) return false;
+    const line = this.line(msg, 'privmsg', call.text);
+    delete line.msgid;
+    line.highlight = false;
+    if (msg.tags.msgid) line.call = msg.tags.msgid;
+    let buffer = this.targetBuffer(msg);
+    if (line.self && buffer.kind === 'query' && call.channel) {
+      buffer = this.find(call.channel) ?? buffer;
+      line.whisper = buffer.kind === 'channel';
+    }
+    if (line.self) this.bots.called(line.call, buffer.name.peek());
+    this.deliver(buffer, line);
+    return true;
+  }
+
+  /** `buffer` as a place to call commands in. */
+  placeOf(buffer: Buffer): Place {
+    const { fold } = this.client;
+    const name = buffer.name.peek();
+    const channel = buffer.kind === 'channel';
+    return { name, channel, has: (nick) => (channel ? buffer.members.peek().has(fold.call(this.client, nick)) : this.key(nick) === this.key(name)) };
   }
 
   /** The key we have for `channel` is wrong, or there is none yet. */
@@ -955,6 +1062,7 @@ export class Chat {
       });
       // A new membership: reactions seen before it are not this user's.
       this.joinSeen.set(`${this.key(channel)}\0${this.client.fold(nick)}`, this.reactSeq);
+      this.bots.arrived(msg, channel);
       buffer.add([this.line(msg, 'join', '')], false);
     }
   }
@@ -983,6 +1091,8 @@ export class Chat {
         buffer.add([this.line(msg, 'quit', p[0] ?? '')], false);
       }
     }
+    this.bots.forget(nick);
+    this.work.gone(nick);
   }
 
   /** Somebody changed their nick. */
@@ -992,6 +1102,8 @@ export class Chat {
     const to = p[0] ?? '';
     const folded = this.client.fold(from);
     this.ignored.renamed(from, to, msg.tags.account);
+    this.bots.renamed(from, to);
+    this.work.renamed(from, to);
     for (const buffer of this.buffers.peek()) {
       const member = buffer.members.peek().get(folded);
       if (member) {
@@ -1008,6 +1120,7 @@ export class Chat {
       this.byKey.delete(folded);
       this.byKey.set(this.client.fold(to), query);
       query.name.value = to;
+      this.work.moved(folded, this.client.fold(to));
       this.saveQueries();
       if (this.active.peek() === folded) this.active.value = this.client.fold(to);
     }
@@ -1049,6 +1162,7 @@ export class Chat {
       this.byKey.delete(oldKey);
       this.byKey.set(this.key(p[1] ?? ''), buffer);
       buffer.name.value = p[1] ?? '';
+      this.work.moved(oldKey, this.key(p[1] ?? ''));
       const key = this.keys.get(oldKey);
       if (key) {
         this.keys.delete(oldKey);
@@ -1068,6 +1182,7 @@ export class Chat {
     if (!buffer) return;
     const gone = msg.command === 'KICK' ? (p[1] ?? '') : (msg.source?.name ?? '');
     const reason = (msg.command === 'KICK' ? p[2] : p[1]) ?? '';
+    const away = this.me(gone) ? [...buffer.members.peek().keys()] : [this.client.fold(gone)];
     if (this.me(gone)) {
       buffer.joined.value = false;
       buffer.setMembers((m) => m.clear());
@@ -1079,6 +1194,10 @@ export class Chat {
     const line = this.line(msg, msg.command === 'KICK' ? 'kick' : 'part', reason);
     if (msg.command === 'KICK') line.text = kickText(gone, reason);
     buffer.add([line], false);
+    // Whoever is out of sight can hand on the nick without us knowing.
+    const here = (nick: string): boolean => this.buffers.peek().some((b) => b.members.peek().has(nick));
+    this.bots.keep(here);
+    for (const nick of away) if (!here(nick)) this.work.gone(nick);
   }
 
   /** The reactions of a renamed user in one conversation follow the nick. */
@@ -1324,12 +1443,20 @@ export class Chat {
       if (this.ignored.has(m.source?.name, m.tags.account)) continue;
       const line = this.storedLine(m);
       if (line) lines.push(line);
+      const found = previewOf(m);
+      if (found) buffer.setPreview(found.target, found.preview);
       const reaction = m.command === 'TAGMSG' ? reactionOf(m) : null;
       if (!reaction || !buffer.loose.first(m.tags.msgid)) continue;
       const time = parseTime(m.tags.time);
       for (const r of buffer.renames) if (r.time >= time && r.from === this.client.fold(reaction.nick)) reaction.nick = r.to;
       reactions.push(reaction);
     }
+    lines.forEach((line, i) => {
+      const preview = line.msgid && buffer.previews.get(line.msgid);
+      if (!preview) return;
+      lines[i] = { ...line, preview };
+      buffer.previews.delete(line.msgid!);
+    });
     const loaded = new Map(lines.flatMap((l, i) => (l.msgid && (restart || !buffer.holds(l.msgid)) ? [[l.msgid, i] as const] : [])));
     const change = (at: number, reaction: Reaction) => (lines[at] = this.withChange(lines[at]!, reaction));
     // What was known of them before, then this page's, then what newer
@@ -1383,6 +1510,10 @@ export class Chat {
   }
 
   private handleBatch(b: Batch): void {
+    if (b.type === BOT_CMDS) {
+      if (!this.ignored.has(b.messages[0]?.source?.name, b.messages[0]?.tags.account)) this.bots.heardBatch(b.messages);
+      return;
+    }
     if (b.type !== 'chathistory') {
       // (The label of an answer in several lines is the batch's.)
       const { label } = b.tags;
@@ -1999,12 +2130,6 @@ export function withoutReaction<T extends { reactions: Record<string, string[]> 
   // the object's prototype instead of a key.
   const reactions = Object.fromEntries(Object.entries(line.reactions).filter(([e]) => e !== emoji));
   return { ...line, reactions: rest.length ? { ...reactions, [emoji]: rest } : reactions };
-}
-
-/** The message a line replies to: the ratified `+reply`, or the draft name
- * older clients still send. */
-export function replyTag(tags: Record<string, string>): string | undefined {
-  return tags['+reply'] || tags['+draft/reply'] || undefined;
 }
 
 /** Reply tags to send: the ratified `+reply` plus `+draft/reply` for clients

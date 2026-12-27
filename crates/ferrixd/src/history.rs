@@ -242,8 +242,20 @@ impl StoredMessage {
         self.withheld_from.as_deref() != Some(identity)
     }
 
-    /// For a stored reaction, or its withdrawal: the msgid of the message it
-    /// belongs to, and the reaction.
+    /// Whether this is a link preview for the message `msgid`.
+    #[must_use]
+    pub fn previews(&self, msgid: &str) -> bool {
+        self.kind == MessageKind::Tagmsg
+            && crate::preview::is_preview(&self.text)
+            && self.text.split(';').any(|tag| {
+                tag.split_once('=').is_some_and(|(key, id)| {
+                    id == msgid && matches!(key, "+reply" | "+draft/reply")
+                })
+            })
+    }
+
+    /// For a stored reaction, its withdrawal, or a link preview: the msgid of
+    /// the message it belongs to, and the reaction or the title.
     #[must_use]
     pub fn reaction(&self) -> Option<(&str, &str)> {
         if self.kind != MessageKind::Tagmsg {
@@ -259,7 +271,8 @@ impl StoredMessage {
         };
         Some((
             tag(["+reply", "+draft/reply"])?,
-            tag(["+draft/react", "+draft/unreact"])?,
+            tag(["+draft/react", "+draft/unreact"])
+                .or_else(|| tag([crate::preview::TITLE_TAG; 2]))?,
         ))
     }
 }
@@ -280,6 +293,7 @@ pub type PageContext<'a> = HashMap<&'a str, Vec<&'a StoredMessage>>;
 /// taken back under another nick is gone. A user is an account, or a nick
 /// without one: a nick can have had several owners. Beyond
 /// [`MAX_MESSAGE_CONTEXT`] and [`MAX_PAGE_CONTEXT`] the oldest are left out.
+/// The newest link preview of each message comes in any case.
 #[must_use]
 pub fn page_context<'a>(
     msgs: &'a [Arc<StoredMessage>],
@@ -292,14 +306,21 @@ pub fn page_context<'a>(
         .collect();
     let mut context = PageContext::new();
     let mut settled = HashSet::new();
+    let mut previewed = HashSet::new();
     let mut total = 0;
     for message in msgs.iter().rev() {
-        if total == MAX_PAGE_CONTEXT {
-            break;
-        }
         let Some((parent, reaction)) = message.reaction() else {
             continue;
         };
+        if crate::preview::is_preview(&message.text) {
+            if parents.contains(parent) && previewed.insert(parent) {
+                context.entry(parent).or_default().push(message.as_ref());
+            }
+            continue;
+        }
+        if total == MAX_PAGE_CONTEXT {
+            continue;
+        }
         let user = match message.account.as_deref() {
             Some(account) => (true, account),
             None => (false, message.source.split('!').next().unwrap_or_default()),
@@ -308,7 +329,8 @@ pub fn page_context<'a>(
             continue;
         }
         let of_parent = context.entry(parent).or_default();
-        if of_parent.len() < MAX_MESSAGE_CONTEXT {
+        let previews = usize::from(previewed.contains(parent));
+        if of_parent.len() < MAX_MESSAGE_CONTEXT + previews {
             of_parent.push(message.as_ref());
             total += 1;
         }
@@ -423,7 +445,13 @@ pub struct History {
     erasing: ErasePending,
     /// Sequence numbers for [`History::erase_target`].
     erase_seq: std::sync::atomic::AtomicU64,
+    /// The msgids deleted last ([`History::was_redacted`]).
+    redacted: Mutex<VecDeque<String>>,
 }
+
+/// How many deleted msgids are remembered. A link preview comes seconds after
+/// its message, if at all.
+const REDACTED_KEPT: usize = 4096;
 
 /// Where the msgid counter starts: at the clock, so that a server without
 /// persistence does not give the ids of its last run again. The low bits
@@ -446,6 +474,7 @@ impl History {
             persist: OnceLock::new(),
             erasing: ErasePending::default(),
             erase_seq: std::sync::atomic::AtomicU64::new(1),
+            redacted: Mutex::default(),
         }
     }
 
@@ -537,8 +566,16 @@ impl History {
     }
 
     /// [`History::redact`], returning every message removed: the one named
-    /// by `msgid` (first), and the stored lines of the batch it names.
+    /// by `msgid` (first), and the stored lines of the batch it names. Its
+    /// link preview goes, too; that is no message of its own to name.
     pub fn redact_all(&self, folded_target: &str, msgid: &str) -> Vec<Arc<StoredMessage>> {
+        {
+            let mut redacted = self.redacted.lock();
+            if redacted.len() == REDACTED_KEPT {
+                redacted.pop_front();
+            }
+            redacted.push_back(msgid.to_owned());
+        }
         // A target whose ring left memory may still have rows on disk.
         let removed: Vec<Arc<StoredMessage>> = match self.log.get(folded_target) {
             None => Vec::new(),
@@ -555,6 +592,9 @@ impl History {
                 // batch msgid itself).
                 let lines = format!("{msgid}/");
                 ring.retain(|m| {
+                    if m.previews(msgid) {
+                        return false;
+                    }
                     let line = m.msgid.starts_with(&lines)
                         && crate::s2s::parse_batch_line_msgid(&m.msgid)
                             .is_some_and(|(batch, _)| batch == msgid);
@@ -575,6 +615,12 @@ impl History {
             });
         }
         removed
+    }
+
+    /// Whether `msgid` was deleted here lately, also if it was not stored.
+    #[must_use]
+    pub fn was_redacted(&self, msgid: &str) -> bool {
+        self.redacted.lock().iter().any(|gone| gone == msgid)
     }
 
     /// Move a target's ring to a new key (draft/channel-rename) and re-key the
@@ -1079,6 +1125,20 @@ fn take_first_after(
     page
 }
 
+/// Whether a `TAGMSG` with these client tags is kept in the history: one with
+/// a reaction, its withdrawal or `+draft/persist`, but nothing that looks for
+/// commands of bots or calls one. The steps of a bot are not kept even with
+/// `+draft/persist`: they would push messages out.
+#[must_use]
+pub fn tags_are_kept(tags: &str) -> bool {
+    !crate::botcmds::is_momentary(tags)
+        && tags.split(';').any(|tag| match tag.split('=').next() {
+            Some("+draft/react" | "+draft/unreact") => true,
+            Some("+draft/persist") => !crate::bottools::is_in(tags),
+            _ => false,
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1240,6 +1300,44 @@ mod tests {
         assert_eq!(last.len(), MAX_MESSAGE_CONTEXT);
         assert!(last[0].text.starts_with("+draft/react=e10;"));
         assert!(!context.contains_key(format!("{:016x}", 1).as_str()));
+    }
+
+    /// A preview is older than most reactions, but is not one of them.
+    #[test]
+    fn a_preview_comes_however_many_reactions_there_are() {
+        let title = crate::preview::TITLE_TAG;
+        let page: Vec<_> = (1..=20).map(|i| msg(i, i)).collect();
+        let mut msgs = page.clone();
+        for parent in 1..=20 {
+            for (n, name) in ["Old", "New"].into_iter().enumerate() {
+                let tags = format!("+reply={parent:016x};{title}={name}");
+                msgs.push(reaction(100 * parent + n as u64, &tags));
+            }
+        }
+        for parent in 1..=20 {
+            for i in 0..60 {
+                let tags = format!("+draft/react=e{i};+reply={parent:016x}");
+                msgs.push(reaction(10_000 * parent + i, &tags));
+            }
+        }
+        let context = page_context(&msgs, &page);
+        for parent in 1..=20 {
+            let of = &context[format!("{parent:016x}").as_str()];
+            assert!(of[0].text.ends_with("=New"), "{parent}: {}", of[0].text);
+            let previews = of.iter().filter(|m| m.text.contains(title)).count();
+            assert_eq!(previews, 1, "{parent}");
+        }
+        let all: usize = context.values().map(Vec::len).sum();
+        assert_eq!(all, MAX_PAGE_CONTEXT + 20);
+        let last = &context[format!("{:016x}", 20).as_str()];
+        assert_eq!(last.len(), MAX_MESSAGE_CONTEXT + 1);
+        // Nor does one that comes after them take a place of theirs.
+        let late = format!("+reply={:016x};{title}=Late", 20);
+        msgs.push(reaction(900_000, &late));
+        let context = page_context(&msgs, &page);
+        let last = &context[format!("{:016x}", 20).as_str()];
+        assert_eq!(last.len(), MAX_MESSAGE_CONTEXT + 1);
+        assert_eq!(last.last().unwrap().text, late);
     }
 
     fn seeded() -> History {

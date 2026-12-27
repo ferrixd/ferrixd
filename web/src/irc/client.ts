@@ -86,6 +86,11 @@ export const WANTED_CAPS = [
   'draft/metadata-3',
   'draft/metadata-2',
   'draft/webpush',
+  'draft/bot-cmds',
+  'draft/bot-tools',
+  'obby.world/channel-bots',
+  'obsidianirc/cmdslist',
+  'obby.world/whois',
   'draft/named-modes',
 ];
 
@@ -96,7 +101,10 @@ export interface NamedMode {
 }
 
 /** Batch types whose lines are processed individually when the batch ends. */
-const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport']);
+const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport', 'obsidianirc/cmdslist']);
+/** One connection of a user in a `WHOIS` answer: a batch, and a tag with its
+ * number on the lines that were in it. */
+export const WHOIS_SESSION = 'obby.world/whois-session';
 /** Where a metadata line names its target: `METADATA <target> <key>`, `761 <me> <target> <key>`; -1 for others. */
 const metadataAt = (m: Message): number => (m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1);
 /** Transparent batches whose lines are handled on arrival, not at the end. */
@@ -194,6 +202,9 @@ export class IrcClient {
   readonly caps = new Set<string>();
   /** Offered capabilities with their values. */
   readonly available = new Map<string, string>();
+  /** The commands the server lets this user use, in lower case
+   * (`obsidianirc/cmdslist`); null when it did not say. */
+  commands: Set<string> | null = null;
   /** RPL_ISUPPORT tokens. */
   readonly isupport = new Map<string, string>();
   /** The channel modes with their names (`draft/named-modes`). */
@@ -644,6 +655,7 @@ export class IrcClient {
     this.modeNames.clear();
     this.user = null;
     this.host = null;
+    this.commands = null;
     this.openBatches.clear();
     this.quietLabels.clear();
     this.triedPlain = false;
@@ -884,6 +896,9 @@ export class IrcClient {
       case '005':
         for (const token of msg.params.slice(1, -1)) this.learnIsupport(token);
         break;
+      case 'CMDSLIST':
+        this.learnCommands(msg.params);
+        break;
       case '964':
         this.learnModes(msg.params.slice(1));
         break;
@@ -964,6 +979,21 @@ export class IrcClient {
     if (token.startsWith('-')) this.isupport.delete(token.slice(1));
     else if (eq === -1) this.isupport.set(token, '');
     else this.isupport.set(token.slice(0, eq), token.slice(eq + 1));
+  }
+
+  /** `+join -kill`: what this user can use now, or no longer. */
+  private learnCommands(changes: string[]): void {
+    this.commands ??= new Set();
+    for (const change of changes) {
+      const name = change.slice(1).toLowerCase();
+      if (change.startsWith('+')) this.commands.add(name);
+      else if (change.startsWith('-')) this.commands.delete(name);
+    }
+  }
+
+  /** Whether the server offers `command`, as far as it told us. */
+  offers(command: string): boolean {
+    return this.commands?.has(command.toLowerCase()) ?? true;
   }
 
   /** The server does not take our nick, before the welcome. */
@@ -1053,11 +1083,15 @@ export class IrcClient {
   private finishBatch(batch: OpenBatch, parent: OpenBatch | undefined): void {
     // A multiline batch is one logical message.
     const whole = batch.type === 'draft/multiline' ? joinMultiline(batch) : null;
+    // The lines of a WHOIS answer keep the connection they belong to.
+    if (parent && batch.type === WHOIS_SESSION) parent.messages.push(...batch.messages.map((m) => ({ ...m, tags: { ...batch.tags, ...m.tags, [WHOIS_SESSION]: batch.params[0] ?? '' } })));
     if (parent) {
       if (whole) parent.messages.push(whole);
+      // (An answer about several users: a batch for each in that of the label.)
+      else if (batch.type === 'obby.world/whois') parent.messages.push(...batch.messages);
       return;
     }
-    const answer = batch.type === 'labeled-response';
+    const answer = batch.type === 'labeled-response' || batch.type === 'obby.world/whois';
     const { label } = batch.tags;
     const awaited = this.answerLabel(label, whole ? [whole] : batch.messages);
     if ((label && this.quietLabels.delete(label)) || (awaited && answer)) return;
@@ -1096,7 +1130,7 @@ export class IrcClient {
       }
       case 'ACK': {
         for (const cap of list.split(' ').filter(Boolean)) {
-          if (cap.startsWith('-')) this.caps.delete(cap.slice(1));
+          if (cap.startsWith('-')) this.dropCap(cap.slice(1));
           else this.caps.add(cap);
         }
         if (this.capListing) this.finishCap();
@@ -1107,11 +1141,17 @@ export class IrcClient {
         break;
       case 'DEL':
         for (const cap of list.split(' ')) {
-          this.caps.delete(cap);
+          this.dropCap(cap);
           this.available.delete(cap);
         }
         break;
     }
+  }
+
+  private dropCap(cap: string): void {
+    this.caps.delete(cap);
+    // Nobody tells us of changes any more; the list starts anew with the capability.
+    if (cap === 'obsidianirc/cmdslist' || cap === 'batch') this.commands = null;
   }
 
   private finishCap(): void {

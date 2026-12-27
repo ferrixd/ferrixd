@@ -20,7 +20,7 @@ function inChannel(prefix = '@', answer: (msg: Message) => string[] | undefined 
   serve(fake, (msg) => answer(msg) ?? (msg.command === 'USERHOST' ? [`:srv 302 me :${msg.params[0]}=+user@host.example`] : undefined));
   const { client } = fake.chat;
   client.isupport.set('EXTBAN', '~,am');
-  client.isupport.set('CHANMODES', 'beI,k,l,Caimnpqst');
+  client.isupport.set('CHANMODES', 'beI,k,l,CWaimnpqst');
   client.isupport.set('MODES', '6');
   client.isupport.set('SILENCE', '32');
   client.state.value = 'connected';
@@ -198,7 +198,7 @@ describe('moderation', () => {
       if (msg.command === 'PROP' && msg.params.length === 1) return [':srv 961 me #c noextmsg example.org/calm', ':srv 960 me #c :End'];
       return msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +nR'] : undefined;
     });
-    feed(':srv 964 me * 5:op=o 1:ban=b 2:key=k 3:limit=l 4:moderated=m 9:later=x', ':srv 964 me 4:noextmsg=n 4:regonly=R 4:example.org/calm 4:ferrix.chat/quiet=q 4:example.org/colorless=C 4:secret=S');
+    feed(':srv 964 me * 5:op=o 1:ban=b 2:key=k 3:limit=l 4:moderated=m 9:later=x', ':srv 964 me 4:noextmsg=n 4:regonly=R 4:example.org/calm 4:ferrix.chat/quiet=q 4:ferrix.chat/nolinkpreviews=W 4:example.org/colorless=C 4:secret=S');
     // Changes come as PROP.
     feed(':bob!b@h PROP #c +moderated +limit=5 +op=bob', ':bob!b@h PROP #c -limit -example.org/calm +example.org/loud=3');
     expect([...c.modes.peek()]).toEqual([['m', ''], ['example.org/loud', '3']]);
@@ -214,7 +214,7 @@ describe('moderation', () => {
     expect(input('channel-mode-q')).toBeNull();
     // The name says what a letter means here. What the server lacks is not shown.
     const label = (mode: string) => document.querySelector(`label[for="channel-mode-${mode}"]`)?.textContent;
-    expect([label('C'), label('S'), label('s'), label('t')]).toEqual(['example.org/colorless +C', 'Secret: not in the channel list +S', undefined, undefined]);
+    expect([label('C'), label('W'), label('S'), label('s'), label('t')]).toEqual(['example.org/colorless +C', 'No link previews +W', 'Secret: not in the channel list +S', undefined, undefined]);
     input('channel-mode-R').checked = false;
     input('channel-mode-example.org/calm').checked = false;
     sent.length = 0;
