@@ -95,6 +95,12 @@ export async function loadModes(chat: Chat, buffer: Buffer): Promise<void> {
   if (!letters) return;
   const valued = (chat.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',').slice(1, 3).join('');
   buffer.modes.value = new Map([...letters.replace('+', '')].map((c) => [c, valued.includes(c) ? (args.shift() ?? '') : ''] as const));
+  // Modes that have a name only.
+  const named = [...chat.client.modeNames].filter(([, m]) => m.type === 4 && !m.letter).map(([name]) => name);
+  if (!named.length) return;
+  const props = await chat.client.request('PROP', [buffer.name.peek()], {}, { quiet: true });
+  const on = props.filter((m) => m.command === '961').flatMap((m) => m.params.slice(2)).flatMap((p) => p.split(' '));
+  buffer.modes.value = new Map([...buffer.modes.peek(), ...named.filter((name) => on.includes(name)).map((name) => [name, ''] as const)]);
 }
 
 /** The bans and mutes of a channel, newest first. */
