@@ -38,8 +38,9 @@ use crate::state::{self, ChannelEntry, ClientEntry, Member, MemberPrefix, Topic,
 use crate::wire::Line;
 
 mod accounts;
+mod bots;
 mod calls;
-mod rfc2812;
+pub(crate) mod rfc2812;
 mod search;
 mod webpush;
 
@@ -75,93 +76,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
     let Some(upper) = upper_verb(name, &mut buf) else {
         return "other";
     };
-    match upper {
-        "CAP" => "CAP",
-        "AUTHENTICATE" => "AUTHENTICATE",
-        "WEBIRC" => "WEBIRC",
-        "PASS" => "PASS",
-        "NICK" => "NICK",
-        "USER" => "USER",
-        "PING" => "PING",
-        "PONG" => "PONG",
-        "QUIT" => "QUIT",
-        "AWAY" => "AWAY",
-        "BATCH" => "BATCH",
-        "REGISTER" => "REGISTER",
-        "VERIFY" => "VERIFY",
-        "SEARCH" => "SEARCH",
-        "CALL" => "CALL",
-        "KEYS" => "KEYS",
-        "WEBPUSH" => "WEBPUSH",
-        "LISTING" => "LISTING",
-        "ACCOUNT" => "ACCOUNT",
-        "JOIN" => "JOIN",
-        "PART" => "PART",
-        "PRIVMSG" => "PRIVMSG",
-        "NOTICE" => "NOTICE",
-        "TAGMSG" => "TAGMSG",
-        "NAMES" => "NAMES",
-        "WHO" => "WHO",
-        "WHOIS" => "WHOIS",
-        "USERHOST" => "USERHOST",
-        "ISON" => "ISON",
-        "TOPIC" => "TOPIC",
-        "MODE" => "MODE",
-        "SETNAME" => "SETNAME",
-        "KICK" => "KICK",
-        "INVITE" => "INVITE",
-        "MONITOR" => "MONITOR",
-        "WATCH" => "WATCH",
-        "SILENCE" => "SILENCE",
-        "GLOBOPS" => "GLOBOPS",
-        "OPERWALL" => "OPERWALL",
-        "MAP" => "MAP",
-        "MARKREAD" => "MARKREAD",
-        "REDACT" => "REDACT",
-        "RENAME" => "RENAME",
-        "OPER" => "OPER",
-        "WALLOPS" => "WALLOPS",
-        "KILL" => "KILL",
-        "KLINE" => "KLINE",
-        "UNKLINE" => "UNKLINE",
-        "GLINE" => "GLINE",
-        "UNGLINE" => "UNGLINE",
-        "DLINE" => "DLINE",
-        "UNDLINE" => "UNDLINE",
-        "CHANNEL" => "CHANNEL",
-        "UNREGISTER" => "UNREGISTER",
-        "SAMODE" => "SAMODE",
-        "SAJOIN" => "SAJOIN",
-        "CHGHOST" => "CHGHOST",
-        "REHASH" => "REHASH",
-        "CONNECT" => "CONNECT",
-        "SQUIT" => "SQUIT",
-        "CHATHISTORY" => "CHATHISTORY",
-        "METADATA" => "METADATA",
-        "LIST" => "LIST",
-        "LUSERS" => "LUSERS",
-        "MOTD" => "MOTD",
-        "VERSION" => "VERSION",
-        "ISUPPORT" => "ISUPPORT",
-        "TIME" => "TIME",
-        "ADMIN" => "ADMIN",
-        "INFO" => "INFO",
-        "LINKS" => "LINKS",
-        "HELP" => "HELP",
-        "HELPOP" => "HELPOP",
-        "WHOWAS" => "WHOWAS",
-        "STATS" => "STATS",
-        "KNOCK" => "KNOCK",
-        "DIE" => "DIE",
-        "SERVICE" => "SERVICE",
-        "SERVLIST" => "SERVLIST",
-        "SQUERY" => "SQUERY",
-        "TRACE" => "TRACE",
-        "RESTART" => "RESTART",
-        "SUMMON" => "SUMMON",
-        "USERS" => "USERS",
-        _ => "other",
-    }
+    crate::commands::known(upper).unwrap_or("other")
 }
 
 /// Route a parsed message to its handler.
@@ -291,6 +206,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         }
         Some("BATCH") => session.cmd_batch(params, client_tag_string(msg)),
         Some("ACCOUNT") => session.cmd_account(params),
+        Some("TOKEN") => session.cmd_token(params),
         Some("SEARCH") => session.cmd_search(params),
         Some("CALL") => session.cmd_call(params),
         Some("KEYS") => session.cmd_keys(params),
@@ -643,6 +559,13 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "TOKEN",
+        &[
+            "TOKEN GENERATE FILEHOST",
+            "Get a token for uploads, valid for 15 minutes.",
+        ],
+    ),
+    (
         "CHATHISTORY",
         &[
             "CHATHISTORY <subcmd> <target> ...",
@@ -711,6 +634,8 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
             "CHANNEL <#channel> DROP | TRANSFER <account>",
             "CHANNEL <#channel> ACCESS [LIST | ADD <account> <OP|VOICE> | DEL <account>]",
             "Manage a channel registration (its founder).",
+            "CHANNEL <#channel> BOT [LIST | ASK <nick> [:<why>] | ADD <nick> | DEL <nick> | DENY <nick> [:<reason>]]",
+            "Bots for a channel (members ask, its operators decide).",
         ],
     ),
     (
@@ -977,10 +902,16 @@ fn render_stored_line(
         out.push_str("bot");
     }
     // A stored TAGMSG keeps its client-only tags (they are the message).
-    if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) && !message.text.is_empty()
-    {
-        sep(&mut out, &mut wrote);
-        out.push_str(&message.text);
+    if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) {
+        let tags = if caps.has(Cap::BotTools) || !crate::bottools::is_in(&message.text) {
+            std::borrow::Cow::Borrowed(message.text.as_str())
+        } else {
+            crate::bottools::strip(&message.text).into()
+        };
+        if !tags.is_empty() {
+            sep(&mut out, &mut wrote);
+            out.push_str(&tags);
+        }
     }
     if wrote {
         out.push(' ');
@@ -1618,6 +1549,7 @@ impl Session {
                         let before = self.caps();
                         let caps = apply_caps(before, &changes);
                         self.conn.set_caps(caps);
+                        self.commands_changed = self.registered;
                         // A multiclient user renders for all its connections.
                         self.entry.recompute_caps();
                         // draft/metadata-3: without the capability or `batch`
@@ -1639,6 +1571,12 @@ impl Session {
                                 .param("ACK")
                                 .trailing(requested),
                         );
+                        if self.registered
+                            && caps.admits(Cap::ChannelBots)
+                            && !before.admits(Cap::ChannelBots)
+                        {
+                            crate::botlist::show(self, None);
+                        }
                     }
                     ReqParse::Unknown => self.send(
                         Line::server(self.server_name())
@@ -2117,7 +2055,13 @@ impl Session {
             let caps = self.caps();
             let multiline_ok =
                 kind == "draft/multiline" && caps.has(Cap::Multiline) && caps.has(Cap::Batch);
-            if !multiline_ok {
+            let bot = crate::botcmds::BatchKind::parse(kind, params.get(2..).unwrap_or_default());
+            let bot_cap = if kind == crate::botcmds::BATCH_TYPE {
+                Cap::BotCmds
+            } else {
+                Cap::BotTools
+            };
+            if !multiline_ok && (bot.is_none() || !caps.admits(bot_cap)) {
                 // The type is echoed only as a single valid token.
                 let shown = if !kind.is_empty()
                     && !kind.starts_with(':')
@@ -2167,12 +2111,44 @@ impl Session {
                 self.ignore_batch(name);
                 return;
             }
-            let Some(&target) = params.get(2) else {
+            let bot = match bot {
+                Some(Ok(kind)) => Some(kind),
+                Some(Err(())) => {
+                    self.fail(
+                        "BATCH",
+                        "BOT_TOOLS_INVALID",
+                        &[],
+                        "The batch needs the ID of a workflow, and of a step for one text",
+                    );
+                    self.ignore_batch(name);
+                    return;
+                }
+                None => None,
+            };
+            let commands = matches!(bot, Some(crate::botcmds::BatchKind::Commands));
+            // Steps name their target themselves.
+            let target = match &bot {
+                Some(_) if !commands => Some(""),
+                _ => params.get(2).copied(),
+            };
+            let Some(target) = target else {
                 self.fail("BATCH", "MULTILINE_INVALID_TARGET", &[], "Missing target");
                 self.ignore_batch(name);
                 return;
             };
-            let bound = self.bind_batch_target(target);
+            if commands && self.server.is_channel(split_status(&self.server, target).1) {
+                self.fail(
+                    "BATCH",
+                    "BOT_CMDS_INVALID",
+                    &[],
+                    "A list of commands goes to a user",
+                );
+                self.ignore_batch(name);
+                return;
+            }
+            let bound = (!target.is_empty())
+                .then(|| self.bind_batch_target(target))
+                .flatten();
             self.multiline = Some(MultilineBatch {
                 reference: name.to_owned(),
                 target: target.to_owned(),
@@ -2187,6 +2163,10 @@ impl Session {
                 opened: std::time::Instant::now(),
                 closed_at: None,
                 bound,
+                bot: bot.map(|kind| crate::session::BotBatch {
+                    kind,
+                    messages: Vec::new(),
+                }),
             });
         } else if let Some(name) = reference.strip_prefix('-') {
             match self.multiline.take() {
@@ -2215,7 +2195,11 @@ impl Session {
                         }
                         return;
                     }
-                    self.flush_multiline(batch);
+                    if batch.bot.is_some() {
+                        self.flush_bot(batch);
+                    } else {
+                        self.flush_multiline(batch);
+                    }
                 }
                 other => {
                     // Not the open batch: a refused one ends here (a
@@ -2225,6 +2209,61 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Deliver a completed batch of a bot to its target, in a batch again:
+    /// connections that cannot read one get nothing of a list of commands,
+    /// because a piece of it is of no use, and steps one by one.
+    fn flush_bot(&mut self, mut batch: MultilineBatch) {
+        let Some(crate::session::BotBatch { kind, messages }) = batch.bot.take() else {
+            return;
+        };
+        self.under_label(batch.label.take(), |this| {
+            if messages.is_empty() {
+                this.fail("BATCH", kind.error(), &[], "The batch is empty");
+                return;
+            }
+            let Some(target) = this.batch_recipient(&batch) else {
+                this.numeric(
+                    ERR_NOSUCHNICK,
+                    &[&batch.target],
+                    Some("No such nick/channel"),
+                );
+                return;
+            };
+            let target = target.as_str();
+            // All or nothing: half of it helps nobody.
+            let nick = this.entry.nick();
+            let channel = split_status(&this.server, target).1;
+            let private = !this.server.is_channel(channel);
+            if !messages
+                .iter()
+                .all(|tags| this.plugins_pass_tags(&nick, channel, target, tags, private))
+            {
+                return;
+            }
+            let reference = this.server.history.next_msgid();
+            let count = messages.len();
+            for (index, tags) in messages.into_iter().enumerate() {
+                let part = crate::botcmds::Part {
+                    kind: kind.clone(),
+                    reference: reference.clone(),
+                    index,
+                    count,
+                };
+                // Each to the one it was opened for, whatever the name is then.
+                let bound = match &batch.bound {
+                    Some(crate::session::BoundTarget::User(user)) => Some(user),
+                    _ => None,
+                };
+                let Some(target) = this.batch_recipient(&batch) else {
+                    return;
+                };
+                if !this.send_tags(&target, tags, Some((&part, bound))) {
+                    return;
+                }
+            }
+        });
     }
 
     /// Record a message for `CHATHISTORY`. A line of the multiline batch
@@ -2358,13 +2397,7 @@ impl Session {
         };
         let batch_channel = match &batch.bound {
             Some(crate::session::BoundTarget::Channel(opened)) => {
-                let listed = opened.upgrade().filter(|channel| {
-                    let folded = self.server.fold(&channel.data.lock().name);
-                    self.server
-                        .find_channel(&folded)
-                        .is_some_and(|now| Arc::ptr_eq(&now, channel))
-                });
-                let Some(channel) = listed else {
+                let Some(channel) = self.listed_channel(opened) else {
                     if !batch.is_notice {
                         self.numeric(
                             ERR_NOSUCHNICK,
@@ -2582,7 +2615,7 @@ impl Session {
 
     /// What a multiline batch opened for `target` is bound to (see
     /// [`crate::session::BoundTarget`]).
-    fn bind_batch_target(&self, target: &str) -> Option<crate::session::BoundTarget> {
+    pub(crate) fn bind_batch_target(&self, target: &str) -> Option<crate::session::BoundTarget> {
         let (_, name) = split_status(&self.server, target);
         if self.server.is_channel(name) {
             self.server
@@ -2601,6 +2634,30 @@ impl Session {
                 .find_client(&self.server.fold(&client.nick()))
                 .is_some_and(|listed| Arc::ptr_eq(&listed, client))
         })
+    }
+
+    /// A bound channel, while it is still the one listed under its name.
+    fn listed_channel(&self, opened: &std::sync::Weak<ChannelEntry>) -> Option<Arc<ChannelEntry>> {
+        opened.upgrade().filter(|channel| {
+            let folded = self.server.fold(&channel.data.lock().name);
+            self.server
+                .find_channel(&folded)
+                .is_some_and(|now| Arc::ptr_eq(&now, channel))
+        })
+    }
+
+    /// The target of what `batch` was opened for, under the name it has now:
+    /// not whoever took the old one. `None` once it is gone.
+    fn batch_recipient(&self, batch: &MultilineBatch) -> Option<String> {
+        match batch.bound.as_ref()? {
+            crate::session::BoundTarget::User(user) => self.dm_recipient_nick(user),
+            crate::session::BoundTarget::Channel(opened) => {
+                let (status, _) = split_status(&self.server, &batch.target);
+                let channel = self.listed_channel(opened)?;
+                let name = channel.data.lock().name.clone();
+                Some(status_target(status, &name))
+            }
+        }
     }
 
     /// The nick a bound recipient has now; `None` once it is gone.
@@ -2628,6 +2685,15 @@ impl Session {
             .as_ref()
             .filter(|_| batch_ref.is_some())
             .and_then(|ml| ml.recipient.as_ref());
+        self.user_or_bound(bound, folded)
+    }
+
+    /// The user `bound` was bound to, or else whoever has the nick `folded`.
+    fn user_or_bound(
+        &self,
+        bound: Option<&crate::session::DmRecipient>,
+        folded: &str,
+    ) -> (Option<Arc<ClientEntry>>, Option<crate::state::RemoteUser>) {
         match bound {
             Some(crate::session::DmRecipient::Local(id)) => (self.bound_local(*id), None),
             Some(crate::session::DmRecipient::Remote(uid, epoch)) => {
@@ -3112,12 +3178,17 @@ impl Session {
     /// - `CHANNEL <#channel> TRANSFER <account>`: a new founder
     /// - `CHANNEL <#channel> ACCESS [LIST]`: who gets `+o` or `+v` on joining
     /// - `CHANNEL <#channel> ACCESS ADD <account> <OP|VOICE>`, `… DEL <account>`
+    /// - `CHANNEL <#channel> BOT …`: also for others, see `Session::channel_bot`
     fn cmd_channel(&mut self, params: &[&str]) {
         const COMMAND: &str = "CHANNEL";
         let (Some(&name), sub) = (params.first(), params.get(1)) else {
             self.need_more_params(COMMAND);
             return;
         };
+        if sub.is_some_and(|s| s.eq_ignore_ascii_case("BOT")) {
+            self.channel_bot(name, params.get(2..).unwrap_or_default());
+            return;
+        }
         let folded = self.server.fold(name);
         let Some(record) = self.server.channel_registration(&folded) else {
             self.fail(
@@ -3181,7 +3252,7 @@ impl Session {
                 COMMAND,
                 "UNKNOWN_SUBCOMMAND",
                 &[other],
-                "Unknown subcommand (DROP, TRANSFER, ACCESS)",
+                "Unknown subcommand (DROP, TRANSFER, ACCESS, BOT)",
             ),
         }
     }
@@ -3460,6 +3531,7 @@ impl Session {
                 if self.registered {
                     self.broadcast_nick_change(&current, nick);
                     self.server.propagate_nick_change(self.entry.id, nick);
+                    self.server.bot_lists.touch();
                 }
             }
             return true;
@@ -3521,6 +3593,7 @@ impl Session {
             }
             self.broadcast_nick_change(&current, nick);
             self.server.propagate_nick_change(self.entry.id, nick);
+            self.server.bot_lists.touch();
             crate::calls::follow_nick(&self.server, self.entry.id, self.account().as_deref(), nick);
             // MONITOR: the old nick just went offline, the new nick came online.
             self.server.monitor_offline(&current);
@@ -3817,7 +3890,7 @@ impl Session {
         );
     }
 
-    fn join_channel(&mut self, name: &str, key: Option<&str>, force: bool) {
+    pub(crate) fn join_channel(&mut self, name: &str, key: Option<&str>, force: bool) {
         if !self.server.is_channel(name) {
             self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
             return;
@@ -4004,6 +4077,10 @@ impl Session {
         if created {
             self.server.propagate_created_channel(&channel, None);
         }
+        if self.entry.data.lock().bot {
+            self.server.bot_lists.touch();
+        }
+        crate::botlist::show(self, Some(&self.server.fold(&display)));
     }
 
     fn cmd_part(&mut self, params: &[&str]) {
@@ -4017,7 +4094,7 @@ impl Session {
         }
     }
 
-    fn part_one(&mut self, name: &str, reason: Option<&str>) {
+    pub(crate) fn part_one(&mut self, name: &str, reason: Option<&str>) {
         let folded = self.server.fold(name);
         let Some(channel) = self.server.find_channel(&folded) else {
             self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
@@ -4084,7 +4161,12 @@ impl Session {
         self.server
             .propagate_spart(self.entry.id, &display, reason.unwrap_or("Leaving"));
         self.server.reap_channel(&folded);
+        if self.entry.data.lock().bot {
+            self.server.bot_lists.touch();
+        }
         self.deliver_self(&event);
+        // The bots there are out of sight now.
+        crate::botlist::update(&self.server, &self.entry);
     }
 
     fn cmd_topic(&mut self, params: &[&str]) {
@@ -4406,9 +4488,11 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
+                .with_sender((!anonymous).then(|| self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper)
                 .with_fallback_tags(fallback_tags.clone());
+            self.messages_accepted += 1;
             if let Some(shown) = shown_msgid.clone() {
                 event = event.with_msgid(shown);
             }
@@ -4537,6 +4621,7 @@ impl Session {
             let Some(dest) = local else {
                 // Not local: relay to a remote user over the S2S link if known.
                 if let Some(remote) = remote {
+                    self.messages_accepted += 1;
                     // Record the outbound DM so CHATHISTORY covers cross-server
                     // conversations from this side too: keyed by the
                     // recipient found, not looked up by its nick again.
@@ -4653,9 +4738,11 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
+                .with_sender(Some(self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper)
                 .with_fallback_tags(fallback_tags);
+            self.messages_accepted += 1;
             if let Some(shown) = shown_msgid {
                 event = event.with_msgid(shown);
             }
@@ -4796,6 +4883,20 @@ impl Session {
         if self.call_policy(msg, target) == calls::CallVerdict::Done {
             return;
         }
+        self.send_tags(target, tagstr, None);
+    }
+
+    /// Send `tagstr` to `target`, as a `part` of a batch if it is one (which
+    /// the plugins have seen then) for this user, whatever nick it has when
+    /// the part is sent. Says whether the target was there.
+    fn send_tags(
+        &mut self,
+        target: &str,
+        tagstr: String,
+        part: Option<(&crate::botcmds::Part, Option<&crate::session::DmRecipient>)>,
+    ) -> bool {
+        let (part, bound) = part.unzip();
+        let bound = bound.flatten();
         let (nick, user, host) = self.identity();
         let source_mask = format!("{nick}!{user}@{host}");
         let echo = self.caps().has(Cap::EchoMessage);
@@ -4808,33 +4909,28 @@ impl Session {
         // TAGMSGs meant to last (`+draft/persist`, reactions, and taking a
         // reaction back with `+draft/unreact`) are kept in history and
         // replayed to event-playback clients.
-        let persist = tagstr.split(';').any(|t| {
-            matches!(
-                t.split('=').next(),
-                Some("+draft/persist" | "+draft/react" | "+draft/unreact")
-            )
-        });
+        let persist = crate::history::tags_are_kept(&tagstr);
 
         let (status, channel_name) = split_status(&self.server, target);
         if self.server.is_channel(channel_name) {
             let folded = self.server.fold(channel_name);
             let Some(channel) = self.server.find_channel(&folded) else {
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
-                return;
+                return false;
             };
             // The same rules as for PRIVMSG: tags are shown to the channel
             // and hold text, so whoever may not speak may not send them.
             if let Some((display, reason)) = self.channel_send_refusal(&channel, false) {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
-                return;
+                return false;
             }
             let (display, anonymous) = {
                 let d = channel.data.lock();
                 (d.name.clone(), d.modes.anonymous)
             };
             let wire_target = status_target(status, &display);
-            if !self.plugins_pass_tags(&nick, &display, target, &tagstr, false) {
-                return;
+            if part.is_none() && !self.plugins_pass_tags(&nick, &display, target, &tagstr, false) {
+                return false;
             }
             // RFC 2811 `+a`: typing notices and reactions must not unmask the
             // sender either.
@@ -4849,17 +4945,12 @@ impl Session {
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account)
+                .with_sender((!anonymous).then(|| self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper);
-            deliver::to_channel_capped_status(
-                &channel,
-                &event,
-                Cap::MessageTags,
-                status,
-                Some(self.entry.id),
-            );
+            deliver::tags_to_channel(&channel, &event, part, status, Some(self.entry.id));
             if echo && self.caps().has(Cap::MessageTags) {
-                self.deliver_self(&event);
+                self.echo_tags(event, part);
             }
             // Not for STATUSMSG: the whole channel reads the history.
             if persist && status.is_none() && !channel_hides_members(&channel) {
@@ -4884,18 +4975,19 @@ impl Session {
             self.server.relay_tagmsg(
                 &source_mask,
                 &wire_target,
-                &tagstr,
+                &part.map_or_else(|| tagstr.clone(), |part| part.mark(&tagstr)),
                 None,
                 Some((msgid.as_str(), now_ms)),
             );
         } else {
-            if !self.plugins_pass_tags(&nick, target, target, &tagstr, true) {
-                return;
+            if part.is_none() && !self.plugins_pass_tags(&nick, target, target, &tagstr, true) {
+                return false;
             }
             let folded = self.server.fold(target);
-            let Some(dest) = self.server.find_client(&folded) else {
+            let (local, remote) = self.user_or_bound(bound, &folded);
+            let Some(dest) = local else {
                 // Not local: route it to the user's server over S2S.
-                if let Some(remote) = self.server.find_remote_user(&folded) {
+                if let Some(remote) = remote {
                     // Kept on this side as for a local DM (the target's
                     // server keeps its own copy).
                     if persist {
@@ -4918,7 +5010,7 @@ impl Session {
                         &remote.server_sid,
                         &source_mask,
                         &remote.nick,
-                        &tagstr,
+                        &part.map_or_else(|| tagstr.clone(), |part| part.mark(&tagstr)),
                         Some((msgid.as_str(), now_ms)),
                     );
                     if echo && self.caps().has(Cap::MessageTags) {
@@ -4929,18 +5021,19 @@ impl Session {
                             .with_account(self.account())
                             .with_bot(is_bot)
                             .with_oper(is_oper);
-                        self.deliver_self(&event);
+                        self.echo_tags(event, part);
                     }
-                    return;
+                    return true;
                 }
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
-                return;
+                return false;
             };
             let event = Event::new(format!(":{source_mask} TAGMSG {}", dest.nick()))
                 .with_client_tags(tagstr.clone())
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(self.account())
+                .with_sender(Some(self.server.local_uid(self.entry.id)))
                 .with_bot(is_bot)
                 .with_oper(is_oper);
             let withheld_from = self.withheld_from(&dest, &source_mask);
@@ -4964,10 +5057,26 @@ impl Session {
             // To oneself as to anyone: the delivered copy, plus the (labeled)
             // echo with echo-message — like PRIVMSG to oneself.
             if !silenced && dest.caps().has(Cap::MessageTags) {
-                deliver::to_client(&dest, &event);
+                match part {
+                    Some(part) => deliver::to_client_in_batch(&dest, &event, part),
+                    None => deliver::to_client(&dest, &event),
+                }
             }
             if echo && self.caps().has(Cap::MessageTags) {
-                self.deliver_self(&event);
+                self.echo_tags(event, part);
+            }
+        }
+        true
+    }
+
+    /// The echo of tags the client sent, in a batch if they are `part` of one.
+    fn echo_tags(&self, event: Event, part: Option<&crate::botcmds::Part>) {
+        match part {
+            None => self.deliver_self(&event),
+            Some(part) => {
+                for event in event.in_batch(part) {
+                    self.deliver_self(&event);
+                }
             }
         }
     }
@@ -5409,6 +5518,7 @@ impl Session {
         let Some(entry) = self.server.find_client(&folded) else {
             // Fall back to a remote (linked) user if we know one.
             if let Some(remote) = self.server.find_remote_user(&folded) {
+                self.open_whois(&remote.nick);
                 self.numeric(
                     RPL_WHOISUSER,
                     &[&remote.nick, &remote.user, &remote.host, "*"],
@@ -5450,11 +5560,12 @@ impl Session {
                 if let Some(away) = &remote.away {
                     self.numeric(RPL_AWAY, &[&remote.nick], Some(away));
                 }
-                self.numeric(RPL_ENDOFWHOIS, &[&remote.nick], Some("End of /WHOIS list"));
+                self.end_whois(&remote.nick);
                 return;
             }
+            self.open_whois(target);
             self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
-            self.numeric(RPL_ENDOFWHOIS, &[target], Some("End of /WHOIS list"));
+            self.end_whois(target);
             return;
         };
 
@@ -5497,6 +5608,16 @@ impl Session {
             (d.bot, d.tls_kx.clone(), metadata.unwrap_or_default())
         };
 
+        let batched = self.open_whois(&nick);
+        let connections = if batched {
+            entry.connections()
+        } else {
+            Vec::new()
+        };
+        // Addresses, certificates and the like stand in the batch of the
+        // connection they belong to, for those who may see them.
+        let sessions = (requester_oper || is_self) && !connections.is_empty();
+
         self.numeric(RPL_WHOISUSER, &[&nick, &user, &host, "*"], Some(&realname));
         if target_bot {
             self.numeric(RPL_WHOISBOT, &[&nick], Some("is a bot"));
@@ -5504,7 +5625,7 @@ impl Session {
         self.whois_profile(&nick, |key| target_meta.get(key));
 
         // Operators (and the user themselves) see the real IP behind any cloak.
-        if requester_oper || is_self {
+        if (requester_oper || is_self) && !sessions {
             let real_host = entry.data.lock().real_host.clone();
             let actual = format!("{user}@{}", real_host.as_ref().unwrap_or(&real_ip));
             self.numeric(
@@ -5557,22 +5678,12 @@ impl Session {
         if target_oper {
             self.numeric(RPL_WHOISOPERATOR, &[&nick], Some("is an IRC operator"));
         }
-        if target_secure {
-            let text = match &target_kx {
-                Some(kx) if crate::pqtls::is_hybrid_name(kx) => {
-                    format!("is using a secure connection (post-quantum key exchange {kx})")
-                }
-                Some(kx) => format!("is using a secure connection (key exchange {kx})"),
-                None => "is using a secure connection".to_owned(),
-            };
-            self.numeric(RPL_WHOISSECURE, &[&nick], Some(&text));
+        if !sessions {
+            if target_secure {
+                self.whois_secure(&nick, target_kx.as_deref());
+            }
+            self.whois_idle(&nick, last_active, connected_at);
         }
-        let idle = now_unix().saturating_sub(last_active);
-        self.numeric(
-            RPL_WHOISIDLE,
-            &[&nick, &idle.to_string(), &connected_at.to_string()],
-            Some("seconds idle, signon time"),
-        );
         if let Some(account) = account {
             self.numeric(
                 RPL_WHOISACCOUNT,
@@ -5583,7 +5694,99 @@ impl Session {
         if let Some(away) = away {
             self.numeric(RPL_AWAY, &[&nick], Some(&away));
         }
-        self.numeric(RPL_ENDOFWHOIS, &[&nick], Some("End of /WHOIS list"));
+        if sessions {
+            self.whois_connections(&nick, &user, &connections);
+        } else if connections.len() > 1 && self.server.multiclient_policy().whois_sessions {
+            self.numeric(
+                RPL_WHOISSPECIAL,
+                &[&nick],
+                Some(&format!("is connected from {} sessions", connections.len())),
+            );
+        }
+        self.end_whois(&nick);
+    }
+
+    /// Start a `WHOIS` reply about `nick`: in a batch of its own for a client
+    /// with `obby.world/whois` (and `batch`). Returns whether it is one.
+    fn open_whois(&self, nick: &str) -> bool {
+        let batched = self.caps().has(Cap::WhoisBatch) && self.caps().has(Cap::Batch);
+        if batched {
+            self.open_reply_batch(Cap::WhoisBatch.name(), &[nick]);
+        }
+        batched
+    }
+
+    fn end_whois(&self, nick: &str) {
+        self.numeric(RPL_ENDOFWHOIS, &[nick], Some("End of /WHOIS list"));
+        // (No-op when there is none.)
+        self.close_reply_batch();
+    }
+
+    fn whois_secure(&self, nick: &str, kx: Option<&str>) {
+        let text = match kx {
+            Some(kx) if crate::pqtls::is_hybrid_name(kx) => {
+                format!("is using a secure connection (post-quantum key exchange {kx})")
+            }
+            Some(kx) => format!("is using a secure connection (key exchange {kx})"),
+            None => "is using a secure connection".to_owned(),
+        };
+        self.numeric(RPL_WHOISSECURE, &[nick], Some(&text));
+    }
+
+    fn whois_idle(&self, nick: &str, last_active: u64, connected_at: u64) {
+        let idle = now_unix().saturating_sub(last_active);
+        self.numeric(
+            RPL_WHOISIDLE,
+            &[nick, &idle.to_string(), &connected_at.to_string()],
+            Some("seconds idle, signon time"),
+        );
+    }
+
+    /// Each connection of a user in an `obby.world/whois-session` batch. The
+    /// one that asks is marked, so that a client can tell itself apart.
+    fn whois_connections(&self, nick: &str, user: &str, connections: &[Arc<ClientEntry>]) {
+        let total = connections.len().to_string();
+        for (i, conn) in connections.iter().enumerate() {
+            let (ip, host, secure, kx, certificate, connected_at) = {
+                let d = conn.data.lock();
+                (
+                    d.real_ip.clone(),
+                    d.real_host.clone(),
+                    d.secure,
+                    d.tls_kx.clone(),
+                    d.cert_fingerprint.clone(),
+                    d.connected_at,
+                )
+            };
+            let since = state::format_server_time(connected_at.saturating_mul(1000));
+            let mut tags = format!("obby.world/since={since}");
+            if conn.id == self.conn.id {
+                tags.push_str(";ferrix.chat/this-connection");
+            }
+            let number = (i + 1).to_string();
+            let batch =
+                self.open_nested_batch("obby.world/whois-session", &[&number, &total], &tags);
+            let Some(outer) = batch else { return };
+            let host = host.as_ref().unwrap_or(&ip);
+            self.numeric(
+                RPL_WHOISHOST,
+                &[nick],
+                Some(&format!("is connecting from {user}@{host} {ip}")),
+            );
+            if secure {
+                self.whois_secure(nick, kx.as_deref());
+            }
+            if let Some(certificate) = certificate {
+                self.numeric(
+                    RPL_WHOISCERTFP,
+                    &[nick],
+                    Some(&format!("has client certificate fingerprint {certificate}")),
+                );
+            }
+            let active = conn.last_command.load(std::sync::atomic::Ordering::Relaxed);
+            self.whois_idle(nick, active, connected_at);
+            self.close_nested_batch(outer);
+        }
     }
 
     // ----------------------------------------------------------------- MODE ---
@@ -5667,6 +5870,7 @@ impl Session {
                         d.oper_name = None;
                         d.topics = crate::oper::Watches::default();
                         changed.push(false, 'o');
+                        self.commands_changed = true;
                     }
                     'i' | 'w' | 'o' => {} // no-op change
                     // Server notices: `+s [<topics>]`, `-s`.
@@ -5720,6 +5924,9 @@ impl Session {
             // Linked servers track oper status and invisibility (remote WHOIS,
             // LUSERS, oper-only visibility).
             self.server.propagate_umodes(self.entry.id, &changed.flags);
+            if changed.flags.contains(BOT_UMODE) {
+                self.server.bot_lists.touch();
+            }
         }
         if topics_changed {
             self.send_topics();
@@ -6096,6 +6303,7 @@ impl Session {
         if accum.is_empty() {
             return false;
         }
+        self.server.bot_lists.modes_changed(&accum.flags);
         let (nick, user, host) = self.identity();
         let mut line = Line::user(&nick, &user, &host)
             .command("MODE")
@@ -6342,6 +6550,7 @@ impl Session {
             // KICK to the target).
             self.server
                 .propagate_kick(self.entry.id, &display, &target_uid, reason);
+            self.server.bot_lists.touch();
         });
         self.deliver_self(&event);
         if let Some(target) = victim {
@@ -6629,6 +6838,7 @@ impl Session {
             d.oper = true;
             d.oper_name = Some(name.to_owned());
         }
+        self.commands_changed = true;
         self.server.snotice(
             Watch::Oper,
             &format!("{hostmask} [{real_ip}] is now operator {name}"),
@@ -9671,6 +9881,7 @@ mod batch_recipient_tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: session.bind_batch_target(target),
+            bot: None,
         });
     }
 

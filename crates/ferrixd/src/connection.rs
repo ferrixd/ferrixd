@@ -314,6 +314,7 @@ pub async fn serve<S>(
         let mut d = entry.data.lock();
         d.secure = secure;
         d.tls_kx = kx;
+        d.cert_fingerprint.clone_from(&cert_fp);
         d.dnsbl_mark = dnsbl_mark;
         if let Some(name) = &host_name {
             d.host.clone_from(name);
@@ -451,7 +452,14 @@ pub async fn serve<S>(
         match parsed {
             Ok(message) => {
                 Metrics::incr(&ctx.server.metrics.commands_total);
-                session.entry.data.lock().last_active = crate::state::now_unix();
+                if !is_keepalive(&message) {
+                    let now = crate::state::now_unix();
+                    session.entry.data.lock().last_active = now;
+                    session
+                        .conn
+                        .last_command
+                        .store(now, std::sync::atomic::Ordering::Relaxed);
+                }
                 command::settle(&ctx.server, &message).await;
                 // A multiline batch ends: room for it on its links,
                 // kept until it is relayed (see `LinkRoom`).
@@ -482,6 +490,7 @@ pub async fn serve<S>(
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 ctx.server.metrics.commands.observe(label, micros);
                 session.end_label();
+                session.sync_commands();
                 // A reply larger than the SendQ goes out as the
                 // client reads it; one that cannot drain in time
                 // ends the connection like any SendQ overflow.
@@ -709,6 +718,13 @@ async fn writer_loop<W>(
 /// The (upper-cased) command of a raw line that failed to parse, or `*`:
 /// skips the tag section and the source, then takes the first word if it is
 /// a plausible command name.
+/// Whether a client sends `message` by itself, with nobody there.
+fn is_keepalive(message: &Message<'_>) -> bool {
+    use ferrix_protocol::Command;
+    matches!(message.command, Command::Named(name)
+        if name.eq_ignore_ascii_case("PING") || name.eq_ignore_ascii_case("PONG"))
+}
+
 fn command_of(line: &[u8]) -> String {
     let mut words = line
         .split(|b| *b == b' ')

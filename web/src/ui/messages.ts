@@ -16,10 +16,11 @@ import { type LinkPreview, previewedLink, showPreviews } from '../preview';
 import { externalMedia } from '../trust';
 import type { UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
-import { COMMANDS, attachCompletion } from './complete';
+import { COMMANDS, attachCompletion, isOwnCommand } from './complete';
 import { Scope, h, icon } from './dom';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
 import { previewText, previews, previewsOf, renderText } from './format';
+import { stepsOf } from './steps';
 import { avatar, openProfileCard } from './profile';
 import { startUpload, uploadList, uploading } from './uploads';
 import { startRecording } from './voice';
@@ -73,7 +74,7 @@ export function place(parent: HTMLElement, wanted: readonly HTMLElement[]): void
 /** Whether `line` goes on with what `prev` said, without a head of its own. */
 function continues(prev: Line | undefined, line: Line): boolean {
   if (!prev || !isMessage(prev.kind) || !isMessage(line.kind)) return false;
-  return prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo;
+  return prev.nick === line.nick && !prev.whisper === !line.whisper && line.time - prev.time < GROUP_MS && !line.replyTo;
 }
 
 /** Whether `line`, after `prev`, is the first one not read up to `marker`. */
@@ -102,9 +103,11 @@ export interface MessageContext {
   markdown: () => boolean;
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
-  /** Open the message search (`/search`) or the list of shortcuts (`/help`). */
+  /** Open the message search (`/search`) or the list of shortcuts (`/help`),
+   * or the bots of the channel (`/bots`). */
   search?: (text: string) => void;
   help?: () => void;
+  bots?: () => void;
 }
 
 /** What the server says about the link in `text`. */
@@ -233,7 +236,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     for (const entry of cache.values()) entry.scope.dispose();
     cache.clear();
   });
-  const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid);
+  const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid || l.call === msgid);
   // External previews a reader asked to load, by message (or row) and URL,
   // for the pane's lifetime: a row rebuilt for a reaction keeps them.
   const loadedExternal = new Set<string>();
@@ -271,6 +274,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       { class: 'head' },
       name,
       handle,
+      line.whisper ? h('span', { class: 'muted small' }, t('bots.whisper')) : null,
       line.account && !line.self ? h('span', { class: 'verified', title: t('profile.loggedInAs', { account: line.account }) }, icon('check')) : null,
       h('time', { datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)),
     );
@@ -414,6 +418,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     }
     content.append(...bodyOf(line, markdown, rowScope));
     if (line.preview && !line.redacted) content.append(previewCard(line.preview, line.text, rowScope));
+    if (line.msgid || line.call || line.work) content.append(stepsOf(rowScope, chat, buffer, line));
     const reactions = Object.entries(line.reactions);
     if (reactions.length) content.append(h('div', { class: 'reactions' }, ...reactions.map(([emoji, who]) => reactionButton(line, emoji, who))));
     if (line.msgid && !line.redacted && buffer.kind !== 'server') li.append(actionsOf(line, line.msgid, moderating));
@@ -1153,7 +1158,7 @@ function channelCommand(chat: Chat, buffer: Buffer, verb: string, rest: string[]
   return true;
 }
 
-export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help' | 'channels'> = {}): void {
+export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help' | 'channels' | 'bots'> = {}): void {
   const [verb = '', ...rest] = line.split(' ');
   const arg = rest.join(' ');
   const keepUnsent = () => {
@@ -1221,8 +1226,12 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
     case 'help':
       ctx.help?.();
       break;
+    case 'bots':
+      if (buffer.kind === 'channel') ctx.bots?.();
+      break;
     default:
       if (channelCommand(chat, buffer, verb.toLowerCase(), rest)) break;
+      if (buffer.kind !== 'server' && chat.bots.call(chat.placeOf(buffer), verb, arg.trim(), isOwnCommand)) break;
       // The text is given back (see the composer).
       throw new Error(t('chat.unknownCommand', { command: `/${verb}`, known: COMMANDS.map((c) => `/${c.name}`).join(' ') }));
   }

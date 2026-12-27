@@ -454,6 +454,30 @@ fn actions_work_for_plugins_of_every_level() {
                 text: s("hi"),
                 reply_to: Some(s("m1")),
                 notice: false,
+                context: None,
+                workflow: None,
+            },
+        ),
+        (
+            "bot_workflow",
+            Action::BotWorkflow {
+                plugin: s("frozen"),
+                report: Box::new(
+                    ferrixd::bottools::Report::parse(
+                        r##"{"workflow":"w","state":"start","target":"#c"}"##,
+                    )
+                    .unwrap(),
+                ),
+            },
+        ),
+        (
+            "bot_commands",
+            Action::BotCommands {
+                plugin: s("frozen"),
+                list: ferrixd::botcmds::List::parse(
+                    r#"{"commands":[{"name":"hi","description":"Say hi","contexts":["pm"]}]}"#,
+                )
+                .unwrap(),
             },
         ),
     ];
@@ -534,6 +558,8 @@ fn the_llm_assistant_of_1_4_0_works() {
             text: "Because.".to_owned(),
             reply_to: Some("m7".to_owned()),
             notice: false,
+            context: None,
+            workflow: None,
         }]
     );
 }

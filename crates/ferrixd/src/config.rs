@@ -1461,6 +1461,10 @@ pub struct MulticlientConfig {
     /// restart).
     #[serde(default)]
     pub rejoin: bool,
+    /// Tell others in `WHOIS` how many connections a user has
+    /// (`obby.world/whois`).
+    #[serde(default = "default_true")]
+    pub whois_sessions: bool,
 }
 
 impl Default for MulticlientConfig {
@@ -1472,6 +1476,7 @@ impl Default for MulticlientConfig {
             always_on_expiry_secs: default_always_on_expiry(),
             auto_away_message: default_auto_away(),
             rejoin: false,
+            whois_sessions: true,
         }
     }
 }
@@ -1967,6 +1972,10 @@ pub struct BotConfig {
     /// `KILL`.
     #[serde(default = "default_true")]
     pub reconnect: bool,
+    /// Masks of the channels whose operators may bring it in, and out again,
+    /// with `CHANNEL <#channel> BOT ADD`.
+    #[serde(default)]
+    pub offered_in: Vec<String>,
 }
 
 fn default_bot_realname() -> String {
