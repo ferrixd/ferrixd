@@ -12,6 +12,7 @@ pub mod background;
 pub mod backup;
 pub mod bans;
 pub mod bot;
+pub mod botcmds;
 pub mod calls;
 pub mod cap;
 pub mod casemap;

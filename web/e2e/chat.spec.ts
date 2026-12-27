@@ -89,3 +89,36 @@ test('keeps what is typed in each conversation', async ({ page, server }) => {
   await open(page, one);
   await expect(composer(page, one)).toHaveValue('half a thought');
 });
+
+test("a bot's command is completed, checked and answered", async ({ page, server, irc }) => {
+  const channel = `#${unique('cmds')}`;
+  const bot = await irc(unique('robo'), channel);
+  bot.send('CAP REQ :draft/bot-cmds');
+  await bot.expect(/ACK :?draft\/bot-cmds/);
+  await connect(page, server, unique('ann'));
+  await open(page, channel);
+  const input = composer(page, channel);
+  await input.pressSequentially('/wea');
+  const asked = await bot.expect(/\+draft\/bot-cmds-query.* TAGMSG /);
+  const ann = /:([^!\s]+)!/.exec(asked)![1]!;
+  const commands = [{ name: 'weather', description: 'Look it up', contexts: ['public'], options: [{ name: 'city', type: 'string', required: true }, { name: 'days', type: 'int' }] }];
+  bot.send(`@+draft/bot-cmds=${Buffer.from(JSON.stringify({ commands })).toString('base64')} TAGMSG ${ann}`);
+  const offer = page.getByRole('option', { name: /\/weather city \[days\]/ });
+  await expect(offer).toContainText('not marked as a bot');
+  await input.press('Tab');
+  await expect(input).toHaveValue('/weather ');
+
+  // What does not fit is not sent, and stays to be corrected.
+  await input.fill('/weather Berlin soon');
+  await input.press('Enter');
+  await expect(page.getByText('days is a whole number.')).toBeVisible();
+  await expect(input).toHaveValue('/weather Berlin soon');
+  await input.fill('/weather Berlin 3');
+  await input.press('Enter');
+  const call = await bot.expect(/\+draft\/bot-cmd=/);
+  const id = /msgid=([^; ]+)/.exec(call)![1]!;
+  expect(JSON.parse(Buffer.from(/\+draft\/bot-cmd=([^; ]+)/.exec(call)![1]!, 'base64').toString())).toEqual({ name: 'weather', options: { city: 'Berlin', days: 3 }, bot: bot.nick });
+  await expect(line(page, '/weather city:Berlin days:3')).toBeVisible();
+  bot.send(`@+reply=${id} PRIVMSG ${channel} :Sunny`);
+  await expect(line(page, 'Sunny').locator('.quote')).toContainText('/weather city:Berlin days:3');
+});

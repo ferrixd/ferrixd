@@ -76,10 +76,11 @@ value is ignored).
 | `ferrix_on_away` | `{"nick","message"}` (`message` is `null` when the user came back) | a registered client set or cleared its away state |
 | `ferrix_on_account` | `{"nick","account"}` (`account` may be `null`) | a client logged in to or out of an account |
 | `ferrix_on_timer` | `{"tick":<n>,"now_ms":<n>}` | every `[plugins].tick_secs` seconds (see below) |
-| `ferrix_on_load` | `{"api":5,"plugin":"<name>","granted":["…"]}` | once at load time, reporting the granted capabilities |
+| `ferrix_on_load` | `{"api":6,"plugin":"<name>","granted":["…"]}` | once at load time, reporting the granted capabilities |
 | `ferrix_on_http_response` | `{"id","status","headers":{…},"body"}` or `{"id","error"}` | an `http_request` finished (ABI 4); delivered only to the plugin that asked. May act |
 | `ferrix_on_bot_message` | `{"source","account","target","channel","private","text","msgid"}` (`channel`/`account`/`msgid` may be `null`) | the plugin's bot was mentioned by name in a channel, or messaged privately (ABI 4). May act |
 | `ferrix_on_bot_status` | `{"nick","connected","reason"}` (`reason` is `null` when `connected`) | the plugin's bot came up or was disconnected (ABI 5); delivered only to that plugin. May act |
+| `ferrix_on_bot_command` | `{"source","account","context","channel","command","options":{…},"msgid"}` (`account`/`channel`/`msgid` may be `null`) | somebody called one of the commands the plugin's bot described (ABI 6); delivered only to that plugin, after the server has checked the call. `context` is `public`, `private` or `pm`. May act |
 
 Rules:
 
@@ -200,13 +201,47 @@ like to any user.
 | --- | --- | --- | --- |
 | `bot_join` | `bot` | `(cptr, clen) -> i32` | join a channel |
 | `bot_part` | `bot` | `(cptr, clen, rptr, rlen) -> i32` | leave a channel |
-| `bot_say` | `bot` | `(ptr, len) -> i32` | JSON `{"target","text","reply_to","notice"}`: send a message (or notice). `reply_to` is a `msgid` and becomes a thread reply (`+reply`, plus `+draft/reply` for older clients). Text may contain line breaks; it is split into lines of ≤ 400 bytes, at most 8 per call (longer answers end in `[…]`), up to 4000 bytes in total |
+| `bot_say` | `bot` | `(ptr, len) -> i32` | JSON `{"target","text","reply_to","notice"}`: send a message (or notice). `reply_to` is a `msgid` and becomes a thread reply (`+reply`, plus `+draft/reply` for older clients). Text may contain line breaks; it is split into lines of ≤ 400 bytes, at most 8 per call (longer answers end in `[…]`), up to 4000 bytes in total. `channel_context` (ABI 6, optional) names the channel a private answer is about |
+| `bot_commands` | `bot` | `(ptr, len) -> i32` | say which commands the bot has (ABI 6), see below. The list replaces the one before. `1` if it is not valid; the reason is in the log |
 
 A bot that is killed or loses its connection comes back by itself, after 2
 seconds and then after longer and longer pauses of up to 5 minutes, to its
 configured channels and those it was in. A ban on it keeps it out like any
 user, and `reconnect = false` in `[plugins.bots.<plugin>]` turns this off. While
-it is away, the three functions return `1`.
+it is away, `bot_join`, `bot_part` and `bot_say` return `1`. Its commands can be set at
+any time, best in `ferrix_on_load` or `ferrix_on_bot_status`.
+
+`bot_commands` takes this JSON (`contexts` must have at least one entry, the
+fields `options`, `requires`, `choices` and the descriptions of options are
+optional):
+
+```json
+{
+  "commands": [
+    {
+      "name": "weather",
+      "description": "Look up the weather",
+      "contexts": ["public", "private"],
+      "options": [
+        { "name": "city", "type": "string", "required": true, "description": "Which one?" },
+        { "name": "unit", "type": "string", "choices": ["celsius", "kelvin"] }
+      ],
+      "requires": { "account": true, "min-channel-rank": "op" }
+    }
+  ]
+}
+```
+
+Contexts are `public`, `private` (about a channel, to the bot alone) and `pm`. Types
+are `string`, `int`, `bool`, `user` and `channel`. A rank is `voice` or `op`; such a
+command cannot have the context `pm`, where nobody has a rank.
+There are at most 64 commands with 16 options each, 64 choices for an option,
+200 characters in a description, and 24 KiB in total. Users call the commands with
+[bot commands](/guide/bot-commands). The server checks the name, the options, the
+place and what the command requires, answers a wrong call itself, and only then
+calls `ferrix_on_bot_command`. A bot answers with `bot_say` and the `msgid` as
+`reply_to`; for a call in private, `target` is the caller and `channel_context`
+the channel.
 
 Action budget: at most **4** actions per hook call and **120** per rolling
 minute per plugin. Server-originated output does **not** re-enter the
@@ -335,7 +370,7 @@ Payloads are never null-terminated; always use the `len` you're given.
 
 ## Versioning expectations
 
-The current level is ABI 5. Every ABI 1–4 plugin loads and runs unchanged, and
+The current level is ABI 6. Every ABI 1–5 plugin loads and runs unchanged, and
 stays supported for all of 1.x: [Plugin Compatibility](/reference/plugin-compatibility).
 
 What a module can get wrong is caught when it loads: one that imports a

@@ -4,7 +4,7 @@ keywords: [IRCv3, draft/metadata-3, draft/multiline]
 
 # IRCv3 Capabilities
 
-ferrixd implements **35 negotiable capabilities**. 31 of them are always
+ferrixd implements **36 negotiable capabilities**. 32 of them are always
 advertised in `CAP LS 302`; the other four — `soju.im/search`,
 `draft/webpush`, `ferrix.chat/calls` and `ferrix.chat/e2ee` — only when
 their feature is enabled (search is on by default whenever `[persistence]`
@@ -41,7 +41,7 @@ its specification and the scope of the implementation. Spec status:
 | `stable` | a ratified IRCv3 specification; the name will not change |
 | `draft` | an IRCv3 draft (`draft/` prefix): implemented against the current draft text, tracked in [`ci/ircv3-drafts.toml`](https://github.com/ferrixd/ferrixd/blob/main/ci/ircv3-drafts.toml); it may change, and is excluded from the 1.x stability promise |
 | `proposed` | implemented from an open upstream proposal that is not yet merged as a draft |
-| `vendor` | a vendor-specific extension (`vendor.example/name`), not an IRCv3 specification — `soju.im/*` from the soju bouncer, `ferrix.chat/*` defined by ferrixd |
+| `vendor` | a vendor-specific extension (`vendor.example/name`), not an IRCv3 specification — `soju.im/*` from the soju bouncer, `ferrix.chat/*` defined by ferrixd, `draft/bot-*` from the Obby project in spite of its prefix |
 
 The *maturity* of the features behind these capabilities (stable, beta,
 experimental) is a separate question, answered in
@@ -83,10 +83,11 @@ experimental) is a separate question, answered in
 | `draft/oper-tag` | draft | [draft spec](https://github.com/ircv3/ircv3-specifications/blob/master/extensions/oper-tag.md) | always | a bare `draft/oper` tag on the messages an IRC operator sends and on their channel `JOIN`s (users on linked servers included; not on `WALLOPS`, and not in anonymous `+a` channels), visible to every client that negotiated the cap |
 | `draft/webpush` | proposed | [open proposal](https://github.com/ircv3/ircv3-specifications/pulls?q=webpush) | `[webpush] enabled = true` | Web Push subscriptions via `WEBPUSH REGISTER`/`UNREGISTER`; direct messages and mentions are pushed, encrypted for the browser (RFC 8291), to a closed tab. Also offered as `soju.im/webpush`; the VAPID key is in `ISUPPORT VAPID` — [guide](/guide/web-push). Offered only with `[webpush] enabled = true` |
 | `soju.im/search` | vendor | [soju docs](https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md) | `[persistence]` with `search = true` (default on) | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
+| `draft/bot-cmds` | vendor | [Obby project](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/bot-tools-and-workflow.md) | always | commands of bots: a client asks for them, completes them and calls them with checked options, all in tags of `TAGMSG`. A list too long for one message comes in a `draft/bot-cmds` batch, for clients that also have `batch` and `message-tags`; the other tags need `message-tags` only. The name says draft, but no IRCv3 draft exists — [guide](/guide/bot-commands) |
 | `ferrix.chat/calls` | vendor | [ferrixd docs](/guide/calls-e2ee#calls) | `[calls] enabled = true` | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
 | `ferrix.chat/e2ee` | vendor | [ferrixd docs](/guide/calls-e2ee#end-to-end-encryption-key-directory) | `[e2ee] enabled = true` | **experimental**: end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
 
-Counted as **35**: every row except `sts`. The matrix is checked
+Counted as **36**: every row except `sts`. The matrix is checked
 against the implementation by a unit test (`cap::tests::capability_matrix_matches_the_implementation`):
 a capability added to the code without a row here, a row for a capability the
 server does not implement, a spec status that contradicts the name, or a

@@ -86,6 +86,7 @@ export const WANTED_CAPS = [
   'draft/metadata-3',
   'draft/metadata-2',
   'draft/webpush',
+  'draft/bot-cmds',
 ];
 
 /** Batch types whose lines are processed individually when the batch ends. */

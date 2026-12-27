@@ -106,6 +106,7 @@ to load is logged and skipped; the server still starts.
 | `ferrix_on_http_response` | an `http_request` you made finished (ABI 4) | *(observe-only, may act)* |
 | `ferrix_on_bot_message` | your bot was mentioned or messaged (ABI 4) | *(observe-only, may act)* |
 | `ferrix_on_bot_status` | your bot came up or was disconnected (ABI 5) | *(observe-only, may act)* |
+| `ferrix_on_bot_command` | somebody called a command of your bot (ABI 6) | *(observe-only, may act)* |
 
 The `message`, `tagmsg` and `join` hooks run for **local and federated traffic alike**, so policy is uniform
 for everything this node delivers. The moderation hooks (`nick`, `topic`, `part`, `kick`, `mode`,
@@ -180,7 +181,8 @@ process — and without giving up the sandbox:
   server (bot-mode `+B`), so it joins channels, gets banned and moderated,
   and threads its replies (`+reply`) like any user. When someone
   mentions it by name or messages it privately, the plugin's
-  `ferrix_on_bot_message` hook fires; it answers with `ferrix.bot_say`. A bot
+  `ferrix_on_bot_message` hook fires; it answers with `ferrix.bot_say`. It can also
+  offer [commands](/guide/bot-commands) that clients complete. A bot
   that was killed comes back by itself. To keep it out, ban it, or set
   `reconnect = false` in its `[plugins.bots]` entry.
 - **`http`** lets the plugin make outbound HTTP requests — but only to

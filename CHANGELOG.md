@@ -13,6 +13,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draft/chathistory-context`, also when they are newer than the page. They do not
   count towards the limit. For clients with `message-tags`; `draft/event-playback`
   is no longer needed for reactions. The web client uses them.
+- **Commands of bots** (#303, `draft/bot-cmds`). A bot says which commands it has;
+  clients complete them, check the options, and show the answer with the call.
+  Works across linked servers. The web client offers them after `/`.
+- **Plugin ABI 6**: the bot of a plugin has commands, too (`bot_commands`, hook
+  `ferrix_on_bot_command`). The server checks each call before the plugin sees it.
+  `bot_say` takes a `channel_context`. Older plugins run unchanged.
 
 ### Changed
 

@@ -15,7 +15,7 @@ import { ban, kick, setStatus, unban } from '../moderation';
 import { externalMedia } from '../trust';
 import type { UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
-import { COMMANDS, attachCompletion } from './complete';
+import { COMMANDS, attachCompletion, isOwnCommand } from './complete';
 import { Scope, h, icon } from './dom';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
 import { previewText, previews, previewsOf, renderText } from './format';
@@ -72,7 +72,7 @@ export function place(parent: HTMLElement, wanted: readonly HTMLElement[]): void
 /** Whether `line` goes on with what `prev` said, without a head of its own. */
 function continues(prev: Line | undefined, line: Line): boolean {
   if (!prev || !isMessage(prev.kind) || !isMessage(line.kind)) return false;
-  return prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo;
+  return prev.nick === line.nick && !prev.whisper === !line.whisper && line.time - prev.time < GROUP_MS && !line.replyTo;
 }
 
 /** Whether `line`, after `prev`, is the first one not read up to `marker`. */
@@ -207,7 +207,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     for (const entry of cache.values()) entry.scope.dispose();
     cache.clear();
   });
-  const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid);
+  const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid || l.call === msgid);
   // External previews a reader asked to load, by message (or row) and URL,
   // for the pane's lifetime: a row rebuilt for a reaction keeps them.
   const loadedExternal = new Set<string>();
@@ -245,6 +245,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       { class: 'head' },
       name,
       handle,
+      line.whisper ? h('span', { class: 'muted small' }, t('bots.whisper')) : null,
       line.account && !line.self ? h('span', { class: 'verified', title: t('profile.loggedInAs', { account: line.account }) }, icon('check')) : null,
       h('time', { datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)),
     );
@@ -1196,6 +1197,7 @@ export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<Mess
       break;
     default:
       if (channelCommand(chat, buffer, verb.toLowerCase(), rest)) break;
+      if (buffer.kind !== 'server' && chat.bots.call(chat.placeOf(buffer), verb, arg.trim(), isOwnCommand)) break;
       // The text is given back (see the composer).
       throw new Error(t('chat.unknownCommand', { command: `/${verb}`, known: COMMANDS.map((c) => `/${c.name}`).join(' ') }));
   }

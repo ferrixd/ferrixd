@@ -65,7 +65,7 @@ pub const DEFAULT_FUEL: u64 = 5_000_000;
 pub const DEFAULT_MAX_MEMORY: usize = 16 * 1024 * 1024;
 
 /// The ABI level reported to plugins in the `ferrix_on_load` payload.
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 // --- plugin output bounds (all enforced host-side) -------------------------
 /// Longest replacement/notice text a plugin can produce (bytes, pre-truncated
@@ -259,6 +259,15 @@ pub enum Action {
         reply_to: Option<String>,
         /// NOTICE instead of PRIVMSG.
         notice: bool,
+        /// The channel a private message is about, if any.
+        context: Option<String>,
+    },
+    /// Describe the commands of the plugin's bot. Requires `bot`.
+    BotCommands {
+        /// The plugin owning the bot.
+        plugin: String,
+        /// The commands.
+        list: crate::botcmds::List,
     },
 }
 
@@ -350,7 +359,7 @@ impl Capability {
             "connect" => Capability::Connect,
             "squit" => Capability::Squit,
             "http_request" => Capability::Http,
-            "bot_join" | "bot_part" | "bot_say" => Capability::Bot,
+            "bot_join" | "bot_part" | "bot_say" | "bot_commands" => Capability::Bot,
             _ => return None,
         })
     }
@@ -425,6 +434,7 @@ enum Hook {
     BotMessage,
     Tagmsg,
     BotStatus,
+    BotCommand,
 }
 
 impl Hook {
@@ -444,6 +454,7 @@ impl Hook {
                 | Hook::HttpResponse
                 | Hook::BotMessage
                 | Hook::BotStatus
+                | Hook::BotCommand
         )
     }
 }
@@ -471,6 +482,7 @@ const HOOK_EXPORTS: &[(Hook, &str, u32)] = &[
     (Hook::BotMessage, "ferrix_on_bot_message", 4),
     (Hook::Tagmsg, "ferrix_on_tagmsg", 5),
     (Hook::BotStatus, "ferrix_on_bot_status", 5),
+    (Hook::BotCommand, "ferrix_on_bot_command", 6),
 ];
 
 /// Every host function of the `ferrix` module, with the ABI level that
@@ -503,6 +515,7 @@ const HOST_IMPORTS: &[(&str, u32)] = &[
     ("bot_join", 4),
     ("bot_part", 4),
     ("bot_say", 4),
+    ("bot_commands", 6),
 ];
 
 /// The ABI level that introduced the hook export `name`; `None` for a name
@@ -918,6 +931,8 @@ pub struct PluginHost {
     http_allow: HashMap<String, Vec<String>>,
     /// What to do when a manifest requests more than is granted.
     missing_grants: MissingGrants,
+    /// Commands of bots described in `ferrix_on_load`, until there is a server.
+    described: Vec<Action>,
 }
 
 /// What the host does with a plugin whose manifest requests capabilities the
@@ -951,7 +966,13 @@ impl PluginHost {
             plugins: Vec::new(),
             http_allow: HashMap::new(),
             missing_grants: MissingGrants::Refuse,
+            described: Vec::new(),
         }
+    }
+
+    /// What plugins said about their bots while they were loaded.
+    pub fn take_described(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.described)
     }
 
     /// Cap each plugin instance's linear memory (bytes). Applies to plugins
@@ -1102,6 +1123,11 @@ impl PluginHost {
     /// Tell a plugin its bot was addressed (mention or private message).
     pub fn on_bot_message(&self, plugin: &str, payload: &str) -> Outcome {
         self.deliver(plugin, Hook::BotMessage, payload, false)
+    }
+
+    /// Hand a plugin a call of one of its bot's commands.
+    pub fn on_bot_command(&self, plugin: &str, payload: &str) -> Outcome {
+        self.deliver(plugin, Hook::BotCommand, payload, false)
     }
 
     /// Tell a plugin its bot connected or disconnected.
@@ -1383,7 +1409,7 @@ impl PluginHost {
 
         // Lifecycle hook: tell the plugin what it was granted. Return value
         // and any queued state changes apply; actions are discarded (there is
-        // no event to act on yet).
+        // no event to act on yet), but for what its bot can do.
         if plugin.hooks.contains_key(&Hook::Load) {
             let mut granted = String::from("{\"api\":");
             granted.push_str(&ABI_VERSION.to_string());
@@ -1397,7 +1423,13 @@ impl PluginHost {
                 push_json_string(&mut granted, cap.name());
             }
             granted.push_str("]}");
-            let _ = plugin.call(Hook::Load, &granted, self.fuel, false);
+            let (_, scratch) = plugin.call(Hook::Load, &granted, self.fuel, false);
+            self.described.extend(
+                scratch
+                    .actions
+                    .into_iter()
+                    .filter(|a| matches!(a, Action::BotCommands { .. })),
+            );
         }
 
         self.plugins.push(Mutex::new(plugin));
@@ -2600,7 +2632,8 @@ fn parse_http_request(raw: &str, allow: &[String]) -> Option<HttpParts> {
 
 /// ABI v4 bot pseudo-client control: `bot_join(cptr, clen)`,
 /// `bot_part(cptr, clen, rptr, rlen)` and `bot_say(ptr, len)` with JSON
-/// `{"target","text","reply_to","notice"}`. 0 = queued, 1 = refused.
+/// `{"target","text","reply_to","notice","channel_context"}`; ABI v6
+/// `bot_commands(ptr, len)`. 0 = queued, 1 = refused.
 fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
     linker
         .func_wrap(
@@ -2706,11 +2739,47 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                     text: text[..cut].to_owned(),
                     reply_to,
                     notice: value["notice"].as_bool().unwrap_or(false),
+                    context: value["channel_context"]
+                        .as_str()
+                        .filter(|c| crate::casemap::is_valid_existing_channel(c))
+                        .map(str::to_owned),
                 });
                 0
             },
         )
         .context("host function ferrix.bot_say")?;
+    linker
+        .func_wrap(
+            "ferrix",
+            "bot_commands",
+            |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
+                let max = crate::botcmds::MAX_LIST_BYTES;
+                // One byte more, so that a longer one is refused and not cut.
+                let Some(raw) = read_plugin_string(&caller, ptr, len, max + 1) else {
+                    return 1;
+                };
+                let state = caller.data_mut();
+                if !state.require_cap(Capability::Bot, "bot_commands") {
+                    return 1;
+                }
+                let list = match crate::botcmds::List::parse(&raw) {
+                    Ok(list) => list,
+                    Err(problem) => {
+                        warn!(plugin = %state.name, "ferrix.bot_commands: {problem}");
+                        return 1;
+                    }
+                };
+                if !state.take_action_slot() {
+                    return 1;
+                }
+                state.call.actions.push(Action::BotCommands {
+                    plugin: state.name.clone(),
+                    list,
+                });
+                0
+            },
+        )
+        .context("host function ferrix.bot_commands")?;
     Ok(())
 }
 
