@@ -284,7 +284,9 @@ swapped. Since 1.17, servers notice and settle this:
 
 1. After an `STOPIC` or `SMODE`, a server sends `PING settings:<n>`. The change
    is on its way until the `PONG` with that number arrives. Only one such
-   question is open per link at a time; it covers all changes before it.
+   question is open per link at a time; it covers all changes before it. While
+   the link's queue is more than half full, the question waits for the next
+   change or `PONG`; until then, more changes count as crossed than were.
 2. If a change of the same setting (the topic, a flag, the key, the limit, one
    list entry, one member's status) to another value arrives in the meantime,
    the two have crossed. The same goes for any change by a user of the peer

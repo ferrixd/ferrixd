@@ -4124,8 +4124,8 @@ impl Session {
             Some(account) if !modeless => self.server.channel_access(&folded, &account),
             _ => MemberPrefix::default(),
         };
-        // The member and its relay are one ordered step (see
-        // `Server::relay_ordered`).
+        // The member, its relay and what clients see of it are one ordered
+        // step (see `Server::relay_ordered`).
         let order = self.server.relay_order();
         let mut prefix = prefix;
         let display = {
@@ -4150,7 +4150,6 @@ impl Session {
         if created {
             self.server.propagate_created_channel(&channel, None);
         }
-        drop(order);
 
         // Broadcast JOIN, with the `extended-join` suffix for capable recipients.
         let (nick, user, host, account, realname, oper) = {
@@ -4207,6 +4206,7 @@ impl Session {
             MessageKind::Join,
             String::new(),
         );
+        drop(order);
 
         self.send_topic_on_join(&channel, &display);
         self.send_read_marker(&display);
@@ -4395,19 +4395,19 @@ impl Session {
                 } else {
                     self.entry.nick()
                 };
-                self.server.relay_ordered(|| {
-                    channel.data.lock().topic = if new_topic.is_empty() {
-                        None
-                    } else {
-                        Some(Topic {
-                            text: new_topic.to_owned(),
-                            set_by: nick.clone(),
-                            set_at,
-                        })
-                    };
-                    self.server
-                        .propagate_topic(self.entry.id, &display, &nick, set_at, new_topic);
-                });
+                // As in `apply_channel_modes`.
+                let order = self.server.relay_order();
+                channel.data.lock().topic = if new_topic.is_empty() {
+                    None
+                } else {
+                    Some(Topic {
+                        text: new_topic.to_owned(),
+                        set_by: nick.clone(),
+                        set_at,
+                    })
+                };
+                self.server
+                    .propagate_topic(self.entry.id, &display, &nick, set_at, new_topic);
                 let (nick, user, host) = if anonymous {
                     let (n, u, h) = state::ANONYMOUS;
                     (n.to_owned(), u.to_owned(), h.to_owned())
@@ -4439,6 +4439,7 @@ impl Session {
                     msgid,
                     now_ms,
                 );
+                drop(order);
                 self.server.persist_registered(&folded);
             }
         }
@@ -6467,8 +6468,9 @@ impl Session {
         // server here. Read before taking the channel lock.
         let is_oper = self.may(Privilege::Override);
 
-        // The change and its relay are one ordered step (see
-        // `Server::relay_ordered`).
+        // The change, its relay and what clients see of it are one ordered
+        // step (see `Server::relay_ordered`): or they could see an older
+        // change from a linked server last.
         let order = self.server.relay_order();
         {
             let mut data = channel.data.lock();
@@ -6667,7 +6669,6 @@ impl Session {
         }
         self.server
             .propagate_mode(self.entry.id, display, &accum.flags, wire_args);
-        drop(order);
         self.server.bot_lists.modes_changed(&accum.flags);
         let (nick, user, host) = self.identity();
         let mut line = Line::user(&nick, &user, &host)
@@ -6720,6 +6721,7 @@ impl Session {
             MessageKind::Mode,
             mode_text,
         );
+        drop(order);
         self.server.persist_registered(&self.server.fold(display));
         true
     }
@@ -10278,6 +10280,99 @@ mod batch_recipient_tests {
         );
         session.registered = true;
         session
+    }
+
+    /// Clients see changes made here and on a linked server in the order in
+    /// which they were applied, which is the one other links get them in. Or
+    /// they could be left with an older topic or mode than the server has.
+    #[test]
+    fn clients_see_changes_in_the_order_they_were_applied() {
+        let topic = |server: &Arc<Server>, n: usize| {
+            // What a line from another server does.
+            server.relay_ordered(|| {
+                server.remote_topic("#c", "*", "irc.b", 5, &format!("2{n}"));
+                let line = format!("STOPIC #c irc.b irc.b 5 :2{n}\r\n");
+                server.forward_to_links("2BB", &line.into());
+            });
+        };
+        see_changes_in_order(["STOPIC #c", " TOPIC #c "], topic, |session, n| {
+            session.cmd_topic(&["#c", &format!("1{n}")]);
+        });
+        let limit = |server: &Arc<Server>, n: usize| {
+            server.server_mode("#c", "+l", &[format!("2{n}")]);
+        };
+        see_changes_in_order(["SMODE #c", " MODE #c +l "], limit, |session, n| {
+            session.cmd_mode(&["#c", "+l", &format!("1{n}")]);
+        });
+    }
+
+    /// `elsewhere` and `here` make changes at the same time, which `lines`
+    /// name on a link and to a client.
+    fn see_changes_in_order(
+        lines: [&str; 2],
+        elsewhere: impl Fn(&Arc<Server>, usize) + Sync,
+        here: impl Fn(&mut Session, usize),
+    ) {
+        const EACH: usize = 8000;
+        let server = server();
+        let (tx, mut link) = tokio::sync::mpsc::channel::<bytes::Bytes>(8 * EACH);
+        let handle =
+            crate::state::LinkHandle::new("3DD".to_owned(), "irc.d".to_owned(), String::new(), tx);
+        server.register_link(handle);
+        let (ann, _ann_rx) = client(&server, 1, "ann");
+        let (bob, mut bob_rx) = {
+            let (entry, rx) = ClientEntry::new(2, "127.0.0.1".to_owned(), 8 * EACH);
+            let mut d = entry.data.lock();
+            (d.nick, d.registered) = ("bob".to_owned(), true);
+            drop(d);
+            (entry, rx)
+        };
+        let (channel, _) = server.get_or_create_channel("#c", "#c");
+        // Many members: it takes a while to tell them all.
+        let others = (3..150).map(|id| ClientEntry::new(id, "127.0.0.1".to_owned(), 1).0);
+        for entry in others.chain([ann.clone(), bob.clone()]) {
+            let member = state::Member {
+                entry: entry.clone(),
+                prefix: MemberPrefix {
+                    op: true,
+                    voice: false,
+                },
+            };
+            channel.data.lock().members.insert(entry.id, member);
+            entry.data.lock().channels.insert("#c".to_owned());
+        }
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                for n in 0..EACH {
+                    elsewhere(&server, n);
+                }
+            });
+            let mut session = session_for(&server, ann.clone());
+            start.wait();
+            for n in 0..EACH {
+                here(&mut session, n);
+            }
+        });
+        let last_word = |line: &str| line.rsplit([' ', ':']).next().unwrap().to_owned();
+        let relayed: Vec<String> = std::iter::from_fn(|| link.try_recv().ok())
+            .map(|line| String::from_utf8_lossy(&line).trim().to_owned())
+            .filter(|line| line.starts_with(lines[0]))
+            .map(|line| last_word(&line))
+            .collect();
+        let shown: Vec<String> = std::iter::from_fn(|| bob_rx.try_recv().ok())
+            .filter_map(|out| match out {
+                state::Outbound::Line(line) => Some(line),
+                _ => None,
+            })
+            .map(|line| String::from_utf8_lossy(&line).trim().to_owned())
+            .filter(|line| line.contains(lines[1]))
+            .map(|line| last_word(&line))
+            .collect();
+        assert_eq!((relayed.len(), shown.len()), (2 * EACH, 2 * EACH));
+        let differs = relayed.iter().zip(&shown).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "{}", lines[0]);
     }
 
     /// A `REHASH` that comes between reading a setting and telling it does

@@ -84,9 +84,8 @@ pub struct Unseen {
 }
 
 impl Unseen {
-    /// The peer was told `changes` of `channel`. Returns the token to ask it
-    /// with, unless a question is on its way.
-    pub fn told(&mut self, channel: &str, changes: Vec<Change>) -> Option<String> {
+    /// The peer was told `changes` of `channel`.
+    pub fn told(&mut self, channel: &str, changes: Vec<Change>) {
         for change in changes {
             self.last += 1;
             self.changes
@@ -95,27 +94,30 @@ impl Unseen {
         while self.changes.len() > MAX_CHANGES {
             self.changes.pop_front();
         }
-        self.ask()
     }
 
-    fn ask(&mut self) -> Option<String> {
-        if self.asked.is_some() || self.changes.is_empty() {
-            return None;
-        }
+    /// The token to ask the peer with whether it has seen all it was told,
+    /// unless there is nothing to ask or a question is on its way. Say
+    /// [`Self::asked`] once it is.
+    #[must_use]
+    pub fn question(&self) -> Option<String> {
+        (self.asked.is_none() && !self.changes.is_empty()).then(|| format!("{TOKEN}{}", self.last))
+    }
+
+    /// The [`Self::question`] is on its way.
+    pub fn asked(&mut self) {
         self.asked = Some(self.last);
-        Some(format!("{TOKEN}{}", self.last))
     }
 
-    /// The peer answered `token`. Returns the token of the next question, if
-    /// it was told more since.
-    pub fn answered(&mut self, token: &str) -> Option<String> {
-        let seen = token.strip_prefix(TOKEN)?.parse::<u64>().ok()?;
-        if self.asked != Some(seen) {
-            return None;
+    /// The peer answered `token`.
+    pub fn answered(&mut self, token: &str) {
+        let seen = token.strip_prefix(TOKEN).and_then(|n| n.parse().ok());
+        if let Some(seen) = seen
+            && self.asked == Some(seen)
+        {
+            self.asked = None;
+            self.changes.retain(|(number, ..)| *number > seen);
         }
-        self.asked = None;
-        self.changes.retain(|(number, ..)| *number > seen);
-        self.ask()
     }
 
     /// The peer has seen our burst.
@@ -197,7 +199,7 @@ mod tests {
     #[test]
     fn only_another_value_of_the_same_setting_crosses() {
         let mut unseen = settled();
-        assert!(unseen.told("#a", modes("+lb", &["5", "x"])).is_some());
+        unseen.told("#a", modes("+lb", &["5", "x"]));
         let crossed = |channel: &str, flags: &str, args: &[&str]| {
             unseen.crossed(|on| on == channel, modes(flags, args), false)
         };
@@ -219,8 +221,8 @@ mod tests {
     #[test]
     fn any_change_on_its_way_counts_not_just_the_last() {
         let mut unseen = settled();
-        let _ = unseen.told("#a", modes("-s", &[]));
-        let _ = unseen.told("#a", modes("+s", &[]));
+        unseen.told("#a", modes("-s", &[]));
+        unseen.told("#a", modes("+s", &[]));
         assert_eq!(
             unseen.crossed(|on| on == "#a", modes("+s", &[]), false),
             vec![Setting::Mode('s')]
@@ -230,26 +232,36 @@ mod tests {
     #[test]
     fn one_question_at_a_time_covers_what_was_told_before_it() {
         let mut unseen = settled();
-        let first = unseen.told("#a", modes("+s", &[])).unwrap();
-        assert_eq!(unseen.told("#a", modes("+m", &[])), None);
+        assert_eq!(unseen.question(), None, "nothing to ask");
+        unseen.told("#a", modes("+s", &[]));
+        let first = unseen.question().unwrap();
+        assert_eq!(unseen.question(), Some(first.clone()), "not asked yet");
+        unseen.asked();
+        unseen.told("#a", modes("+m", &[]));
+        assert_eq!(unseen.question(), None);
         let crossed = |unseen: &Unseen, flags: &str| {
             !unseen
                 .crossed(|on| on == "#a", modes(flags, &[]), false)
                 .is_empty()
         };
         // An answer to something else says nothing.
-        assert_eq!(unseen.answered("s2.test"), None);
-        assert_eq!(unseen.answered("settings:7"), None);
+        for other in ["s2.test", "settings:7", "settings:", "settings:x"] {
+            unseen.answered(other);
+            assert_eq!(unseen.question(), None, "{other}");
+        }
         assert!(crossed(&unseen, "-s"));
 
-        let second = unseen.answered(&first).unwrap();
+        unseen.answered(&first);
+        let second = unseen.question().unwrap();
+        unseen.asked();
         assert!(!crossed(&unseen, "-s"), "seen");
         assert!(crossed(&unseen, "-m"), "told after the question");
         // The old answer again does not count for the new question.
-        assert_eq!(unseen.answered(&first), None);
+        unseen.answered(&first);
         assert!(crossed(&unseen, "-m"));
-        assert_eq!(unseen.answered(&second), None);
+        unseen.answered(&second);
         assert!(!crossed(&unseen, "-m"));
+        assert_eq!(unseen.question(), None);
     }
 
     #[test]
@@ -269,7 +281,7 @@ mod tests {
     fn a_peer_that_never_answers_does_not_fill_the_memory() {
         let mut unseen = settled();
         for n in 0..MAX_CHANGES + 10 {
-            let _ = unseen.told("#a", modes("+l", &[&n.to_string()]));
+            unseen.told("#a", modes("+l", &[&n.to_string()]));
         }
         assert_eq!(unseen.changes.len(), MAX_CHANGES);
         let last = MAX_CHANGES + 9;

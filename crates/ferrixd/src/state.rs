@@ -1022,10 +1022,36 @@ impl LinkHandle {
             _ => return,
         };
         let mut unseen = self.unseen.lock();
-        if let Some(token) = unseen.told(channel, changes) {
-            // Under the lock: the question goes out after every change it
-            // covers, and before any other question.
-            self.queue_line(crate::s2s::LinkMessage::Ping { token }.to_line());
+        unseen.told(channel, changes);
+        self.ask(&mut unseen);
+    }
+
+    /// Ask the peer whether it has seen the changes it was told, if there is
+    /// plenty of room. The question is no line anybody counted on: it must not
+    /// take the last slots, or one held for a block, and close a link that is
+    /// only busy. So it may have to wait for the next change or `PONG`; until
+    /// then more changes count as crossed than were, and are settled for
+    /// nothing. Under the lock of `unseen`: the question goes out after every
+    /// change it covers, and before any other question.
+    fn ask(&self, unseen: &mut crate::crossing::Unseen) {
+        let Some(token) = unseen.question() else {
+            return;
+        };
+        let line = crate::s2s::LinkMessage::Ping { token }.to_line();
+        let mut reserved = self.reserved.lock();
+        let sent = match reserved.as_mut() {
+            // Behind the lines that wait, some of which it may be about.
+            Some(room) if !room.behind.is_empty() => {
+                let roomy = room.behind.len() * 2 < self.tx.max_capacity();
+                if roomy {
+                    room.behind.push_back(line);
+                }
+                roomy
+            }
+            _ => self.tx.capacity() * 2 >= self.tx.max_capacity() && self.tx.try_send(line).is_ok(),
+        };
+        if sent {
+            unseen.asked();
         }
     }
 
@@ -1035,9 +1061,10 @@ impl LinkHandle {
         if token == own_sid {
             // The one our burst ends with.
             unseen.burst_seen();
-        } else if let Some(token) = unseen.answered(token) {
-            self.queue_line(crate::s2s::LinkMessage::Ping { token }.to_line());
+        } else {
+            unseen.answered(token);
         }
+        self.ask(&mut unseen);
     }
 
     fn queue_line(&self, bytes: Bytes) -> bool {
@@ -1619,7 +1646,7 @@ pub struct Server {
     /// Channels that were just dropped, by folded name: a user of a linked
     /// server may have joined one before that server heard that it is empty
     /// (see [`Server::settle_older_channel`]).
-    reaped: DashMap<String, Vec<Reaped>>,
+    reaped: parking_lot::Mutex<ReapedChannels>,
     /// Multiline messages whose lines went out, waiting for their
     /// history order to commit (see [`Server::multiline_commits_waiting`]).
     commits_waiting: AtomicUsize,
@@ -1860,7 +1887,7 @@ impl Server {
             persistence_path: OnceLock::new(),
             links: DashMap::new(),
             relay_order: parking_lot::Mutex::new(()),
-            reaped: DashMap::new(),
+            reaped: parking_lot::Mutex::default(),
             commits_waiting: AtomicUsize::new(0),
             #[cfg(test)]
             relay_waits: AtomicUsize::new(0),
@@ -9099,26 +9126,19 @@ impl Server {
     /// registration record persists). Also forgets the channel's in-memory
     /// history ring so reaped channels do not accumulate rings forever.
     pub fn reap_channel(&self, folded: &str) {
+        let linked = !self.links.is_empty();
         let removed = self.channels.remove_if(folded, |_, ch| {
             let d = ch.data.lock();
-            d.members.is_empty()
+            let empty = d.members.is_empty()
                 && d.remote_members.is_empty()
-                && ch.joining.load(Ordering::Acquire) == 0
-        });
-        if let Some((_, channel)) = &removed
-            && !self.links.is_empty()
-        {
-            let d = channel.data.lock();
-            let mut reaped = self.reaped.entry(folded.to_owned()).or_default();
-            if reaped.len() >= MAX_REAPED {
-                reaped.remove(0);
+                && ch.joining.load(Ordering::Acquire) == 0;
+            if empty && linked {
+                // One step with the removal: whoever creates the next one of
+                // that name must find it (see `outdate_reaped`).
+                self.reaped.lock().add(Reaped::new(folded, &d));
             }
-            reaped.push(Reaped {
-                at: Instant::now(),
-                created_at: d.created_at,
-                state: channel_state(&d),
-            });
-        }
+            empty
+        });
         // A registered channel keeps its history ring while it is empty, so
         // `CHATHISTORY` still replays it after the next JOIN (its ring is
         // bounded like any other; the channel list is the operator's).
@@ -9133,10 +9153,7 @@ impl Server {
     /// if that was made in the same second: a server that still has the old
     /// one, or somebody joining it, must not take them for the same.
     fn outdate_reaped(&self, folded: &str, channel: &ChannelEntry) {
-        let last = self
-            .reaped
-            .get(folded)
-            .and_then(|reaped| reaped.iter().map(|old| old.created_at).max());
+        let last = self.reaped.lock().newest(folded);
         if let Some(last) = last {
             let mut d = channel.data.lock();
             d.created_at = d.created_at.max(last.saturating_add(1));
@@ -9146,10 +9163,7 @@ impl Server {
     /// Forget dropped channels no link can bring back any more
     /// (housekeeping).
     pub fn forget_reaped(&self) {
-        self.reaped.retain(|_, reaped| {
-            reaped.retain(|old| old.at.elapsed() < REAPED_KEPT);
-            !reaped.is_empty()
-        });
+        self.reaped.lock().forget_old();
     }
 
     /// A user of peer `sid` has joined a channel created at `ts`, older than
@@ -9172,10 +9186,7 @@ impl Server {
             return;
         }
         let folded = self.fold(channel_name);
-        let reaped = self.reaped.get_mut(&folded).and_then(|mut reaped| {
-            let at = reaped.iter().position(|old| old.created_at == ts)?;
-            Some(reaped.remove(at))
-        });
+        let reaped = self.reaped.lock().take(&folded, ts);
         let revived = reaped.is_some();
         for msg in reaped.map(|old| old.state).unwrap_or_default() {
             match msg {
@@ -13035,9 +13046,83 @@ fn channel_state(d: &ChannelData) -> Vec<LinkMessage> {
 /// A channel that was dropped because nobody was left in it.
 #[derive(Debug)]
 struct Reaped {
+    folded: String,
     at: Instant,
     created_at: u64,
     state: Vec<LinkMessage>,
+    /// About how many bytes this takes.
+    size: usize,
+}
+
+impl Reaped {
+    fn new(folded: &str, d: &ChannelData) -> Self {
+        let state = channel_state(d);
+        let lines: usize = state.iter().map(|msg| msg.to_line().len()).sum();
+        Self {
+            folded: folded.to_owned(),
+            at: Instant::now(),
+            created_at: d.created_at,
+            size: lines + folded.len() + size_of::<Self>() + state.len() * size_of::<LinkMessage>(),
+            state,
+        }
+    }
+}
+
+/// The channels that were dropped lately, oldest first.
+#[derive(Debug, Default)]
+struct ReapedChannels {
+    channels: VecDeque<Reaped>,
+    size: usize,
+}
+
+impl ReapedChannels {
+    /// Remember one more, and forget the oldest ones if there are too many.
+    fn add(&mut self, reaped: Reaped) {
+        let mut same = self
+            .channels
+            .iter()
+            .filter(|old| old.folded == reaped.folded);
+        let oldest = same.next().map(|old| old.created_at);
+        if let Some(oldest) = oldest
+            && same.count() + 1 >= MAX_REAPED_OF_A_NAME
+        {
+            self.take(&reaped.folded, oldest);
+        }
+        self.size += reaped.size;
+        self.channels.push_back(reaped);
+        while self.channels.len() > MAX_REAPED || self.size > MAX_REAPED_BYTES {
+            self.drop_first();
+        }
+    }
+
+    fn drop_first(&mut self) {
+        if let Some(old) = self.channels.pop_front() {
+            self.size -= old.size;
+        }
+    }
+
+    /// When the last one of that name was created.
+    fn newest(&self, folded: &str) -> Option<u64> {
+        let same = self.channels.iter().filter(|old| old.folded == folded);
+        same.map(|old| old.created_at).max()
+    }
+
+    /// The one of that name created at `created_at`, which is forgotten.
+    fn take(&mut self, folded: &str, created_at: u64) -> Option<Reaped> {
+        let it = |old: &Reaped| old.created_at == created_at && old.folded == folded;
+        let at = self.channels.iter().position(it)?;
+        let old = self.channels.remove(at)?;
+        self.size -= old.size;
+        Some(old)
+    }
+
+    fn forget_old(&mut self) {
+        while let Some(old) = self.channels.front()
+            && old.at.elapsed() >= REAPED_KEPT
+        {
+            self.drop_first();
+        }
+    }
 }
 
 /// How long a dropped channel is remembered: a link that is silent for
@@ -13045,7 +13130,12 @@ struct Reaped {
 const REAPED_KEPT: Duration = Duration::from_secs(120);
 
 /// How many dropped channels of one name are remembered.
-const MAX_REAPED: usize = 4;
+const MAX_REAPED_OF_A_NAME: usize = 4;
+
+/// How many dropped channels are remembered in all, and how much memory they
+/// may take.
+const MAX_REAPED: usize = 1024;
+const MAX_REAPED_BYTES: usize = 4 * 1024 * 1024;
 
 /// [`list_lines`], not encoded.
 fn list_messages(d: &ChannelData, ts: u64) -> Vec<LinkMessage> {
@@ -18516,7 +18606,7 @@ mod tests {
             server.reap_channel("#c");
         };
         drop_one();
-        assert!(server.reaped.is_empty(), "nobody is linked");
+        assert!(server.reaped.lock().channels.is_empty(), "nobody is linked");
         let (tx, _link) = mpsc::channel::<Bytes>(64);
         server.register_link(LinkHandle::new(
             "2BB".to_owned(),
@@ -18527,26 +18617,165 @@ mod tests {
         for _ in 0..MAX_REAPED + 3 {
             drop_one();
         }
-        let kept: Vec<u64> = server
-            .reaped
-            .get("#c")
-            .unwrap()
-            .iter()
-            .map(|old| old.created_at)
-            .collect();
-        assert_eq!(kept.len(), MAX_REAPED);
+        let kept: Vec<u64> = {
+            let reaped = server.reaped.lock();
+            reaped.channels.iter().map(|old| old.created_at).collect()
+        };
+        assert_eq!(kept.len(), MAX_REAPED_OF_A_NAME);
         assert!(kept.is_sorted_by(|a, b| a < b), "{kept:?}");
 
         server.forget_reaped();
-        assert_eq!(server.reaped.len(), 1);
+        assert_eq!(server.reaped.lock().channels.len(), MAX_REAPED_OF_A_NAME);
         let Some(long_ago) = Instant::now().checked_sub(REAPED_KEPT) else {
             return; // this machine has only just started
         };
-        for old in server.reaped.get_mut("#c").unwrap().iter_mut() {
+        for old in server.reaped.lock().channels.iter_mut().take(3) {
             old.at = long_ago;
         }
         server.forget_reaped();
-        assert!(server.reaped.is_empty());
+        let mut reaped = server.reaped.lock();
+        assert_eq!(reaped.newest("#c"), kept.last().copied());
+        assert!(reaped.take("#c", kept[3]).is_some());
+        assert!(reaped.take("#c", kept[3]).is_none());
+        assert_eq!((reaped.channels.len(), reaped.size), (0, 0));
+    }
+
+    /// However many names there are and whatever their lists hold, dropped
+    /// channels take only so much memory: the oldest ones go.
+    #[test]
+    fn dropped_channels_of_many_names_do_not_pile_up() {
+        for (masks, all_fit) in [(0, false), (MAX_LIST_ENTRIES, false), (0, true)] {
+            let server = test_server();
+            let (tx, _link) = mpsc::channel::<Bytes>(64);
+            let link = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), String::new(), tx);
+            server.register_link(link);
+            let count = if all_fit { MAX_REAPED } else { MAX_REAPED + 5 };
+            for n in 0..count {
+                let name = format!("#c{n}");
+                let (channel, _) = server.get_or_create_channel(&name, &name);
+                for mask in 0..masks {
+                    let ban = Ban {
+                        mask: format!("*!*@{mask}.{}", "x".repeat(200)),
+                        set_by: "bob".to_owned(),
+                        set_at: 1,
+                    };
+                    channel.data.lock().bans.push(ban);
+                }
+                server.reap_channel(&name);
+            }
+            let reaped = server.reaped.lock();
+            let sizes: usize = reaped.channels.iter().map(|old| old.size).sum();
+            assert_eq!(sizes, reaped.size);
+            assert!(reaped.size <= MAX_REAPED_BYTES, "{}", reaped.size);
+            assert_eq!(reaped.newest("#c0").is_some(), all_fit);
+            assert!(reaped.newest(&format!("#c{}", count - 1)).is_some());
+            if masks == 0 {
+                assert_eq!(reaped.channels.len(), MAX_REAPED);
+            } else {
+                assert!(reaped.channels.len() < MAX_REAPED);
+                assert!(reaped.size > MAX_REAPED_BYTES / 2, "{}", reaped.size);
+            }
+        }
+    }
+
+    /// Whoever creates a channel anew at the very moment it is dropped gets a
+    /// younger one all the same.
+    #[test]
+    fn a_channel_created_while_the_last_one_is_dropped_is_younger() {
+        let server = Arc::new(test_server());
+        let (tx, _link) = mpsc::channel::<Bytes>(64);
+        let link = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), String::new(), tx);
+        server.register_link(link);
+        let start = Arc::new(std::sync::Barrier::new(2));
+        const ROUNDS: usize = 3000;
+        let dropping = std::thread::spawn({
+            let (server, start) = (server.clone(), start.clone());
+            move || {
+                for n in 0..ROUNDS {
+                    start.wait();
+                    server.reap_channel(&format!("#c{n}"));
+                    start.wait();
+                }
+            }
+        });
+        let mut same = 0;
+        for n in 0..ROUNDS {
+            let name = format!("#c{n}");
+            let (old, _) = server.get_or_create_channel(&name, &name);
+            // Dropped or not, it takes a moment to say what it was like.
+            old.data.lock().bans = vec![
+                Ban {
+                    mask: "*!*@x".to_owned(),
+                    set_by: "bob".to_owned(),
+                    set_at: 1
+                };
+                50
+            ];
+            let created_at = old.data.lock().created_at;
+            start.wait();
+            let new = loop {
+                let (new, created) = server.get_or_create_channel(&name, &name);
+                if created {
+                    break new;
+                }
+            };
+            same += usize::from(new.data.lock().created_at <= created_at);
+            start.wait();
+        }
+        dropping.join().unwrap();
+        assert_eq!(same, 0, "of {ROUNDS} are not younger");
+    }
+
+    /// The question whether a peer has seen a change is an extra line: on a
+    /// link whose queue is held for a block, or just busy, it waits, and
+    /// closes nothing.
+    #[tokio::test]
+    async fn asking_a_busy_peer_takes_nobodys_room() {
+        let change = |n: u32| Bytes::from(format!("SMODE #c irc.a 100 +l {n}\r\n"));
+        let ping = |n: u32| format!("PING :settings:{n}\r\n");
+        let linked = |slots: usize| {
+            let server = Arc::new(test_server());
+            let (tx, rx) = mpsc::channel(slots);
+            let link = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), String::new(), tx);
+            server.register_link(link.clone());
+            (server, link, rx)
+        };
+        let ok = |link: &LinkHandle| !link.overflowed.load(Ordering::SeqCst);
+
+        // A block that takes all the room, one of its lines a change.
+        let (_server, link, mut rx) = linked(4);
+        let block = [change(1), change(2), change(3), change(4)];
+        link.send_reserved(&block).await;
+        assert!(ok(&link));
+        let block: String = block.iter().map(|l| String::from_utf8_lossy(l)).collect();
+        assert_eq!(sent_to(&mut rx), block);
+        // It asks with the next change, or when the peer says anything.
+        link.answered("1AA", "irc.a");
+        assert_eq!(sent_to(&mut rx), ping(4));
+
+        // The same with a room held by who sends.
+        let (server, link, mut rx) = linked(4);
+        let room = server.room_on_links_for(&["2BB".to_owned()], 4).await;
+        for n in 1..=4 {
+            link.send(change(n));
+        }
+        drop(room);
+        assert!(ok(&link));
+        assert_eq!(sent_to(&mut rx), block);
+        link.send(change(5));
+        assert_eq!(
+            sent_to(&mut rx),
+            "SMODE #c irc.a 100 +l 5\r\n".to_owned() + &ping(5)
+        );
+
+        // A queue that is filling up.
+        let (_server, link, mut rx) = linked(4);
+        for _ in 0..3 {
+            link.send(Bytes::from_static(b"X\r\n"));
+        }
+        link.send(change(1));
+        assert!(ok(&link));
+        assert!(!sent_to(&mut rx).contains("PING"));
     }
 
     #[test]
