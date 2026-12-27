@@ -210,11 +210,15 @@ describe('an encrypted conversation', () => {
     const { chat, out, texts } = await setup(network);
     const buffer = query(chat, 'bob');
     await chat.encryption.turn(buffer, true);
-    chat.say(buffer, `start ${'word '.repeat(1200)}end`);
+    const text = `start ${'word '.repeat(1200)}end`;
+    chat.say(buffer, text);
     await vi.waitFor(() => expect(buffer.outgoing.value).toEqual([]));
     expect(out().length).toBeGreaterThan(1);
     expect(out().every((l) => l.includes(`${MESSAGE_TAG}=1:`) && !l.includes('word'))).toBe(true);
-    expect(texts('bob').length).toBe(out().length);
+    // (Each is shown once it is decrypted, and that is after its echo.)
+    await vi.waitFor(() => expect(texts('bob')).toHaveLength(out().length));
+    const shown = texts('bob').map((part) => part.replace(/^open: /, ''));
+    expect(shown.join('').replaceAll(' ', '')).toBe(text.replaceAll(' ', ''));
   });
 });
 
