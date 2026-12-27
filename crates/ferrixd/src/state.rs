@@ -259,6 +259,8 @@ pub struct RemoteBatch {
     /// to that user alone, whatever name it has by its end. One that left
     /// meanwhile gets nothing, nor does whoever took its nick.
     recipient: Option<BatchRecipient>,
+    /// Who began it, as they were then: its nick can be another's by its end.
+    sender: Option<RemoteUser>,
     /// For a channel message, the channel it was for when it opened: a
     /// channel created under that name meanwhile is another one (its
     /// history starts afresh, see [`Server::begin_join`]) and gets nothing.
@@ -715,6 +717,19 @@ impl RemoteUser {
     pub fn hostmask(&self) -> String {
         format!("{}!{}@{}", self.nick, self.user, self.host)
     }
+}
+
+/// The account, the bot and the oper flag, and the ID of the user a relayed
+/// message is from (none of them for a server).
+fn remote_user_meta(user: Option<&RemoteUser>) -> (Option<String>, bool, bool, Option<String>) {
+    user.map_or((None, false, false, None), |user| {
+        (
+            user.account.clone(),
+            user.bot,
+            user.oper,
+            Some(user.uid.clone()),
+        )
+    })
 }
 
 /// A random value for [`Server::boot_id`]; falls back to the start time
@@ -6396,6 +6411,12 @@ impl Server {
         true
     }
 
+    /// The user of another server that `source` names now, if it is one.
+    fn remote_source_user(&self, source: &str) -> Option<RemoteUser> {
+        let (nick, _) = source.split_once('!')?;
+        self.find_remote_user(&self.fold(nick))
+    }
+
     /// The plugin policy on a private message relayed to the local user
     /// `target`, as on a local one: only where the operator exposes private
     /// messages to plugins, and never on server-originated output (see
@@ -6481,6 +6502,7 @@ impl Server {
                 }),
             }
         };
+        let sender = self.remote_source_user(&source);
         let mut open = self.remote_batches.lock();
         if open.len() >= MAX_REMOTE_BATCHES || open.contains_key(&msgid) {
             // Its lines are then delivered one by one, as from an older peer.
@@ -6503,6 +6525,7 @@ impl Server {
                 redacted: false,
                 earlier: Vec::new(),
                 recipient,
+                sender,
                 channel,
                 registration,
             },
@@ -6897,9 +6920,13 @@ impl Server {
     /// [`Self::history_order`]: a redaction either comes first and it is
     /// dropped, or comes after it is stored, shown and passed on.
     fn deliver_remote_batch(&self, msgid: &str) {
-        let Some(batch) = self.remote_batches.lock().get(msgid).cloned() else {
+        let Some(mut batch) = self.remote_batches.lock().get(msgid).cloned() else {
             return;
         };
+        if !self.settle_remote_sender(&mut batch) {
+            self.remote_batches.lock().remove(msgid);
+            return;
+        }
         if batch.overflowed {
             self.remote_batches.lock().remove(msgid);
             tracing::warn!(peer = %batch.origin_sid, %msgid, "dropping a relayed multiline message over the limits");
@@ -6934,9 +6961,38 @@ impl Server {
             if key_of(&snapshot()?) != key {
                 continue;
             }
-            let batch = self.remote_batches.lock().remove(msgid)?;
-            return (!batch.redacted).then_some((order, batch));
+            let mut batch = self.remote_batches.lock().remove(msgid)?;
+            return (!batch.redacted && self.settle_remote_sender(&mut batch))
+                .then_some((order, batch));
         }
+    }
+
+    /// Who sent `batch`: whoever began it, as they are now, or as they were
+    /// then if they left since. `None` for a server.
+    fn remote_batch_sender(&self, batch: &RemoteBatch) -> Option<RemoteUser> {
+        let began = batch.sender.as_ref()?;
+        let now = self.remote_user_in_epoch(&began.uid, &began.epoch);
+        Some(now.unwrap_or_else(|| began.clone()))
+    }
+
+    /// Let `batch` name its sender as they are now, as its lines would name
+    /// whoever took their nick since. `false` when they left and somebody
+    /// has their nick: nothing can name them any more, and it is dropped,
+    /// like a single message is then (see [`Self::remote_source_authorized`]).
+    fn settle_remote_sender(&self, batch: &mut RemoteBatch) -> bool {
+        let Some(sender) = self.remote_batch_sender(batch) else {
+            return true;
+        };
+        let folded = self.fold(&sender.nick);
+        let another = match self.find_remote_user(&folded) {
+            Some(holder) => self.remote_identity(&holder) != self.remote_identity(&sender),
+            None => self.find_client(&folded).is_some(),
+        };
+        if batch.sender.as_ref().is_some_and(|b| b.nick != sender.nick) {
+            batch.source = sender.hostmask();
+        }
+        batch.sender = Some(sender);
+        !another
     }
 
     /// The channel `batch` goes to: the one it was for when it opened,
@@ -7087,7 +7143,7 @@ impl Server {
         if lines.iter().all(|(text, _)| text.is_empty()) {
             return;
         }
-        let (account, bot, oper, sender) = self.remote_source_meta(&batch.source);
+        let (account, bot, oper, sender) = remote_user_meta(batch.sender.as_ref());
         let joined = join_batch_lines(&lines);
         if status.is_none() {
             self.record_channel_history(
@@ -7198,8 +7254,11 @@ impl Server {
         // Committed in the history order (see `deliver_remote_batch`), to
         // the recipient as it is named now.
         let key_of = |b: &RemoteBatch| {
-            let source_nick = b.source.split('!').next().unwrap_or(&b.source);
-            self.dm_key(source_nick, &self.fold(&self.remote_batch_target(b)))
+            let target = self.fold(&self.remote_batch_target(b));
+            match self.remote_batch_sender(b) {
+                Some(sender) => self.dm_key_with_remote(&target, &sender),
+                None => self.dm_key(b.source.split('!').next().unwrap_or(&b.source), &target),
+            }
         };
         let Some((_order, mut batch)) = self.take_remote_batch(msgid, key_of) else {
             return;
@@ -7208,7 +7267,7 @@ impl Server {
             return;
         }
         let key = key_of(&batch);
-        let (account, bot, oper, sender) = self.remote_source_meta(&batch.source);
+        let (account, bot, oper, sender) = remote_user_meta(batch.sender.as_ref());
         // Only the user it was for when it opened gets it, under the name
         // it has now: not one that took that name since it left.
         let (client, remote) = self.remote_batch_user(&batch);
@@ -7336,18 +7395,7 @@ impl Server {
     /// name is a server (which may share its name with a user) that must not
     /// borrow that user's tags.
     fn remote_source_meta(&self, source: &str) -> (Option<String>, bool, bool, Option<String>) {
-        let Some((nick, _)) = source.split_once('!') else {
-            return (None, false, false, None);
-        };
-        match self.remote_users.get(&self.fold(nick)) {
-            Some(user) => (
-                user.account.clone(),
-                user.bot,
-                user.oper,
-                Some(user.uid.clone()),
-            ),
-            None => (None, false, false, None),
-        }
+        remote_user_meta(self.remote_source_user(source).as_ref())
     }
 
     /// An event `source` (a remote user's mask or nick, or a server name)
@@ -17127,6 +17175,211 @@ mod tests {
             assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(&id), text));
         }
         server.remote_batch_close("2BB", msgid, "n!u@h", target);
+    }
+
+    /// A server with `bob` here and `carl` behind `3CC`, both in `#a`, and
+    /// two users behind `2BB`: `n` (logged in to `first`) and `other` (to
+    /// `second`). `n` has begun a multiline message to `target`.
+    #[allow(clippy::type_complexity)]
+    fn with_a_batch_of_n(
+        target: &str,
+        [first, second]: [Option<&str>; 2],
+    ) -> (Arc<Server>, MailboxRx, [mpsc::Receiver<Bytes>; 2]) {
+        use crate::cap::Cap;
+        let server = test_server();
+        let (bob, got) = local_in_channel(&server, 1, "bob", "#a", false);
+        bob.set_caps(caps_of(&[Cap::AccountTag, Cap::MessageTags, Cap::OperTag]));
+        let links = ["2BB", "3CC"].map(|sid| {
+            let (link, sent) = link_handle(sid, &format!("irc.{sid}"));
+            server.try_register_link(link).expect("linked");
+            assert!(server.route_authorize(sid, sid));
+            sent
+        });
+        for (sid, nick, account) in [
+            ("2BB", "n", first),
+            ("2BB", "other", second),
+            ("3CC", "carl", None),
+        ] {
+            let mut user = remote(sid, &format!("{sid}{nick}"), nick);
+            user.account = account.map(str::to_owned);
+            user.bot = account.is_some();
+            user.oper = account.is_some();
+            assert!(server.accept_remote_user(user).is_none());
+        }
+        server.remote_join("#a", "3CCcarl", MemberPrefix::default(), 0);
+        let source = "n!u@h".to_owned();
+        server.remote_batch_open("2BB", "B".into(), source, target.into(), false, 1, None);
+        for (index, text) in ["one", "two"].into_iter().enumerate() {
+            let id = crate::s2s::batch_line_msgid("B", index, false);
+            assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(&id), text));
+        }
+        (server, got, links)
+    }
+
+    /// What was sent to bob and to the links, and is not read yet.
+    fn unread(got: &mut MailboxRx, links: &mut [mpsc::Receiver<Bytes>; 2]) -> [String; 3] {
+        let [origin, onward] = links.each_mut().map(sent_to);
+        [drain_mailbox(got), origin, onward]
+    }
+
+    /// A multiline message from another server is from whoever began it. If
+    /// they are renamed before its end, and somebody takes the nick, it does
+    /// not get the name, the account or the marks of that one, nor does it
+    /// go into their conversations.
+    #[test]
+    fn a_relayed_batch_is_from_who_began_it_not_from_who_has_the_nick_by_its_end() {
+        for accounts in [[None, Some("acc")], [Some("acc"), None]] {
+            for target in ["#a", "bob", "carl"] {
+                let (server, mut got, mut links) = with_a_batch_of_n(target, accounts);
+                assert!(server.remote_nick_change("2BBn", "gone"));
+                assert!(server.remote_nick_change("2BBother", "n"));
+                unread(&mut got, &mut links);
+                server.remote_batch_close("2BB", "B", "n!u@h", target);
+
+                let [seen, origin, onward] = unread(&mut got, &mut links);
+                let at = format!("{accounts:?} {target}: {seen}{origin}{onward}");
+                assert_eq!(origin, "", "{at}");
+                // Here.
+                let lines: Vec<&str> = seen.lines().collect();
+                assert_eq!(lines.len(), if target == "carl" { 0 } else { 2 }, "{at}");
+                for line in lines {
+                    assert!(
+                        line.contains(&format!(":gone!u@h PRIVMSG {target} :")),
+                        "{at}"
+                    );
+                    let tags = line.split(' ').next().unwrap_or_default();
+                    for tag in ["account=acc", "bot", "draft/oper"] {
+                        let has = tags.trim_start_matches('@').split(';').any(|t| t == tag);
+                        assert_eq!(has, accounts[0].is_some(), "{tag} {at}");
+                    }
+                }
+                // Further on, where the new nick is known by then.
+                assert_eq!(onward.contains("gone!u@h"), target != "bob", "{at}");
+                assert!(!onward.contains("n!u@h "), "{at}");
+                // In the history.
+                let key = match target {
+                    "#a" => "#a".to_owned(),
+                    _ => server.dm_key("gone", "bob"),
+                };
+                let stored = server.history.find(&key, "B");
+                assert_eq!(stored.is_some(), target != "carl", "{at}");
+                if let Some(stored) = stored {
+                    assert_eq!(stored.account.as_deref(), accounts[0], "{at}");
+                    assert_eq!(stored.source, "gone!u@h", "{at}");
+                }
+                let not_theirs = server.dm_key("n", "bob");
+                assert!(server.history.find(&not_theirs, "B").is_none(), "{at}");
+            }
+        }
+    }
+
+    /// If a user of a third server wins the nick in a collision, whoever
+    /// began the message is gone, and its lines would name the winner: it is
+    /// dropped, like a single message that arrives then.
+    #[test]
+    fn a_relayed_batch_of_who_lost_the_nick_is_not_from_the_winner() {
+        for (account, here) in [(None, false), (Some("acc"), false), (None, true)] {
+            for target in ["#a", "bob", "carl"] {
+                let (server, mut got, mut links) = with_a_batch_of_n(target, [account, None]);
+                if here {
+                    // (Killed, and the nick is taken on this server.)
+                    server.remote_quit("2BBn", "Nick collision");
+                    let _ = local_client(&server, 9, "n");
+                } else {
+                    let mut winner = remote("3CC", "1AAwinner", "n");
+                    winner.account = Some("winner".to_owned());
+                    assert!(server.accept_remote_user(winner).is_none());
+                    assert_eq!(server.find_remote_user("n").unwrap().uid, "1AAwinner");
+                }
+                assert!(!server.remote_source_authorized("2BB", "n!u@h"));
+                unread(&mut got, &mut links);
+                server.remote_batch_close("2BB", "B", "n!u@h", target);
+                let nothing = [String::new(), String::new(), String::new()];
+                assert_eq!(unread(&mut got, &mut links), nothing, "{target}");
+                for key in ["#a".to_owned(), server.dm_key("n", "bob")] {
+                    assert!(server.history.find(&key, "B").is_none(), "{target}");
+                }
+                assert!(server.remote_batches.lock().is_empty());
+            }
+        }
+    }
+
+    /// A message that this server refuses, as it is not encrypted: whoever
+    /// sent it is told, not whoever has their nick by its end, who would
+    /// learn whom they wrote to.
+    #[test]
+    fn whoever_began_a_refused_batch_is_told() {
+        let (server, mut got, mut links) = with_a_batch_of_n("bob", [None, None]);
+        server.keys.set_config(crate::config::E2eeConfig {
+            enabled: true,
+            policy: crate::config::MessageE2ee::Required,
+            ..Default::default()
+        });
+        assert!(server.remote_nick_change("2BBn", "gone"));
+        assert!(server.remote_nick_change("2BBother", "n"));
+        unread(&mut got, &mut links);
+        server.remote_batch_close("2BB", "B", "n!u@h", "bob");
+        let [seen, origin, _] = unread(&mut got, &mut links);
+        assert_eq!(seen, "");
+        assert!(
+            origin.contains(" gone N ") && origin.contains("Your message to bob"),
+            "{origin}"
+        );
+        assert!(!origin.contains(" n N "), "{origin}");
+    }
+
+    /// Whoever leaves before the end of their message, with nobody taking the
+    /// nick, still sent it, as who they were.
+    #[test]
+    fn a_relayed_batch_of_who_left_is_still_theirs() {
+        for account in [None, Some("acc")] {
+            for target in ["#a", "bob"] {
+                let (server, mut got, mut links) = with_a_batch_of_n(target, [account, None]);
+                let key = match target {
+                    "#a" => "#a".to_owned(),
+                    _ => server.dm_key("n", "bob"),
+                };
+                server.remote_quit("2BBn", "bye");
+                unread(&mut got, &mut links);
+                server.remote_batch_close("2BB", "B", "n!u@h", target);
+                let [seen, ..] = unread(&mut got, &mut links);
+                assert_eq!(seen.matches(":n!u@h PRIVMSG ").count(), 2, "{seen}");
+                assert_eq!(seen.contains("account=acc"), account.is_some(), "{seen}");
+                let stored = server
+                    .history
+                    .find(&key, "B")
+                    .expect("in their conversation");
+                assert_eq!(stored.account.as_deref(), account);
+            }
+        }
+    }
+
+    /// A message of a server is not from the user whose nick is its name.
+    #[test]
+    fn a_relayed_batch_of_a_server_is_not_from_the_user_of_that_name() {
+        let (server, mut got, _links) = with_a_batch_of_n("#a", [Some("acc"), None]);
+        let _ = drain_mailbox(&mut got);
+        server.remote_batch_open("2BB", "S".into(), "n".into(), "#a".into(), true, 1, None);
+        assert!(server.remote_batch_line("2BB", "n", "#a", true, Some("S"), "hi"));
+        assert!(server.remote_nick_change("2BBn", "gone"));
+        assert!(server.remote_nick_change("2BBother", "n"));
+        let _ = drain_mailbox(&mut got);
+        server.remote_batch_close("2BB", "S", "n", "#a");
+        assert_eq!(drain_mailbox(&mut got), "@msgid=S :n NOTICE #a :hi\r\n");
+    }
+
+    /// Whoever logs in before the end of their message sent it as that
+    /// account, also in the conversation it belongs to from then on.
+    #[test]
+    fn a_relayed_batch_of_who_logs_in_meanwhile_is_from_the_account() {
+        let (server, mut got, _links) = with_a_batch_of_n("bob", [None, None]);
+        server.remote_account("2BBn", Some("acc"));
+        server.remote_batch_close("2BB", "B", "n!u@h", "bob");
+        let seen = drain_mailbox(&mut got);
+        assert_eq!(seen.matches("account=acc").count(), 2, "{seen}");
+        let key = server.dm_key("n", "bob");
+        assert!(key.contains("a:acc"), "{key:?}");
+        assert!(server.history.find(&key, "B").is_some());
     }
 
     #[test]

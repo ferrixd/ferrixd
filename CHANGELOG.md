@@ -113,6 +113,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
   Both servers of a link need this version to be sure of it; with an older one, some of
   these can still happen.
+- **A multiline message from a linked server is from whoever began it.** If they lost or
+  changed their nick before its end and somebody else took it, the message got that
+  person's account and `bot` mark, and a direct message went into the history of the
+  conversation with them. If the sender is gone by then and the nick is taken, the message
+  is now dropped, like a single one.
 - **A SASL login no longer ends up in another account of the same name.** If an account was
   dropped, or replaced by one of the same name, while a login to it was under way, that
   login could still succeed.
