@@ -11520,7 +11520,7 @@ async fn isupport_advertises_accountextban_and_namelen() {
     let mut a = Conn::spawn(test_context(), 12001);
     let burst = a.register("alice").await;
     let burst = burst + &a.expect(" 422 ").await;
-    assert!(burst.contains("EXTBAN=~,a"), "{burst}");
+    assert!(burst.contains(" EXTBAN=~,amt "), "{burst}");
     assert!(burst.contains("ACCOUNTEXTBAN=a"), "{burst}");
     assert!(burst.contains("NAMELEN=150"), "{burst}");
 }
