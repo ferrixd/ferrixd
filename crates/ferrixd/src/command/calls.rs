@@ -403,13 +403,21 @@ impl Session {
             return CallVerdict::Done;
         }
         let folded_target = self.server.fold(target);
+        let remote = match dest {
+            Some(_) => None,
+            None => self.server.find_remote_user(&folded_target),
+        };
+        if self.refused_as_guest(dest, remote.as_ref()) {
+            self.call_fail(
+                "ACCOUNT_REQUIRED",
+                &[target, call_id],
+                "You must be logged in to call this user",
+            );
+            return CallVerdict::Done;
+        }
         // A user behind a TS6 bridge cannot be rung: the bridge drops call
         // frames, so the call would only wait for its ring timeout.
-        let remote = dest.is_none()
-            && self
-                .server
-                .find_remote_user(&folded_target)
-                .is_some_and(|u| self.server.route_is_native(&u.server_sid));
+        let remote = remote.is_some_and(|u| self.server.route_is_native(&u.server_sid));
         let reachable = match dest {
             Some(dest) => {
                 dest.id != self.entry.id
@@ -1261,6 +1269,10 @@ impl Session {
                 );
                 return;
             }
+            if self.refused_as_guest(None, Some(&remote)) {
+                self.invitation_refused(&call.id, nick);
+                return;
+            }
             self.server.send_towards(
                 &remote.server_sid,
                 crate::s2s::LinkMessage::CallInvite {
@@ -1289,6 +1301,10 @@ impl Session {
             );
             return;
         }
+        if self.refused_as_guest(Some(&dest), None) {
+            self.invitation_refused(&call.id, nick);
+            return;
+        }
         let conns = crate::calls::call_connections(&dest, false, None);
         if !self.call_permitted(&dest) || conns.is_empty() {
             self.call_error(
@@ -1310,6 +1326,15 @@ impl Session {
             conn.send_direct(line.clone());
         }
         self.call_reply(&["INVITED", &call.id, &dest.nick()], None);
+    }
+
+    /// `nick` is not rung by a guest (`+R`).
+    fn invitation_refused(&self, call: &str, nick: &str) {
+        self.call_error(
+            "ACCOUNT_REQUIRED",
+            &["INVITE", call, nick],
+            "You must be logged in to call this user",
+        );
     }
 
     /// The participant `nick` of `call`, for a moderator acting on it.

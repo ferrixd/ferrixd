@@ -606,6 +606,44 @@ async fn limits_invites_mutes_and_no_ctcp_hold_across_links() {
     assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
 }
 
+/// `+R` holds for senders on other servers, also on one that links later and
+/// one that is not linked directly, and lets the same people through.
+#[tokio::test]
+async fn private_messages_need_an_account_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let mut zed = net.client(0, "zed").await;
+    zed.run(&format!("REGISTER zoe * {}", pw("secret-pass-1")))
+        .await;
+    zed.run("MODE zed +R").await;
+    net.converged_in(&[0, 1]).await;
+    net.link(1, 2).await;
+    net.converged().await;
+    let mut zoe = net.sasl_client(2, "zoe", pw("secret-pass-1")).await;
+    let mut eve = net.client(2, "eve").await;
+    let mut dan = net.client(1, "dan").await;
+    net.converged().await;
+    for conn in [&mut eve, &mut dan] {
+        for command in ["PRIVMSG", "NOTICE"] {
+            let refused = conn.run(&format!("{command} zed :from a guest")).await;
+            assert!(refused.contains(" 486 "), "{refused}");
+        }
+    }
+    let sent = zoe.run("PRIVMSG zed :from zoe").await;
+    assert!(!sent.contains(" 486 "), "{sent}");
+    let seen = zed.expect("from zoe").await;
+    assert!(!seen.contains("from a guest"), "{seen}");
+
+    // Introduced with the mode, and rid of it later.
+    zed.run("MODE zed -R").await;
+    net.converged().await;
+    eve.run("PRIVMSG zed :now").await;
+    zed.expect("now").await;
+    zed.run("MODE zed +R").await;
+    net.converged().await;
+    assert!(eve.run("PRIVMSG zed :hi").await.contains(" 486 "));
+}
+
 /// A profile changed on one server reaches those who subscribed to its keys
 /// on another, through a shared channel or `MONITOR`.
 #[tokio::test]

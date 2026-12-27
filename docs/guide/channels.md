@@ -59,6 +59,13 @@ Up to 6 mode changes are accepted per `MODE` command (`MODES=6`). The
 machine-readable summary clients get is
 `CHANMODES=beI,k,l,CWaimnpqst` — see [Modes & ISUPPORT](/reference/modes).
 
+## Private messages from people with an account only
+
+`MODE <your nick> +R` refuses private messages, notices and calls from people without
+an account, on linked servers too. They are told why. IRC operators, services and
+plugin bots still reach you. In the web client, type `/mode <your nick> +R`. The mode
+lasts until you disconnect.
+
 ## Local and modeless channels
 
 ```text

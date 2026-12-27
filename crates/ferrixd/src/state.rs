@@ -703,6 +703,12 @@ pub struct RemoteUser {
     pub invisible: bool,
     /// Umode `+B` (bot-mode), synced over S2S — remote WHOIS shows `RPL_WHOISBOT`.
     pub bot: bool,
+    /// Umode `+R`, synced over S2S: takes private messages from people with
+    /// an account only.
+    pub only_accounts: bool,
+    /// The bot of a plugin of its server (`+S` between servers): `+R` does
+    /// not hold it back.
+    pub of_server: bool,
     /// The epoch the user has here (see `Server::remote_epochs`), set when
     /// it is listed: whoever has its uid after its server restarted has
     /// another. Leave it empty when announcing a user.
@@ -714,6 +720,22 @@ impl RemoteUser {
     #[must_use]
     pub fn hostmask(&self) -> String {
         format!("{}!{}@{}", self.nick, self.user, self.host)
+    }
+
+    /// Whether `+R` keeps the private messages of this user from others.
+    #[must_use]
+    pub fn is_guest(&self) -> bool {
+        self.account.is_none() && !self.oper && !self.of_server
+    }
+
+    fn umodes(&self) -> Option<String> {
+        umode_flags(&[
+            (self.oper, 'o'),
+            (self.invisible, 'i'),
+            (self.bot, crate::command::BOT_UMODE),
+            (self.only_accounts, crate::command::ONLY_ACCOUNTS_UMODE),
+            (self.of_server, OF_SERVER_UMODE),
+        ])
     }
 }
 
@@ -1787,19 +1809,15 @@ pub struct Server {
     links_admin_down: Mutex<std::collections::HashSet<String>>,
 }
 
-/// The `+o`/`+i`/`+B` umode string for a user, or `None` when none is set (so a
+/// What tells other servers that a user is the bot of a plugin. Only between
+/// servers: no client can set it, or sees it.
+const OF_SERVER_UMODE: char = 'S';
+
+/// The umodes other servers know of a user, or `None` when none is set (so a
 /// burst does not carry a pointless frame per plain user).
-fn umode_flags(oper: bool, invisible: bool, bot: bool) -> Option<String> {
-    let mut flags = String::new();
-    if oper {
-        flags.push('o');
-    }
-    if invisible {
-        flags.push('i');
-    }
-    if bot {
-        flags.push(crate::command::BOT_UMODE);
-    }
+fn umode_flags(modes: &[(bool, char)]) -> Option<String> {
+    let set = modes.iter().filter(|(on, _)| *on);
+    let flags: String = set.map(|(_, letter)| letter).collect();
     (!flags.is_empty()).then(|| format!("+{flags}"))
 }
 
@@ -5944,7 +5962,7 @@ impl Server {
                     .to_line(),
                 );
             }
-            if let Some(flags) = umode_flags(d.oper, d.invisible, d.bot) {
+            if let Some(flags) = d.shared_umodes() {
                 link.send(LinkMessage::Sumode { uid, flags }.to_line());
             }
         }
@@ -6047,7 +6065,7 @@ impl Server {
                     .to_line(),
                 );
             }
-            if let Some(flags) = umode_flags(user.oper, user.invisible, user.bot) {
+            if let Some(flags) = user.umodes() {
                 link.send(
                     LinkMessage::Sumode {
                         uid: user.uid.clone(),
@@ -6170,7 +6188,7 @@ impl Server {
             account: d.account.clone().unwrap_or_else(|| "*".to_owned()),
             realname: d.realname.clone(),
         };
-        let umodes = umode_flags(d.oper, d.invisible, d.bot);
+        let umodes = d.shared_umodes();
         drop(d);
         self.propagate_to_links(&msg.to_line());
         // Umodes travel separately (UID's shape is fixed), so a user that is
@@ -6290,7 +6308,9 @@ impl Server {
         let sealed = tags.as_deref().and_then(crate::e2ee::sealed_value);
         if let Some(client) = self.find_client(&folded_target) {
             let target_nick = client.nick();
-            if sealed.is_none() && self.refuse_remote_plaintext(source, &target_nick, notice) {
+            if self.refuse_remote_guest(source, &client)
+                || (sealed.is_none() && self.refuse_remote_plaintext(source, &target_nick, notice))
+            {
                 return;
             }
             let Some(text) = self.relayed_private_policy(source, &target_nick, notice, text) else {
@@ -6378,22 +6398,64 @@ impl Server {
         if !self.keys.config().required() || self.server_source_sid(source).is_some() {
             return false;
         }
-        let nick = source.split('!').next().unwrap_or(source);
-        if !notice && let Some(user) = self.find_remote_user(&self.fold(nick)) {
-            let msg = crate::s2s::LinkMessage::UserMessage {
-                source: self.info.name.clone(),
-                target: user.nick.clone(),
-                notice: true,
-                msgid: Some(self.history.next_msgid()),
-                time_ms: Some(now_millis()),
-                tags: None,
-                text: format!(
-                    "Your message to {target_nick} was not delivered: its server accepts only end-to-end encrypted messages"
-                ),
-            };
-            self.send_towards(&user.server_sid, msg.to_line());
+        if !notice {
+            self.tell_undelivered(
+                source,
+                target_nick,
+                "its server accepts only end-to-end encrypted messages",
+            );
         }
         true
+    }
+
+    /// Whether the local user `dest` takes no private messages from `source`,
+    /// a user of another server: it has the mode `+R`, and the sender no
+    /// account. A server that knows the mode refuses them itself. The rest
+    /// get here.
+    fn is_refused_guest(&self, source: &str, dest: &ClientEntry) -> bool {
+        if !dest.data.lock().only_accounts {
+            return false;
+        }
+        // (A server, or a service, is no user.)
+        let Some((nick, _)) = source.split_once('!') else {
+            return false;
+        };
+        let folded = self.fold(nick);
+        self.find_remote_user(&folded)
+            .map_or_else(|| self.services.find(&folded).is_none(), |u| u.is_guest())
+    }
+
+    /// Refuse a private message for [`Self::is_refused_guest`]. The sender is
+    /// told, for a `NOTICE`, too.
+    fn refuse_remote_guest(&self, source: &str, dest: &ClientEntry) -> bool {
+        let refused = self.is_refused_guest(source, dest);
+        if refused {
+            self.tell_undelivered(
+                source,
+                &dest.nick(),
+                "they take private messages only from people with an account",
+            );
+        }
+        refused
+    }
+
+    /// Tell `source`, a user of another server, why their message to
+    /// `target_nick` did not arrive.
+    fn tell_undelivered(&self, source: &str, target_nick: &str, why: &str) {
+        let nick = source.split('!').next().unwrap_or(source);
+        let Some(user) = self.find_remote_user(&self.fold(nick)) else {
+            return;
+        };
+        let msg = crate::s2s::LinkMessage::UserMessage {
+            source: self.info.name.clone(),
+            target: user.nick.clone(),
+            notice: true,
+            msgid: Some(self.history.next_msgid()),
+            time_ms: Some(now_millis()),
+            tags: None,
+            text: format!("Your message to {target_nick} was not delivered: {why}"),
+        };
+        self.send_towards(&user.server_sid, msg.to_line());
     }
 
     /// The plugin policy on a private message relayed to the local user
@@ -7169,12 +7231,15 @@ impl Server {
             self.remote_batches.lock().remove(msgid);
             return;
         };
+        let refused =
+            |client: Arc<ClientEntry>| self.refuse_remote_guest(&snapshot.source, &client);
         if matches!(recipient, BatchRecipient::Local(_))
-            && self.refuse_remote_plaintext(
-                &snapshot.source,
-                &self.remote_batch_target(snapshot),
-                snapshot.notice,
-            )
+            && (self.remote_batch_user(snapshot).0.is_some_and(refused)
+                || self.refuse_remote_plaintext(
+                    &snapshot.source,
+                    &self.remote_batch_target(snapshot),
+                    snapshot.notice,
+                ))
         {
             self.remote_batches.lock().remove(msgid);
             return;
@@ -7505,7 +7570,9 @@ impl Server {
             if self.keys.config().required() && crate::e2ee::tags_are_plaintext(tags) {
                 return;
             }
+            // (Nobody is told: most of these say that somebody is typing.)
             if client.silences(source, self.info.casemapping)
+                || self.is_refused_guest(source, &client)
                 || !self.relayed_tags_pass(source, target, tags, true)
             {
                 return;
@@ -10033,6 +10100,8 @@ impl Server {
                     user.bot = adding;
                     self.bot_lists.touch();
                 }
+                crate::command::ONLY_ACCOUNTS_UMODE => user.only_accounts = adding,
+                OF_SERVER_UMODE => user.of_server = adding,
                 _ => {} // `+w` and friends are a local delivery choice
             }
         }
@@ -12681,6 +12750,10 @@ pub struct ClientData {
     /// Umode `+B` (IRCv3 bot-mode): marks the user as a bot. Reported in WHOIS
     /// (`RPL_WHOISBOT`), WHO flags, and as a bare `@bot` message tag.
     pub bot: bool,
+    /// Umode `+R`: takes private messages from people with an account only.
+    pub only_accounts: bool,
+    /// The bot of a plugin: `+R` does not hold it back.
+    pub of_server: bool,
     /// Folded nicks this client is monitoring (MONITOR); mirrored in the
     /// server-wide `monitors` reverse index.
     pub monitor: HashSet<String>,
@@ -12735,6 +12808,17 @@ impl ClientData {
         }
         self.former_masks.push(mask);
     }
+
+    /// The umodes other servers are told.
+    fn shared_umodes(&self) -> Option<String> {
+        umode_flags(&[
+            (self.oper, 'o'),
+            (self.invisible, 'i'),
+            (self.bot, crate::command::BOT_UMODE),
+            (self.only_accounts, crate::command::ONLY_ACCOUNTS_UMODE),
+            (self.of_server, OF_SERVER_UMODE),
+        ])
+    }
 }
 
 impl ClientData {
@@ -12758,6 +12842,8 @@ impl ClientData {
             invisible: false,
             wallops: false,
             bot: false,
+            only_accounts: false,
+            of_server: false,
             monitor: HashSet::new(),
             metadata: HashMap::new(),
             metadata_subs: HashSet::new(),
@@ -14049,6 +14135,8 @@ mod tests {
             oper: false,
             invisible: false,
             bot: false,
+            only_accounts: false,
+            of_server: false,
             epoch: String::new(),
         }
     }
@@ -17127,6 +17215,117 @@ mod tests {
             assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(&id), text));
         }
         server.remote_batch_close("2BB", msgid, "n!u@h", target);
+    }
+
+    /// Older servers do not know `+R`, so their guests are refused here, and
+    /// told. Everybody else gets through, and all of it once the mode is off.
+    #[test]
+    fn a_guest_whom_their_server_did_not_refuse_is_refused_here() {
+        let server = test_server();
+        let (link, mut sent) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        assert!(server.route_authorize("2BB", "2BB"));
+        for (nick, umodes, account) in [
+            ("n", "+iB", None),
+            ("oper", "+o", None),
+            ("helper", "+BS", None),
+            ("zoe", "+i", Some("zoe")),
+        ] {
+            let mut user = remote("2BB", &format!("2BB{nick}"), nick);
+            user.account = account.map(str::to_owned);
+            assert!(server.accept_remote_user(user).is_none());
+            server.remote_umode(&format!("2BB{nick}"), umodes);
+        }
+        assert!(server.accept_remote_service("2BB", "stats", "0", "Statistics"));
+        let (bob, mut got) = local_client(&server, 1, "bob");
+        bob.set_caps(caps_of(&[crate::cap::Cap::MessageTags]));
+        let send = |source: &str, notice: bool| {
+            server.deliver_remote_message(source, "bob", notice, None, None, None, "hi");
+        };
+        let mut answers = || {
+            let mut out = String::new();
+            while let Ok(line) = sent.try_recv() {
+                out.push_str(&String::from_utf8_lossy(&line));
+            }
+            out
+        };
+        bob.data.lock().only_accounts = true;
+        let why = "Your message to bob was not delivered: they take private messages only from people with an account";
+        // (Whoever has left meanwhile is nobody we know.)
+        for source in ["n!u@h", "gone!u@h"] {
+            for notice in [false, true] {
+                send(source, notice);
+                assert_eq!(drain_mailbox(&mut got), "", "{source}");
+                let told = answers();
+                assert_eq!(told.contains(why), source == "n!u@h", "{told}");
+            }
+        }
+        relay_batch_from_peer(&server, "B", "bob", &["one", "two"]);
+        let told = answers();
+        assert_eq!(told.matches(why).count(), 1, "{told}");
+        // (Nobody is told that nobody sees them typing.)
+        server.deliver_tagmsg("2BB", "n!u@h", "bob", "+typing=active", None);
+        assert_eq!(answers(), "");
+        assert_eq!(drain_mailbox(&mut got), "");
+        let key = server.dm_key("n", "bob");
+        assert_eq!(server.history.view(&key, true).len(), 0);
+        let may_call = |nick: &str| {
+            crate::calls::remote_may_call(&server, &server.find_remote_user(nick).unwrap(), &bob)
+        };
+        assert!(!may_call("n"));
+        assert!(may_call("oper") && may_call("helper") && may_call("zoe"));
+
+        for source in ["oper!u@h", "helper!u@h", "zoe!u@h", "stats!s@h", "irc.b"] {
+            for notice in [false, true] {
+                send(source, notice);
+                let seen = drain_mailbox(&mut got);
+                assert!(seen.contains(&format!(":{source} ")), "{source}: {seen}");
+            }
+            assert_eq!(answers(), "", "{source}");
+        }
+        server.deliver_tagmsg("2BB", "zoe!u@h", "bob", "+typing=active", None);
+        assert!(drain_mailbox(&mut got).contains(":zoe!u@h TAGMSG bob"));
+
+        bob.data.lock().only_accounts = false;
+        assert!(may_call("n"));
+        send("n!u@h", false);
+        relay_batch_from_peer(&server, "C", "bob", &["one", "two"]);
+        server.deliver_tagmsg("2BB", "n!u@h", "bob", "+typing=active", None);
+        let seen = drain_mailbox(&mut got);
+        assert_eq!(seen.matches(":n!u@h ").count(), 4, "{seen}");
+    }
+
+    /// A server that links later learns the modes that matter to it, `+R` and
+    /// what the bots of plugins are, of our users and of those behind us.
+    #[test]
+    fn a_burst_says_who_wants_accounts_only_and_who_is_a_bot_of_the_server() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let user = remote("2BB", "2BBzed", "zed");
+        assert!(server.accept_remote_user(user).is_none());
+        server.remote_umode("2BBzed", "+RS");
+        let (bob, _rx) = local_client(&server, 1, "bob");
+        bob.data.lock().only_accounts = true;
+        let (warden, _rx) = local_client(&server, 2, "warden");
+        warden.data.lock().of_server = true;
+        let (link, _sent) = link_handle("3CC", "irc.c");
+        server.register_link(link);
+        let burst: Vec<String> = server
+            .burst_lines("3CC")
+            .iter()
+            .map(|line| String::from_utf8_lossy(line).trim_end().to_owned())
+            .collect();
+        for (uid, modes) in [
+            ("2BBzed".to_owned(), "+RS"),
+            (server.local_uid(1), "+R"),
+            (server.local_uid(2), "+S"),
+        ] {
+            let line = format!("SUMODE {uid} {modes}");
+            assert!(burst.contains(&line), "{line}: {burst:?}");
+        }
+        server.remote_umode("2BBzed", "-RS");
+        let user = server.find_remote_user("zed").unwrap();
+        assert!(!user.only_accounts && !user.of_server);
     }
 
     #[test]

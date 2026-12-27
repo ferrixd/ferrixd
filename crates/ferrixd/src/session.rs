@@ -1877,7 +1877,11 @@ impl Session {
         // Channel modes advertised in MYINFO derive from the single BOOL_MODES
         // table plus the parameterised key/limit modes.
         let chanmodes = format!("{}kl", state::bool_mode_letters());
-        let umodes = format!("iosw{}", crate::command::BOT_UMODE);
+        let umodes = format!(
+            "iosw{}{}",
+            crate::command::BOT_UMODE,
+            crate::command::ONLY_ACCOUNTS_UMODE
+        );
         self.numeric(
             RPL_MYINFO,
             &[&info.name, &info.version, &umodes, &chanmodes],

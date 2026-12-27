@@ -179,7 +179,7 @@ The server refuses a frame with `FAIL TAGMSG <code> <target> [<call-id>]`:
 | `CALL_ENDED` | the call has already ended |
 | `NO_SUCH_CALL` | a non-offer frame for an unknown call |
 | `CALL_LIMIT` | `max_concurrent_calls` reached |
-| `ACCOUNT_REQUIRED` | `require_account` is on and the sender is not logged in |
+| `ACCOUNT_REQUIRED` | the sender is not logged in, and `require_account` is on or the callee has the [user mode `+R`](/reference/modes#user-modes) |
 | `RATE_LIMITED` | more than `offers_per_minute` offers |
 
 The server itself ends a call by sending
@@ -209,6 +209,10 @@ A user you `SILENCE` cannot ring you either. A refused offer looks the same
 as an offline callee (`CALL_UNAVAILABLE`), so it does not reveal your
 setting. The setting lasts for your session; the web client stores it and
 sends it again after connecting.
+
+The [user mode `+R`](/reference/modes#user-modes) refuses calls from people
+without an account as well, along with their messages. Here the caller is told
+(`ACCOUNT_REQUIRED`), as they are for a message.
 
 ### Channel calls
 

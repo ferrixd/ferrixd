@@ -74,6 +74,19 @@ describe('messages on their way', () => {
     expect(document.querySelector('.line.outgoing')).toBeNull();
   });
 
+  it('says who may write to somebody who wants accounts only', () => {
+    const { sent, feed, type, key, chat } = open();
+    chat.openQuery('bob');
+    type('hello');
+    key('Enter');
+    const text = 'bob takes private messages only from people with an account. Log in or create an account.';
+    const line = ':srv 486 me bob :You need an account to send private messages to this user';
+    feed(`@label=${label(sent.find((l) => l.includes('PRIVMSG bob')))} ${line}`);
+    expect(failed()?.textContent).toContain(text);
+    feed(line);
+    expect(chat.toasts.peek().at(-1)?.text).toBe(text);
+  });
+
   it('marks a message unconfirmed when the connection closes, and drops it when the history has it', () => {
     const { chat, feed, type, key, buffer } = open();
     type('did it go out?');

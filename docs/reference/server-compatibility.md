@@ -70,6 +70,7 @@ them** knows it. A server in between that does not know a frame drops it.
 | Multi-line messages as one message | 1.9.1 | every line arrives as a message of its own |
 | Agreement after a netsplit in all cases | 1.12 | see below |
 | Mutes (`+b ~m:`) and no CTCP (`+C`) | 1.15 | users of an older server are not held to them. It passes both on, but does not remember `+C`: a server that links to it later is not told |
+| Private messages from people with an account only (`+R`) | 1.17 on the server of whoever sets it | its guests get a notice instead of `486`, and calls from them count as unavailable |
 | Member limit over the whole network, invitations that lift it | 1.15 | an older server counts its own users only, and an invitation does not lift the limit for its users |
 | The end of a G-Line | 1.16 | the ban stays until the server it was set on lifts it over the link |
 | A password reset ends all sessions | 1.16 | the new password arrives; sessions there stay logged in |
@@ -118,7 +119,7 @@ solanum publishes no releases, so a commit is pinned
 | Feature | ferrixd → TS6 | TS6 → ferrixd | Notes |
 | --- | --- | --- | --- |
 | Users: nick, user, host, realname | ✅ | ✅ | user names are cut to 10 characters and hosts to 63; characters TS6 refuses are replaced |
-| User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side. solanum treats an operator of another server as one without a privilege set |
+| User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side. Our `+R` holds for TS6 users, too: they get a notice. solanum treats an operator of another server as one without a privilege set |
 | Accounts (login and logout) | ✅ | ✅ | |
 | Away, nick changes, host changes, quits, kills | ✅ | ✅ | solanum tells who is away at link-up only with `burst_away = yes` |
 | Channels, `@`/`+` status, creation time | ✅ | ✅ | `#` channels only |
