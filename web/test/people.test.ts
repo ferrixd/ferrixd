@@ -390,6 +390,31 @@ describe('the typing notice', () => {
     chat.typing(c, 'hello');
     expect(notices()).toBe(1);
   });
+
+  it('is refused without a word, and answers nothing else', () => {
+    const { chat, c, sent, feed } = inChannel();
+    const { caps } = chat.client as unknown as { caps: Set<string> };
+    for (const cap of ['echo-message', 'labeled-response']) caps.add(cap);
+    feed('@msgid=m1 :bob!b@h PRIVMSG #c :one');
+    const log = () => chat.server.lines.value.length;
+    const before = log();
+    const waiting = (chat as unknown as { pendingReacts: Map<string, unknown> }).pendingReacts;
+    chat.react(c, 'm1', '👍');
+    chat.typing(c, 'hello');
+    const label = /label=([^; ]+)/.exec(sent.findLast((l) => l.includes('+typing='))!)![1];
+    feed(`@label=${label} :srv 404 me #c :Cannot send to channel (+m)`, `@label=${label} :srv FAIL TAGMSG SOMETHING #c :No`);
+    expect([chat.toasts.value, log(), waiting.size]).toEqual([[], before, 1]);
+    // A refusal of anything else is told.
+    feed(':srv 404 me #c :Cannot send to channel (+m)');
+    expect([chat.toasts.value.length, log(), waiting.size]).toEqual([1, before + 1, 0]);
+  });
+
+  it('has no label where the server knows none', () => {
+    const { chat, c, sent } = inChannel();
+    (chat.client as unknown as { caps: Set<string> }).caps.delete('labeled-response');
+    chat.typing(c, 'hello');
+    expect(sent.findLast((l) => l.includes('+typing='))).toBe('@+typing=active TAGMSG #c');
+  });
 });
 
 describe('the member list', () => {

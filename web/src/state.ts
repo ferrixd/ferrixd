@@ -531,7 +531,7 @@ export class Chat {
     const sent = this.sending.get(label);
     if (!sent) return false;
     this.sending.delete(label);
-    const refused = msg.command === 'FAIL' || /^[45]\d\d$/.test(msg.command);
+    const refused = isRefusal(msg);
     if (refused) {
       this.outgoingFailed(sent.buffer, sent.id, whyRefused(msg));
     } else {
@@ -789,6 +789,9 @@ export class Chat {
   private handle(msg: Message): void {
     // A refused message says so itself, where it stands.
     if (msg.tags.label && this.answered(msg, msg.tags.label)) return;
+    // Where one may not write, others are not told that one is writing: that
+    // is no news, and answers nothing else that was sent there.
+    if (msg.tags.label === TYPING_LABEL && isRefusal(msg)) return;
     if (HIDEABLE.has(msg.command) && this.ignored.has(msg.source?.name, msg.tags.account)) return;
     const handler = this.handlers.get(msg.command);
     if (handler) handler(msg, msg.params);
@@ -1986,7 +1989,7 @@ export class Chat {
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     this.sendText(target, text, action, send, (piece) => labelled(tags, piece));
     if (tracked) buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, missing: parts } : o));
-    if (this.typingIn === buffer) this.client.send('TAGMSG', [target], { '+typing': 'done' });
+    if (this.typingIn === buffer) this.sendTyping(buffer, 'done');
     this.typingIn = null;
     if (!this.client.has('echo-message')) this.deliver(buffer, this.ownLine(text, action, replyTo, decodeVoice(extraTags[VOICE_TAG])));
   }
@@ -2002,7 +2005,7 @@ export class Chat {
     this.encryption
       .seal(buffer, contents, (value, target, i) => send(value, target, `m${id}.${i + 1}`, pieces[i]!))
       .catch((err: Error) => this.outgoingFailed(buffer, id, err.message));
-    if (this.typingIn === buffer) this.client.send('TAGMSG', [buffer.name.peek()], { '+typing': 'done' });
+    if (this.typingIn === buffer) this.sendTyping(buffer, 'done');
     this.typingIn = null;
   }
 
@@ -2159,7 +2162,12 @@ export class Chat {
     if (this.typingIn === buffer && now - this.lastTyping < 3000) return;
     this.lastTyping = now;
     this.typingIn = buffer;
-    this.client.send('TAGMSG', [buffer.name.peek()], { '+typing': 'active' });
+    this.sendTyping(buffer, 'active');
+  }
+
+  /** (With a label, as nobody asked for it: see `handle`.) */
+  private sendTyping(buffer: Buffer, state: 'active' | 'done'): void {
+    this.client.send('TAGMSG', [buffer.name.peek()], { '+typing': state, ...(this.client.has('labeled-response') ? { label: TYPING_LABEL } : {}) });
   }
 
   /** Hide `nick` (`hide`), or hear from them again. */
@@ -2292,6 +2300,12 @@ const JOIN_REFUSED = new Set([403, 405, 407, 437, 471, 473, 474, 476, 477]);
 /** Whether `label` is one the client itself put on a question (see
  * `IrcClient.request`). */
 const asked = (label: string | undefined): boolean => /^l\d/.test(label ?? '');
+
+/** The label of our typing notices. */
+const TYPING_LABEL = 'typing';
+
+/** Whether `msg` says that the server did not do what we asked for. */
+const isRefusal = (msg: Message): boolean => msg.command === 'FAIL' || /^[45]\d\d$/.test(msg.command);
 
 const redacted = ({ crypt: _, ...line }: Line): Line => ({ ...line, redacted: true, text: '' });
 

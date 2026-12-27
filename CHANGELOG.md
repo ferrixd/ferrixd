@@ -186,6 +186,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   accounts are exchanged one by one, and a registered one goes on unless the
   configuration has its name. The log says when stored accounts cannot be read
   (`account.load_failed`).
+- **No error while typing where one may not write.** In a moderated channel, the web client
+  showed one for each typing notice that the server refused. On a phone they could cover
+  the refused message and its "Try again".
 
 ## [1.16.1] — 2026-12-24
 

@@ -34,6 +34,8 @@ test('says that writing needs an account', async ({ page, server, irc }) => {
   await say(page, channel, 'May I?');
   const refused = page.locator('.line.outgoing.failed');
   await expect(refused).toContainText(`Only people with an account can write in ${channel}.`);
+  // It says so itself: no message covers it, not for the typing notice either.
+  await expect(page.locator('.toast')).toHaveCount(0);
   // With voice, the same message arrives.
   bob.send(`MODE ${channel} +v ${nick}`);
   await bob.expect(/ MODE \S+ \+v/);
