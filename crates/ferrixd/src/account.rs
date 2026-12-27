@@ -1240,6 +1240,7 @@ impl AccountStore {
                 if same_account {
                     let key = current.account_key();
                     record.id = current.id.or(record.id);
+                    record.local_key = None;
                     record.local_key = (record.key() != key).then_some(key);
                 }
                 // Of two accounts of one name the one changed last wins. If
@@ -2046,10 +2047,52 @@ impl AccountStore {
             .collect()
     }
 
-    /// Remove all accounts (used before re-seeding on `REHASH`).
+    /// Remove all accounts (operators, before a `REHASH` sets them again).
     pub fn clear(&self) {
         self.accounts.clear();
         self.profile_revs.clear();
+    }
+
+    /// Take over the accounts of the configuration (`REHASH`): those of
+    /// `seeds` instead of the ones there were. A self-managed account stays
+    /// unless the configuration has one of its name, and those `stored` come
+    /// (back) if their name is free. No account that is there before and
+    /// after is ever missing in between.
+    pub fn reseed(&self, seeds: AccountStore, stored: Vec<AccountRecord>) {
+        use dashmap::mapref::entry::Entry;
+        let mut stored: std::collections::HashMap<String, AccountRecord> = stored
+            .into_iter()
+            .map(|record| (self.casemapping.fold(&record.display), record))
+            .collect();
+        let gone: Vec<String> = self
+            .accounts
+            .iter()
+            .filter(|a| !a.managed && !seeds.accounts.contains_key(a.key()))
+            .map(|a| a.key().clone())
+            .collect();
+        for (folded, account) in seeds.accounts {
+            // (Under the entry lock, as in `take_managed_if`.)
+            let entry = self.accounts.entry(folded);
+            self.forget_profile_revs(entry.key());
+            entry.insert(account);
+        }
+        for folded in gone {
+            let Entry::Occupied(mut entry) = self.accounts.entry(folded) else {
+                continue;
+            };
+            self.forget_profile_revs(entry.key());
+            match stored.remove(entry.key()) {
+                Some(record) => {
+                    entry.insert(Account::from_record(record));
+                }
+                None => {
+                    entry.remove();
+                }
+            }
+        }
+        for record in stored.into_values() {
+            self.restore_record(record);
+        }
     }
 
     /// Number of accounts.
@@ -2440,6 +2483,31 @@ mod tests {
             other.updated_ms += 2;
             assert!(theirs.apply_record(other.clone(), true));
             assert_eq!(theirs.info("zoe").unwrap().key, other.key());
+        }
+    }
+
+    /// A record taken from the store and applied to it again (changed) is of
+    /// the same account: its logins go on, whatever its key is made of.
+    #[test]
+    fn a_record_of_this_server_leaves_the_key_as_it_is() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("zoe", pw("pw"), None, None).unwrap();
+        let made = store.record("zoe").unwrap();
+        let late = AccountStore::new(CaseMapping::Ascii);
+        assert!(late.apply_record(received(&made, false), true));
+        assert!(late.apply_record(received(&made, true), true));
+        for (store, key) in [(store, made.id), (late, Some(made.created_ms))] {
+            let key = AccountKey(key.unwrap());
+            assert_eq!(store.info("zoe").unwrap().key, key);
+            for newer in [0, 1] {
+                let mut change = store.record("zoe").unwrap();
+                change.updated_ms += newer;
+                change.reset_ms += 1;
+                assert!(store.apply_record(change.clone(), true), "{newer}");
+                let now = store.record("zoe").unwrap();
+                assert_eq!(now.reset_ms, change.reset_ms);
+                assert_eq!((now.id, now.key()), (made.id, key), "{newer}");
+            }
         }
     }
 

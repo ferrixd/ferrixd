@@ -324,9 +324,9 @@ pub enum LinkMessage {
         record: String,
     },
     /// `SACCTDEL <account> <updated_ms> [<created_ms> [<id>]]` — the account
-    /// was dropped. `of` says which one of that name: when it was registered,
-    /// and its id (see [`crate::account::AccountRecord::is_of`]). Added in
-    /// 1.17; older peers ignore it and do not send it.
+    /// was dropped. Added in 1.4. `of` says which one of that name: when it
+    /// was registered, and its id (see [`crate::account::AccountRecord::is_of`]).
+    /// Peers before 1.17 ignore these two and do not send them.
     AccountDrop {
         account: String,
         updated_ms: u64,

@@ -51,6 +51,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Nor does the deletion of one, arriving late from another server, delete the other.
   Accounts from before 1.17 have no such number, and an older server in the network does
   not pass it on when it is linked: for those, the time decides as before.
+- **`REHASH` no longer takes accounts away for a moment.** While the configuration was
+  read again, no account existed until the passwords in it were hashed: logins failed
+  then, and with `[multiclient] rejoin` a user who left lost its channels. If the
+  configuration was refused, or the database could not be read, self-registered accounts
+  stayed away until the next `REHASH`; without `[persistence]` they always did. Now
+  accounts are exchanged one by one, and a registered one goes on unless the
+  configuration has its name. The log says when stored accounts cannot be read
+  (`account.load_failed`).
 
 ## [1.16.1] — 2026-12-24
 

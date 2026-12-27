@@ -6693,12 +6693,13 @@ impl Server {
             config.server.admin_contact.clone(),
         ];
         let offered_before = self.offered_caps();
-        self.accounts.clear();
+        // Aside first: hashing takes a while, and may fail.
+        let seeds = AccountStore::new(self.info.casemapping);
         for account in &config.accounts {
             if let Some(hash) = &account.password_hash {
-                self.accounts.upsert_password(&account.name, hash.clone());
+                seeds.upsert_password(&account.name, hash.clone());
             } else if let Some(password) = &account.password {
-                self.accounts.set_password(&account.name, password)?;
+                seeds.set_password(&account.name, password)?;
             }
             // A `password_hash` account has no recoverable plaintext, so SCRAM
             // credentials must be supplied explicitly (`ferrixd hash-password`
@@ -6708,13 +6709,18 @@ impl Server {
                 let creds = crate::scram::ScramCreds::decode(token).ok_or_else(|| {
                     format!("account {}: malformed scram credential", account.name)
                 })?;
-                self.accounts.upsert_scram(&account.name, creds);
+                seeds.upsert_scram(&account.name, creds);
             }
             for fingerprint in &account.fingerprints {
-                self.accounts
-                    .add_fingerprint(&account.name, fingerprint.to_lowercase());
+                seeds.add_fingerprint(&account.name, fingerprint.to_lowercase());
             }
         }
+        let all_known = {
+            let _io = self.account_io.lock();
+            let (stored, all_known) = self.stored_accounts();
+            self.accounts.reseed(seeds, stored);
+            all_known
+        };
 
         self.opers.clear();
         {
@@ -6777,34 +6783,50 @@ impl Server {
         self.apply_toggles();
         self.announce_cap_changes(&offered_before);
 
-        // Self-registered accounts survive a REHASH: re-apply the persisted set
-        // on top of the config seed (config-defined names win on collision).
-        self.restore_persisted_accounts();
-        self.forget_channels_of_gone_accounts();
+        if all_known {
+            self.forget_channels_of_gone_accounts();
+        }
         Ok(())
     }
 
     /// Load persisted self-registered accounts into the live store (no-op
-    /// without a persistence backend). Existing names are left untouched.
+    /// without a persistence backend), and forget what is left of those that
+    /// are gone. Existing names are left untouched.
     pub fn restore_persisted_accounts(&self) -> usize {
-        let Some(store) = self.chanreg.get() else {
-            return 0;
-        };
-        // The snapshot and the pending-drop checks happen under the save
-        // lock: a pending row delete cannot commit (and clear its marker)
-        // between reading the row and checking the marker.
-        let _io = self.account_io.lock();
-        let records = store.load_accounts();
-        let count = records.len();
-        for record in records {
-            // A network drop whose row delete is still pending stays
-            // dropped (a later registration of the name is restored).
-            if self.drop_pending(&record) {
-                continue;
+        let (count, all_known) = {
+            let _io = self.account_io.lock();
+            let (records, all_known) = self.stored_accounts();
+            let count = records.len();
+            for record in records {
+                self.accounts.restore_record(record);
             }
-            self.accounts.restore_record(record);
+            (count, all_known)
+        };
+        if all_known {
+            self.forget_channels_of_gone_accounts();
         }
         count
+    }
+
+    /// The persisted accounts (none without a persistence backend), and
+    /// whether those are all: one that cannot be read is not a deleted one.
+    ///
+    /// The caller holds the save lock until the accounts are in the store: a
+    /// pending row delete cannot commit (and clear its marker) between
+    /// reading the row and checking the marker.
+    fn stored_accounts(&self) -> (Vec<crate::account::AccountRecord>, bool) {
+        let Some(store) = self.chanreg.get() else {
+            return (Vec::new(), true);
+        };
+        let (mut records, failed) = store.load_accounts();
+        if let Some(err) = &failed {
+            tracing::error!(event = "account.load_failed", %err, loaded = records.len(),
+                "not all stored accounts could be read; the others are missing");
+        }
+        // A network drop whose row delete is still pending stays dropped (a
+        // later registration of the name is restored).
+        records.retain(|record| !self.drop_pending(record));
+        (records, failed.is_none())
     }
 
     /// Whether the network dropped the account that `record` is of, and its
@@ -7006,18 +7028,17 @@ impl Server {
         // If it is another account now, the channels of ours go with it.
         self.forget_channels_of_gone_account(&self.fold(account));
         // Sessions logged in to an account that is no longer usable (e.g. it
-        // was replaced by an unverified registration) are logged out.
-        // So are those of an account whose password was reset.
-        if !self.accounts.info(account).is_some_and(|i| i.verified)
-            || matches!((reset_before, reset_after), (Some(b), Some(a)) if a > b)
-        {
-            self.logout_local_sessions(account);
-        } else if let (Some(before), Some(now)) = (key_before, self.accounts.info(account))
-            && before != now.key
-        {
-            // Another account has the name now, with what goes by the name
-            // (its channels, say).
-            self.logout_local_sessions_if(account, |login| login != Some(now.key));
+        // was replaced by an unverified registration) are logged out, or
+        // when another account has the name now, with what goes by the name
+        // (its channels, say). So are those of an account whose password was
+        // reset.
+        let reset = matches!((reset_before, reset_after), (Some(b), Some(a)) if a > b);
+        let goes_on = self
+            .accounts
+            .info(account)
+            .is_some_and(|now| now.verified && key_before.is_none_or(|before| before == now.key));
+        if reset || !goes_on {
+            self.logout_ended_sessions(account, key_before.filter(|_| reset));
         }
         true
     }
@@ -7154,7 +7175,7 @@ impl Server {
         propagate: bool,
     ) -> AccountDrop {
         let mut outcome = AccountDrop::Dropped;
-        let of;
+        let (of, key);
         let folded = self.fold(name);
         let updated_ms = self
             .accounts
@@ -7170,7 +7191,7 @@ impl Server {
             let Some(record) = self.accounts.take_managed_if(name, older_than, meant) else {
                 return AccountDrop::Refused;
             };
-            of = (record.created_ms, record.id);
+            (of, key) = ((record.created_ms, record.id), record.key());
             // Only a deletion that is stored counts: otherwise the account
             // (with its login tokens) would come back at the next start.
             // It stays, and the drop can be retried.
@@ -7232,7 +7253,7 @@ impl Server {
         // Log sessions out first, then remove push subscriptions under the
         // subscription lock: a concurrent WEBPUSH REGISTER either finished
         // before (and is removed here) or sees the pending logout.
-        self.logout_local_sessions(name);
+        self.logout_ended_sessions(name, Some(key));
         {
             let _guard = self.webpush.lock();
             self.webpush.forget_account(&folded);
@@ -7284,6 +7305,25 @@ impl Server {
         self.logout_local_sessions_if(account, |_| true);
     }
 
+    /// Log out the local sessions of the account name `account` whose login no
+    /// longer counts: those of the account `ended`, and those that are not of
+    /// a verified account that has the name now. That is looked up for each
+    /// session, as yet another account may take the name meanwhile, and its
+    /// sessions go on.
+    pub(crate) fn logout_ended_sessions(
+        &self,
+        account: &str,
+        ended: Option<crate::account::AccountKey>,
+    ) {
+        self.logout_local_sessions_if(account, |login| {
+            ended.is_some_and(|ended| login == Some(ended))
+                || !self
+                    .accounts
+                    .info(account)
+                    .is_some_and(|now| now.verified && login == Some(now.key))
+        });
+    }
+
     /// [`Self::logout_local_sessions`], only of those for which `which` holds,
     /// given the account that they logged in to.
     fn logout_local_sessions_if(
@@ -7293,12 +7333,13 @@ impl Server {
     ) {
         let folded = self.fold(account);
         for entry in self.by_id.iter() {
-            let logged_in = {
+            let login = {
                 let data = entry.data.lock();
                 let name = data.account.as_deref();
-                name.is_some_and(|a| self.fold(a) == folded) && which(data.account_key)
+                name.is_some_and(|a| self.fold(a) == folded)
+                    .then_some(data.account_key)
             };
-            if logged_in {
+            if login.is_some_and(&which) {
                 entry.force_logout();
             }
         }
@@ -13433,6 +13474,77 @@ mod tests {
             assert!(take(bob.key()).is_empty(), "{later_ms}");
             assert_eq!(take(next.key()), ["#mine"], "{later_ms}");
             assert!(server.drop_account("bob", None, true));
+        }
+    }
+
+    /// What logs out the sessions of an account that is gone (or reset)
+    /// leaves one alone that by then is logged in to the next account of the
+    /// name.
+    #[test]
+    fn the_end_of_an_account_spares_the_sessions_of_the_next_one() {
+        let server = test_server();
+        let accounts = &server.accounts;
+        accounts.register("zoe", pw("pw"), None, None).unwrap();
+        let first = accounts.record("zoe").unwrap();
+        assert!(server.drop_account("zoe", None, false));
+        let other = |nth: u64| crate::account::AccountRecord {
+            id: first.id.map(|id| id ^ nth),
+            created_ms: first.created_ms + nth,
+            updated_ms: first.updated_ms + nth,
+            ..first.clone()
+        };
+        let mut reset = first.clone();
+        reset.updated_ms += 1;
+        reset.reset_ms = reset.updated_ms;
+        let mut unverified = other(1);
+        unverified.verified = false;
+        let mut no_longer = unverified.clone();
+        (no_longer.id, no_longer.created_ms) = (first.id, first.created_ms);
+        let next = other(2);
+        let apply = |r: &crate::account::AccountRecord| {
+            server.apply_remote_account("zoe", r.updated_ms, &r.encode_fields())
+        };
+        let (session, _rx) = local_in_channel(&server, 1, "zoe", "#g", false);
+        session.data.lock().account = Some("zoe".to_owned());
+        for (case, change) in [
+            ("replaced", Some(other(1))),
+            ("replaced by one that is not verified", Some(unverified)),
+            ("no longer verified", Some(no_longer)),
+            ("reset", Some(reset)),
+            ("deleted", None),
+        ] {
+            let end = || match &change {
+                Some(record) => apply(record),
+                None => server.drop_account("zoe", None, false),
+            };
+            for goes_on in [false, true] {
+                accounts.restore_record(first.clone());
+                session.data.lock().account_key = Some(first.key());
+                // The end of the account waits here, for this session.
+                let mut held = session.data.lock();
+                std::thread::scope(|threads| {
+                    let ending = threads.spawn(end);
+                    let started = std::time::Instant::now();
+                    let before = Some(first.updated_ms);
+                    while accounts.record("zoe").map(|r| r.updated_ms) == before {
+                        assert!(started.elapsed().as_secs() < 10, "{case}");
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if goes_on {
+                        if change.is_some() {
+                            assert!(accounts.apply_record(next.clone(), true));
+                        } else {
+                            accounts.restore_record(next.clone());
+                        }
+                        held.account_key = Some(next.key());
+                    }
+                    drop(held);
+                    assert!(ending.join().unwrap(), "{case}");
+                });
+                assert_eq!(session.take_forced_logout(), !goes_on, "{case}");
+                assert!(accounts.take_managed("zoe", None).is_some() || !goes_on);
+            }
         }
     }
 

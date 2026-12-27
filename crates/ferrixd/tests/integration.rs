@@ -4673,15 +4673,7 @@ async fn rejoin_forgets_accounts_taken_out_of_the_configuration() {
         } else {
             test_context()
         };
-        let set = |names: &[&str]| {
-            let mut text = "[multiclient]\nenabled = true\nrejoin = true\n".to_owned();
-            for name in names {
-                let secret = pw("pw");
-                text += &format!("[[accounts]]\nname = \"{name}\"\npassword = \"{secret}\"\n");
-            }
-            let config = parse_config(&text).unwrap();
-            ctx.server.apply_config(&config).unwrap();
-        };
+        let set = |names: &[&str]| ctx.server.apply_config(&rejoin_config(names)).unwrap();
         set(&["bob"]);
         leave_from(&ctx, "bob", "#secret").await;
         // Reading the configuration again changes nothing.
@@ -4704,6 +4696,108 @@ async fn rejoin_forgets_accounts_taken_out_of_the_configuration() {
         set(&["bob", "eve"]);
         assert!(rejoined(&ctx, "bob").await.is_empty(), "{persistent}: late");
     }
+}
+
+/// The multiclient policy of [`rejoin_context`] and the accounts `names`.
+fn rejoin_config(names: &[&str]) -> ferrixd::config::Config {
+    let mut text = "[multiclient]\nenabled = true\nrejoin = true\n".to_owned();
+    for name in names {
+        let secret = pw("pw");
+        text += &format!("[[accounts]]\nname = \"{name}\"\npassword = \"{secret}\"\n");
+    }
+    parse_config(&text).unwrap()
+}
+
+/// An account that could not be read from the database is not a deleted one:
+/// the channels noted for it stay until the accounts are known again.
+#[tokio::test]
+async fn rejoin_survives_accounts_that_cannot_be_read() {
+    let dir = empty_dir("rejoin-unread");
+    let db = dir.path().join("ferrixd.db");
+    let ctx = rejoin_context(&db);
+    let names = ["bob", "zoe", "eve"];
+    for name in names {
+        new_account(&ctx, name);
+        let key = ctx.server.accounts.info(name).unwrap().key;
+        let channels = vec![format!("#of-{name}")];
+        ctx.server.remember_account_channels(name, key, channels);
+    }
+    drop(ctx);
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    let noted = || -> Vec<String> {
+        let sql = "SELECT folded FROM account_channels ORDER BY folded";
+        let mut query = raw.prepare(sql).unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    // One row is damaged at the start, and one is really gone.
+    raw.execute_batch(
+        "DELETE FROM accounts WHERE folded = 'eve';
+         UPDATE accounts SET created_ms = 'x' || created_ms WHERE folded = 'zoe';",
+    )
+    .unwrap();
+    let ctx = rejoin_context(&db);
+    let accounts = &ctx.server.accounts;
+    assert!(accounts.exists("bob") && !accounts.exists("zoe"));
+    assert_eq!(noted(), ["bob", "eve", "zoe"]);
+    // None can be read while it runs.
+    raw.execute_batch("ALTER TABLE accounts RENAME TO away;")
+        .unwrap();
+    ctx.server.apply_config(&rejoin_config(&[])).unwrap();
+    assert_eq!(noted(), ["bob", "eve", "zoe"]);
+    assert!(accounts.exists("bob"), "it goes on");
+    // All can.
+    raw.execute_batch(
+        "ALTER TABLE away RENAME TO accounts;
+         UPDATE accounts SET created_ms = CAST(substr(created_ms, 2) AS INTEGER)
+             WHERE folded = 'zoe';",
+    )
+    .unwrap();
+    ctx.server.apply_config(&rejoin_config(&[])).unwrap();
+    assert_eq!(noted(), ["bob", "zoe"]);
+    for name in ["bob", "zoe"] {
+        assert_eq!(rejoined(&ctx, name).await, [format!("#of-{name}")]);
+    }
+}
+
+/// Accounts are there all the time while the configuration is read again: who
+/// leaves in that moment finds its channels later.
+#[test]
+fn accounts_do_not_go_away_while_the_configuration_is_read() {
+    let dir = empty_dir("rejoin-reload");
+    let ctx = rejoin_context(&dir.path().join("ferrixd.db"));
+    let server = &ctx.server;
+    new_account(&ctx, "bob");
+    // (Hashing the passwords takes a while.)
+    let config = rejoin_config(&["eve", "one", "two", "three"]);
+    server.apply_config(&config).unwrap();
+    let key = |name: &str| server.accounts.info(name).map(|i| i.key);
+    let keys = ["bob", "eve"].map(|name| (name, key(name).unwrap()));
+    let mut looks = 0;
+    std::thread::scope(|threads| {
+        let reading = threads.spawn(|| server.apply_config(&config).unwrap());
+        while !reading.is_finished() {
+            for (name, made) in keys {
+                server.remember_account_channels(name, made, vec!["#here".to_owned()]);
+                let left = server.take_account_channels(name, made);
+                assert_eq!(left, ["#here"], "{name} after {looks}");
+            }
+            looks += 1;
+        }
+    });
+    assert!(looks > 1, "{looks}");
+    // A configuration that is not accepted takes none away, either.
+    let mut broken = rejoin_config(&["eve", "one"]);
+    broken.accounts[1].scram = Some("broken".to_owned());
+    assert!(server.apply_config(&broken).is_err());
+    assert_eq!(keys.map(|(name, _)| key(name)), keys.map(|k| Some(k.1)));
+    // One of the configuration goes before a registered one, which is back
+    // once that is gone.
+    server.apply_config(&rejoin_config(&["bob"])).unwrap();
+    assert!(!server.accounts.is_managed("bob") && !server.accounts.exists("eve"));
+    server.apply_config(&rejoin_config(&[])).unwrap();
+    assert!(server.accounts.is_managed("bob"));
+    assert_eq!(key("bob"), Some(keys[0].1));
 }
 
 #[tokio::test]
@@ -11701,7 +11795,7 @@ async fn a_registered_channel_keeps_its_lists_and_age() {
     let start = || {
         let ctx = test_context();
         let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
-        for record in store.load_accounts() {
+        for record in store.load_accounts().0 {
             ctx.server.accounts.restore_record(record);
         }
         ctx.server.attach_chanreg(store, records).unwrap();

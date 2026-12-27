@@ -335,6 +335,20 @@ fn view(server: &Arc<Server>) -> View {
             ),
         );
     }
+    for account in server.accounts.managed_records() {
+        out.insert(
+            format!("account {}", account.display),
+            format!(
+                "id={:?} created={} updated={} verified={} email={:?} profile={:?}",
+                account.id,
+                account.created_ms,
+                account.updated_ms,
+                account.verified,
+                account.email,
+                account.profile
+            ),
+        );
+    }
     for channel in server.channels_snapshot() {
         let d = channel.data.lock();
         if d.name.starts_with('&') {
@@ -691,7 +705,7 @@ async fn accounts_registered_at_the_same_time_become_one_on_every_server() {
         server.remember_account_channels("zoe", key, vec![format!("#of-{node}")]);
         made.push(accounts.record("zoe").unwrap());
     }
-    net.converged().await;
+    net.converged_in(&[1, 2]).await;
     let (winner, loser) = if made[0].id > made[1].id {
         (0, 1)
     } else {
@@ -770,7 +784,18 @@ async fn a_late_deletion_spares_another_account_of_the_name() {
         } else {
             assert!(first.drop_account("zoe", None, true));
         }
-        net.converged().await;
+        // Sent after the deletion on the same links: once this account is
+        // everywhere, the deletion was there, too.
+        let mark = format!("mark-{}", case.replace(' ', "-"));
+        let password = pw("secret-pass-1");
+        first
+            .accounts
+            .register(&mark, password, None, None)
+            .unwrap();
+        first.sync_account(&mark);
+        for node in &net.nodes[1..] {
+            wait_for("the deletion", || node.server.accounts.exists(&mark)).await;
+        }
         for node in &net.nodes[1..] {
             let accounts = &node.server.accounts;
             let id = accounts.record("zoe").map(|r| r.id);

@@ -1058,7 +1058,7 @@ impl Session {
             return false;
         };
         if matches!(proof, PasswordProof::Reset { .. }) {
-            self.server.logout_local_sessions(account);
+            self.server.logout_ended_sessions(account, Some(set.key()));
         }
         self.server.announce_account(account);
         self.server.revoke_web_tokens_of(account, set.key());

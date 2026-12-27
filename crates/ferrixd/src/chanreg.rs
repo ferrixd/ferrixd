@@ -922,18 +922,25 @@ impl ChanRegStore {
             .optional()
     }
 
-    /// All persisted self-registered accounts (malformed rows are skipped).
+    /// The persisted self-registered accounts that can be read, and what went
+    /// wrong if those are not all of them.
     #[must_use]
-    pub fn load_accounts(&self) -> Vec<AccountRecord> {
+    pub fn load_accounts(&self) -> (Vec<AccountRecord>, Option<rusqlite::Error>) {
+        let mut accounts = Vec::new();
+        let failed = self.read_accounts(&mut accounts).err();
+        (accounts, failed)
+    }
+
+    /// Append every stored account to `accounts`. A row that cannot be read
+    /// is left out; the (last) error is returned at the end.
+    fn read_accounts(&self, accounts: &mut Vec<AccountRecord>) -> rusqlite::Result<()> {
         let connection = self.connection.lock();
-        let Ok(mut stmt) = connection.prepare(
+        let mut stmt = connection.prepare(
             "SELECT display, password_hash, scram_salt, scram_iterations,
                     scram_stored_key, scram_server_key, email, verified, fingerprints,
                     pending_code, pending_expires, pending_email, created_ms, updated_ms, extra
              FROM accounts",
-        ) else {
-            return Vec::new();
-        };
+        )?;
         let rows = stmt.query_map([], |row| {
             let salt: Option<Vec<u8>> = row.get(2)?;
             let iterations: Option<i64> = row.get(3)?;
@@ -993,11 +1000,15 @@ impl ChanRegStore {
             };
             record.apply_extra(&extra);
             Ok(record)
-        });
-        match rows {
-            Ok(rows) => rows.flatten().collect(),
-            Err(_) => Vec::new(),
+        })?;
+        let mut outcome = Ok(());
+        for row in rows {
+            match row {
+                Ok(record) => accounts.push(record),
+                Err(err) => outcome = Err(err),
+            }
         }
+        outcome
     }
 }
 
@@ -1121,12 +1132,12 @@ mod tests {
 
         {
             let (store, _) = ChanRegStore::open(&path).unwrap();
-            assert!(store.load_accounts().is_empty());
+            assert!(store.load_accounts().0.is_empty());
             store.upsert_account("alice", &record);
         }
 
         let (store, _) = ChanRegStore::open(&path).unwrap();
-        let loaded = store.load_accounts();
+        let loaded = store.load_accounts().0;
         assert_eq!(loaded.len(), 1);
         let got = &loaded[0];
         assert_eq!(got.display, "Alice");
@@ -1162,7 +1173,7 @@ mod tests {
             !store.upsert_account("alice", &record),
             "a stale write is skipped, and says so"
         );
-        let got = &store.load_accounts()[0];
+        let got = &store.load_accounts().0[0];
         assert!(got.passkeys.is_empty());
         assert_eq!(got.updated_ms, 3);
 
@@ -1172,14 +1183,14 @@ mod tests {
         later.updated_ms = 4;
         assert!(store.update_existing_account("alice", &later));
         assert!(!store.update_existing_account("alice", &newer));
-        assert_eq!(store.load_accounts()[0].updated_ms, 4);
+        assert_eq!(store.load_accounts().0[0].updated_ms, 4);
 
         store.delete_account("alice").unwrap();
-        assert!(store.load_accounts().is_empty());
+        assert!(store.load_accounts().0.is_empty());
         // A snapshot taken before the drop never brings the account back.
         later.updated_ms = 5;
         assert!(!store.update_existing_account("alice", &later));
-        assert!(store.load_accounts().is_empty());
+        assert!(store.load_accounts().0.is_empty());
     }
 
     #[test]
@@ -1205,10 +1216,10 @@ mod tests {
             assert!(store.upsert_account("zoe", &ours));
             assert!(!store.update_existing_account("zoe", &other));
             store.delete_account_of("zoe", other.key()).unwrap();
-            assert_eq!(store.load_accounts()[0].email, None);
+            assert_eq!(store.load_accounts().0[0].email, None);
             assert!(store.update_existing_account("zoe", &ours));
             store.delete_account_of("zoe", ours.key()).unwrap();
-            assert!(store.load_accounts().is_empty());
+            assert!(store.load_accounts().0.is_empty());
             store.delete_account_of("zoe", ours.key()).unwrap();
         }
     }
@@ -1230,7 +1241,7 @@ mod tests {
             .unwrap();
         }
         let (store, _) = ChanRegStore::open(&path).unwrap();
-        let loaded = store.load_accounts();
+        let loaded = store.load_accounts().0;
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].display, "Bob");
         assert!(loaded[0].verified, "1.3 accounts stay usable");
