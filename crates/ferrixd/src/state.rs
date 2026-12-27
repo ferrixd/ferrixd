@@ -259,6 +259,8 @@ pub struct RemoteBatch {
     /// to that user alone, whatever name it has by its end. One that left
     /// meanwhile gets nothing, nor does whoever took its nick.
     recipient: Option<BatchRecipient>,
+    /// Who began it, as they were then: its nick can be another's by its end.
+    sender: Option<RemoteUser>,
     /// For a channel message, the channel it was for when it opened: a
     /// channel created under that name meanwhile is another one (its
     /// history starts afresh, see [`Server::begin_join`]) and gets nothing.
@@ -6308,7 +6310,7 @@ impl Server {
         let sealed = tags.as_deref().and_then(crate::e2ee::sealed_value);
         if let Some(client) = self.find_client(&folded_target) {
             let target_nick = client.nick();
-            if self.refuse_remote_guest(source, &client)
+            if self.refuse_remote_guest(source, self.remote_source_user(source), &client)
                 || (sealed.is_none() && self.refuse_remote_plaintext(source, &target_nick, notice))
             {
                 return;
@@ -6400,7 +6402,7 @@ impl Server {
         }
         if !notice {
             self.tell_undelivered(
-                source,
+                self.remote_source_user(source),
                 target_nick,
                 "its server accepts only end-to-end encrypted messages",
             );
@@ -6412,7 +6414,14 @@ impl Server {
     /// a user of another server: it has the mode `+R`, and the sender no
     /// account. A server that knows the mode refuses them itself. The rest
     /// get here.
-    fn is_refused_guest(&self, source: &str, dest: &ClientEntry) -> bool {
+    ///
+    /// `sender` is the user `source` named when the message began.
+    fn is_refused_guest(
+        &self,
+        source: &str,
+        sender: Option<&RemoteUser>,
+        dest: &ClientEntry,
+    ) -> bool {
         if !dest.data.lock().only_accounts {
             return false;
         }
@@ -6420,18 +6429,32 @@ impl Server {
         let Some((nick, _)) = source.split_once('!') else {
             return false;
         };
-        let folded = self.fold(nick);
-        self.find_remote_user(&folded)
-            .map_or_else(|| self.services.find(&folded).is_none(), |u| u.is_guest())
+        sender.map_or_else(
+            || self.services.find(&self.fold(nick)).is_none(),
+            RemoteUser::is_guest,
+        )
+    }
+
+    /// The user of another server that `source` names now, if it is one.
+    fn remote_source_user(&self, source: &str) -> Option<RemoteUser> {
+        let (nick, _) = source.split_once('!')?;
+        self.find_remote_user(&self.fold(nick))
     }
 
     /// Refuse a private message for [`Self::is_refused_guest`]. The sender is
     /// told, for a `NOTICE`, too.
-    fn refuse_remote_guest(&self, source: &str, dest: &ClientEntry) -> bool {
-        let refused = self.is_refused_guest(source, dest);
+    fn refuse_remote_guest(
+        &self,
+        source: &str,
+        sender: Option<RemoteUser>,
+        dest: &ClientEntry,
+    ) -> bool {
+        let refused = self.is_refused_guest(source, sender.as_ref(), dest);
         if refused {
+            // (By the nick it has now, if it is still here.)
+            let sender = sender.and_then(|u| self.remote_user_in_epoch(&u.uid, &u.epoch));
             self.tell_undelivered(
-                source,
+                sender,
                 &dest.nick(),
                 "they take private messages only from people with an account",
             );
@@ -6439,11 +6462,10 @@ impl Server {
         refused
     }
 
-    /// Tell `source`, a user of another server, why their message to
+    /// Tell `sender`, a user of another server, why their message to
     /// `target_nick` did not arrive.
-    fn tell_undelivered(&self, source: &str, target_nick: &str, why: &str) {
-        let nick = source.split('!').next().unwrap_or(source);
-        let Some(user) = self.find_remote_user(&self.fold(nick)) else {
+    fn tell_undelivered(&self, sender: Option<RemoteUser>, target_nick: &str, why: &str) {
+        let Some(user) = sender else {
             return;
         };
         let msg = crate::s2s::LinkMessage::UserMessage {
@@ -6543,6 +6565,7 @@ impl Server {
                 }),
             }
         };
+        let sender = self.remote_source_user(&source);
         let mut open = self.remote_batches.lock();
         if open.len() >= MAX_REMOTE_BATCHES || open.contains_key(&msgid) {
             // Its lines are then delivered one by one, as from an older peer.
@@ -6565,6 +6588,7 @@ impl Server {
                 redacted: false,
                 earlier: Vec::new(),
                 recipient,
+                sender,
                 channel,
                 registration,
             },
@@ -7231,8 +7255,9 @@ impl Server {
             self.remote_batches.lock().remove(msgid);
             return;
         };
-        let refused =
-            |client: Arc<ClientEntry>| self.refuse_remote_guest(&snapshot.source, &client);
+        let refused = |client: Arc<ClientEntry>| {
+            self.refuse_remote_guest(&snapshot.source, snapshot.sender.clone(), &client)
+        };
         if matches!(recipient, BatchRecipient::Local(_))
             && (self.remote_batch_user(snapshot).0.is_some_and(refused)
                 || self.refuse_remote_plaintext(
@@ -7572,7 +7597,7 @@ impl Server {
             }
             // (Nobody is told: most of these say that somebody is typing.)
             if client.silences(source, self.info.casemapping)
-                || self.is_refused_guest(source, &client)
+                || self.is_refused_guest(source, self.remote_source_user(source).as_ref(), &client)
                 || !self.relayed_tags_pass(source, target, tags, true)
             {
                 return;
@@ -17293,6 +17318,45 @@ mod tests {
         server.deliver_tagmsg("2BB", "n!u@h", "bob", "+typing=active", None);
         let seen = drain_mailbox(&mut got);
         assert_eq!(seen.matches(":n!u@h ").count(), 4, "{seen}");
+    }
+
+    /// A multiline message is from whoever began it, whoever has the nick by
+    /// its end: a guest does not get through under the nick of an account,
+    /// and an account is not refused for a guest who took its nick.
+    #[test]
+    fn a_guest_does_not_get_through_as_who_took_their_nick_meanwhile() {
+        for guest_first in [true, false] {
+            let server = test_server();
+            let (link, mut sent) = link_handle("2BB", "irc.b");
+            server.register_link(link);
+            assert!(server.route_authorize("2BB", "2BB"));
+            for (nick, account) in [("n", !guest_first), ("other", guest_first)] {
+                let mut user = remote("2BB", &format!("2BB{nick}"), nick);
+                user.account = account.then(|| "acc".to_owned());
+                assert!(server.accept_remote_user(user).is_none());
+            }
+            let (bob, mut got) = local_client(&server, 1, "bob");
+            bob.data.lock().only_accounts = true;
+            let source = "n!u@h".to_owned();
+            server.remote_batch_open("2BB", "B".into(), source, "bob".into(), false, 1, None);
+            for (index, text) in ["one", "two"].into_iter().enumerate() {
+                let id = crate::s2s::batch_line_msgid("B", index, false);
+                assert!(server.remote_batch_line("2BB", "n!u@h", "bob", false, Some(&id), text));
+            }
+            assert!(server.remote_nick_change("2BBn", "gone"));
+            assert!(server.remote_nick_change("2BBother", "n"));
+            while sent.try_recv().is_ok() {}
+            server.remote_batch_close("2BB", "B", "n!u@h", "bob");
+            let seen = drain_mailbox(&mut got);
+            assert_eq!(seen.contains("one"), !guest_first, "{seen}");
+            let mut told = String::new();
+            while let Ok(line) = sent.try_recv() {
+                told.push_str(&String::from_utf8_lossy(&line));
+            }
+            // Whoever sent it is told, not who has the nick now.
+            assert_eq!(told.contains(" gone "), guest_first, "{told}");
+            assert!(!told.contains(" n "), "{told}");
+        }
     }
 
     /// A server that links later learns the modes that matter to it, `+R` and
