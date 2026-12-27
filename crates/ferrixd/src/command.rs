@@ -2328,7 +2328,15 @@ impl Session {
                     index,
                     count,
                 };
-                if !this.send_tags(target, tags, Some(&part)) {
+                // Each to the one it was opened for, whatever the name is then.
+                let bound = match &batch.bound {
+                    Some(crate::session::BoundTarget::User(user)) => Some(user),
+                    _ => None,
+                };
+                let Some(target) = this.batch_recipient(&batch) else {
+                    return;
+                };
+                if !this.send_tags(&target, tags, Some((&part, bound))) {
                     return;
                 }
             }
@@ -2720,6 +2728,15 @@ impl Session {
             .as_ref()
             .filter(|_| batch_ref.is_some())
             .and_then(|ml| ml.recipient.as_ref());
+        self.user_or_bound(bound, folded)
+    }
+
+    /// The user `bound` was bound to, or else whoever has the nick `folded`.
+    fn user_or_bound(
+        &self,
+        bound: Option<&crate::session::DmRecipient>,
+        folded: &str,
+    ) -> (Option<Arc<ClientEntry>>, Option<crate::state::RemoteUser>) {
         match bound {
             Some(crate::session::DmRecipient::Local(id)) => (self.bound_local(*id), None),
             Some(crate::session::DmRecipient::Remote(uid, epoch)) => {
@@ -4909,13 +4926,16 @@ impl Session {
     }
 
     /// Send `tagstr` to `target`, as a `part` of a batch if it is one (which
-    /// the plugins have seen then). Says whether the target was there.
+    /// the plugins have seen then) for this user, whatever nick it has when
+    /// the part is sent. Says whether the target was there.
     fn send_tags(
         &mut self,
         target: &str,
         tagstr: String,
-        part: Option<&crate::botcmds::Part>,
+        part: Option<(&crate::botcmds::Part, Option<&crate::session::DmRecipient>)>,
     ) -> bool {
+        let (part, bound) = part.unzip();
+        let bound = bound.flatten();
         let (nick, user, host) = self.identity();
         let source_mask = format!("{nick}!{user}@{host}");
         let echo = self.caps().has(Cap::EchoMessage);
@@ -5003,9 +5023,10 @@ impl Session {
                 return false;
             }
             let folded = self.server.fold(target);
-            let Some(dest) = self.server.find_client(&folded) else {
+            let (local, remote) = self.user_or_bound(bound, &folded);
+            let Some(dest) = local else {
                 // Not local: route it to the user's server over S2S.
-                if let Some(remote) = self.server.find_remote_user(&folded) {
+                if let Some(remote) = remote {
                     // Kept on this side as for a local DM (the target's
                     // server keeps its own copy).
                     if persist {
