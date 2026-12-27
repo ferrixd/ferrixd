@@ -9,12 +9,15 @@
 //! the plugin.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::state::ChannelEntry;
 
 /// The tag with a workflow, a step or a signal.
 pub const TAG: &str = "+draft/bot-tools";
@@ -277,6 +280,56 @@ pub trait People {
     fn id_of(&self, target: &str) -> Result<Option<String>, &'static str>;
     /// The nick of the user with this ID, if still connected.
     fn nick_of(&self, uid: &str) -> Option<String>;
+    /// The channel `target` names, with the prefix of a message to its
+    /// operators only.
+    fn channel_of(&self, _target: &str) -> Option<Channel> {
+        None
+    }
+    /// The name this channel has now, if it still is there.
+    fn name_of(&self, _channel: &Channel) -> Option<String> {
+        None
+    }
+}
+
+/// A channel, whatever its name is, and the prefix before the name.
+pub type Channel = (String, Weak<ChannelEntry>);
+
+/// Whom or what a workflow is for.
+#[derive(Debug, Clone)]
+enum Place {
+    /// The user with this ID.
+    User(String),
+    Channel(Channel),
+    /// Somewhere without an identity: only the name counts.
+    Named,
+}
+
+impl Place {
+    fn of(people: &dyn People, target: &str) -> Result<Place, &'static str> {
+        Ok(match people.id_of(target)? {
+            Some(uid) => Place::User(uid),
+            None => people
+                .channel_of(target)
+                .map_or(Place::Named, Place::Channel),
+        })
+    }
+
+    /// Its name now, or `None` if it is gone.
+    fn name(&self, people: &dyn People, given: &str) -> Option<String> {
+        match self {
+            Place::User(uid) => people.nick_of(uid),
+            Place::Channel(channel) => people.name_of(channel),
+            Place::Named => Some(given.to_owned()),
+        }
+    }
+}
+
+/// A workflow that is over, or never began: an answer may still come.
+#[derive(Debug)]
+struct Ended {
+    id: String,
+    given: String,
+    place: Place,
 }
 
 /// What the bot's answer is for a workflow.
@@ -291,7 +344,10 @@ pub enum Answer {
         /// The one for the case that the answer does not get through.
         lost: String,
     },
-    /// For somebody who is gone. Their nick may be somebody else's.
+    /// The workflow was over before. The answer goes to this target.
+    Late(String),
+    /// For somebody who is gone, or not known. The nick may be somebody
+    /// else's.
     Gone,
 }
 
@@ -323,9 +379,9 @@ struct Live {
     given: String,
     /// The same by the name that is right now, see [`Workflows::follow`].
     target: String,
-    /// The user it is for, unless it is in a channel.
-    to: Option<String>,
-    /// Whether that user is gone.
+    /// Whom it is for.
+    place: Place,
+    /// Whether that user or channel is gone.
     gone: bool,
     features: Vec<Feature>,
     asker: Option<Person>,
@@ -350,6 +406,7 @@ struct Asked {
 pub struct Workflows {
     live: Vec<Live>,
     asked: VecDeque<Asked>,
+    ended: VecDeque<Ended>,
 }
 
 fn encode(value: &Value) -> String {
@@ -370,16 +427,27 @@ impl Workflows {
         });
     }
 
-    /// Workflows for a user go with them, whatever their nick is, and nowhere
-    /// once they are gone.
+    /// Workflows for a user or a channel go with them, whatever they are called,
+    /// and nowhere once they are gone.
     fn follow(&mut self, people: &dyn People) {
         for live in &mut self.live {
-            let Some(uid) = &live.to else { continue };
-            match people.nick_of(uid) {
-                Some(nick) => live.target = nick,
+            match live.place.name(people, &live.given) {
+                Some(name) => live.target = name,
                 None => live.gone = true,
             }
         }
+    }
+
+    /// Remember whom the workflow was for.
+    fn ended(&mut self, id: &str, given: &str, place: &Place) {
+        if self.ended.len() >= MAX_ASKED {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(Ended {
+            id: id.to_owned(),
+            given: given.to_owned(),
+            place: place.clone(),
+        });
     }
 
     /// Take a report of the plugin: where to send what. (Nothing, if the user
@@ -399,26 +467,28 @@ impl Workflows {
             if at.is_some() {
                 return Err("this workflow has started already");
             }
-            if self.live.len() >= MAX_LIVE {
-                return Err("too many workflows at the same time");
-            }
             let asker = report
                 .trigger
                 .as_ref()
                 .and_then(|trigger| self.asked.iter().rev().find(|a| a.msgid == *trigger));
             let given = report.target.clone().unwrap_or_default();
             // Who asked may have another nick than the plugin was told.
-            let to = match asker.filter(|a| a.nick.eq_ignore_ascii_case(&given)) {
-                Some(asked) => Some(asked.person.uid.clone()),
-                None => people.id_of(&given)?,
+            let place = match asker.filter(|a| a.nick.eq_ignore_ascii_case(&given)) {
+                Some(asked) => Place::User(asked.person.uid.clone()),
+                None => Place::of(people, &given)?,
             };
             let asker = asker.map(|a| a.person.clone());
+            if self.live.len() >= MAX_LIVE {
+                // The answer can come without the steps.
+                self.ended(&report.workflow, &given, &place);
+                return Err("too many workflows at the same time");
+            }
             let live = Live {
                 id: report.workflow.clone(),
                 wire: wire(),
                 target: given.clone(),
                 given,
-                to,
+                place,
                 gone: false,
                 features: report.features.clone(),
                 asker,
@@ -450,6 +520,7 @@ impl Workflows {
                 State::Complete | State::Failed | State::Cancelled
             ) {
                 let live = self.live.swap_remove(at);
+                self.ended(&live.id, &live.given, &live.place);
                 return Ok(live.send(vec![Out::One(live.end(report.state))]));
             }
             live.count()?;
@@ -472,8 +543,8 @@ impl Workflows {
         Ok(live.send(live.step(report, number)))
     }
 
-    /// The bot's answer ends the workflow `id` in `target`, unless there is no
-    /// such workflow.
+    /// The bot's answer ends the workflow `id` in `target`. `None` if there is
+    /// no such workflow, and `target` is a channel.
     pub fn answered(
         &mut self,
         id: &str,
@@ -482,16 +553,34 @@ impl Workflows {
         people: &dyn People,
     ) -> Option<Answer> {
         self.follow(people);
-        let at = self
+        let Some(at) = self
             .live
             .iter()
-            .position(|w| w.id == id && w.given.eq_ignore_ascii_case(target))?;
+            .position(|w| w.id == id && w.given.eq_ignore_ascii_case(target))
+        else {
+            let before = self
+                .ended
+                .iter()
+                .rev()
+                .find(|w| w.id == id && w.given.eq_ignore_ascii_case(target));
+            return match before {
+                Some(w) => Some(
+                    w.place
+                        .name(people, &w.given)
+                        .map_or(Answer::Gone, Answer::Late),
+                ),
+                None if matches!(people.id_of(target), Ok(None)) => None,
+                // Who has the nick now need not be who asked.
+                None => Some(Answer::Gone),
+            };
+        };
         let state = if failed {
             State::Failed
         } else {
             State::Complete
         };
         let live = self.live.swap_remove(at);
+        self.ended(&live.id, &live.given, &live.place);
         if live.gone {
             return Some(Answer::Gone);
         }
@@ -510,6 +599,9 @@ impl Workflows {
             .partition(|w| now.saturating_duration_since(w.touched) >= IDLE);
         self.live = live;
         let old: Vec<Live> = old;
+        for live in &old {
+            self.ended(&live.id, &live.given, &live.place);
+        }
         old.into_iter()
             .filter(|w| !w.gone)
             .map(|w| (w.target.clone(), w.end(State::Failed)))
@@ -518,7 +610,8 @@ impl Workflows {
 
     /// Where the work happens that `signal` is about.
     #[must_use]
-    pub fn place(&self, signal: &Signal) -> Option<&str> {
+    pub fn place(&mut self, signal: &Signal, people: &dyn People) -> Option<&str> {
+        self.follow(people);
         Some(self.find(signal)?.0.target.as_str())
     }
 
@@ -793,7 +886,7 @@ mod tests {
         let input =
             signal(&json!({"msg":"action","action":"input","target":"W1","content":"go"})).unwrap();
         let bob = person("2", None);
-        assert_eq!(all.place(&cancel), Some("#c"));
+        assert_eq!(all.place(&cancel, &NOBODY), Some("#c"));
         assert_eq!(all.signal(&cancel, "bob", &bob, false), None);
         assert_eq!(all.signal(&input, "bob", &bob, true), None);
         let event = all.signal(&cancel, "bob", &bob, true).unwrap();
@@ -808,7 +901,7 @@ mod tests {
         // The bot need not know who cancelled it.
         let out = send(&mut all, r#"{"workflow":"w","state":"cancelled"}"#).unwrap();
         assert_eq!(one(out.first())["cancelled-by"], "bob");
-        assert_eq!(all.place(&cancel), None, "it is over");
+        assert_eq!(all.place(&cancel, &NOBODY), None, "it is over");
     }
 
     #[test]
@@ -916,7 +1009,9 @@ mod tests {
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].0, "#c");
         assert_eq!(decode(&ended[0].1)["state"], "failed");
-        assert_eq!(all.answered("w", "#c", false, &NOBODY), None);
+        let late = Answer::Late("#c".to_owned());
+        assert_eq!(all.answered("w", "#c", false, &NOBODY), Some(late));
+        assert_eq!(all.answered("never", "#c", false, &NOBODY), None);
     }
 
     #[test]
@@ -950,6 +1045,28 @@ mod tests {
         assert_eq!(all.answered("w", "alice", false, &gone), Some(Answer::Gone));
         let mut all = begin(&swapped);
         assert_eq!(all.expire(Instant::now() + IDLE, &gone), []);
+        // A late answer goes to nobody else, either, however it ended.
+        assert_eq!(all.answered("w", "alice", false, &gone), Some(Answer::Gone));
+        let late = Some(Answer::Late("al".to_owned()));
+        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        let mut all = begin(&swapped);
+        let done = r#"{"workflow":"w","state":"complete"}"#;
+        assert_eq!(send(&mut all, done, &swapped), to("al"));
+        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        let mut all = begin(&swapped);
+        all.answered("w", "alice", false, &swapped);
+        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        let unknown = all.answered("x", "alice", false, &swapped);
+        assert_eq!(unknown, Some(Answer::Gone));
+        // Nor that of a workflow for which there was no room.
+        let mut all = Workflows::default();
+        all.asked("m1", "alice", person("1", None));
+        for n in 0..MAX_LIVE {
+            let other = format!(r##"{{"workflow":"o{n}","state":"start","target":"#c"}}"##);
+            send(&mut all, &other, &swapped).unwrap();
+        }
+        assert!(send(&mut all, start, &swapped).is_err());
+        assert_eq!(all.answered("w", "alice", false, &swapped), late);
 
         // Without a message that started it, for who has the nick then.
         let mut all = Workflows::default();

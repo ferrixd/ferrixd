@@ -5,21 +5,31 @@ import type { Signal } from '@bquery/bquery/reactive';
 import { type Action, MAX_INPUT, type Step, type Workflow, isOver } from '../bottools';
 import { t } from '../i18n';
 import type { Buffer, Chat, Line } from '../state';
-import { type Scope, h, icon } from './dom';
+import { Scope, h, icon } from './dom';
 
 /** Which ones a reader unfolded or folded: their rows are made anew. */
 const folds = new WeakMap<Signal<Workflow>, boolean>();
 
 export function stepsOf(scope: Scope, chat: Chat, buffer: Buffer, line: Line): HTMLElement {
   const all = h('div', { class: 'workflows' });
-  const shown = new Map<string, HTMLElement>();
+  const shown = new Map<string, { el: HTMLElement; own: Scope }>();
+  scope.onCleanup(() => shown.forEach(({ own }) => own.dispose()));
   scope.effect(() => {
     const flows = chat.work.of(chat.key(buffer.name.peek()), [line.msgid, line.call, line.work]);
     for (const flow of flows) {
       const { key } = flow.peek();
-      if (!shown.has(key)) shown.set(key, workflow(scope, chat, buffer, line, flow));
+      if (shown.has(key)) continue;
+      const own = new Scope();
+      shown.set(key, { el: workflow(own, chat, buffer, line, flow), own });
     }
-    all.replaceChildren(...flows.map((f) => shown.get(f.peek().key)!));
+    // Only the newest workflows are kept.
+    const keys = new Set(flows.map((f) => f.peek().key));
+    for (const [key, { own }] of [...shown]) {
+      if (keys.has(key)) continue;
+      own.dispose();
+      shown.delete(key);
+    }
+    all.replaceChildren(...flows.map((f) => shown.get(f.peek().key)!.el));
     all.hidden = !flows.length;
   });
   return all;

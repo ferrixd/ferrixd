@@ -5698,6 +5698,27 @@ async fn private_steps_go_to_the_same_user_under_another_nick() {
     );
 }
 
+/// The steps go with the channel, not to another one that has its name now.
+#[tokio::test]
+async fn steps_follow_a_channel_that_is_renamed() {
+    let ctx = test_context();
+    let caps = format!("{BOT_TOOLS} draft/channel-rename");
+    let mut alice = client(&ctx, 9992, "alice", &caps, &["#help"]).await;
+    working_bot(&ctx, "#help", false).await;
+    alice.expect("helper!").await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    alice.expect(" TAGMSG #help").await;
+    alice.send("RENAME #help #new").await;
+    alice.expect("RENAME #help #new").await;
+    let mut eve = client(&ctx, 9993, "eve", BOT_TOOLS, &["#help"]).await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" PRIVMSG #new :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    let told = eve.sync().await;
+    assert!(!told.contains("sunny") && !told.contains("bot-tools"));
+}
+
 /// A signal to the bot `helper`.
 fn signal_to_helper(action: &str, target: &serde_json::Value) -> String {
     let json = serde_json::json!({"msg":"action","action":action,"target":target,"content":"go"});
