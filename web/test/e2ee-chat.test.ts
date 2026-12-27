@@ -9,6 +9,7 @@ import { forgetEncryption } from '../src/encryption';
 import type { Message } from '../src/irc/message';
 import { toBase64 } from '../src/irc/sasl';
 import type { Buffer, Chat } from '../src/state';
+import { openChannelSettings } from '../src/ui/channel-settings';
 import { completionsAt } from '../src/ui/complete';
 import { Scope } from '../src/ui/dom';
 import { command, messagePane } from '../src/ui/messages';
@@ -486,6 +487,41 @@ test('a channel that demands encryption counts, also when it was turned off here
   await encryption.turn(room, true);
   await encryption.turn(room, false);
   expect([encryption.secrets(), encryption.secrets(room), encryption.secrets(other)]).toEqual([true, true, false]);
+});
+
+test('a channel demands encryption by the name of the mode, too', async () => {
+  const network = new Network();
+  const { chat, feed } = await setup(network);
+  feed(':srv 964 me 4:moderated=m 4:ferrix.chat/encrypted=E', ':me!u@h JOIN #room');
+  const room = chat.find('#room')!;
+  expect(chat.encryption.encrypts(room)).toBe(false);
+  feed(':op!u@h PROP #room +ferrix.chat/encrypted');
+  expect(chat.encryption.encrypts(room)).toBe(true);
+  feed(':op!u@h PROP #room -ferrix.chat/encrypted');
+  expect(chat.encryption.encrypts(room)).toBe(false);
+});
+
+test('the switch for encryption is there where it can be used, or is on', async () => {
+  const names = ':srv 964 me 4:moderated=m 4:ferrix.chat/encrypted=E';
+  for (const named of [false, true]) {
+    for (const [policy, on, there] of [['optional', false, true], ['off', false, false], ['off', true, true]] as const) {
+      const { chat, feed } = await setup(new Network(), { policy });
+      if (named) feed(names);
+      feed(':me!u@h JOIN #room', `:srv 353 me = #room :@me`, ':srv 366 me #room :End');
+      (chat.client as unknown as { caps: Set<string> }).caps.delete('labeled-response');
+      if (on) feed(':op!u@h MODE #room +E');
+      const scope = new Scope();
+      await openChannelSettings(chat, chat.find('#room')!, scope);
+      const input = document.getElementById('channel-mode-E') as HTMLInputElement | null;
+      const what = `${policy} on=${on} named=${named}`;
+      expect(!!input, what).toBe(there);
+      if (input) expect(input.checked, what).toBe(on);
+      expect(document.getElementById('channel-mode-m'), what).not.toBeNull();
+      if (input) expect(document.querySelector('label[for="channel-mode-E"]')?.textContent, what).toContain('Only end-to-end encrypted messages');
+      scope.dispose();
+      document.body.replaceChildren();
+    }
+  }
 });
 
 describe('keys that are not deleted in time', () => {

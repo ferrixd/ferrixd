@@ -11,6 +11,28 @@ import { type Scope, h, icon } from './dom';
 
 /** The switches, in this order (`docs/reference/modes.md`). */
 const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C', 'E', 'W'] as const;
+/** Their names, if the server has names: a letter can mean something else there. */
+const NAMES: Record<string, (typeof SWITCHES)[number]> = {
+  inviteonly: 'i', moderated: 'm', noextmsg: 'n', topiclock: 't', secret: 's', private: 'p', noctcp: 'C', 'ferrix.chat/encrypted': 'E', 'ferrix.chat/nolinkpreviews': 'W',
+};
+/** Not for operators of a channel, or not for most channels. */
+const HIDDEN = new Set(['ferrix.chat/quiet', 'ferrix.chat/anonymous']);
+
+/** The switches of this server: the letter, or the name if it has none
+ * (`named`), and the label. Those we do not know are shown with their name. */
+function switchesOf(chat: Chat, modes: ReadonlyMap<string, unknown>): { mode: string; named: boolean; label: string }[] {
+  // (Encryption only where the server carries encrypted messages.)
+  const useful = (mode: string | undefined) => mode !== 'E' || modes.has('E') || chat.encryption.policy.peek() !== 'off';
+  const names = [...chat.client.modeNames].filter(([name, { type }]) => type === 4 && useful(NAMES[name]));
+  // (Not every server has link previews to switch off.)
+  const offered = SWITCHES.filter((mode) => useful(mode) && (mode !== 'W' || chat.client.isupport.get('CHANMODES')?.includes('W')));
+  if (!names.length) return offered.map((mode) => ({ mode, named: false, label: t(`channel.mode_${mode}`) }));
+  const order = (name: string) => (name in NAMES ? SWITCHES.indexOf(NAMES[name]!) : SWITCHES.length);
+  return names
+    .filter(([name]) => !HIDDEN.has(name))
+    .sort(([a], [b]) => order(a) - order(b))
+    .map(([name, { letter }]) => ({ mode: letter ?? name, named: !letter, label: name in NAMES ? t(`channel.mode_${NAMES[name]!}`) : name }));
+}
 
 export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Scope): Promise<void> {
   await loadModes(chat, buffer);
@@ -21,13 +43,8 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
 
   const topic = h('textarea', { id: 'channel-topic', rows: 2, ...(max ? { maxlength: max } : {}) });
   topic.value = buffer.topic.peek();
-  const offered = SWITCHES.filter((mode) => {
-    // Only where the server carries encrypted messages.
-    if (mode === 'E') return modes.has('E') || chat.encryption.policy.peek() !== 'off';
-    // Not every server has link previews to switch off.
-    return mode !== 'W' || client.isupport.get('CHANMODES')?.includes('W');
-  });
-  const switches = new Map<string, HTMLInputElement>(offered.map((mode) => [mode, h('input', { id: `channel-mode-${mode}`, type: 'checkbox', role: 'switch', checked: modes.has(mode) })]));
+  const shown = switchesOf(chat, modes);
+  const switches = new Map<string, HTMLInputElement>(shown.map(({ mode }) => [mode, h('input', { id: `channel-mode-${mode}`, type: 'checkbox', role: 'switch', checked: modes.has(mode) })]));
   const key = h('input', { id: 'channel-key', value: modes.get('k') ?? '', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', pattern: '[^\\s,:][^\\s,]*', title: t('channel.keyHelp') });
   const limit = h('input', { id: 'channel-limit', type: 'number', min: 1, step: 1, value: modes.get('l') ?? '' });
 
@@ -51,7 +68,9 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
     // (The server ignores what is more than it takes at a time.)
     const most = Number(client.isupport.get('MODES')) || 3;
     const letters = (sign: string, some: typeof on) => (some.length ? sign + some.map((c) => c.mode).join('') : '');
-    const changes = [...on, ...off];
+    const named = new Set(shown.filter((s) => s.named).map((s) => s.mode));
+    for (const { mode } of [...on, ...off]) if (named.has(mode)) client.send('PROP', [name, (on.some((c) => c.mode === mode) ? '+' : '-') + mode]);
+    const changes = [...on, ...off].filter((c) => !named.has(c.mode));
     for (let i = 0; i < changes.length; i += most) {
       const some = changes.slice(i, i + most);
       const change = letters('+', some.filter((c) => on.includes(c))) + letters('-', some.filter((c) => off.includes(c)));
@@ -89,7 +108,10 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
       },
     },
     h('div', { class: 'field' }, h('label', { for: 'channel-topic' }, t('channel.topic')), topic),
-    ...[...switches].map(([mode, input]) => h('div', { class: 'field switch' }, input, h('label', { for: input.id }, t(`channel.mode_${mode}`), ' ', h('span', { class: 'muted small' }, `+${mode}`)))),
+    ...shown.map(({ mode, label }) => {
+      const input = switches.get(mode)!;
+      return h('div', { class: 'field switch' }, input, h('label', { for: input.id }, label, ' ', h('span', { class: 'muted small' }, label === mode ? '' : `+${mode}`)));
+    }),
     field(key, t('channel.key'), t('channel.keyHelp')),
     field(limit, t('channel.limit')),
     h('div', { class: 'row end' }, h('button', { type: 'submit', class: 'primary' }, icon('check'), t('channel.save'))),

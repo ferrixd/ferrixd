@@ -61,6 +61,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the picture. Readers' clients do not have to ask the site. The channel mode
   `+W` switches previews off, and each user can hide them in the web client.
   The server never asks itself, nor what `blocked_hosts` names.
+- **Modes with names** (#309, `draft/named-modes`). `PROP #chan +moderated` does what
+  `MODE #chan +m` does. Clients with the capability get a list of all names, and mode
+  changes with them; others and linked servers see `MODE` as before.
 
 ### Changed
 
@@ -89,9 +92,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "Loading messages…" with several `You have not registered` errors, or looked empty.
   Its history and read marker are now requested once connected, also after a lost
   connection, and only registration commands go out before that.
-- **Web client: the login no longer hangs at a server that offers much.** The names of
-  the capabilities the client asks for did not fit in one line any more, so the server
-  refused the request, and the client waited. It asks in several lines now.
 - **Web client: scrolling no longer marks a message as deleted that is still there.**
   It could happen to one with the same time as the last message of a loaded page.
 - **A device is only told of a deletion if it asked for that.** With `[multiclient]`, the

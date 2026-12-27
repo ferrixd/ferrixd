@@ -42,6 +42,7 @@ pub mod mask;
 pub(crate) mod metadata;
 pub mod metrics;
 pub mod multipart;
+pub mod namedmodes;
 pub mod netclient;
 pub mod nickhold;
 pub mod numeric;

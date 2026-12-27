@@ -94,11 +94,29 @@ export const WANTED_CAPS = [
   'obby.world/channel-bots',
   'obsidianirc/cmdslist',
   'obby.world/whois',
+  'draft/named-modes',
 ];
 
-/** Most bytes of names in one `CAP REQ`. A line has room for 510, and the
- * answer repeats the names after the server's name and the nick. */
-const CAP_REQUEST_BYTES = 380;
+/** A mode of channels: its type (4 is a switch) and, if it has one, its letter in `MODE`. */
+export interface NamedMode {
+  type: number;
+  letter: string | undefined;
+}
+
+/** Longest list in a `CAP REQ`, in bytes: the server repeats it in its answer,
+ * after its own name and my nick, in a line of 512 bytes. */
+const MAX_CAP_REQUEST = 400;
+
+/** `words` in as few lines of at most `max` characters as it takes. */
+function inLines(words: readonly string[], max: number): string[] {
+  const lines: string[] = [];
+  for (const word of words) {
+    const last = lines.at(-1);
+    if (last !== undefined && last.length + 1 + word.length <= max) lines[lines.length - 1] = `${last} ${word}`;
+    else lines.push(word);
+  }
+  return lines;
+}
 
 /** Batch types whose lines are processed individually when the batch ends. */
 const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport', 'obsidianirc/cmdslist']);
@@ -109,17 +127,6 @@ export const WHOIS_SESSION = 'obby.world/whois-session';
 const metadataAt = (m: Message): number => (m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1);
 /** Transparent batches whose lines are handled on arrival, not at the end. */
 const MEMBERSHIP_BATCHES = new Set(['netsplit', 'netjoin']);
-
-/** `names` as the lists of as many `CAP REQ` as they need. */
-function capRequests(names: readonly string[]): string[] {
-  const lists: string[] = [];
-  for (const name of names) {
-    const last = lists.at(-1);
-    if (last !== undefined && last.length + 1 + name.length <= CAP_REQUEST_BYTES) lists[lists.length - 1] = `${last} ${name}`;
-    else lists.push(name);
-  }
-  return lists;
-}
 
 /** A batch whose lines are still arriving. */
 type OpenBatch = Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> };
@@ -218,6 +225,8 @@ export class IrcClient {
   commands: Set<string> | null = null;
   /** RPL_ISUPPORT tokens. */
   readonly isupport = new Map<string, string>();
+  /** The channel modes with their names (`draft/named-modes`). */
+  readonly modeNames = new Map<string, NamedMode>();
   /** My username and host as the server shows them (welcome, CHGHOST,
    * my own echoes), once known: they size the prefix of what I send. */
   user: string | null = null;
@@ -239,9 +248,9 @@ export class IrcClient {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private lastSeen = 0;
-  private capListing = false;
-  /** `CAP REQ` lines of the registration that are not answered yet. */
+  /** Requests for capabilities that are not answered yet. */
   private capRequests = 0;
+  private capListing = false;
   private scram: ScramSha256 | null = null;
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
@@ -674,6 +683,7 @@ export class IrcClient {
     this.caps.clear();
     this.available.clear();
     this.isupport.clear();
+    this.modeNames.clear();
     this.user = null;
     this.host = null;
     this.commands = null;
@@ -921,6 +931,9 @@ export class IrcClient {
       case 'CMDSLIST':
         this.learnCommands(msg.params);
         break;
+      case '964':
+        this.learnModes(msg.params.slice(1));
+        break;
       case 'NICK':
         if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {
           this.nick.value = msg.params[0] ?? this.nick.value;
@@ -983,6 +996,14 @@ export class IrcClient {
     // Renew well before the 12-hour expiry.
     clearTimeout(this.tokenTimer);
     this.tokenTimer = setTimeout(() => this.fetchUploadToken(), 6 * 60 * 60 * 1000);
+  }
+
+  /** `[*] <type>:<name>[=[<symbol>]<letter>]…`: types we do not know are left out. */
+  private learnModes(params: string[]): void {
+    for (const item of params.flatMap((p) => p.split(' '))) {
+      const [, type, name, letter] = /^([1-5]):([^=]+)(?:=.?(.))?$/.exec(item) ?? [];
+      if (type && name) this.modeNames.set(name, { type: Number(type), letter });
+    }
   }
 
   private learnIsupport(token: string): void {
@@ -1135,10 +1156,10 @@ export class IrcClient {
           if (c === 'draft/metadata-2') return !this.available.has('draft/metadata-3');
           return c !== 'sasl' || this.options?.credentials;
         });
-        const requests = capRequests(request);
-        if (this.capListing) this.capRequests += requests.length;
-        for (const names of requests) this.send('CAP', ['REQ', names]);
-        if (!requests.length && sub === 'LS') this.finishCap();
+        const lines = inLines(request, MAX_CAP_REQUEST);
+        if (this.capListing) this.capRequests += lines.length;
+        for (const line of lines) this.send('CAP', ['REQ', line]);
+        if (!lines.length && sub === 'LS') this.finishCap();
         break;
       }
       case 'ACK': {
@@ -1146,11 +1167,11 @@ export class IrcClient {
           if (cap.startsWith('-')) this.dropCap(cap.slice(1));
           else this.caps.add(cap);
         }
-        this.capAnswered();
+        if (!more) this.capAnswered();
         break;
       }
       case 'NAK':
-        this.capAnswered();
+        if (!more) this.capAnswered();
         break;
       case 'DEL':
         for (const cap of list.split(' ')) {
@@ -1161,7 +1182,7 @@ export class IrcClient {
     }
   }
 
-  /** A `CAP REQ` was answered: go on when it was the last one. */
+  /** One of our requests was answered; the last answer ends the negotiation. */
   private capAnswered(): void {
     if (this.capListing && --this.capRequests <= 0) this.finishCap();
   }

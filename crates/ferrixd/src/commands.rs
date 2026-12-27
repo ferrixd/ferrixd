@@ -88,6 +88,7 @@ static COMMANDS: &[(&str, Needs)] = &[
     ("PING", Always),
     ("PONG", Always),
     ("PRIVMSG", Always),
+    ("PROP", Always),
     ("QUIT", Always),
     ("REDACT", Always),
     ("REGISTER", Registration),
