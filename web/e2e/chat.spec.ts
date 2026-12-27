@@ -1,4 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import type { Page } from '@playwright/test';
+
 import { composer, connect, expect, line, open, say, test, unique } from './fixtures.ts';
+import { Ferrixd } from './server.ts';
 
 test('joins a channel; messages arrive both ways', async ({ page, server, irc }) => {
   const channel = `#${unique('talk')}`;
@@ -145,4 +152,43 @@ test('shows the steps of a bot and lets the one who asked decide', async ({ page
   says({ msg: 'workflow', id: 'w', state: 'cancelled', 'cancelled-by': 'ann' });
   await expect(work.locator('summary')).toContainText('stopped by ann');
   await expect(work.getByRole('button')).toHaveCount(0);
+});
+
+/** `(module (memory (export "memory") 1) (func (export "alloc") (param i32) (result i32) i32.const 0))` */
+const SMALL_PLUGIN = 'AGFzbQEAAAABBgFgAX8BfwMCAQAFAwEAAQcSAgZtZW1vcnkCAAVhbGxvYwAACgYBBABBAAs=';
+
+test('operators bring in a bot that a member asked for', async ({ browser }, info) => {
+  const plugins = mkdtempSync(join(tmpdir(), 'ferrixd-plugins-'));
+  writeFileSync(join(plugins, 'dice.wasm'), Buffer.from(SMALL_PLUGIN, 'base64'));
+  const bots = `[plugins.bots.dice]\nnick = "dice"\nrealname = "Rolls dice"\noffered_in = ["#games*"]`;
+  const server = new Ferrixd(24305 + info.parallelIndex * 10, `[plugins]\ndir = "${plugins}"\n\n[plugins.grants]\ndice = ["bot"]\n\n${bots}\n`);
+  await server.start();
+  const contexts = [await browser.newContext(), await browser.newContext()];
+  try {
+    const [ann, bob] = (await Promise.all(contexts.map((c) => c.newPage()))) as [Page, Page];
+    await connect(ann, server, 'ann');
+    await open(ann, '#games');
+    await connect(bob, server, 'bob');
+    await open(bob, '#games');
+
+    await composer(bob, '#games').fill('/bots');
+    await composer(bob, '#games').press('Enter');
+    const asking = bob.getByRole('dialog');
+    await expect(asking.getByRole('listitem')).toContainText('Rolls dice');
+    await asking.getByLabel('Why would you like a bot here?').fill('for tonight');
+    await asking.getByRole('button', { name: 'Ask for it: dice' }).click();
+    await expect(asking.getByRole('listitem')).toContainText('somebody asked for it');
+
+    await expect(ann.getByText('bob would like the bot dice here: “for tonight”.')).toBeVisible();
+    await ann.getByRole('button', { name: 'Channel settings' }).click();
+    const settings = ann.getByRole('dialog');
+    await expect(settings.getByRole('listitem').filter({ hasText: 'dice' })).toContainText('bob asked for it · for tonight');
+    await settings.getByRole('button', { name: 'Add: dice' }).click();
+    await expect(settings.getByRole('button', { name: 'Remove: dice' })).toBeVisible();
+    await expect(asking.getByRole('listitem')).toContainText('in the channel');
+  } finally {
+    await Promise.all(contexts.map((c) => c.close()));
+    await server.destroy();
+    rmSync(plugins, { recursive: true, force: true });
+  }
 });

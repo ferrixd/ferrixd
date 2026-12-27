@@ -33,6 +33,7 @@ export const COMMANDS: { name: string; args: string }[] = [
   { name: 'topic', args: '[text]' },
   { name: 'nick', args: 'nick' },
   { name: 'list', args: '[text]' },
+  { name: 'bots', args: '' },
   { name: 'invite', args: 'nick [#channel]' },
   { name: 'ignore', args: 'nick' },
   { name: 'unignore', args: 'nick' },

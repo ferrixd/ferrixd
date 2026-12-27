@@ -19,6 +19,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Steps of bots** (#304, `draft/bot-tools`). A bot shows what it is doing before it
   answers, and the person who asked or a channel operator can stop it, or allow or
   refuse a step. Works across linked servers. The steps are not kept in the history.
+- **Bots in channels** (#305, `obby.world/channel-bots`). `offered_in` releases the bot of
+  a plugin for channels; their operators bring it in with `CHANNEL <#chan> BOT ADD`, and
+  members can ask for it. In registered channels it is there again after a restart. The
+  server tells clients which bots there are, with their commands. In the web client:
+  `/bots` and the channel settings.
 - **Plugin ABI 6**: the bot of a plugin has commands, too (`bot_commands`, hook
   `ferrix_on_bot_command`). The server checks each call before the plugin sees it.
   `bot_say` takes a `channel_context`. The bot also reports its steps (`bot_workflow`)

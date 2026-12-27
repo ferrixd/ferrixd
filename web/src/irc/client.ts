@@ -88,6 +88,7 @@ export const WANTED_CAPS = [
   'draft/webpush',
   'draft/bot-cmds',
   'draft/bot-tools',
+  'obby.world/channel-bots',
 ];
 
 /** Batch types whose lines are processed individually when the batch ends. */

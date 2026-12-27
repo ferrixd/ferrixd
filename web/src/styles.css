@@ -614,8 +614,8 @@ kbd { font: 600 var(--fs-xs) / 1.6 var(--mono); padding: 1px 6px; border: 1px so
 .channel-entry .icon { width: 17px; height: 17px; color: var(--muted); flex: none; }
 .channel-text { flex: 1; min-width: 0; display: grid; }
 .channel-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ban-list, .ignore-list { list-style: none; margin: 0; padding: 0; }
-.ban-list li, .ignore-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.ban-list, .bot-list, .ignore-list { list-style: none; margin: 0; padding: 0; }
+.ban-list li, .bot-list li, .ignore-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border); }
 .ban-text { display: grid; min-width: 0; }
 .ban-text code { overflow-wrap: anywhere; }
 .account-part { border-bottom: 1px solid var(--border); padding: 0 0 var(--sp-2); }

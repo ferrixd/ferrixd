@@ -41,6 +41,7 @@ export const sidebar: DefaultTheme.SidebarItem[] = [
       { text: 'Channels', link: '/guide/channels' },
       { text: 'Operators & Moderation', link: '/guide/operators' },
       { text: 'Message History', link: '/guide/history' },
+      { text: 'Bots in Channels', link: '/guide/channel-bots' },
       { text: 'Bot Commands', link: '/guide/bot-commands' },
       { text: 'Bot Steps', link: '/guide/bot-steps' },
       { text: 'Client Compatibility', link: '/reference/client-compatibility' },

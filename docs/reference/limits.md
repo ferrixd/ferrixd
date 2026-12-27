@@ -62,6 +62,7 @@ collected in [Known Limitations](/guide/known-limitations).
 | Metadata subscriptions | 20 keys | fixed | `FAIL METADATA TOO_MANY_SUBS` beyond |
 | Commands of a bot | 64, with 16 options each and 24 KiB in total for a plugin's bot; 64 messages and 32 KiB for a batch from any other | fixed | the list is refused (`FAIL BATCH BOT_CMDS_INVALID`) |
 | Steps of a bot | for a plugin's bot, 32 workflows at a time, each with 64 steps and 256 reports; 64 messages and 32 KiB for a batch from any other | fixed | the report is dropped (see the log), the batch refused (`FAIL BATCH BOT_TOOLS_INVALID`) |
+| Request for a bot in a channel | 200 characters; kept for 7 days, a refusal for 24 hours | fixed | the text is cut; asking again gives `FAIL CHANNEL BOT_ALREADY_REQUESTED` or `BOT_REQUEST_DENIED` |
 | Multiline batch | 100 lines / 4096 bytes | fixed | advertised as the `draft/multiline` cap value; exceeding either kills the batch with `FAIL BATCH MULTILINE_MAX_LINES`/`MULTILINE_MAX_BYTES` |
 
 ## Metadata (`draft/metadata-3`)
