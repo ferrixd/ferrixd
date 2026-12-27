@@ -108,7 +108,7 @@ MODE #forge +I ~a:staff*       # any account matching staff* joins through +i
 
 Account extbans survive IP changes, cloaks, and nick changes — they follow
 the identity. They work in all three lists (`+b`/`+e`/`+I`). The support is
-advertised to clients as `EXTBAN=~,am` in `RPL_ISUPPORT` (005).
+advertised to clients as `EXTBAN=~,amt` in `RPL_ISUPPORT` (005).
 
 ### Mutes: `~m:`
 
@@ -126,6 +126,33 @@ A muted user gets `404` for messages, typing notices and reactions, and only
 listens in a channel call. Voice (`+v`) lifts the mute, and so does a plain
 `+e` exception. `+e ~m:` exempts from being silenced only: someone who is
 banned still cannot join.
+
+### Bans that end: `~t:`
+
+`~t:<minutes>:` before a mask gives a ban, mute or exception an end:
+
+```text
+MODE #forge +b ~t:60:mallory         # banned for an hour
+MODE #forge +b ~t:10:~m:~a:mallory   # silent for ten minutes, by account
+MODE #forge -b mallory               # lift it before
+```
+
+The server removes the entry at its end and tells the channel with a `MODE`. This
+works on linked servers, and after a restart in a
+[registered channel](#channel-registration). The list shows the end as a time in UTC:
+`~t:2027-01-31T18:00:00Z:mallory!*@*`.
+
+A mask is in the list only once. Setting it again with another end, or with none,
+replaces the entry. If servers were apart and have different ends for a mask, the later
+one stays.
+
+Whoever was kicked does not come back by themselves when the ban ends. The web client asks
+for how long when you ban or mute somebody on their profile card. Its commands take a time,
+too: `/ban mallory 2h`, `/mute mallory 30m`.
+
+All servers of a network need 1.17 for this: users of an
+[older one](/reference/server-compatibility#features-that-need-a-newer-server) are not
+held to such an entry.
 
 ### Enforcement
 

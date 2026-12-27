@@ -567,6 +567,9 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         }
     }
 
+    // Bans of channels that end by themselves.
+    crate::state::spawn_ban_timer(&server);
+
     // Housekeeping: expire registrations that were never verified, and
     // forget lapsed nick holds and rate-limit windows.
     {

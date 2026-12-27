@@ -7,9 +7,10 @@ import { mayAutoload } from '../trust';
 import { openEncrypted, parseEncryptedLink } from '../filecrypt';
 import { t } from '../i18n';
 import { PROFILE_KEYS, PROFILE_LIMITS, type Profile, type ProfileKey, type SaveResult, initials, localTime, validateProfile } from '../profiles';
-import { ban, kick, setStatus } from '../moderation';
+import { ban, canEnd, kick, setStatus } from '../moderation';
 import type { Buffer, Chat } from '../state';
 import { UploadError, type UploadTarget, upload } from '../upload';
+import { askToBan } from './channel-settings';
 import { Scope, h, icon } from './dom';
 import { ignorePerson, nickColour } from './messages';
 
@@ -159,6 +160,13 @@ function moderationButtons(scope: Scope, chat: Chat, nick: string, channel: Buff
       close();
       act();
     };
+    const askBan = (question: string, action: string, act: (minutes?: number) => void) => {
+      if (!canEnd(chat)) return ask(question, act);
+      return () => {
+        close();
+        askToBan(t(`moderation.${question}`, { nick, channel: name }), t(`moderation.${action}`), act);
+      };
+    };
     const status = (mode: 'o' | 'v', on: boolean) => () => setStatus(chat, channel, [nick], mode, on);
     const op = chat.isOperator(member?.prefix ?? '');
     const voice = member?.prefix.includes('+') ?? false;
@@ -175,9 +183,9 @@ function moderationButtons(scope: Scope, chat: Chat, nick: string, channel: Buff
             }, 'danger'),
           ]
         : []),
-      button('mute', ask('muteConfirm', () => void ban(chat, channel, nick, true)), 'danger'),
+      button('mute', askBan('muteConfirm', 'mute', (minutes) => void ban(chat, channel, nick, { mute: true, minutes })), 'danger'),
       // (The ban first: whoever is kicked could be back before it.)
-      button('ban', ask('banConfirm', () => void ban(chat, channel, nick).then(() => {
+      button('ban', askBan('banConfirm', 'ban', (minutes) => void ban(chat, channel, nick, { minutes }).then(() => {
         if (channel.members.peek().has(chat.client.fold(nick))) kick(chat, channel, nick);
       })), 'danger'),
     );

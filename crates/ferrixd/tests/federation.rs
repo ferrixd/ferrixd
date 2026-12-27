@@ -606,6 +606,84 @@ async fn limits_invites_mutes_and_no_ctcp_hold_across_links() {
     assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
 }
 
+/// A ban has the same end on every server, also on one that links later, and
+/// each member is told once that it ended.
+#[tokio::test]
+async fn bans_end_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    net.converged_in(&[0, 1]).await;
+    let end = |secs| ferrixd::state::now_unix() + secs;
+    let mute = ferrixd::timedban::with_end(end(4), "~m:carol!*@*");
+    let long = ferrixd::timedban::with_end(end(600), "dan!*@*");
+    alice.run(&format!("MODE #hall +bb {mute} {long}")).await;
+    net.converged_in(&[0, 1]).await;
+    net.link(1, 2).await;
+    net.converged().await;
+    let mut bob = net.client(1, "bob").await;
+    let mut carol = net.client(2, "carol").await;
+    bob.run("JOIN #hall").await;
+    carol.run("JOIN #hall").await;
+    let state = net.converged().await;
+    assert!(state["#hall lists"].contains(&mute), "{state:?}");
+    assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
+
+    // Another end replaces the first everywhere.
+    let longer = ferrixd::timedban::with_end(end(900), "dan!*@*");
+    alice.run(&format!("MODE #hall +b {longer}")).await;
+    carol
+        .expect(&format!("MODE #hall -b+b {long} {longer}"))
+        .await;
+    net.converged().await;
+
+    for node in &net.nodes {
+        ferrixd::state::spawn_ban_timer(&node.server);
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let state = net.converged().await;
+    let lists = format!(r#"b=["{longer}"] e=[] I=[]"#);
+    assert_eq!(state["#hall lists"], lists, "{state:?}");
+    for conn in [&mut alice, &mut bob, &mut carol] {
+        let seen = conn.run("PING x").await;
+        let ended = format!("MODE #hall -b {mute}\r\n");
+        assert_eq!(seen.matches(&ended).count(), 1, "{seen}");
+    }
+    assert!(!carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
+}
+
+/// While two servers are apart, a mask gets another end, or none, on one of
+/// them. Both keep the later one when they are linked again.
+#[tokio::test]
+async fn of_two_ends_the_later_one_wins_after_a_split() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    let mut bob = net.client(1, "bob").await;
+    alice.run("JOIN #hall").await;
+    net.converged().await;
+    bob.run("JOIN #hall").await;
+    net.converged().await;
+    alice.run("MODE #hall +o bob").await;
+    net.converged().await;
+    net.cut(0, 1).await;
+    let at =
+        |secs, mask: &str| ferrixd::timedban::with_end(ferrixd::state::now_unix() + secs, mask);
+    let (soon, late) = (at(600, "a!*@*"), at(900, "a!*@*"));
+    let timed = at(600, "b!*@*");
+    alice.run(&format!("MODE #hall +bb {soon} b")).await;
+    bob.run(&format!("MODE #hall +bb {late} {timed}")).await;
+    net.link(0, 1).await;
+    let state = net.converged().await;
+    let lists = &state["#hall lists"];
+    assert!(
+        lists.contains(&late) && lists.contains("\"b!*@*\""),
+        "{lists}"
+    );
+    assert!(!lists.contains(&soon) && !lists.contains(&timed), "{lists}");
+}
+
 /// A profile changed on one server reaches those who subscribed to its keys
 /// on another, through a shared channel or `MONITOR`.
 #[tokio::test]

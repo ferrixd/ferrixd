@@ -981,8 +981,10 @@ where
                     });
                 } else if link_source_authorized(server, peer_sid, &source) {
                     server.relay_ordered(|| {
-                        server.remote_mode(&channel, &source, ts, &flags, &args);
-                        server.forward_to_links(peer_sid, &raw);
+                        if !server.has_ended(&channel, &flags, &args) {
+                            server.remote_mode(&channel, &source, ts, &flags, &args);
+                            server.forward_to_links(peer_sid, &raw);
+                        }
                         server.settle_crossed(peer_sid, &channel, changes, false);
                     });
                 } else {
@@ -1893,18 +1895,23 @@ where
                     .forward_reserved(peer_sid, max_lines, || {
                         masks
                             .chunks(6)
-                            .map(|masks| {
+                            .filter_map(|masks| {
                                 let flags = format!("+{}", letter.to_string().repeat(masks.len()));
+                                let (flags, masks) =
+                                    server.with_ends(&channel, &flags, masks.to_vec());
+                                if masks.is_empty() {
+                                    return None;
+                                }
                                 // Lists are joined: nothing to settle.
-                                server.remote_burst_mode(peer_sid, &channel, ts, &flags, masks);
-                                LinkMessage::Smode {
+                                server.remote_burst_mode(peer_sid, &channel, ts, &flags, &masks);
+                                let msg = LinkMessage::Smode {
                                     channel: channel.clone(),
                                     source: "*".to_owned(),
                                     ts,
                                     flags,
-                                    args: masks.to_vec(),
-                                }
-                                .to_line()
+                                    args: masks,
+                                };
+                                Some(msg.to_line())
                             })
                             .collect()
                     })
@@ -1999,10 +2006,11 @@ where
                     continue;
                 }
                 let (flags, args) = ts6::modes_to_ferrix(&flags, &args, &ctx.mapper.lock());
-                if flags.is_empty() {
-                    continue;
-                }
                 server.relay_ordered(|| {
+                    let (flags, args) = server.with_ends(&channel, &flags, args);
+                    if flags.is_empty() {
+                        return;
+                    }
                     server.remote_mode(&channel, &state_source, ts, &flags, &args);
                     server.forward_to_links(
                         peer_sid,
@@ -4117,6 +4125,83 @@ mod tests {
         lines = vec![":9ZZ BMASK 9 #new b :*!*@forged"];
         apply_ts6(&server, &lines).await.unwrap();
         assert_eq!(channel.data.lock().bans.len(), 4);
+    }
+
+    /// A TS6 server knows no ends. It gets the mask alone, can lift it, and
+    /// does not make it last for ever by naming it in a burst.
+    #[tokio::test]
+    async fn a_ban_with_an_end_is_a_ban_for_a_ts6_peer() {
+        let server = test_server();
+        let (tx, mut to_ferrix) = mpsc::channel::<Bytes>(256);
+        server
+            .try_register_link(LinkHandle::new(
+                "3DD".to_owned(),
+                "irc.d".to_owned(),
+                "D".to_owned(),
+                tx,
+            ))
+            .unwrap();
+        assert!(server.route_authorize("42X", "42X"));
+        let lines = [
+            ":42X EUID bob 1 5 +i ~bob h 0 42XAAAAAB h * :Bob",
+            ":42X SJOIN 9 #new +nt :@42XAAAAAB",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        let end = crate::state::now_unix() + 600;
+        let ban = crate::timedban::with_end(end, "*!*@bad");
+        let mute = crate::timedban::with_end(end, "~m:*!*@quiet");
+        let args = [ban.clone(), mute.clone()];
+        server.server_mode("#new", "+bb", &args);
+        let mode = |source: &str, flags: &str| LinkMessage::Smode {
+            channel: "#new".to_owned(),
+            source: source.to_owned(),
+            ts: 9,
+            flags: flags.to_owned(),
+            args: args.to_vec(),
+        };
+        assert_eq!(
+            ts6_encoded(&server, &[], &[mode("irc.a", "+bb"), mode("irc.a", "-bb")]),
+            [
+                ":1AA TMODE 9 #new +bq *!*@bad *!*@quiet",
+                ":1AA TMODE 9 #new -bq *!*@bad *!*@quiet"
+            ]
+        );
+        let bans = || -> Vec<String> {
+            let channel = server.find_channel("#new").unwrap();
+            let d = channel.data.lock();
+            d.bans.iter().map(|b| b.mask.clone()).collect()
+        };
+        let mut told = || {
+            let mut out = Vec::new();
+            while let Ok(line) = to_ferrix.try_recv() {
+                let line = String::from_utf8_lossy(&line).trim_end().replace(" :", " ");
+                out.extend(line.strip_prefix("SMODE #new ").map(str::to_owned));
+            }
+            out
+        };
+        told();
+        // It is bursting what it had from us, and more.
+        let lines = [
+            ":42X BMASK 9 #new b :*!*@BAD *!*@more",
+            ":42X BMASK 9 #new q :*!*@quiet",
+        ];
+        apply_ts6(&server, &lines).await.unwrap();
+        assert_eq!(bans(), [ban.as_str(), &mute, "*!*@more"]);
+        assert_eq!(told(), ["* 9 +b *!*@more"]);
+        // Lifted there, and set again without an end.
+        apply_ts6(
+            &server,
+            &[":42XAAAAAB TMODE 9 #new -b+bo-q *!*@bad *!*@bad 42XAAAAAB *!*@quiet"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(bans(), ["*!*@more", "*!*@bad"]);
+        assert_eq!(
+            told(),
+            [format!(
+                "42XAAAAAB 9 -b+bo-b {ban} *!*@bad 42XAAAAAB {mute}"
+            )]
+        );
     }
 
     /// `&` channels are ours alone: a TS6 peer's frames about one that has

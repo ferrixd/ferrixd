@@ -56,12 +56,17 @@ test('an operator moderates: kick, ban, delete, settings', async ({ page, server
 
   await page.locator('.members').getByRole('button', { name: bob.nick }).click();
   await page.locator('.moderation').getByRole('button', { name: 'Ban' }).click();
+  const asked = page.getByRole('dialog', { name: 'Ban' });
+  await asked.getByLabel('For how long').selectOption('1 hour');
+  await asked.getByRole('button', { name: 'Ban' }).click();
   await bob.expect(new RegExp(` KICK ${channel} ${bob.nick}`));
   bob.send(`JOIN ${channel}`);
   await bob.expect(/ 474 /);
 
   await page.getByRole('button', { name: 'Channel settings' }).click();
   const sheet = page.getByRole('dialog', { name: `Settings of ${channel}` });
+  await expect(sheet.locator('.ban-list li')).toContainText(/Banned · by \S+ · .* · until /);
+  await expect(sheet.locator('.ban-list li')).not.toContainText('~t:');
   await sheet.getByRole('button', { name: /^Remove the entry for/ }).click();
   await expect(sheet.locator('.ban-list li')).toHaveCount(0);
   await sheet.getByLabel('Topic', { exact: true }).fill('All welcome');

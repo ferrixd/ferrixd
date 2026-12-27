@@ -33,6 +33,7 @@ use crate::config::Config;
 use crate::history::History;
 use crate::metrics::Metrics;
 use crate::s2s::LinkMessage;
+use crate::timedban;
 use crate::wire::Line;
 
 /// Seconds since the Unix epoch, or 0 if the clock is before it.
@@ -4307,12 +4308,125 @@ impl Server {
                 }
                 'b' | 'e' | 'I' => {
                     let Some(arg) = rest.next() else { return };
-                    wire.push(crate::command::normalize_ban_mask(arg));
+                    wire.push(match timedban::read(arg, adding) {
+                        Some(Ok(entry)) => entry,
+                        Some(Err(_)) => return,
+                        None => crate::command::normalize_ban_mask(arg),
+                    });
                 }
                 _ => {}
             }
         }
         self.server_mode_on_wire(&display, flags, &wire);
+    }
+
+    /// Remove the bans, mutes and exceptions whose end has come, and tell the
+    /// channels and the linked servers. Other servers do this themselves, but
+    /// older ones and TS6 servers wait for us.
+    pub fn end_timed_bans(&self) {
+        let mut ended = Vec::new();
+        for channel in self.channels.iter() {
+            let d = channel.data.lock();
+            for (letter, list) in [('b', &d.bans), ('e', &d.exceptions), ('I', &d.invex)] {
+                let over: Vec<String> = list
+                    .iter()
+                    .filter(|entry| timedban::in_force(&entry.mask).is_none())
+                    .map(|entry| entry.mask.clone())
+                    .collect();
+                if !over.is_empty() {
+                    ended.push((d.name.clone(), letter, over));
+                }
+            }
+        }
+        for (name, letter, over) in ended {
+            for some in over.chunks(LIST_LINE_ENTRIES) {
+                let flags = format!("-{}", letter.to_string().repeat(some.len()));
+                self.server_mode_on_wire(&name, &flags, some);
+            }
+        }
+    }
+
+    /// Whether a mode change of a peer only takes away entries with an end
+    /// that are gone here, because they are over: then the peers behind us
+    /// have been told before. (Told again, a TS6 server could lift a ban that
+    /// was set anew.)
+    pub(crate) fn has_ended(&self, channel: &str, flags: &str, args: &[String]) -> bool {
+        let Some(channel) = self.find_channel(&self.fold(channel)) else {
+            return false;
+        };
+        let Some(letters) = flags.strip_prefix('-') else {
+            return false;
+        };
+        let d = channel.data.lock();
+        let gone = |letter: char, mask: &String| {
+            let list = match letter {
+                'b' => &d.bans,
+                'e' => &d.exceptions,
+                'I' => &d.invex,
+                _ => return false,
+            };
+            timedban::split(mask).is_some()
+                && !list.iter().any(|b| b.mask.eq_ignore_ascii_case(mask))
+        };
+        letters.len() == args.len() && letters.chars().zip(args).all(|(l, mask)| gone(l, mask))
+    }
+
+    /// The modes of a TS6 peer, which knows no ends: it means our entry with
+    /// an end when it names the mask of one. So it can lift it, but does not
+    /// make it last for ever by naming it in a burst.
+    pub(crate) fn with_ends(
+        &self,
+        channel: &str,
+        flags: &str,
+        args: Vec<String>,
+    ) -> (String, Vec<String>) {
+        let Some(channel) = self.find_channel(&self.fold(channel)) else {
+            return (flags.to_owned(), args);
+        };
+        let d = channel.data.lock();
+        let mut accum = ModeAccum::default();
+        let mut out = Vec::with_capacity(args.len());
+        let mut lifted = HashSet::new();
+        let (mut adding, mut rest) = (true, args.into_iter());
+        for letter in flags.chars() {
+            let list = match letter {
+                '+' | '-' => {
+                    adding = letter == '+';
+                    continue;
+                }
+                'b' => &d.bans,
+                'e' => &d.exceptions,
+                'I' => &d.invex,
+                _ => {
+                    accum.push(adding, letter);
+                    if matches!(letter, 'o' | 'v') || (adding && matches!(letter, 'k' | 'l')) {
+                        out.extend(rest.next());
+                    }
+                    continue;
+                }
+            };
+            let Some(mask) = rest.next() else { continue };
+            let entry = list
+                .iter()
+                .map(|ban| &ban.mask)
+                .filter(|entry| !lifted.contains(&(letter, (*entry).clone())))
+                .find(|entry| {
+                    timedban::split(entry).is_some_and(|(_, m)| m.eq_ignore_ascii_case(&mask))
+                });
+            match entry {
+                Some(_) if adding => {}
+                Some(entry) => {
+                    accum.push(false, letter);
+                    out.push(entry.clone());
+                    lifted.insert((letter, entry.clone()));
+                }
+                None => {
+                    accum.push(adding, letter);
+                    out.push(mask);
+                }
+            }
+        }
+        (accum.flags, out)
     }
 
     /// [`Self::server_mode`] with UIDs, not nicks, as arguments of `o` and `v`.
@@ -11459,10 +11573,9 @@ impl Server {
                             &mut accum,
                             &mut applied_args,
                             c,
+                            ListChanger::Server,
                         );
-                        if let Some(applied) = applied_args.get(before) {
-                            wire_args.push(applied.clone());
-                        }
+                        wire_args.extend_from_slice(&applied_args[before..]);
                     }
                 }
             }
@@ -12948,8 +13061,10 @@ impl ChannelData {
     #[must_use]
     pub fn is_silenced(&self, hostmask: &str, account: Option<&str>) -> bool {
         let matches = |ban: &Ban| {
-            let mask = ban.mask.strip_prefix(MUTE_PREFIX).unwrap_or(&ban.mask);
-            ban_matches(mask, hostmask, account, self.casemapping)
+            timedban::in_force(&ban.mask).is_some_and(|mask| {
+                let mask = mask.strip_prefix(MUTE_PREFIX).unwrap_or(mask);
+                ban_matches(mask, hostmask, account, self.casemapping)
+            })
         };
         self.bans.iter().any(matches) && !self.exceptions.iter().any(matches)
     }
@@ -13171,10 +13286,24 @@ pub(crate) enum ListChange {
     Full,
 }
 
+/// Who changes a channel list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListChanger {
+    /// A user of this server: the end that they say is the one that counts.
+    User,
+    /// A server or plugin. Of two ends for a mask the later one stays, on
+    /// every server, in whatever order they come.
+    Server,
+}
+
 /// Apply one add/remove to a channel list mode (`+b`/`+e`/`+I`), enforcing the
 /// per-list cap and recording the change for the MODE echo. Shared by all three
 /// list modes — and by the local and S2S apply paths — so their semantics
 /// cannot drift.
+///
+/// A mask is in a list once, with an end ([`timedban`]) or without. Adding it
+/// with another end replaces it, and records both changes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_list_mode(
     list: &mut Vec<Ban>,
     adding: bool,
@@ -13183,9 +13312,35 @@ pub(crate) fn apply_list_mode(
     accum: &mut ModeAccum,
     applied: &mut Vec<String>,
     flag: char,
+    changer: ListChanger,
 ) -> ListChange {
     // Masks match without regard to case, so they are compared like that.
-    let found = list.iter().position(|b| b.mask.eq_ignore_ascii_case(&mask));
+    let mut found = list.iter().position(|b| b.mask.eq_ignore_ascii_case(&mask));
+    if found.is_none() {
+        let bare = timedban::mask(&mask);
+        let other = list
+            .iter()
+            .position(|b| timedban::mask(&b.mask).eq_ignore_ascii_case(bare));
+        if adding {
+            // A peer whose clock is behind may still send what is over.
+            if timedban::in_force(&mask).is_none() {
+                return ListChange::Unchanged;
+            }
+            if let Some(at) = other {
+                if changer == ListChanger::Server
+                    && timedban::end(&list[at].mask) >= timedban::end(&mask)
+                {
+                    return ListChange::Unchanged;
+                }
+                accum.push(false, flag);
+                applied.push(list.remove(at).mask);
+            }
+        } else if changer == ListChanger::User {
+            // `-b nick` also lifts a ban with an end, and `-b ~t:60:nick`
+            // one with any other end, but not one without.
+            found = other.filter(|&at| timedban::split(&list[at].mask).is_some());
+        }
+    }
     match (adding, found) {
         (true, Some(_)) | (false, None) => ListChange::Unchanged,
         (true, None) if list.len() >= MAX_LIST_ENTRIES => ListChange::Full,
@@ -13256,13 +13411,17 @@ pub(crate) fn valid_list_mask(letter: char, mask: &str) -> bool {
 }
 
 /// Match a `+b` ban mask against a user (supporting the `~a:` account extban).
-/// A mute matches nobody here: see [`ChannelData::is_silenced`].
+/// A mute matches nobody here: see [`ChannelData::is_silenced`]. Nor does an
+/// entry that has ended ([`timedban`]), before it is removed, too.
 fn ban_matches(
-    mask: &str,
+    entry: &str,
     hostmask: &str,
     account: Option<&str>,
     casemapping: crate::casemap::CaseMapping,
 ) -> bool {
+    let Some(mask) = timedban::in_force(entry) else {
+        return false;
+    };
     if mask.starts_with(MUTE_PREFIX) {
         return false;
     }
@@ -13402,7 +13561,7 @@ const MODE_LINE_CHANGES: usize = 13;
 
 /// Split a mode change for clients into lines that fit a message. A peer can
 /// send whole ban lists at once.
-fn mode_lines<'a>(flags: &str, args: &'a [String]) -> Vec<(String, Vec<&'a String>)> {
+pub(crate) fn mode_lines<'a>(flags: &str, args: &'a [String]) -> Vec<(String, Vec<&'a String>)> {
     let mut lines = Vec::new();
     let (mut line, mut line_args) = (String::new(), Vec::new());
     let (mut bytes, mut changes, mut sign, mut written) = (0, 0, '+', None);
@@ -13743,6 +13902,22 @@ impl ChannelModes {
     }
 }
 
+/// Look every second for bans of channels whose end has come.
+pub fn spawn_ban_timer(server: &Arc<Server>) {
+    let server = Arc::downgrade(server);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let Some(server) = server.upgrade() else {
+                return;
+            };
+            server.end_timed_bans();
+        }
+    });
+}
+
 /// Seed a freshly-created channel with a registration's saved topic and modes.
 fn seed_from_registration(channel: &ChannelEntry, record: &RegisteredChannel) {
     let mut d = channel.data.lock();
@@ -13759,9 +13934,14 @@ fn seed_from_registration(channel: &ChannelEntry, record: &RegisteredChannel) {
     }
     d.modes.key = record.key.clone();
     d.modes.limit = record.limit.map(|v| v as usize);
-    d.bans = record.lists.bans.clone();
-    d.exceptions = record.lists.exceptions.clone();
-    d.invex = record.lists.invex.clone();
+    // What ended while nobody was here is over.
+    let lasting = |list: &[Ban]| -> Vec<Ban> {
+        let lasts = |ban: &&Ban| timedban::in_force(&ban.mask).is_some();
+        list.iter().filter(lasts).cloned().collect()
+    };
+    d.bans = lasting(&record.lists.bans);
+    d.exceptions = lasting(&record.lists.exceptions);
+    d.invex = lasting(&record.lists.invex);
     // The channel is the one that was registered, not a new one: its age
     // decides which side's modes win when servers link.
     if record.created_at > 0 {
@@ -14079,6 +14259,78 @@ mod tests {
         let stale = server.apply_modes_to("#general", "*", 0, "-n", &[], Some((&before, true)));
         assert!(stale.is_err());
         assert!(channel.data.lock().modes.no_external);
+    }
+
+    /// Whatever order the ends of a mask come in from other servers, the later
+    /// one stays, and what is over does not come back.
+    #[test]
+    fn peers_settle_on_the_later_end() {
+        let at = |secs| timedban::with_end(now_unix() + secs, "x!*@*");
+        let ends = [at(60), at(120), "X!*@*".to_owned()];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let (server, channel) = server_with_remote_channel();
+            for (seen, at) in order.into_iter().enumerate() {
+                server.remote_mode("#general", "2BBaaa", 0, "+b", &[ends[at].clone()]);
+                let latest = *order[..=seen].iter().max().unwrap();
+                let d = channel.data.lock();
+                let bans: Vec<&str> = d.bans.iter().map(|b| b.mask.as_str()).collect();
+                assert_eq!(bans, [ends[latest].as_str()], "{order:?}");
+            }
+        }
+        let (server, channel) = server_with_remote_channel();
+        let over = timedban::with_end(now_unix() - 1, "x!*@*");
+        // (As a server that has it still sends it.)
+        server.remote_mode("#general", "2BBaaa", 0, "+b", std::slice::from_ref(&over));
+        assert!(channel.data.lock().bans.is_empty());
+        // From a server that is behind, or too old to know what it is.
+        assert!(server.has_ended("#general", "-b", std::slice::from_ref(&over)));
+        channel.data.lock().bans.push(Ban {
+            mask: over.clone(),
+            set_by: "x".to_owned(),
+            set_at: 0,
+        });
+        assert!(!server.has_ended("#general", "-b", std::slice::from_ref(&over)));
+        server.remote_mode("#general", "2BBaaa", 0, "-b", std::slice::from_ref(&over));
+        assert!(channel.data.lock().bans.is_empty());
+        let args = [over.clone(), "y!*@*".to_owned()];
+        assert!(!server.has_ended("#general", "-bb", &args));
+        assert!(!server.has_ended("#general", "-bo", &args));
+        assert!(!server.has_ended("#general", "-bm", &args[..1]));
+        assert!(!server.has_ended("#general", "+b", &args[..1]));
+        assert!(!server.has_ended("#other", "-b", &args[..1]));
+    }
+
+    /// A change of ours that replaces an entry names both to the peers.
+    #[test]
+    fn peers_are_told_which_entry_a_later_end_replaces() {
+        let (server, _channel) = server_with_remote_channel();
+        let (tx, mut rx) = mpsc::channel::<Bytes>(256);
+        let link = LinkHandle::new("3CC".into(), "irc.c".into(), "C".into(), tx);
+        server.try_register_link(link).unwrap();
+        while rx.try_recv().is_ok() {}
+        let [first, later] = [60, 120].map(|secs| timedban::with_end(now_unix() + secs, "x!*@*"));
+        server.server_mode("#general", "+b", std::slice::from_ref(&first));
+        server.server_mode("#general", "+bm", std::slice::from_ref(&later));
+        server.server_mode("#general", "+b", std::slice::from_ref(&first));
+        let mut told = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            let line = String::from_utf8_lossy(&line).trim_end().replace(" :", " ");
+            // (Not the `PING` of the link.)
+            if line.starts_with("SMODE ") {
+                told.push(line.split(' ').skip(4).collect::<Vec<_>>().join(" "));
+            }
+        }
+        assert_eq!(
+            told,
+            [format!("+b {first}"), format!("-b+bm {first} {later}")]
+        );
     }
 
     /// The `+nt` a new channel starts with gives way to a peer's `-nt`, until

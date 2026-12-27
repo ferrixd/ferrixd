@@ -4,6 +4,7 @@
 //! are for clients: `PROP` is turned into the same change that `MODE` makes,
 //! and a `MODE` line into a `PROP` line for those with the capability.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::state::BOOL_MODES;
@@ -57,6 +58,11 @@ const USER: &[NamedMode] = &[
     mode("bot", crate::command::BOT_UMODE, Kind::Flag),
 ];
 
+/// The name of a ban with an end. It is no mode of its own, but a way to write
+/// one: `+obsidianirc/timedban=60:<mask>` is `+ban=~t:60:<mask>`, and it is
+/// shown and listed as `ban`.
+const TIMED: &str = "obsidianirc/timedban";
+
 /// Our own names; clients may leave this out.
 const VENDOR: &str = "ferrix.chat/";
 
@@ -84,8 +90,10 @@ pub fn by_name(channel: bool, name: &str) -> Option<NamedMode> {
 /// The entries of `RPL_CHMODELIST` or `RPL_UMODELIST`.
 #[must_use]
 pub fn advertised(channel: bool) -> Vec<String> {
+    let timed = channel.then(|| format!("{}:{TIMED}", Kind::List as u8));
     modes(channel)
         .map(|m| format!("{}:{}={}", m.kind as u8, m.name, m.letter))
+        .chain(timed)
         .collect()
 }
 
@@ -108,7 +116,7 @@ pub struct Request<'a> {
     /// The change as in `MODE`: `+mb-k`. Empty if there is none.
     pub flags: String,
     /// The parameters of the change.
-    pub args: Vec<&'a str>,
+    pub args: Vec<Cow<'a, str>>,
     /// What cannot be done.
     pub problems: Vec<Problem<'a>>,
 }
@@ -132,7 +140,8 @@ impl<'a> Request<'a> {
                 Some((name, param)) => (name, Some(param)),
                 None => (item, None),
             };
-            let Some(mode) = by_name(channel, name) else {
+            let timed = channel && name == TIMED;
+            let Some(mode) = by_name(channel, if timed { "ban" } else { name }) else {
                 request.problems.push(Problem::Unknown(name));
                 continue;
             };
@@ -158,7 +167,11 @@ impl<'a> Request<'a> {
             // means all topics.
             let optional = (mode.kind == Kind::Param && !adding) || !channel;
             match param.filter(|_| takes) {
-                Some(param) => request.args.push(param),
+                Some(param) if timed => {
+                    let mask = format!("{}{param}", crate::timedban::PREFIX);
+                    request.args.push(mask.into());
+                }
+                Some(param) => request.args.push(param.into()),
                 None if takes && !optional => {
                     request.problems.push(Problem::NeedsParameter(name));
                     continue;
@@ -237,6 +250,8 @@ mod tests {
         assert!(advertised(true).contains(&"4:ferrix.chat/nolinkpreviews=W".to_owned()));
         assert!(advertised(true).contains(&"4:ferrix.chat/encrypted=E".to_owned()));
         assert!(advertised(false).contains(&"3:snomask=s".to_owned()));
+        assert!(advertised(true).contains(&"1:obsidianirc/timedban".to_owned()));
+        assert!(!advertised(false).iter().any(|m| m.contains("timedban")));
     }
 
     #[test]
@@ -264,6 +279,24 @@ mod tests {
                 Problem::Unknown("nonsense"),
             ]
         );
+        let r = Request::read(
+            true,
+            &[
+                "+obsidianirc/timedban=5:x",
+                "-obsidianirc/timedban=5:x",
+                "obsidianirc/timedban",
+                "+obsidianirc/timedban",
+            ],
+        );
+        assert_eq!(r.flags, "+b-b");
+        assert_eq!(r.args, ["~t:5:x", "~t:5:x"]);
+        assert_eq!(r.lists, ['b']);
+        assert_eq!(
+            r.problems,
+            [Problem::NeedsParameter("obsidianirc/timedban")]
+        );
+        let r = Request::read(false, &["+obsidianirc/timedban=5:x"]);
+        assert_eq!(r.problems, [Problem::Unknown("obsidianirc/timedban")]);
         let r = Request::read(false, &["+snomask", "-bot=x"]);
         assert_eq!((r.flags.as_str(), r.args.len()), ("+s-B", 0));
         assert_eq!(Request::read(true, &["", "+", "="]).problems.len(), 2);

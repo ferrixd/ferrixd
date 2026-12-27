@@ -11,7 +11,7 @@ import { saveDraft, savedDraft } from '../drafts';
 import { t } from '../i18n';
 import type { Buffer, Chat, Line, Outgoing } from '../state';
 import { isMessage } from '../state';
-import { ban, kick, setStatus, unban } from '../moderation';
+import { ban, kick, minutesOf, setStatus, unban } from '../moderation';
 import { type LinkPreview, previewedLink, showPreviews } from '../preview';
 import { externalMedia } from '../trust';
 import type { UploadTarget } from '../upload';
@@ -1139,9 +1139,9 @@ export function ignorePerson(chat: Chat, nick: string, known: string | undefined
 /** What an operator does to people: each command takes at least a nick. */
 const MODERATION: Record<string, (chat: Chat, channel: Buffer, who: string[]) => void> = {
   kick: (chat, channel, [nick = '', ...reason]) => kick(chat, channel, nick, reason.join(' ')),
-  ban: (chat, channel, [who = '']) => void ban(chat, channel, who),
+  ban: (chat, channel, [who = '', length = '']) => void ban(chat, channel, who, { minutes: minutesOf(length) }),
   unban: (chat, channel, [who = '']) => void unban(chat, channel, who),
-  mute: (chat, channel, [who = '']) => void ban(chat, channel, who, true),
+  mute: (chat, channel, [who = '', length = '']) => void ban(chat, channel, who, { mute: true, minutes: minutesOf(length) }),
   unmute: (chat, channel, [who = '']) => void unban(chat, channel, who, true),
   op: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'o', true),
   deop: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'o', false),
