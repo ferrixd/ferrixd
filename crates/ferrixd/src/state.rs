@@ -345,6 +345,8 @@ struct RemoteMultiline<'a> {
     time_ms: u64,
     tags: Option<&'a str>,
     account: Option<String>,
+    /// The network-wide ID of the source.
+    sender: Option<String>,
     bot: bool,
     oper: bool,
 }
@@ -386,6 +388,7 @@ impl RemoteMultiline<'_> {
             ))
             .with_time(time.clone())
             .with_account(self.account.clone())
+            .with_sender(self.sender.clone())
             .with_bot(self.bot)
             .with_oper(self.oper)
             .with_batch(Cap::Multiline, reference.clone())
@@ -1399,6 +1402,8 @@ pub struct Server {
     pub proxies: crate::proxy::Proxies,
     /// Plugin-owned bot pseudo-clients.
     pub bots: crate::bot::Bots,
+    /// The bots of each channel, and who is told of them.
+    pub bot_lists: crate::botlist::BotLists,
     /// `[multiclient]` policy.
     multiclient: RwLock<crate::config::MulticlientConfig>,
     /// Call signalling policy and tracked calls (`[calls]`).
@@ -1656,6 +1661,7 @@ impl Server {
             host_names: crate::rdns::HostNames::default(),
             proxies: crate::proxy::Proxies::default(),
             bots: crate::bot::Bots::default(),
+            bot_lists: crate::botlist::BotLists::default(),
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
@@ -3166,8 +3172,10 @@ impl Server {
     }
 
     /// Attach the WebAssembly plugin host.
-    pub fn attach_plugins(&self, host: crate::plugin::PluginHost) {
+    pub fn attach_plugins(&self, mut host: crate::plugin::PluginHost) {
+        let described = host.take_described();
         let _ = self.plugins.set(host);
+        self.apply_plugin_actions(described);
     }
 
     /// The plugin host, if any plugins are loaded.
@@ -3255,6 +3263,8 @@ impl Server {
                     text,
                     reply_to,
                     notice,
+                    context,
+                    workflow,
                 } => {
                     self.audit_plugin_action(&plugin, "bot_say", &target, "queued", false);
                     self.bots.send(
@@ -3264,8 +3274,20 @@ impl Server {
                             text,
                             reply_to,
                             notice,
+                            context,
+                            workflow,
                         },
                     );
+                }
+                Action::BotCommands { plugin, list } => {
+                    self.audit_plugin_action(&plugin, "bot_commands", "", "queued", false);
+                    self.bots.describe(&plugin, list);
+                }
+                Action::BotWorkflow { plugin, report } => {
+                    let target = report.target().unwrap_or_default();
+                    self.audit_plugin_action(&plugin, "bot_workflow", target, "queued", false);
+                    self.bots
+                        .send(&plugin, crate::bot::BotCommand::Workflow(report));
                 }
             }
         }
@@ -4282,14 +4304,55 @@ impl Server {
             .or_insert_with(boot_id)
             .clone();
         self.remote_by_uid.insert(user.uid.clone(), folded.clone());
+        let bot = user.bot;
         self.remote_users.insert(folded, user);
+        self.touch_bots_if(bot);
+    }
+
+    /// A bot came, went, or is somewhere else now, if it is one.
+    fn touch_bots_if(&self, bot: bool) {
+        if bot {
+            self.bot_lists.touch();
+        }
+    }
+
+    /// Every user of a linked server with the umode `+B`, with its channels.
+    pub(crate) fn remote_bots<T>(
+        &self,
+        read: impl Fn(&RemoteUser, HashSet<String>) -> T,
+    ) -> Vec<T> {
+        let bots: Vec<RemoteUser> = self
+            .remote_users
+            .iter()
+            .filter(|u| u.bot)
+            .map(|u| u.clone())
+            .collect();
+        bots.iter()
+            .map(|bot| {
+                let channels = self.remote_channels.get(&bot.uid);
+                read(bot, channels.map(|c| c.clone()).unwrap_or_default())
+            })
+            .collect()
+    }
+
+    /// This server's operators of a channel.
+    pub(crate) fn channel_operators(&self, folded: &str) -> Vec<Arc<ClientEntry>> {
+        self.find_channel(folded)
+            .map(|channel| channel.member_snapshot())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, prefix)| prefix.op)
+            .map(|(entry, _)| entry)
+            .collect()
     }
 
     /// Remove a remote user by UID via the index. Returns the removed record.
     fn remote_remove_by_uid(&self, uid: &str) -> Option<RemoteUser> {
         self.remote_epochs.remove(uid);
         let folded = self.remote_by_uid.remove(uid).map(|(_, f)| f)?;
-        self.remote_users.remove(&folded).map(|(_, u)| u)
+        let (_, user) = self.remote_users.remove(&folded)?;
+        self.touch_bots_if(user.bot);
+        Some(user)
     }
 
     /// Accept a remote user introduction, resolving any nick collision by a
@@ -5319,7 +5382,7 @@ impl Server {
                 return;
             };
             let text = text.as_str();
-            let (account, bot, oper) = self.remote_source_meta(source);
+            let (account, bot, oper, sender) = self.remote_source_meta(source);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
@@ -5360,6 +5423,7 @@ impl Server {
             let mut event = crate::deliver::Event::new(body)
                 .with_time(format_server_time(now_ms))
                 .with_account(account)
+                .with_sender(sender)
                 .with_msgid(msgid)
                 .with_bot(bot)
                 .with_oper(oper);
@@ -6070,7 +6134,7 @@ impl Server {
         if lines.iter().all(|(text, _)| text.is_empty()) {
             return;
         }
-        let (account, bot, oper) = self.remote_source_meta(&batch.source);
+        let (account, bot, oper, sender) = self.remote_source_meta(&batch.source);
         let joined = join_batch_lines(&lines);
         if status.is_none() {
             self.record_channel_history(
@@ -6102,6 +6166,7 @@ impl Server {
             time_ms: batch.time_ms,
             tags: batch.tags.as_deref(),
             account: account.clone(),
+            sender,
             bot,
             oper,
         };
@@ -6180,7 +6245,7 @@ impl Server {
             return;
         }
         let key = key_of(&batch);
-        let (account, bot, oper) = self.remote_source_meta(&batch.source);
+        let (account, bot, oper, sender) = self.remote_source_meta(&batch.source);
         // Only the user it was for when it opened gets it, under the name
         // it has now: not one that took that name since it left.
         let (client, remote) = self.remote_batch_user(&batch);
@@ -6221,6 +6286,7 @@ impl Server {
                 time_ms: batch.time_ms,
                 tags: batch.tags.as_deref(),
                 account: account.clone(),
+                sender,
                 bot,
                 oper,
             };
@@ -6244,6 +6310,7 @@ impl Server {
                 time_ms: batch.time_ms,
                 tags: batch.tags.as_deref(),
                 account,
+                sender,
                 bot,
                 oper,
             };
@@ -6297,21 +6364,26 @@ impl Server {
         Some(sids.iter().filter_map(|sid| self.route_for(sid)).collect())
     }
 
-    /// The account and bot flag of a relayed message's remote source. Extracts
-    /// both values and returns immediately, so the `remote_users` shard guard
+    /// The account, the bot and the oper flag, and the ID of a relayed
+    /// message's remote source. Extracts the values and returns immediately, so the `remote_users` shard guard
     /// is never held across delivery fan-out (which could block writers or
     /// deadlock if a delivery path touched the same shard).
     ///
     /// `source` is the full source: a user is always a full mask, and a bare
     /// name is a server (which may share its name with a user) that must not
     /// borrow that user's tags.
-    fn remote_source_meta(&self, source: &str) -> (Option<String>, bool, bool) {
+    fn remote_source_meta(&self, source: &str) -> (Option<String>, bool, bool, Option<String>) {
         let Some((nick, _)) = source.split_once('!') else {
-            return (None, false, false);
+            return (None, false, false, None);
         };
         match self.remote_users.get(&self.fold(nick)) {
-            Some(user) => (user.account.clone(), user.bot, user.oper),
-            None => (None, false, false),
+            Some(user) => (
+                user.account.clone(),
+                user.bot,
+                user.oper,
+                Some(user.uid.clone()),
+            ),
+            None => (None, false, false, None),
         }
     }
 
@@ -6322,7 +6394,7 @@ impl Server {
     pub(crate) fn remote_event(&self, source: &str, body: String) -> crate::deliver::Event {
         // A user source is always a full mask; a bare name is a server
         // (which may share its name with a user) and gets only `time`.
-        let (account, bot, oper) = self.remote_source_meta(source);
+        let (account, bot, oper, _) = self.remote_source_meta(source);
         crate::deliver::Event::new(body)
             .with_time(format_server_time(now_millis()))
             .with_account(account)
@@ -6350,7 +6422,9 @@ impl Server {
         tags: &str,
         origin: Option<(String, u64)>,
     ) {
-        let (account, bot, oper) = self.remote_source_meta(source);
+        let (account, bot, oper, sender) = self.remote_source_meta(source);
+        let marked = tags;
+        let (part, tags) = crate::botcmds::Part::unmark(tags);
         // Call signalling only ever goes to a user, and only to connections
         // that negotiated `ferrix.chat/calls` (never as chat to others).
         let call_frame = tags
@@ -6405,24 +6479,14 @@ impl Server {
                 .with_time(format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account.clone())
+                .with_sender(sender)
                 .with_bot(bot)
                 .with_oper(oper);
-            crate::deliver::to_channel_capped_status(
-                &channel,
-                &event,
-                crate::cap::Cap::MessageTags,
-                status,
-                None,
-            );
+            crate::deliver::tags_to_channel(&channel, &event, part.as_ref(), status, None);
             // Kept like on the sender's server: reactions, their withdrawal
             // and `+draft/persist` replay to event-playback clients here too
             // (typing and other ephemeral tags do not).
-            let persist = tags.split(';').any(|t| {
-                matches!(
-                    t.split('=').next(),
-                    Some("+draft/persist" | "+draft/react" | "+draft/unreact")
-                )
-            });
+            let persist = crate::history::tags_are_kept(tags);
             if persist && !hides_members && status.is_none() {
                 self.record_channel_history(
                     &folded,
@@ -6443,7 +6507,7 @@ impl Server {
             self.relay_tagmsg(
                 source,
                 &wire_target,
-                tags,
+                marked,
                 Some(origin_sid),
                 Some((msgid.as_str(), now_ms)),
             );
@@ -6460,12 +6524,7 @@ impl Server {
                 .unwrap_or_else(|| (self.history.next_msgid(), now_millis()));
             // Kept like a local DM's: reactions, their withdrawal and
             // `+draft/persist` replay here too (typing does not).
-            let persist = tags.split(';').any(|t| {
-                matches!(
-                    t.split('=').next(),
-                    Some("+draft/persist" | "+draft/react" | "+draft/unreact")
-                )
-            });
+            let persist = crate::history::tags_are_kept(tags);
             if persist {
                 let source_nick = source.split('!').next().unwrap_or(source);
                 self.history.record(
@@ -6490,16 +6549,20 @@ impl Server {
                         .with_time(format_server_time(now_ms))
                         .with_msgid(msgid)
                         .with_account(account)
+                        .with_sender(sender)
                         .with_bot(bot)
                         .with_oper(oper);
-                crate::deliver::to_client(&client, &event);
+                match &part {
+                    Some(part) => crate::deliver::to_client_in_batch(&client, &event, part),
+                    None => crate::deliver::to_client(&client, &event),
+                }
             }
         } else if let Some(remote) = self.find_remote_user(&self.fold(target)) {
             // Multi-hop: pass it along towards the target's server.
             let msg = crate::s2s::LinkMessage::TagMessage {
                 source: source.to_owned(),
                 target: remote.nick.clone(),
-                tags: tags.to_owned(),
+                tags: marked.to_owned(),
                 origin: origin.clone(),
             };
             self.send_towards(&remote.server_sid, msg.to_line());
@@ -7863,6 +7926,8 @@ impl Server {
         // bounded like any other; the channel list is the operator's).
         if removed.is_some() && !self.is_channel_registered(folded) {
             self.history.forget(folded);
+            // Whoever takes the name next starts anew.
+            self.bot_lists.forget(self, folded);
         }
     }
 
@@ -7948,6 +8013,7 @@ impl Server {
                 moved_registration = true;
             }
             self.channels.remove(old_folded);
+            self.bot_lists.renamed(self, old_folded, &new_folded);
             self.retarget_remote_batches(old_folded, new_name);
             self.renamed_channels
                 .lock()
@@ -8232,8 +8298,10 @@ impl Server {
                 .insert(record.folded.clone(), record);
         }
         let bans = store.load_bans();
+        let bots = store.load_channel_bots();
         let _ = self.chanreg.set(store);
         self.restore_bans(bans);
+        self.bot_lists.load(self, bots);
         self.ensure_vapid();
         Ok(())
     }
@@ -8358,6 +8426,9 @@ impl Server {
             && let Some(store) = self.chanreg.get()
         {
             store.delete(folded);
+        }
+        if self.find_channel(folded).is_none() {
+            self.bot_lists.forget(self, folded);
         }
     }
 
@@ -8663,7 +8734,10 @@ impl Server {
                 '-' => adding = false,
                 'o' => user.oper = adding,
                 'i' => user.invisible = adding,
-                c if c == crate::command::BOT_UMODE => user.bot = adding,
+                c if c == crate::command::BOT_UMODE => {
+                    user.bot = adding;
+                    self.bot_lists.touch();
+                }
                 _ => {} // `+w` and friends are a local delivery choice
             }
         }
@@ -9385,6 +9459,7 @@ impl Server {
             .entry(uid.to_owned())
             .or_default()
             .insert(folded);
+        self.touch_bots_if(user.bot);
         let new_channel = created.then(|| channel.clone());
         if already {
             return new_channel; // a burst re-join: membership refreshed, nothing to announce
@@ -9509,6 +9584,8 @@ impl Server {
         if changes.is_empty() {
             return;
         }
+        let flags: String = changes.iter().map(|(letter, _)| *letter).collect();
+        self.bot_lists.modes_changed(&flags);
         let channel_name: &str = &display;
         tracing::info!(
             channel = channel_name,
@@ -9552,6 +9629,7 @@ impl Server {
                         .trailing(reason)
                         .body(),
                 );
+                self.touch_bots_if(user.bot);
                 crate::deliver::to_channel(&channel, &part, None);
                 self.record_channel_event(
                     &folded,
@@ -10045,6 +10123,7 @@ impl Server {
         if accum.is_empty() {
             return Ok(None);
         }
+        self.bot_lists.modes_changed(&accum.flags);
         let mask = self.remote_source_mask(source);
         for (flags, args) in mode_lines(&accum.flags, &applied_args) {
             let mut line = Line::server(&mask)
@@ -10170,6 +10249,7 @@ impl Server {
                 format!("{} {reason}", member.nick),
             );
         }
+        self.bot_lists.touch();
         self.reap_channel(&folded);
     }
 
@@ -10320,7 +10400,7 @@ impl Server {
             None => text,
         };
         let display = channel.data.lock().name.clone();
-        let (account, bot, oper) = self.remote_source_meta(source);
+        let (account, bot, oper, sender) = self.remote_source_meta(source);
         let push_account = account.clone();
         // Keep the origin's msgid/time when the wire carried them, so the
         // message is identical on every server (cross-server msgid refs).
@@ -10361,6 +10441,7 @@ impl Server {
         let mut event = crate::deliver::Event::new(body)
             .with_time(format_server_time(now_ms))
             .with_account(account)
+            .with_sender(sender)
             .with_msgid(msgid.clone())
             .with_bot(bot)
             .with_oper(oper);
@@ -10532,6 +10613,7 @@ impl Server {
 
         // Drop the id index entry (ids are monotonic and never reused).
         self.by_id.remove(&entry.id);
+        self.touch_bots_if(entry.data.lock().bot);
 
         // MONITOR: tell watchers this nick went offline, and drop this client's
         // own watches from the reverse index.
@@ -10620,6 +10702,9 @@ pub struct ClientEntry {
     /// a nick change and by a batch from its first line to its relay, so
     /// linked servers get the batch under the source they still know.
     identity_order: Mutex<()>,
+    /// The bots its connections were told of (`obby.world/channel-bots`), by
+    /// uid. Held while telling them; lock it before `data`.
+    pub bots_shown: Mutex<HashMap<String, crate::botlist::Told>>,
     /// Mutable client state; lock briefly, never across an `.await`.
     pub data: Mutex<ClientData>,
 }
@@ -10664,6 +10749,7 @@ impl ClientEntry {
             nudge: Notify::new(),
             forced_nick: Mutex::new(None),
             forced_logout: AtomicBool::new(false),
+            bots_shown: Mutex::default(),
             data: Mutex::new(ClientData::new(host)),
         });
         (entry, rx)
@@ -14347,6 +14433,7 @@ mod tests {
             opened,
             closed_at: None,
             bound: None,
+            bot: None,
         };
         session.multiline = Some(batch(opened));
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
@@ -14404,6 +14491,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
+            bot: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let grown = vec!["é".repeat(crate::plugin::MAX_TEXT_BYTES / 2); lines].join("\n");
@@ -14450,6 +14538,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
+            bot: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let (links, room) = session.multiline_end_room(&end).expect("goes to irc.b");
@@ -14830,6 +14919,7 @@ mod tests {
             time_ms: 1,
             tags: None,
             account: None,
+            sender: None,
             bot: false,
             oper: false,
         };

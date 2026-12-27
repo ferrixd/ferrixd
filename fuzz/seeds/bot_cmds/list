@@ -1,0 +1,1 @@
+{"commands":[{"name":"weather","description":"Look it up","contexts":["public","private"],"options":[{"name":"city","type":"string","required":true},{"name":"unit","type":"string","choices":["celsius","kelvin"]}],"requires":{"min-channel-rank":"op"}}]}

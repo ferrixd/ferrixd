@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.17 | `[plugins.bots.*] offered_in` |
 | 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
 | 1.11 | `[persistence] retain_messages` |
@@ -584,7 +585,7 @@ WASM plugin host. See [WASM Plugins](/guide/plugins).
 | `config` | table | `{}` | per-plugin operator settings, plugin name → string table, read back through `ferrix.config_get`; a `"$env:NAME"` value is read from the environment |
 | `on_missing_grants` | string | `"refuse"` | a plugin whose manifest requests ungranted capabilities is `"refuse"`d, or loaded with the granted subset (`"degrade"`) |
 | `http` | table | `{}` | plugin name → host names it may reach with `ferrix.http_request` (needs the `http` grant) |
-| `bots` | table | `{}` | plugin name → `{ nick, realname, channels, reconnect }` bot pseudo-client (needs the `bot` grant); `reconnect` (default `true`): it comes back after it was disconnected |
+| `bots` | table | `{}` | plugin name → `{ nick, realname, channels, reconnect, offered_in }` bot pseudo-client (needs the `bot` grant); `reconnect` (default `true`): it comes back after it was disconnected; `offered_in` (default `[]`): masks of the channels whose operators may bring it in — [guide](/guide/channel-bots) |
 
 Capability names for `grants`: `send_notice`, `send_message`, `kick`, `mode`,
 `topic`, `kline`, `gline`, `connect`, `squit`, `http`, `bot`. An

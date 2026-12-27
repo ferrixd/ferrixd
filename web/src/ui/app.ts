@@ -15,6 +15,7 @@ import type { Buffer, Chat } from '../state';
 import { callButtons, callPanel, ringingView } from './call';
 import { Scope, h, icon } from './dom';
 import type { AccountEvents } from './account-settings';
+import { openBots } from './channel-bots';
 import { askForKey, openChannelSettings } from './channel-settings';
 import { openChannels } from './channels';
 import { memberList } from './members';
@@ -328,7 +329,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     paneScope = new Scope();
     paneFor = buf;
     paneHost.replaceChildren(
-      messagePane(paneScope, { chat, showEvents: () => showEvents.value, markdown: () => markdown.value, canUpload: options.canUpload, uploadTarget: options.uploadTarget, search, help, channels }, buf),
+      messagePane(paneScope, { chat, showEvents: () => showEvents.value, markdown: () => markdown.value, canUpload: options.canUpload, uploadTarget: options.uploadTarget, search, help, channels, bots: () => openBots(chat, buf, scope) }, buf),
     );
     chat.markRead(buf);
   });
