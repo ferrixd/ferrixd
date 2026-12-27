@@ -92,11 +92,25 @@ function decode(value: string | undefined): Record<string, unknown> | null {
   }
 }
 
+/** Whether a bot can take `value` for an option of this type (as ferrixd's own
+ * bots check it). */
+function fits(type: OptionType, value: unknown): boolean {
+  if (type === 'int') return Number.isSafeInteger(value);
+  if (type === 'bool') return typeof value === 'boolean';
+  if (typeof value !== 'string') return false;
+  if (type === 'string') return true;
+  // One word that can stand in an IRC line.
+  return /^[^\s,:][^\s,]{0,63}$/.test(value) && /^[#&]/.test(value) === (type === 'channel');
+}
+
 function readOption(raw: unknown): BotOption | null {
   const o = record(raw);
   if (!o || typeof o.name !== 'string' || !NAME.test(o.name) || !TYPES.has(o.type)) return null;
-  const choices = list(o.choices, MAX_CHOICES).filter((c): c is Value => ['string', 'number', 'boolean'].includes(typeof c));
-  return { name: o.name, type: o.type as OptionType, required: o.required === true, description: plain(o.description), choices };
+  const type = o.type as OptionType;
+  const choices = list(o.choices, MAX_CHOICES).filter((c): c is Value => fits(type, c));
+  // Without the ones that do not fit, others would be allowed that are not.
+  if (choices.length !== list(o.choices, MAX_CHOICES).length) return null;
+  return { name: o.name, type, required: o.required === true, description: plain(o.description), choices };
 }
 
 /** The commands in the value of a `+draft/bot-cmds` tag. A command that is
@@ -234,8 +248,8 @@ export class Bots {
     const key = this.client.fold(target);
     const last = this.asked.get(key);
     if (!this.on || (last !== undefined && Date.now() - last < FRESH_MS)) return;
-    this.asked.set(key, Date.now());
-    this.client.send('TAGMSG', [target], { [QUERY]: '' });
+    // (What does not get into the queue is tried again the next time.)
+    if (this.client.send('TAGMSG', [target], { [QUERY]: '' })) this.asked.set(key, Date.now());
   }
 
   /** A connection is gone, and with it who was there. */
