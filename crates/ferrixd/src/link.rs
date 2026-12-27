@@ -1053,10 +1053,10 @@ where
                 target,
                 msgid,
                 reason,
-                sealed,
+                sealed_for,
             } => {
                 if link_source_authorized(server, peer_sid, &source) {
-                    server.remote_redact(&source, &target, &msgid, &reason, sealed);
+                    server.remote_redact(&source, &target, &msgid, &reason, sealed_for.as_deref());
                     server.forward_to_links(peer_sid, &raw);
                 } else {
                     warn!(%peer_sid, %source, "rejecting SREDACT with unauthorised origin");

@@ -55,7 +55,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   It could happen to one with the same time as the last message of a loaded page.
 - **A device is only told of a deletion if it asked for that.** With `[multiclient]`, the
   `REDACT` of a direct message went to all devices of the recipient as soon as one of
-  them had `draft/message-redaction`.
+  them had `draft/message-redaction`. The sender's other devices got it only if the one
+  that deleted the message had asked for it, and then all of them.
 
 ## [1.16.1] — 2026-12-24
 

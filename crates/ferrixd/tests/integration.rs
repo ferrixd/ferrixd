@@ -5715,17 +5715,20 @@ async fn a_deletion_reaches_only_the_devices_that_know_it() {
     a.expect("ACK").await;
     sealed_login(&ctx, 9997, "bob", "phone").await;
     let mut devices = Vec::new();
-    for (port, nick, knows) in [
-        (9998, "bob", true),
-        (9999, "bob", false),
-        (10000, "robert", true),
-        (10001, "robert", false),
+    for (port, account, nick, knows) in [
+        (9998, "bob", "bob", true),
+        (9999, "bob", "bob", false),
+        (10000, "bob", "robert", true),
+        (10001, "bob", "robert", false),
+        // The sender's other ones.
+        (10002, "alice", "alice", true),
+        (10003, "alice", "alice", false),
     ] {
         let mut c = Conn::spawn(ctx.clone(), port);
         let redaction = if knows { "draft/message-redaction" } else { "" };
         c.send(&format!("CAP REQ :message-tags {redaction}")).await;
         c.expect("ACK").await;
-        sasl_register(&mut c, "bob", pw("pw"), nick).await;
+        sasl_register(&mut c, account, pw("pw"), nick).await;
         devices.push((nick, knows, c));
     }
     for from_a_link in [false, true] {
@@ -5736,7 +5739,7 @@ async fn a_deletion_reaches_only_the_devices_that_know_it() {
         let id = sent.split("msgid=").last().unwrap();
         let id = id.split([';', ' ']).next().unwrap().to_owned();
         if from_a_link {
-            ctx.server.remote_redact("alice!a@h", "bob", &id, "", false);
+            ctx.server.remote_redact("alice!a@h", "bob", &id, "", None);
         } else {
             a.send(&format!("REDACT bob {id}")).await;
             a.expect(&format!("REDACT bob {id}")).await;
@@ -5746,11 +5749,104 @@ async fn a_deletion_reaches_only_the_devices_that_know_it() {
             let got = c.expect("PONG").await;
             assert_eq!(
                 got.contains(" REDACT "),
-                *knows,
+                // (The sender's are told by the server that she is on.)
+                *knows && (*nick != "alice" || !from_a_link),
                 "{from_a_link} {nick}: {got}"
             );
         }
     }
+    // The device that deletes it need not know deletions itself.
+    a.send("JOIN #room").await;
+    a.expect(" 366 ").await;
+    for (_, _, c) in &mut devices {
+        c.send("JOIN #room").await;
+        c.send("PING :there").await;
+        c.expect("PONG").await;
+    }
+    a.send("CAP REQ :-draft/message-redaction").await;
+    a.expect("ACK").await;
+    for target in ["bob", "#room"] {
+        a.send(&format!("PRIVMSG {target} :plain")).await;
+        let sent = a.expect(&format!("PRIVMSG {target} :plain")).await;
+        let id = sent.split("msgid=").last().unwrap();
+        let id = id.split([';', ' ']).next().unwrap().to_owned();
+        a.send(&format!("REDACT {target} {id}")).await;
+        a.send("PING :there").await;
+        let got = a.expect("PONG").await;
+        assert!(!got.contains("REDACT"), "{target}: {got}");
+        for (nick, knows, c) in &mut devices {
+            c.send("PING :there").await;
+            let got = c.expect("PONG").await;
+            assert_eq!(
+                got.contains(&format!(" REDACT {target} {id}")),
+                *knows,
+                "{target} {nick}: {got}"
+            );
+        }
+    }
+}
+
+/// The deletion of an encrypted message comes from another server when its
+/// recipient has another nick already, and somebody else has the old one.
+#[tokio::test]
+async fn the_deletion_of_an_encrypted_message_does_not_follow_the_nick() {
+    let ctx = calls_context(60);
+    let accounts = &ctx.server.accounts;
+    accounts.set_password("carol", pw("pw")).unwrap();
+    let mut a = sealed_login(&ctx, 10010, "alice", "phone").await;
+    let mut users = Vec::new();
+    for (port, account, nick) in [
+        (10011, "bob", "chat"),
+        (10012, "bob", "rob"),
+        (10013, "carol", "carol"),
+        (10014, "carol", "caro"),
+    ] {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        c.send("CAP REQ :message-tags draft/message-redaction")
+            .await;
+        c.expect("ACK").await;
+        sasl_register(&mut c, account, pw("pw"), nick).await;
+        users.push((account, nick, c));
+    }
+    let bob = sealed_login(&ctx, 10015, "bob", "phone").await;
+    drop(bob);
+    let mut ids = Vec::new();
+    for mark in ["one", "two"] {
+        let sealed = ciphertext(mark);
+        a.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG chat :x"))
+            .await;
+        let sent = a.expect(&sealed).await;
+        let id = sent.split("msgid=").last().unwrap();
+        ids.push(id.split([';', ' ']).next().unwrap().to_owned());
+    }
+    for (at, nick) in [(0, "robert"), (2, "chat")] {
+        users[at].2.send(&format!("NICK {nick}")).await;
+        users[at].2.expect(" NICK ").await;
+        users[at].1 = nick;
+    }
+    let key = ferrixd::history::pair_key("a:alice", "a:bob");
+    for known in [true, false] {
+        let id = &ids[0];
+        if !known {
+            // (As after the first: it is not in the history any more.)
+            assert!(ctx.server.history.find(&key, id).is_none());
+        }
+        ctx.server
+            .remote_redact("alice!a@h", "chat", id, "why", Some("Bob"));
+        assert!(ctx.server.history.find(&key, id).is_none(), "{known}");
+        for (account, nick, c) in &mut users {
+            c.send("PING :there").await;
+            let got = c.expect("PONG").await;
+            assert_eq!(
+                got.contains(&format!(" REDACT {nick} {id} :why")),
+                *account == "bob",
+                "{known} {nick}: {got}"
+            );
+            assert_eq!(got.contains("REDACT"), *account == "bob", "{nick}: {got}");
+        }
+    }
+    // The other one is still there.
+    assert!(ctx.server.history.find(&key, &ids[1]).is_some());
 }
 
 /// The value of the `ferrix.chat/data` tags of the `KEYS <verb>` lines in
@@ -10499,9 +10595,9 @@ async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
 
     // Not remembered (as after a restart): the REDACT names the same lines.
     ctx.server
-        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record));
+        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record), None);
     ctx.server
-        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record));
+        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record), None);
     let mut sredacts = Vec::new();
     while let Ok(frame) = link.try_recv() {
         let line = String::from_utf8_lossy(&frame).trim_end().to_owned();

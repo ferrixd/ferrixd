@@ -9197,20 +9197,17 @@ impl Session {
                     Cap::MessageRedaction,
                     Some(self.entry.id),
                 );
-                if self.caps().has(Cap::MessageRedaction) {
-                    self.deliver_self(&event);
-                }
+                // (This user's devices are asked one by one.)
+                self.deliver_own_capped(&event, true, Cap::MessageRedaction);
             }
             self.server
-                .propagate_redact(self.entry.id, &display, msgid, reason, &removed);
+                .propagate_redact(self.entry.id, &display, msgid, reason, &removed, None);
         } else {
             // A direct message: history lives under the symmetric pair key, and
             // only the author may redact.
             let folded_target = self.server.fold(target);
-            let pair = pair_key(
-                &self.server.dm_identity(&self.entry.nick()),
-                &self.server.dm_identity_lookup(target),
-            );
+            let party = self.server.dm_identity_lookup(target);
+            let pair = pair_key(&self.server.dm_identity(&self.entry.nick()), &party);
             // In the conversation's history order (see the channel case).
             let server = self.server.clone();
             let _order = server.history_order(&pair);
@@ -9238,7 +9235,8 @@ impl Session {
                 removed.push(stored);
             }
             let sealed = removed.iter().any(|m| crate::e2ee::is_sealed(m));
-            let recipients = self.server.redaction_recipients(target, sealed);
+            let sealed_for = party.strip_prefix("a:").filter(|_| sealed);
+            let recipients = self.server.redaction_recipients(target, sealed_for);
             for shown in removed.iter().map(|m| m.msgid.as_str()) {
                 let event_to = |to: &str| {
                     let mut line = Line::user(&nick, &user, &host)
@@ -9260,12 +9258,17 @@ impl Session {
                     };
                     deliver::to_client_capped(dest, event, Cap::MessageRedaction);
                 }
-                if self.caps().has(Cap::MessageRedaction) {
-                    self.deliver_self(&event);
-                }
+                // (This user's devices are asked one by one.)
+                self.deliver_own_capped(&event, true, Cap::MessageRedaction);
             }
-            self.server
-                .propagate_redact(self.entry.id, target, msgid, reason, &removed);
+            self.server.propagate_redact(
+                self.entry.id,
+                target,
+                msgid,
+                reason,
+                &removed,
+                sealed_for,
+            );
         }
     }
 

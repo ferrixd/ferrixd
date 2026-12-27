@@ -9231,7 +9231,8 @@ impl Server {
 
     /// Propagate a local message redaction to all peers (S2S). Flooded like
     /// WALLOPS: every server holding replayable history for the target must
-    /// delete the message.
+    /// delete the message. `sealed_for`: the account an encrypted direct
+    /// message was for.
     pub fn propagate_redact(
         &self,
         client_id: u64,
@@ -9239,6 +9240,7 @@ impl Server {
         msgid: &str,
         reason: &str,
         removed: &[Arc<crate::history::StoredMessage>],
+        sealed_for: Option<&str>,
     ) {
         let mut lines = self.relayed_lines.lock().take(msgid);
         if self.links.is_empty() {
@@ -9281,7 +9283,7 @@ impl Server {
                 target: target.to_owned(),
                 msgid,
                 reason: reason.to_owned(),
-                sealed,
+                sealed_for: sealed_for.map(str::to_owned),
             };
             self.propagate_to_links(&msg.to_line());
         }
@@ -9335,7 +9337,7 @@ impl Server {
                 target: target.to_owned(),
                 msgid: line,
                 reason: reason.to_owned(),
-                sealed: false,
+                sealed_for: None,
             };
             self.propagate_to_links(&msg.to_line());
         }
@@ -9353,41 +9355,35 @@ impl Server {
         }
     }
 
-    /// The history of the conversation a peer's redaction is for: also with
-    /// an account nobody is logged in to (see [`Self::keep_sealed`]).
-    fn redacted_dm_key(&self, mask: &str, target: &str) -> String {
-        let nick = mask.split('!').next().unwrap_or(mask);
-        crate::history::pair_key(&self.dm_identity(nick), &self.dm_identity_lookup(target))
-    }
-
     /// The users here to tell, besides the sender, that the direct messages
-    /// to `target` were redacted: the one with that nick. Encrypted (`sealed`)
-    /// ones are for an account: all its users, who may have them under
-    /// another nick (see [`Self::keep_sealed`]), or from the history.
-    pub(crate) fn redaction_recipients(&self, target: &str, sealed: bool) -> Vec<Arc<ClientEntry>> {
-        let named = self.find_client(&self.fold(target));
-        let mut users: Vec<_> = named.into_iter().collect();
-        if sealed && let Some(account) = self.dm_identity_lookup(target).strip_prefix("a:") {
-            for user in self.local_users_of_account(account) {
-                if users.iter().all(|known| known.id != user.id) {
-                    users.push(user);
-                }
-            }
-        }
+    /// to `target` were redacted: the one with that nick. Encrypted ones are
+    /// for an account (`sealed_for`): all its users, who may have them under
+    /// another nick (see [`Self::keep_sealed`]), or from the history. Whoever
+    /// else has the nick by now is not told.
+    pub(crate) fn redaction_recipients(
+        &self,
+        target: &str,
+        sealed_for: Option<&str>,
+    ) -> Vec<Arc<ClientEntry>> {
+        let mut users = match sealed_for {
+            Some(account) => self.local_users_of_account(&self.fold(account)),
+            None => self.find_client(&self.fold(target)).into_iter().collect(),
+        };
         users.retain(|user| user.caps().has(crate::cap::Cap::MessageRedaction));
         users
     }
 
     /// Apply a message redaction arriving over a link: delete the message from
     /// local history and tell capable local clients (draft/message-redaction).
-    /// `sealed`: the peer says that it is an encrypted direct message.
+    /// `sealed_for`: the peer says that it is an encrypted direct message for
+    /// that account.
     pub fn remote_redact(
         &self,
         source: &str,
         target: &str,
         msgid: &str,
         reason: &str,
-        sealed: bool,
+        sealed_for: Option<&str>,
     ) {
         let mask = self.remote_source_mask(source);
         // In the history order of the conversation (see
@@ -9397,10 +9393,17 @@ impl Server {
             Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
             _ => ("", target),
         };
+        // A direct message was to that account, else to who has the nick
+        // (also an account nobody is logged in to, see [`Self::keep_sealed`]).
+        let party = match sealed_for {
+            Some(account) => format!("a:{}", self.fold(account)),
+            None => self.dm_identity_lookup(target),
+        };
         let key = if self.is_channel(base) {
             self.fold(base)
         } else {
-            self.redacted_dm_key(&mask, target)
+            let nick = mask.split('!').next().unwrap_or(&mask);
+            crate::history::pair_key(&self.dm_identity(nick), &party)
         };
         // Channels renamed away from the name (the peer has not seen the
         // rename yet): the message may be stored under the name one has
@@ -9555,11 +9558,11 @@ impl Server {
         } else {
             // A DM redaction: the pair key is symmetric between the author and
             // the local target.
-            let pair = self.redacted_dm_key(&mask, target);
-            let removed = self.history.redact_all(&pair, msgid);
+            let removed = self.history.redact_all(&key, msgid);
             let named = self.fold(target);
-            let sealed = sealed || removed.iter().any(|m| crate::e2ee::is_sealed(m));
-            let users = self.redaction_recipients(target, sealed);
+            let sealed = sealed_for.is_some() || removed.iter().any(|m| crate::e2ee::is_sealed(m));
+            let account = party.strip_prefix("a:").filter(|_| sealed);
+            let users = self.redaction_recipients(target, account);
             let ids = shown(removed);
             for user in users {
                 let nick = user.nick();
@@ -15141,7 +15144,7 @@ mod tests {
         // one from another server.
         server.history.record("#a", stored("1AA-5"));
         server.history.record("#a", stored("2BB-9"));
-        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone", false);
+        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone", None);
         let sent: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|line| String::from_utf8_lossy(&line).trim_end().to_owned())
             .collect();
@@ -15150,10 +15153,10 @@ mod tests {
         // From the server itself: every server takes it, from either side.
         assert!(sent.iter().all(|l| l.contains("SREDACT * #a ")), "{sent:?}");
         // Once: the message is gone now.
-        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone", false);
+        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone", None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 0);
         // Another server's batch is that server's to name.
-        server.remote_redact("2BBaaa", "#a", "2BB-9", "gone", false);
+        server.remote_redact("2BBaaa", "#a", "2BB-9", "gone", None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 0);
     }
 
@@ -15171,11 +15174,11 @@ mod tests {
             server.note_relayed_line("1AA-5", line, "#a");
         }
         // A REDACT naming it in another channel names none of them.
-        server.remote_redact("2BBaaa", "#b", "1AA-5", "", false);
+        server.remote_redact("2BBaaa", "#b", "1AA-5", "", None);
         assert!(sredact_ids(&mut rx).is_empty());
         // In its own channel, under its new name too, it names them.
         assert!(server.rename_channel("#a", "#c").is_ok());
-        server.remote_redact("2BBaaa", "#c", "1AA-5", "", false);
+        server.remote_redact("2BBaaa", "#c", "1AA-5", "", None);
         assert_eq!(sredact_ids(&mut rx), ["1AA-5/1c", "1AA-5/2"]);
     }
 
@@ -15189,7 +15192,7 @@ mod tests {
             server.note_relayed_line("B", line, "#a");
         }
         server.note_relayed_line("C", "C/1", "#a");
-        server.propagate_redact(7, "#a", "B", "oops", &[]);
+        server.propagate_redact(7, "#a", "B", "oops", &[], None);
         let mut sent = Vec::new();
         while let Ok(line) = rx.try_recv() {
             sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
@@ -15198,10 +15201,10 @@ mod tests {
         assert_eq!(ids, ["B", "B/1c", "B/2"], "{sent:?}");
         assert!(sent.iter().all(|l| l.contains("SREDACT")), "{sent:?}");
         // Named once: a second REDACT of the batch sends only its msgid.
-        server.propagate_redact(7, "#a", "B", "oops", &[]);
+        server.propagate_redact(7, "#a", "B", "oops", &[], None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
         // A plain message has no lines to name.
-        server.propagate_redact(7, "#a", "X", "", &[]);
+        server.propagate_redact(7, "#a", "X", "", &[], None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
     }
 
@@ -15231,7 +15234,7 @@ mod tests {
             target: "#a".to_owned(),
             text: "one\n\nthree".to_owned(),
         };
-        server.propagate_redact(7, "#a", "B", "", &[Arc::new(stored.clone())]);
+        server.propagate_redact(7, "#a", "B", "", &[Arc::new(stored.clone())], None);
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2"]);
         // A single-line message names only itself.
         let single = crate::history::StoredMessage {
@@ -15240,7 +15243,7 @@ mod tests {
             text: "one".to_owned(),
             ..stored.clone()
         };
-        server.propagate_redact(7, "#a", "B", "", &[Arc::new(single.clone())]);
+        server.propagate_redact(7, "#a", "B", "", &[Arc::new(single.clone())], None);
         assert_eq!(sredact_ids(&mut rx), ["B"]);
         // A batch stored line by line here (it came through a server older
         // than 1.9.1): every line removed is named.
@@ -15252,7 +15255,14 @@ mod tests {
                 ..single.clone()
             })
         };
-        server.propagate_redact(7, "#a", "B", "", &[line("B"), line("B/1"), line("B/2c")]);
+        server.propagate_redact(
+            7,
+            "#a",
+            "B",
+            "",
+            &[line("B"), line("B/1"), line("B/2c")],
+            None,
+        );
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2c"]);
     }
 
@@ -15284,7 +15294,7 @@ mod tests {
         assert!(server.remote_batch_line("2BB", "2BBaaa", "#A", false, Some("B/3"), "four"));
         server.remote_batch_close("2BB", "B", "2BBaaa", "#a");
         let _ = sredact_ids(&mut rx);
-        server.propagate_redact(7, "#a", "B", "", &[]);
+        server.propagate_redact(7, "#a", "B", "", &[], None);
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1c", "B/2", "B/3"]);
     }
 
@@ -15388,7 +15398,7 @@ mod tests {
             );
             assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some(msgid), "one"));
             if redact {
-                server.remote_redact("2BBaaa", "#A", msgid, "", false);
+                server.remote_redact("2BBaaa", "#A", msgid, "", None);
             }
             // Its other lines are still taken in, not shown on their own.
             let line = format!("{msgid}/1");
@@ -15713,7 +15723,7 @@ mod tests {
                 if redact {
                     // A peer that has not seen the rename yet redacts under
                     // `#old`.
-                    server.remote_redact("2BBaaa", "#OLD", msgid, "", false);
+                    server.remote_redact("2BBaaa", "#OLD", msgid, "", None);
                 }
                 server.remote_batch_close("2BB", msgid, "n!u@h", target);
                 assert_eq!(server.remote_batch_frames(msgid), 0);
@@ -15739,14 +15749,14 @@ mod tests {
         drain_mailbox(&mut bob_rx);
         drain_mailbox(&mut carol_rx);
         // A peer that has not seen the rename redacts under `#old`.
-        server.remote_redact("2BBaaa", "#old", "B", "", false);
+        server.remote_redact("2BBaaa", "#old", "B", "", None);
         assert!(server.history.find("#new", "B").is_none());
         let got = drain_mailbox(&mut bob_rx);
         assert!(got.contains("REDACT #new B"), "{got}");
         assert!(drain_mailbox(&mut carol_rx).is_empty());
         // The channel under the name now keeps its own message.
         assert!(server.history.find("#old", "C").is_some());
-        server.remote_redact("2BBaaa", "#old", "C", "", false);
+        server.remote_redact("2BBaaa", "#old", "C", "", None);
         assert!(server.history.find("#old", "C").is_none());
         drain_mailbox(&mut bob_rx);
         drain_mailbox(&mut carol_rx);
@@ -15754,14 +15764,14 @@ mod tests {
         // another channel has the old name: no telling whose it was, so
         // neither channel sees the redaction (its source and reason).
         carol.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
-        server.remote_redact("2BBaaa", "#old", "Z", "private reason", false);
+        server.remote_redact("2BBaaa", "#old", "Z", "private reason", None);
         assert!(drain_mailbox(&mut bob_rx).is_empty());
         assert!(drain_mailbox(&mut carol_rx).is_empty());
         // With the old name free, it is the renamed channel's.
         let reused = server.find_channel("#old").expect("#old");
         reused.data.lock().members.clear();
         server.reap_channel("#old");
-        server.remote_redact("2BBaaa", "#old", "Y", "private reason", false);
+        server.remote_redact("2BBaaa", "#old", "Y", "private reason", None);
         assert!(drain_mailbox(&mut bob_rx).contains("REDACT #new Y :private reason"));
     }
 
@@ -15780,17 +15790,17 @@ mod tests {
         drain_mailbox(&mut bob_rx);
         drain_mailbox(&mut carol_rx);
         // A peer that saw neither rename redacts under `#a`.
-        server.remote_redact("2BBaaa", "#a", "B", "private reason", false);
+        server.remote_redact("2BBaaa", "#a", "B", "private reason", None);
         assert!(server.history.find("#b", "B").is_none());
         assert!(drain_mailbox(&mut bob_rx).contains("REDACT #b B :private reason"));
         assert!(drain_mailbox(&mut carol_rx).is_empty());
-        server.remote_redact("2BBaaa", "#a", "C", "", false);
+        server.remote_redact("2BBaaa", "#a", "C", "", None);
         assert!(server.history.find("#c", "C").is_none());
         assert!(drain_mailbox(&mut carol_rx).contains("REDACT #c C"));
         assert!(drain_mailbox(&mut bob_rx).is_empty());
         // One in no history in memory: either may have held it, so
         // neither sees its source and reason.
-        server.remote_redact("2BBaaa", "#a", "Z", "private reason", false);
+        server.remote_redact("2BBaaa", "#a", "Z", "private reason", None);
         assert!(drain_mailbox(&mut bob_rx).is_empty());
         assert!(drain_mailbox(&mut carol_rx).is_empty());
     }
@@ -15813,7 +15823,7 @@ mod tests {
         assert!(server.history.find("#new", "B").is_some());
         // A peer that has not seen the rename redacts under `#old`: the
         // next JOIN of `#new` does not replay it.
-        server.remote_redact("2BBaaa", "#old", "B", "", false);
+        server.remote_redact("2BBaaa", "#old", "B", "", None);
         assert!(server.history.find("#new", "B").is_none());
         // Again, but `#new` is joined again (a new entry) and renamed on
         // before the redaction comes: its route follows the history.
@@ -15822,7 +15832,7 @@ mod tests {
         relay_batch_from_peer(&server, "E", "#new", &["kept"]);
         assert!(server.rename_channel("#new", "#later").is_ok());
         drain_mailbox(&mut carol_rx);
-        server.remote_redact("2BBaaa", "#old", "E", "", false);
+        server.remote_redact("2BBaaa", "#old", "E", "", None);
         assert!(server.history.find("#later", "E").is_none());
         assert!(drain_mailbox(&mut carol_rx).contains("REDACT #later E"));
         drop(channel);
@@ -15843,7 +15853,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let redacting = {
             let server = server.clone();
-            std::thread::spawn(move || server.remote_redact("2BBaaa", "#a", "B", "", false))
+            std::thread::spawn(move || server.remote_redact("2BBaaa", "#a", "B", "", None))
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
         drop(order);

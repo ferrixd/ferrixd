@@ -178,15 +178,16 @@ pub enum LinkMessage {
     /// `SREDACT <source> <target> <msgid> :<reason>` — a message redaction
     /// (draft/message-redaction). `target` is a channel display name or a nick;
     /// every server deletes the message from its history and tells capable
-    /// local clients. The message tag `sealed` says that it is an encrypted
-    /// direct message: a server that has it no more could not tell, and one
+    /// local clients. The message tag `sealed` names the account that an
+    /// encrypted direct message was for: a server that has the message no more
+    /// could not tell, and the nick may be somebody else's by now. A server
     /// that does not know the tag ignores it.
     Sredact {
         source: String,
         target: String,
         msgid: String,
         reason: String,
-        sealed: bool,
+        sealed_for: Option<String>,
     },
     /// `SMULTI +<msgid> <source> <target> <P|N> <time_ms> <tags|*>` — a
     /// `draft/multiline` message starts. Its lines follow as ordinary
@@ -708,12 +709,14 @@ impl LinkMessage {
                 target,
                 msgid,
                 reason,
-                sealed,
+                sealed_for,
             } => Line::bare()
-                .command(if *sealed {
-                    "@sealed SREDACT"
-                } else {
-                    "SREDACT"
+                .command(&match sealed_for {
+                    Some(account) => format!(
+                        "@sealed={} SREDACT",
+                        ferrix_protocol::tags::escape_value(account)
+                    ),
+                    None => "SREDACT".to_owned(),
                 })
                 .param(source)
                 .param(target)
@@ -1260,7 +1263,11 @@ impl LinkMessage {
                 target: s(1)?,
                 msgid: s(2)?,
                 reason: s(3).unwrap_or_default(),
-                sealed: msg.tags.iter().any(|tag| tag.key == "sealed"),
+                sealed_for: (msg.tags.iter())
+                    .find(|tag| tag.key == "sealed")
+                    .and_then(|tag| tag.value.as_deref())
+                    .filter(|account| !account.is_empty())
+                    .map(str::to_owned),
             }),
             "SRENAME" => Some(LinkMessage::Srename {
                 source: s(0)?,
@@ -1693,13 +1700,13 @@ mod tests {
             tags: "+draft/react=x;+draft/reply=m1".into(),
             origin: Some(("42F-00000000000000ff".into(), 1_720_000_000_456)),
         });
-        for sealed in [false, true] {
+        for sealed_for in [None, Some("bob".to_owned()), Some("a;b\\c".to_owned())] {
             roundtrip(LinkMessage::Sredact {
                 source: "42BAAAAAA".into(),
                 target: "#global".into(),
                 msgid: "42F-00000000000000ff".into(),
                 reason: "oops".into(),
-                sealed,
+                sealed_for,
             });
         }
         roundtrip(LinkMessage::Srename {
