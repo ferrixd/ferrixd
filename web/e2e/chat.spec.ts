@@ -97,6 +97,19 @@ test('keeps what is typed in each conversation', async ({ page, server }) => {
   await expect(composer(page, one)).toHaveValue('half a thought');
 });
 
+test('the switcher is gone as soon as something is chosen', async ({ page, server }) => {
+  await connect(page, server, unique('ann'));
+  await page.keyboard.press('Control+k');
+  const input = page.locator('.switcher-input');
+  await input.fill(`#${unique('sw')}`);
+  // Looked at in the same step: who presses Ctrl+K again at once has one, not two.
+  const left = await input.evaluate((el) => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    return document.querySelectorAll('dialog.switcher').length;
+  });
+  expect(left).toBe(0);
+});
+
 test("a bot's command is completed, checked and answered", async ({ page, server, irc }) => {
   const channel = `#${unique('cmds')}`;
   const bot = await irc(unique('robo'), channel);
