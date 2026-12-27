@@ -113,6 +113,9 @@ pub struct Session {
     /// Whether that was in replies held back for a label, so has to be
     /// looked at again once they are sent.
     isupport_unchecked: bool,
+    /// This command may have changed which commands the client can use:
+    /// see [`Session::sync_commands`].
+    pub(crate) commands_changed: bool,
     /// When this connection's recent `SETNAME` changes happened (rate limit,
     /// see [`crate::command::SETNAME_BURST`]).
     pub setname_times: Vec<std::time::Instant>,
@@ -437,6 +440,7 @@ impl Session {
             isupport_sent: false,
             isupport_account_required: false,
             isupport_unchecked: false,
+            commands_changed: false,
             setname_times: Vec::new(),
             quit: None,
             first_command_received: false,
@@ -1767,6 +1771,15 @@ impl Session {
         true
     }
 
+    /// Tell the client which commands it can use now, if that may have
+    /// changed (`obsidianirc/cmdslist`). Runs after the answer to a command:
+    /// this is no part of it.
+    pub fn sync_commands(&mut self) {
+        if std::mem::take(&mut self.commands_changed) {
+            self.server.sync_commands(&self.entry);
+        }
+    }
+
     /// The registration burst: 001–005, LUSERS and MOTD.
     fn send_welcome_burst(&mut self) {
         let nick = self.nick_or_star();
@@ -1852,6 +1865,7 @@ impl Session {
             self.close_reply_batch();
         }
         self.send_motd();
+        self.commands_changed = true;
     }
 
     /// [`Self::send_isupport`], and note that the registration burst need not.

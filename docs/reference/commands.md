@@ -7,6 +7,28 @@ before registration receive `451 ERR_NOTREGISTERED`.
 Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 **@** requires channel operator (context-dependent).
 
+## Which commands you can use
+
+A client with the capabilities `batch` and `obsidianirc/cmdslist`
+(<Maturity since="1.17" />) is told which of these commands its user can use now.
+After the welcome it gets the whole list, later only what changed:
+
+```irc
+:irc.example.org BATCH +abc obsidianirc/cmdslist
+@batch=abc :irc.example.org CMDSLIST +account +admin +away …
+:irc.example.org BATCH -abc
+```
+
+- `+` adds a command, `-` takes it away. Names are in lower case.
+- Commands of features that are off are missing: `CALL` without
+  [`[calls]`](/reference/config#calls-optional), for example. So is what only
+  works while connecting, such as `PASS`.
+- Operator commands are listed for operators whose
+  [class](/guide/operators#operator-classes) allows them.
+- Changes come when an operator status, the configuration (`REHASH`) or a
+  runtime setting changes the list.
+- The list says nothing about channel rights: `KICK` is listed for everyone.
+
 ## Connection & registration
 
 | Command | Who | Description |

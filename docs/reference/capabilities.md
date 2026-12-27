@@ -4,7 +4,7 @@ keywords: [IRCv3, draft/metadata-3, draft/multiline]
 
 # IRCv3 Capabilities
 
-ferrixd implements **38 negotiable capabilities**. 34 of them are always
+ferrixd implements **39 negotiable capabilities**. 35 of them are always
 advertised in `CAP LS 302`; the other four — `soju.im/search`,
 `draft/webpush`, `ferrix.chat/calls` and `ferrix.chat/e2ee` — only when
 their feature is enabled (search is on by default whenever `[persistence]`
@@ -88,8 +88,9 @@ experimental) is a separate question, answered in
 | `obby.world/channel-bots` | vendor | [Obby project](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/channel-bots.md) | always | the server says which bots the client's channels have, with their commands, in a batch `obby.world/bot-list`, and again when something changes. Needs `batch` and `message-tags` — [guide](/guide/channel-bots) |
 | `ferrix.chat/calls` | vendor | [ferrixd docs](/guide/calls-e2ee#calls) | `[calls] enabled = true` | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
 | `ferrix.chat/e2ee` | vendor | [ferrixd docs](/guide/calls-e2ee#end-to-end-encryption-key-directory) | `[e2ee] enabled = true` | **experimental**: end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
+| `obsidianirc/cmdslist` | vendor | [Obby IRC extensions](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/cmdslist.md) | always | the commands the user can use now, as `CMDSLIST +join +part …` in a batch after the welcome, then only what changes: with an operator status, a `REHASH` or a runtime setting. Needs `batch` — [details](/reference/commands#which-commands-you-can-use) |
 
-Counted as **38**: every row except `sts`. The matrix is checked
+Counted as **39**: every row except `sts`. The matrix is checked
 against the implementation by a unit test (`cap::tests::capability_matrix_matches_the_implementation`):
 a capability added to the code without a row here, a row for a capability the
 server does not implement, a spec status that contradicts the name, or a
