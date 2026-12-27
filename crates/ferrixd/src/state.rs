@@ -4346,29 +4346,56 @@ impl Server {
         }
     }
 
-    /// Whether a mode change of a peer only takes away entries with an end
-    /// that are gone here, because they are over: then the peers behind us
+    /// The mode change of a peer without what takes away an entry with an end
+    /// that is gone here already, because it was over: the peers behind us
     /// have been told before. (Told again, a TS6 server could lift a ban that
-    /// was set anew.)
-    pub(crate) fn has_ended(&self, channel: &str, flags: &str, args: &[String]) -> bool {
-        let Some(channel) = self.find_channel(&self.fold(channel)) else {
-            return false;
-        };
-        let Some(letters) = flags.strip_prefix('-') else {
-            return false;
-        };
+    /// was set anew.) `None` if there is no such thing in it.
+    pub(crate) fn without_ended(
+        &self,
+        channel: &str,
+        flags: &str,
+        args: &[String],
+    ) -> Option<(String, Vec<String>)> {
+        let channel = self.find_channel(&self.fold(channel))?;
         let d = channel.data.lock();
-        let gone = |letter: char, mask: &String| {
+        let mut accum = ModeAccum::default();
+        let mut kept = Vec::with_capacity(args.len());
+        let mut added = Vec::new();
+        let (mut adding, mut rest) = (true, args.iter());
+        for letter in flags.chars() {
             let list = match letter {
-                'b' => &d.bans,
-                'e' => &d.exceptions,
-                'I' => &d.invex,
-                _ => return false,
+                '+' | '-' => {
+                    adding = letter == '+';
+                    continue;
+                }
+                'b' => Some(&d.bans),
+                'e' => Some(&d.exceptions),
+                'I' => Some(&d.invex),
+                _ => None,
             };
-            timedban::split(mask).is_some()
-                && !list.iter().any(|b| b.mask.eq_ignore_ascii_case(mask))
-        };
-        letters.len() == args.len() && letters.chars().zip(args).all(|(l, mask)| gone(l, mask))
+            let takes_arg = list.is_some()
+                || matches!(letter, 'o' | 'v')
+                || (adding && matches!(letter, 'k' | 'l'));
+            let arg = if takes_arg { rest.next() } else { None };
+            if let (Some(list), Some(mask)) = (list, arg) {
+                let mut here = list.iter().map(|ban| &ban.mask).chain(
+                    added
+                        .iter()
+                        .filter(|(l, _)| *l == letter)
+                        .map(|(_, mask)| *mask),
+                );
+                if adding {
+                    added.push((letter, mask));
+                } else if timedban::split(mask).is_some()
+                    && !here.any(|entry| entry.eq_ignore_ascii_case(mask))
+                {
+                    continue;
+                }
+            }
+            accum.push(adding, letter);
+            kept.extend(arg.cloned());
+        }
+        (kept.len() < args.len()).then_some((accum.flags, kept))
     }
 
     /// The modes of a TS6 peer, which knows no ends: it means our entry with
@@ -14290,21 +14317,48 @@ mod tests {
         server.remote_mode("#general", "2BBaaa", 0, "+b", std::slice::from_ref(&over));
         assert!(channel.data.lock().bans.is_empty());
         // From a server that is behind, or too old to know what it is.
-        assert!(server.has_ended("#general", "-b", std::slice::from_ref(&over)));
+        let without = |flags: &str, args: &[String]| {
+            let args = args.to_vec();
+            server.without_ended("#general", flags, &args)
+        };
+        let nothing = Some((String::new(), Vec::new()));
+        assert_eq!(without("-b", std::slice::from_ref(&over)), nothing);
         channel.data.lock().bans.push(Ban {
             mask: over.clone(),
             set_by: "x".to_owned(),
             set_at: 0,
         });
-        assert!(!server.has_ended("#general", "-b", std::slice::from_ref(&over)));
+        assert_eq!(without("-b", std::slice::from_ref(&over)), None);
+        // (It is a ban, not an exception.)
+        assert_eq!(without("-e", std::slice::from_ref(&over)), nothing);
         server.remote_mode("#general", "2BBaaa", 0, "-b", std::slice::from_ref(&over));
         assert!(channel.data.lock().bans.is_empty());
-        let args = [over.clone(), "y!*@*".to_owned()];
-        assert!(!server.has_ended("#general", "-bb", &args));
-        assert!(!server.has_ended("#general", "-bo", &args));
-        assert!(!server.has_ended("#general", "-bm", &args[..1]));
-        assert!(!server.has_ended("#general", "+b", &args[..1]));
-        assert!(!server.has_ended("#other", "-b", &args[..1]));
+        // Only that is left out. The rest is passed on, with its arguments.
+        let [y, k] = ["y!*@*", "k"].map(str::to_owned);
+        let mixed = |masks: [&String; 4]| masks.map(String::clone);
+        assert_eq!(
+            without("-bmb+k-b", &mixed([&over, &y, &k, &over])),
+            Some(("-mb+k".to_owned(), vec![y.clone(), k.clone()]))
+        );
+        assert_eq!(
+            without("-klob+l", &mixed([&k, &over, &k, &y])[..3]),
+            Some(("-klo+l".to_owned(), vec![k.clone(), k.clone()]))
+        );
+        // What the same change has added is here by then.
+        assert_eq!(without("+b-b", &[over.clone(), over.clone()]), None);
+        assert_eq!(
+            without("+e-b", &[over.clone(), over.clone()]),
+            Some(("+e".to_owned(), vec![over.clone()]))
+        );
+        for (flags, args) in [
+            ("-b", &[y][..]),
+            ("+b", std::slice::from_ref(&over)),
+            ("-m", &[]),
+            ("", &[]),
+        ] {
+            assert_eq!(without(flags, args), None, "{flags}");
+        }
+        assert_eq!(server.without_ended("#other", "-b", &[over]), None);
     }
 
     /// A change of ours that replaces an entry names both to the peers.

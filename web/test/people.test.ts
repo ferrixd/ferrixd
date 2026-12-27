@@ -151,8 +151,16 @@ describe('moderation', () => {
     expect(await run('ban bob 90')).toEqual(['MODE #c +b ~t:90:~a:bobacc']);
     expect(await run('mute ann 2h')).toEqual(['MODE #c +b ~t:120:~m:*!*@host.example']);
     expect(await run('mute evil.example 1w')).toEqual(['MODE #c +b ~t:10080:~m:*!*@evil.example']);
-    // Another word is no time.
-    for (const other of ['', 'spam', '0', '0d', '-5', '1y', '30m!']) expect(await run(`ban bob ${other}`)).toEqual(['MODE #c +b ~a:bobacc']);
+    expect(await run('ban bob ')).toEqual(['MODE #c +b ~a:bobacc']);
+    // Another word is a mistake. (Better no ban than one that stays.)
+    for (const verb of ['ban', 'mute']) {
+      for (const other of ['spam', '2hours', '0', '0d', '-5', '1y', '30m!']) {
+        sent.length = 0;
+        expect(() => command(chat, c, `${verb} bob ${other}`)).toThrow(`/${verb} needs: nick [30m|2h|1d]`);
+        await settled();
+        expect(plain(sent)).toEqual([]);
+      }
+    }
 
     // On the profile card it asks for how long.
     const choose = async (action: string, minutes: string) => {
@@ -176,6 +184,79 @@ describe('moderation', () => {
     button('Cancel')?.click();
     await settled();
     expect(plain(sent).filter((l) => /^(MODE|KICK)/.test(l))).toEqual([]);
+  });
+
+  it('acts on the person that was chosen, not on whoever has the nick by then', async () => {
+    const lines = (sent: string[]) => plain(sent).filter((l) => /^(MODE|KICK)/.test(l));
+    const cases: [string, string[], string[] | null][] = [
+      ['stays', [], ['MODE #c +b ~a:bobacc', 'KICK #c bob']],
+      ['is renamed', [':bob!b@h NICK robert'], ['MODE #c +b ~a:bobacc', 'KICK #c robert']],
+      ['is renamed, and the nick is taken', [':bob!b@h NICK robert', ':ann!a@h NICK bob'], ['MODE #c +b ~a:bobacc', 'KICK #c robert']],
+      ['changes in other ways', [':bob!b@h AWAY :tea', ':srv MODE #c +v bob', ':srv 353 me = #c :@me +bob ann', ':srv 366 me #c :End'], ['MODE #c +b ~a:bobacc', 'KICK #c bob']],
+      ['leaves', [':bob!b@h QUIT :bye'], ['MODE #c +b *!*@host.example']],
+      ['leaves, and the nick is taken', [':bob!b@h QUIT :bye', ':ann!a@h NICK bob'], null],
+      ['leaves, and another one comes', [':bob!b@h PART #c', ':bob!x@y JOIN #c'], null],
+      // (Nobody knows who has the nick after that.)
+      ['is there after we were away', [':me!u@h PART #c', ':me!u@h JOIN #c', ':srv 353 me = #c :@me bob', ':srv 366 me #c :End'], null],
+      ['is there when we connect again', [':me!u@h JOIN #c', ':srv 353 me = #c :@me bob', ':srv 366 me #c :End'], null],
+    ];
+    for (const timed of [true, false]) {
+      for (const [what, meanwhile, expected] of cases) {
+        const { chat, c, sent, feed } = inChannel();
+        chat.client.isupport.set('EXTBAN', timed ? '~,amt' : '~,am');
+        const news = () => feed(...meanwhile, ':srv MODE #c +o me');
+        // (The question of the browser lets nothing happen meanwhile.)
+        vi.stubGlobal('confirm', () => true);
+        openProfileCard(chat, 'bob', { channel: c });
+        if (timed) button('Ban')?.click();
+        news();
+        sent.length = 0;
+        if (timed) document.querySelector<HTMLButtonElement>('dialog.ask-ban button[type="submit"]')!.click();
+        else button('Ban')?.click();
+        await settled();
+        await settled();
+        const found = lines(sent);
+        expect(found, `${what}, timed: ${timed}`).toEqual(expected ?? []);
+        const said = chat.toasts.peek().some((toast) => toast.text === 'bob is not the person you chose any more. Nothing was done.');
+        expect(said, what).toBe(!expected);
+        for (const dialog of document.querySelectorAll('dialog')) dialog.remove();
+      }
+    }
+    // Whoever came after us is told apart, too, and so is who takes the nick
+    // while the ban is on its way: they are not kicked for it.
+    const other = [':bob!b@h PART #c', ':bob!x@y JOIN #c'];
+    for (const late of [false, true]) {
+      const { chat, c, sent, feed } = inChannel();
+      chat.client.isupport.set('EXTBAN', '~,amt');
+      feed(...other);
+      openProfileCard(chat, 'bob', { channel: c });
+      button('Ban')?.click();
+      sent.length = 0;
+      if (!late) feed(...other);
+      document.querySelector<HTMLButtonElement>('dialog.ask-ban button[type="submit"]')!.click();
+      if (late) feed(...other);
+      await settled();
+      await settled();
+      expect(lines(sent)).toEqual(late ? ['MODE #c +b *!*@host.example'] : []);
+      for (const dialog of document.querySelectorAll('dialog')) dialog.remove();
+    }
+    // The other buttons, too.
+    vi.stubGlobal('prompt', () => 'spam');
+    for (const action of ['Kick', 'Mute', 'Make operator', 'Give voice']) {
+      for (const [meanwhile, nick] of [[[':bob!b@h NICK robert', ':ann!a@h NICK bob'], 'robert'], [[':bob!b@h QUIT', ':ann!a@h NICK bob'], null]] as const) {
+        const { chat, c, sent, feed } = inChannel();
+        openProfileCard(chat, 'bob', { channel: c });
+        feed(...meanwhile);
+        sent.length = 0;
+        expect(button(action), action).toBeDefined();
+        button(action)?.click();
+        await settled();
+        const found = lines(sent);
+        expect(found.length, `${action}: ${found}`).toBe(nick ? 1 : 0);
+        if (nick) expect(found[0]).toMatch(action === 'Mute' ? /~a:bobacc$/ : / robert\b/);
+        for (const dialog of document.querySelectorAll('dialog')) dialog.remove();
+      }
+    }
   });
 
   it('shows when a ban or mute ends, and lifts it before', async () => {

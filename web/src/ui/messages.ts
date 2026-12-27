@@ -1136,12 +1136,20 @@ export function ignorePerson(chat: Chat, nick: string, known: string | undefined
   chat.toast(t(hide ? 'ignore.done' : 'ignore.undone', { nick }), 'info', hide ? { label: t('ignore.undo'), run: () => ignorePerson(chat, nick, account, false) } : undefined);
 }
 
+/** How long `/ban` and `/mute` are for. A word that is no time is a mistake:
+ * without it, the ban would be there for good. */
+function lengthFrom(verb: string, word: string | undefined): number | undefined {
+  const minutes = word ? minutesOf(word) : undefined;
+  if (word && !minutes) throw needs(verb);
+  return minutes;
+}
+
 /** What an operator does to people: each command takes at least a nick. */
 const MODERATION: Record<string, (chat: Chat, channel: Buffer, who: string[]) => void> = {
   kick: (chat, channel, [nick = '', ...reason]) => kick(chat, channel, nick, reason.join(' ')),
-  ban: (chat, channel, [who = '', length = '']) => void ban(chat, channel, who, { minutes: minutesOf(length) }),
+  ban: (chat, channel, [who = '', length]) => void ban(chat, channel, who, { minutes: lengthFrom('ban', length) }),
   unban: (chat, channel, [who = '']) => void unban(chat, channel, who),
-  mute: (chat, channel, [who = '', length = '']) => void ban(chat, channel, who, { mute: true, minutes: minutesOf(length) }),
+  mute: (chat, channel, [who = '', length]) => void ban(chat, channel, who, { mute: true, minutes: lengthFrom('mute', length) }),
   unmute: (chat, channel, [who = '']) => void unban(chat, channel, who, true),
   op: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'o', true),
   deop: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'o', false),

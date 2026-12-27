@@ -981,9 +981,23 @@ where
                     });
                 } else if link_source_authorized(server, peer_sid, &source) {
                     server.relay_ordered(|| {
-                        if !server.has_ended(&channel, &flags, &args) {
-                            server.remote_mode(&channel, &source, ts, &flags, &args);
-                            server.forward_to_links(peer_sid, &raw);
+                        match server.without_ended(&channel, &flags, &args) {
+                            None => {
+                                server.remote_mode(&channel, &source, ts, &flags, &args);
+                                server.forward_to_links(peer_sid, &raw);
+                            }
+                            Some((flags, _)) if flags.is_empty() => {}
+                            Some((flags, args)) => {
+                                server.remote_mode(&channel, &source, ts, &flags, &args);
+                                let rest = LinkMessage::Smode {
+                                    channel: channel.clone(),
+                                    source,
+                                    ts,
+                                    flags,
+                                    args,
+                                };
+                                server.forward_to_links(peer_sid, &rest.to_line());
+                            }
                         }
                         server.settle_crossed(peer_sid, &channel, changes, false);
                     });
@@ -3043,6 +3057,68 @@ mod tests {
             server.find_remote_user("fake").is_none(),
             "a peer forged a user under our own SID"
         );
+    }
+
+    /// A server whose clock is ahead takes away two bans that end. One is over
+    /// here, too, and a lasting one has its place by now: only the other is
+    /// passed on. For a TS6 server, both of the first have the same mask.
+    #[tokio::test]
+    async fn the_end_of_a_ban_is_not_passed_on_twice() {
+        let server = test_server();
+        let (tx, mut onward) = mpsc::channel::<Bytes>(256);
+        let link = LinkHandle::new("3DD".into(), "irc.d".into(), "D".into(), tx);
+        server.register_link(link);
+        let (channel, _) = server.get_or_create_channel("#g", "#g");
+        let [over, ending] = [("x!*@*", -1), ("y!*@*", 1)].map(|(mask, secs)| {
+            crate::timedban::with_end(now_unix().saturating_add_signed(secs), mask)
+        });
+        server.server_mode("#g", "+bb", &["x!*@*".to_owned(), ending.clone()]);
+
+        let (mut peer, srv) = tokio::io::duplex(16_384);
+        let join = LinkMessage::Sjoin {
+            channel: "#g".to_owned(),
+            uid: "2BBbob".to_owned(),
+            op: true,
+            voice: false,
+            ts: 0,
+        };
+        let change = |flags: &str, args: &[&String]| LinkMessage::Smode {
+            channel: "#g".to_owned(),
+            source: "2BBbob".to_owned(),
+            ts: 0,
+            flags: flags.to_owned(),
+            args: args.iter().map(|&arg| arg.clone()).collect(),
+        };
+        for frame in [
+            uid("2BB", "2BBbob", "bob"),
+            join,
+            change("-b", &[&over]),
+            change("-bb", &[&over, &ending]),
+            change("+m", &[]),
+        ] {
+            peer.write_all(&frame.to_line()).await.unwrap();
+        }
+        drop(peer);
+        while onward.try_recv().is_ok() {}
+        let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+        read_loop(&mut reader, "2BB", &server, &tokio::sync::Notify::new())
+            .await
+            .unwrap();
+
+        let told: Vec<String> = std::iter::from_fn(|| onward.try_recv().ok())
+            .map(|line| String::from_utf8_lossy(&line).trim_end().to_owned())
+            .filter(|line| line.starts_with("SMODE "))
+            .collect();
+        let expected = [change("-b", &[&ending]), change("+m", &[])].map(|frame| {
+            String::from_utf8_lossy(&frame.to_line())
+                .trim_end()
+                .to_owned()
+        });
+        assert_eq!(told, expected);
+        let d = channel.data.lock();
+        let bans: Vec<&str> = d.bans.iter().map(|b| b.mask.as_str()).collect();
+        assert_eq!(bans, ["x!*@*"]);
+        assert!(d.modes.moderated);
     }
 
     /// The read loop applies the state-sync messages (SJOIN prefix, STOPIC,

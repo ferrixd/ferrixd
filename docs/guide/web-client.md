@@ -126,7 +126,8 @@ through. Mind two more things:
   and voice on a member's profile card, or with `/kick`, `/ban`, `/unban`,
   `/mute`, `/unmute`, `/op`, `/deop`, `/voice`, `/devoice`, `/mode` and
   `/invite`. A ban names the account if there is one, else the host, and can end by
-  itself: `/ban nick 2h`, also `30m`, `1d` or `1w`. The
+  itself: `/ban nick 2h`, also `30m`, `1d` or `1w`. If
+  somebody else takes the nick before you confirm on the card, nothing happens. The
   button *Channel settings* changes the topic, modes, key and member limit,
   and lifts bans. Messages of others can be deleted.
 - **Ignoring people**, on their profile card or with `/ignore` and

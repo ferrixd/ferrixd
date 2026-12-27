@@ -17140,6 +17140,16 @@ async fn bans_can_end_by_themselves() {
         changed.contains(&format!("MODE #c -b+b {sooner} *!*@evil.example\r\n")),
         "{changed}"
     );
+    // The longest mask that fits a line can be lifted, though its end makes
+    // it longer in the list.
+    let long = "x".repeat(510 - "MODE #c +b ~t:60:".len() - "!*@*".len());
+    for lift in [format!("{long}!*@*"), format!("~t:1:{long}!*@*")] {
+        let set = reply(&mut op, &format!("MODE #c +b ~t:60:{long}!*@*")).await;
+        assert!(set.contains(&format!("Z:{long}!*@*\r\n")), "{set}");
+        assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 2);
+        reply(&mut op, &format!("MODE #c -b {lift}")).await;
+        assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 1);
+    }
     // A ban without an end is not lifted with one.
     let kept = reply(&mut op, "MODE #c -b ~t:60:evil.example").await;
     assert!(!kept.contains("MODE #c -b"), "{kept}");
