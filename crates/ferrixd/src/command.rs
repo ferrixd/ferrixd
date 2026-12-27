@@ -173,8 +173,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("ISUPPORT")
             if !session.registered && session.entry.caps().has(Cap::ExtendedIsupport) =>
         {
-            session.send_isupport();
-            session.isupport_sent = true;
+            session.send_isupport_once();
             return;
         }
         _ => {}
@@ -202,8 +201,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
 
     match upper {
         Some("ISUPPORT") => {
-            session.send_isupport();
-            session.isupport_sent = true;
+            session.send_isupport_once();
         }
         Some("BATCH") => session.cmd_batch(params, client_tag_string(msg)),
         Some("ACCOUNT") => session.cmd_account(params),
@@ -1625,8 +1623,7 @@ impl Session {
                 // before RPL_WELCOME, for clients that asked for it early.
                 if !self.registered && !self.isupport_sent && self.caps().has(Cap::ExtendedIsupport)
                 {
-                    self.send_isupport();
-                    self.isupport_sent = true;
+                    self.send_isupport_once();
                 }
                 self.maybe_register();
             }
@@ -1727,6 +1724,13 @@ impl Session {
                     self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
                 }
                 ChunkResult::Complete(data) => {
+                    // (SCRAM looks the account up once, for its first message.)
+                    if !matches!(
+                        self.sasl.scram,
+                        ScramPhase::AwaitingClientFinal(_) | ScramPhase::AwaitingFinalAck(_)
+                    ) {
+                        self.login_began = self.server.config_removals();
+                    }
                     // Checked again for every payload, not just when the
                     // exchange starts: an exchange opened before the source
                     // was locked out must not reach the secret afterwards.
@@ -2030,15 +2034,20 @@ impl Session {
     }
 
     /// Common success path for any SASL mechanism: the credentials were those
-    /// of `account`, the one `key` of that name, and let in if they
-    /// `still_hold`.
+    /// of `account`, the one `key` of that name, as it was at
+    /// `login_began`, and let in if they `still_hold`.
     fn sasl_success(
         &mut self,
         account: &str,
         key: crate::account::AccountKey,
         still_hold: impl FnOnce() -> bool,
     ) {
-        if !self.log_in(account, key, still_hold) {
+        let login = state::Login {
+            account: account.to_owned(),
+            key: Some(key),
+            began: self.login_began,
+        };
+        if !self.log_in(login, still_hold) {
             return self.auth_failed();
         }
         let (nick, user, host) = self.identity();
@@ -3609,10 +3618,9 @@ impl Session {
             // the account whose user holds this nick is about to attach to
             // that user — let it name the nick it will share.
             if !self.registered
-                && let Some(account) = self.account()
                 && self
                     .server
-                    .multiclient_target(&account, self.conn.id)
+                    .multiclient_target(&self.conn)
                     .is_some_and(|user| self.server.fold(&user.nick()) == folded)
             {
                 self.entry.data.lock().nick = nick.to_owned();
@@ -8636,7 +8644,7 @@ impl Session {
 
     // ------------------------------------------------ server-info queries ---
 
-    fn cmd_version(&self) {
+    fn cmd_version(&mut self) {
         let info = &self.server.info;
         let v = format!("{} {}", info.version, info.name);
         self.numeric(
@@ -9830,11 +9838,13 @@ impl Session {
         account: &str,
         key: crate::account::AccountKey,
     ) -> bool {
-        let server = self.server.clone();
-        let done = self.log_in(account, key, || {
-            let now = server.accounts.info(account);
-            now.is_some_and(|now| now.verified && now.key == key)
-        });
+        let login = state::Login {
+            account: account.to_owned(),
+            key: Some(key),
+            began: self.server.config_removals(),
+        };
+        // (Whether it is there is looked at for every login.)
+        let done = self.log_in(login, || true);
         if !done {
             self.fail(
                 command,
@@ -9846,19 +9856,19 @@ impl Session {
         done
     }
 
-    /// Log in ([`state::ClientEntry::log_in`]), and tell everybody. Returns
-    /// whether it did.
-    fn log_in(
-        &mut self,
-        account: &str,
-        key: crate::account::AccountKey,
-        still_hold: impl FnOnce() -> bool,
-    ) -> bool {
-        if !self.entry.log_in(account, key, still_hold) {
+    /// Log in if the credentials `still_hold` and the account is still there
+    /// ([`state::ClientEntry::log_in`]), and tell everybody. Returns whether
+    /// it did.
+    fn log_in(&mut self, login: state::Login, still_hold: impl FnOnce() -> bool) -> bool {
+        #[cfg(test)]
+        self.server.race_hook.call_outer("login");
+        let (account, key) = (login.account.clone(), login.key);
+        let holds = |login: &state::Login| still_hold() && !self.server.login_ended(login);
+        if !self.entry.log_in(login, holds) {
             return false;
         }
-        self.account_key = Some(key);
-        self.announce_account(Some(account));
+        self.account_key = key;
+        self.announce_account(Some(&account));
         true
     }
 
@@ -10082,6 +10092,70 @@ mod batch_recipient_tests {
         );
         session.registered = true;
         session
+    }
+
+    /// A `REHASH` that comes between reading a setting and telling it does
+    /// not leave the client with the old one.
+    #[test]
+    fn the_last_word_about_required_accounts_is_the_current_one() {
+        let set = |server: &Arc<Server>, required: bool| {
+            // As `Server::apply_config` does it.
+            server
+                .registration
+                .set_config(crate::config::RegistrationConfig {
+                    required,
+                    ..Default::default()
+                });
+            server.announce_isupport(crate::verify::account_required_change(required));
+        };
+        // Whether the last thing `text` says is that it is required.
+        let last = |text: &str| {
+            let at = text.rfind("draft/ACCOUNTREQUIRED")?;
+            Some(!text[..at].ends_with('-'))
+        };
+        for (point, changes) in [("list", 1), ("list", 2), ("read", 1), ("read", 2)] {
+            for required in [false, true] {
+                let server = server();
+                let (alice, mut rx) = client(&server, 1, "alice");
+                let mut session = session_for(&server, alice);
+                set(&server, required ^ (point == "read"));
+                session.send_isupport_once();
+                if point == "read" {
+                    // (Not announced: it is what the burst has to correct.)
+                    server
+                        .registration
+                        .set_config(crate::config::RegistrationConfig {
+                            required,
+                            ..Default::default()
+                        });
+                }
+                let _ = received(&mut rx);
+                let (hooked, mut left) = (Arc::downgrade(&server), changes);
+                *server.race_hook.0.lock() = Some(Box::new(move |at| {
+                    let Some(server) = hooked.upgrade() else {
+                        return;
+                    };
+                    if at == point && left > 0 {
+                        left -= 1;
+                        let now = server.registration.account_required();
+                        set(&server, !now);
+                    }
+                }));
+                if point == "read" {
+                    session.correct_account_required();
+                } else {
+                    session.send_isupport_once();
+                }
+                *server.race_hook.0.lock() = None;
+                let told = received(&mut rx);
+                let now = server.registration.account_required();
+                assert_eq!(
+                    last(&told),
+                    Some(now),
+                    "{point} {changes} {required}: {told}"
+                );
+            }
+        }
     }
 
     /// A session of alice's connection that may use SASL, as a guest.

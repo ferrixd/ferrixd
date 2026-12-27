@@ -706,6 +706,13 @@ const EXTENSIONS_MARKER: &str = "x";
 const LOGIN_TOKENS_MARKER: &str = "x2";
 
 impl AccountRecord {
+    /// Whether the registration was never verified, and its code has lapsed
+    /// by `now_ms`.
+    #[must_use]
+    pub fn registration_lapsed(&self, now_ms: u64) -> bool {
+        !self.verified && self.pending.as_ref().is_none_or(|p| p.expires_ms <= now_ms)
+    }
+
     /// Which account of the name it is, on this server.
     #[must_use]
     pub fn key(&self) -> AccountKey {
@@ -966,6 +973,8 @@ pub struct AccountStore {
     next_profile_rev: AtomicU64,
     /// Held across a local profile save (write, persist, undo on failure).
     profile_save: std::sync::Mutex<()>,
+    /// When [`AccountStore::awaits_code`] last looked, and what it found.
+    code_awaited: parking_lot::Mutex<Option<(u64, bool)>>,
 }
 
 /// One profile key written by [`AccountStore::update_profile`]: what it
@@ -1002,6 +1011,7 @@ impl AccountStore {
             profile_revs: DashMap::new(),
             next_profile_rev: AtomicU64::new(0),
             profile_save: std::sync::Mutex::new(()),
+            code_awaited: parking_lot::Mutex::new(None),
         }
     }
 
@@ -1131,6 +1141,8 @@ impl AccountStore {
 
     /// Create a self-managed account (`REGISTER`). `pending` is the
     /// outstanding verification when the account must be verified first.
+    /// Returns when it was created, which tells it from another account that
+    /// gets the name later.
     ///
     /// # Errors
     ///
@@ -1833,7 +1845,8 @@ impl AccountStore {
             .map(|(display, _, _)| display)
     }
 
-    /// [`AccountStore::verify_login`], also returning the password that was
+    /// [`AccountStore::verify_login`], also returning when the account was
+    /// created and the password that was
     /// checked (`None` for a login token, which is compared in one step
     /// under the account's lock): the password hash takes long, so before
     /// admitting the login the caller confirms with
@@ -2041,6 +2054,26 @@ impl AccountStore {
             .iter()
             .find(|a| a.fingerprints.iter().any(|fp| fp == fingerprint))
             .map(|a| a.display.clone())
+    }
+
+    /// Whether the code of any registration can still be entered (`now_ms`).
+    /// Looks through the accounts once a second at most, however often
+    /// anybody asks: the answer can be that old.
+    #[must_use]
+    pub fn awaits_code(&self, now_ms: u64) -> bool {
+        const FRESH_MS: u64 = 1000;
+        let mut last = self.code_awaited.lock();
+        if let Some((at, found)) = *last
+            && now_ms.abs_diff(at) < FRESH_MS
+        {
+            return found;
+        }
+        let found = self
+            .accounts
+            .iter()
+            .any(|a| !a.verified && a.pending.as_ref().is_some_and(|p| p.expires_ms > now_ms));
+        *last = Some((now_ms, found));
+        found
     }
 
     /// Self-managed accounts whose registration was never verified and whose
@@ -3199,6 +3232,34 @@ mod tests {
             s.verify_password("nobody", pw("s3cret")),
             Err(AuthError::InvalidCredentials)
         );
+    }
+
+    #[test]
+    fn a_code_is_looked_for_once_a_second_at_most() {
+        let s = AccountStore::new(CaseMapping::Ascii);
+        let now = crate::state::now_millis();
+        assert!(!s.awaits_code(now));
+        let pending = PendingVerification {
+            expires_ms: now + 60_000,
+            code_hash: String::new(),
+            new_email: None,
+        };
+        s.register("alice", pw("hunter2"), None, Some(pending))
+            .unwrap();
+        // Not looked again yet, whoever asks; then found, also if the clock
+        // went back.
+        assert!(!s.awaits_code(now) && !s.awaits_code(now + 999));
+        assert!(s.awaits_code(now + 1000));
+        assert!(s.awaits_code(now - 1000));
+        let expires = s.record("alice").unwrap().pending.unwrap().expires_ms;
+        assert!(s.awaits_code(expires - 1));
+        assert!(!s.awaits_code(expires + 1000));
+        // Entered: none is awaited any more.
+        s.update_managed("alice", |r| {
+            r.verified = true;
+            r.pending = None;
+        });
+        assert!(!s.awaits_code(now));
     }
 
     #[test]

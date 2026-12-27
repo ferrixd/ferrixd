@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Servers only for people with an account** (#261): with
+  `[account_registration] required = true`, a connection without a login ends
+  with `FAIL * ACCOUNT_REQUIRED`. Clients learn it from
+  `ISUPPORT draft/ACCOUNTREQUIRED`, also when `REHASH` changes it. An account can
+  still be registered before connecting, and the web client does that: it offers
+  login and registration, no session without an account. Services, plugin bots and
+  linked servers are not affected.
+- **A verification code that cannot be sent is reported** as
+  `FAIL VERIFY DELIVERY_FAILED` to clients with `standard-replies` (before, and
+  still for others: a `NOTICE`). The web client says so instead of waiting for the code.
+  A connection is not closed by `registration_timeout_secs` before that is known.
+  A code left for later can be entered from the login screen.
 - **Reactions come with their message in the history** (#260). `CHATHISTORY`
   sends the reactions to a message right after it, tagged
   `draft/chathistory-context`, also when they are newer than the page. They do not
@@ -59,11 +71,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to that message. Other reactions keep their place.
 - A client with `draft/event-playback` but without `message-tags` no longer gets
   `TAGMSG` lines without their tags in the history.
+- **An account taken out of `[[accounts]]` ends its logins with `REHASH`**, like a
+  deleted one: the user is logged out, and disconnected where an account is required.
+  The same happens to whoever is logged in to a registered account when
+  `[[accounts]]` gets one of its name.
 - The idle time in `WHOIS` and `ferrixd ctl clients` no longer starts anew with every
   `PING` or `PONG`, which clients send by themselves (#302).
 
 ### Fixed
 
+- **A SASL login no longer ends up in another account of the same name.** If an account was
+  dropped, or replaced by one of the same name, while a login to it was under way, that
+  login could still succeed.
+- **`REGISTER` and `VERIFY` only log in to the account that was registered or verified.**
+  If it was deleted and registered again by somebody else at that moment, they logged in
+  to the other one, and `VERIFY` confirmed that one's e-mail address.
+- **A login counts only while its account is there.** Whoever logged in before connecting
+  stayed logged in if the account was deleted before the connection was registered.
+- **The end of an account does not log out who has just logged in to another one.** The
+  logout was carried out on whatever login the connection had by then.
+- **A device joins a user only if both are logged in to the very same account.** With
+  `[multiclient]`, an account that was registered again under the name of a deleted one
+  counted as the same.
+- **A user kept online by `always_on` ends with the account.** Without a connection, the
+  user stayed after the account was deleted.
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,
   but the start of the batch, which carries the tags of the whole message, did
   not. The same went for messages from linked servers.
@@ -76,6 +107,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "Loading messages…" with several `You have not registered` errors, or looked empty.
   Its history and read marker are now requested once connected, also after a lost
   connection, and only registration commands go out before that.
+- **Only the registration whose code could not be sent is undone.** If somebody else had
+  registered the name by then, that account was deleted, and so was one that had been
+  verified all the same. The same went for registrations that nobody completed in time.
+- **Nobody is told that they are logged in to an account that was deleted a moment ago.**
+  The login fails now. Before, they were logged in and out again.
 - **A new account no longer joins the channels of a deleted one.** With `[multiclient]
   rejoin = true`, whoever registered the name of a deleted account was put into the
   channels that one had been in, secret ones included. The channels are now deleted

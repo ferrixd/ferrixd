@@ -7,7 +7,8 @@
 import { effect, signal } from '@bquery/bquery/reactive';
 
 import './styles.css';
-import { loadConfig } from './config';
+import { isUndelivered, registerBefore, verifyBefore } from './account';
+import { loadConfig, noteAccountRequired } from './config';
 import { clearDrafts } from './drafts';
 import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
@@ -24,7 +25,7 @@ import { Scope, h } from './ui/dom';
 import { previewText } from './ui/format';
 import { forgetPeople } from './remember';
 import { notify } from './notify';
-import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
+import { type LoginResult, type Mode, type SavedLogin, type VerifyView, loginView, verifyView } from './ui/login';
 import { PushOpener, validTarget } from './pushopen';
 import { type RegisterOp, RegisterQueue } from './register';
 import { hasUnsent } from './ui/messages';
@@ -126,7 +127,7 @@ function trackViewport(): void {
  * again (or left for later); the account whose code is still to be
  * entered is offered again (in the sidebar) until then. */
 function verificationFlow(client: IrcClient, showApp: () => void) {
-  let open: { fail: (message: string) => void } | null = null;
+  let open: VerifyView | null = null;
   const pending = signal<string | null>(null);
   const leave = () => {
     if (!open) return;
@@ -161,7 +162,13 @@ function verificationFlow(client: IrcClient, showApp: () => void) {
     /** The server's answers to the verification step (`account`: the one registered). */
     answer: (msg: Message, account: string | null | undefined) => {
       if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && account) ask(account);
-      if (msg.command === 'FAIL' && msg.params[0] === 'VERIFY') open?.fail(msg.params.at(-1) ?? '');
+      if (isUndelivered(msg)) {
+        // (Not when it was about a new address of an account in use.)
+        const waiting = pending.peek();
+        if (!waiting || client.fold(waiting) !== client.fold(msg.params[2] ?? '')) return;
+        pending.value = null;
+        open?.undelivered();
+      } else if (msg.command === 'FAIL' && msg.params[0] === 'VERIFY') open?.fail(msg.params.at(-1) ?? '');
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS') {
         pending.value = null;
         leave();
@@ -208,16 +215,61 @@ async function main(): Promise<void> {
   // A remembered login whose connection failed before the server checked
   // its token: offered again as is (the token was not rejected).
   let retryLogin: LoginResult | null = null;
-  const showLogin = (mode?: 'account') => {
+  const showLogin = (mode?: Mode, fields = savedLogin()) => {
     const retry = retryLogin;
     retryLogin = null;
     show((scope) =>
-      loginView(scope, config, savedLogin(), () => loginError, (result) => start(result), retry ? () => {
+      loginView(scope, config, fields, () => loginError, (result) => (result.register && config.accountRequired.has(result.url) ? registerFirst(result) : start(result)), retry ? () => {
         // The token another tab saved meanwhile, if any, is the one to use.
         const token = savedTokenFor(retry.url, retry.account);
         start(token ? { ...retry, password: token, retried: false } : retry);
       } : undefined, mode),
     );
+  };
+
+  /** Where nobody can connect without an account, it is registered (and its
+   * e-mail address confirmed) before connecting. */
+  let registeringFirst = false;
+  const registerFirst = async ({ register, ...login }: LoginResult) => {
+    const { url, account, password } = login;
+    if (registeringFirst || !register || !account || !password) return;
+    registeringFirst = true;
+    const done = new AbortController();
+    let view: VerifyView | null = null;
+    let undelivered = false;
+    const tell = () => {
+      undelivered = true;
+      view?.undelivered();
+    };
+    const outcome = await registerBefore(url, account, register.email, password, { tell, until: done.signal });
+    registeringFirst = false;
+    if (outcome.refused !== undefined) {
+      loginError = outcome.refused;
+      showLogin('register', { ...savedLogin(), url, account });
+      return;
+    }
+    if (outcome.done !== 'VERIFICATION_REQUIRED') return start(login);
+    // Also if it was not so when the page was loaded (`REHASH`): the login
+    // screen has to take a code that is left for later.
+    config.emailVerification = true;
+    show((scope) => {
+      scope.onCleanup(() => done.abort());
+      const step = verifyView(
+        account,
+        async (code) => {
+          const { refused } = await verifyBefore(url, account, code);
+          // (Left for later meanwhile: the login screen is there.)
+          if (done.signal.aborted) return;
+          if (refused === undefined) start(login);
+          else step.fail(refused);
+        },
+        () => showLogin(undelivered ? 'register' : 'account', { ...savedLogin(), url, account }),
+      );
+      view = step;
+      // (It can fail as soon as it was tried.)
+      if (undelivered) step.undelivered();
+      return step.view;
+    });
   };
 
   const start = (login: LoginResult) => {
@@ -601,6 +653,8 @@ async function main(): Promise<void> {
       chat.toast(msg.params.at(-1) ?? text);
     };
     client.onMessage((msg) => {
+      // (Before the welcome is complete, the list may be, too.)
+      if (msg.command === '376' || msg.command === '422' || (msg.command === '005' && welcomed)) noteAccountRequired(config, login.url, client.isupport);
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
         // A reconnect: the server may have been upgraded meanwhile.
@@ -617,6 +671,8 @@ async function main(): Promise<void> {
       if (answered && msg.command === 'REGISTER') finishRegistration(answered);
       if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS') accountReady(msg, t('login.registered'));
       verifying.answer(msg, login.account);
+      // (That registration is over: a reconnect does not repeat it.)
+      if (isUndelivered(msg) && !client.account.peek()) pendingRegister = null;
       // (With an account already, a new e-mail address was confirmed.)
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && !client.account.peek()) accountReady(msg, t('login.verified'));
     });
@@ -632,7 +688,7 @@ async function main(): Promise<void> {
       if (state !== 'connected') pushOpener.unready();
       const error = client.lastError.value;
       // (A remembered login the server asked to retry later keeps retrying.)
-      const terminal = (!welcomed && !(usingToken && client.authRetry)) || (usingToken && client.authRejected);
+      const terminal = (!welcomed && !(usingToken && client.authRetry)) || (usingToken && client.authRejected) || client.accountRequired;
       if (terminal && state === 'disconnected' && error) {
         client.disconnect();
         // A token that no longer works (revoked, expired) is forgotten; a
@@ -656,6 +712,11 @@ async function main(): Promise<void> {
         // A transport failure before SASL (server down, network gone) says
         // nothing about the token: keep it and offer to try again with it.
         if (usingToken && !client.authRejected && savedTokenFor(login.url, login.account)) retryLogin = login;
+        if (client.accountRequired) {
+          // Learned only now (no `config.json` of this server, or a change).
+          config.accountRequired.add(login.url);
+          if (login.register && !welcomed) return void registerFirst(login);
+        }
         loginError = error;
         showLogin();
       }
@@ -700,7 +761,7 @@ async function main(): Promise<void> {
     showLogin('account');
   } else if (saved.url && saved.nick && secret && saved.account) {
     start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true, fromToken: Boolean(saved.token) });
-  } else if (saved.url && saved.nick && saved.autoConnect && !saved.account) {
+  } else if (saved.url && saved.nick && saved.autoConnect && !saved.account && !config.accountRequired.has(saved.url)) {
     // Without an account, asked to come back with the same nick.
     start({ url: saved.url, nick: saved.nick, remember: true, autoConnect: true });
   } else {

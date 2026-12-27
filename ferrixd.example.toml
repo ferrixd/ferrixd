@@ -222,6 +222,7 @@ nick_change_window_secs = 20
 
 # --- Self-registration policy (optional) ---
 # [account_registration]
+# required = false                # true: nobody can connect without an account
 # verification = "none"           # none | smtp | command
 # code_ttl_secs = 86400           # unverified accounts are deleted after this
 # min_password_length = 8         # for new passwords
