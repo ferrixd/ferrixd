@@ -27,7 +27,7 @@ const REFUSING: Record<string, string> = { c: 'serverErrors.e404c' };
 
 /** Why a channel does not take a message, if a mode we can explain says so. */
 function refusal(msg: Message): string | undefined {
-  const mode = msg.command === '404' ? /\(\+([A-Za-z])\b/.exec(msg.params.at(-1) ?? '')?.[1] : undefined;
+  const mode = msg.command === '404' ? /\(\+([A-Za-z]): /.exec(msg.params.at(-1) ?? '')?.[1] : undefined;
   const text = mode && REFUSING[mode];
   return text && t(text, { name: msg.params[1] ?? '' });
 }

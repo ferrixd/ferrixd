@@ -26,8 +26,9 @@ function switchesOf(chat: Chat, modes: ReadonlyMap<string, unknown>): { mode: st
   // (Encryption only where the server carries encrypted messages.)
   const useful = (mode: string | undefined) => mode !== 'E' || modes.has('E') || chat.encryption.policy.peek() !== 'off';
   const names = [...chat.client.modeNames].filter(([name, { type }]) => type === 4 && useful(NAMES[name]));
-  // (Not every server has these.)
-  const offered = SWITCHES.filter((mode) => useful(mode) && (!RARE.has(mode) || chat.client.isupport.get('CHANMODES')?.includes(mode)));
+  // (Not every server has these, or as a switch.)
+  const flags = chat.client.isupport.get('CHANMODES')?.split(',')[3] ?? '';
+  const offered = SWITCHES.filter((mode) => useful(mode) && (!RARE.has(mode) || flags.includes(mode)));
   if (!names.length) return offered.map((mode) => ({ mode, named: false, label: t(`channel.mode_${mode}`) }));
   const order = (name: string) => (name in NAMES ? SWITCHES.indexOf(NAMES[name]!) : SWITCHES.length);
   return names

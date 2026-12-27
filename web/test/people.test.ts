@@ -209,6 +209,9 @@ describe('moderation', () => {
     chat.client.isupport.set('CHANMODES', 'beI,k,l,imnpst');
     expect(await labels('c')).toBeUndefined();
     expect(await labels('m')).toBeDefined();
+    // As a list, or with a parameter, it is no switch.
+    chat.client.isupport.set('CHANMODES', 'beI,k,cl,imnpst');
+    expect(await labels('c')).toBeUndefined();
     // The name decides, not the letter.
     feed(':srv 964 me 4:noextmsg=n 4:example.org/calm=c 4:obsidianirc/nocolor=S');
     expect(await labels('c')).toContain('example.org/calm');

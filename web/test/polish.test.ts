@@ -84,9 +84,11 @@ describe('messages on their way', () => {
     // Without a label it is a toast, as other errors.
     feed(':srv 404 me #rust :Cannot send to channel (+c: no color codes)');
     expect(chat.toasts.peek().at(-1)?.text).toBe(text);
-    // `+C` is another mode.
-    feed(':srv 404 me #rust :Cannot send to channel (+C)');
-    expect(chat.toasts.peek().at(-1)?.text).toBe('You cannot write to #rust.');
+    // `+C` is another mode, and without a reason the letter can mean anything.
+    for (const other of ['+C: no CTCP', '+c']) {
+      feed(`:srv 404 me #rust :Cannot send to channel (${other})`);
+      expect(chat.toasts.peek().at(-1)?.text).toBe('You cannot write to #rust.');
+    }
   });
 
   it('marks a message unconfirmed when the connection closes, and drops it when the history has it', () => {
