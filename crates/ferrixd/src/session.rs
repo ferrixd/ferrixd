@@ -1351,6 +1351,7 @@ impl Session {
                 | "METADATA"
                 | "SEARCH"
                 | "WEBPUSH"
+                | "TOKEN"
         );
         // The setname spec defines `FAIL SETNAME` itself: a client that
         // negotiated `setname` handles it without `standard-replies`.
@@ -1779,10 +1780,11 @@ impl Session {
         }
         // soju.im/filehost: where to upload files.
         if let Some(host) = self.server.filehost.get() {
-            tokens.push(format!(
-                "soju.im/FILEHOST={}",
-                isupport_value(&host.upload_url())
-            ));
+            let url = isupport_value(&host.upload_url());
+            tokens.push(format!("soju.im/FILEHOST={url}"));
+            // The same for Obby. `draft/FILEHOST` is not sent: there it
+            // means that anyone may upload without a login.
+            tokens.push(format!("obby.world/FILEHOST={url}"));
             // Whether uploads must be end-to-end encrypted (zero knowledge).
             tokens.push(format!(
                 "ferrix.chat/FILEHOST-E2EE={}",

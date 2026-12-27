@@ -244,9 +244,14 @@ impl FileHost {
     /// The public URL of an upload.
     #[must_use]
     pub fn file_url(&self, upload: &Upload) -> String {
+        format!("{}{}", self.base_url, self.file_path(upload))
+    }
+
+    /// The path of an upload below the base address.
+    #[must_use]
+    pub fn file_path(&self, upload: &Upload) -> String {
         format!(
-            "{}/files/{}/{}",
-            self.base_url,
+            "/files/{}/{}",
             upload.id,
             crate::httpd::percent_encode(&upload.name)
         )
