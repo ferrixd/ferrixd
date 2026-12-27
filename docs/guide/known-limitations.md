@@ -75,11 +75,12 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   1.12 can disagree about a channel after a netsplit, and a feature works
   only if every server on the path knows it.
   [Server Compatibility → Rolling updates](/reference/server-compatibility#rolling-updates)
-- **Crossing changes on a healthy link.** A burst settles conflicts; live
-  changes do not carry enough to do so. If two operators on two servers set
-  different topics, keys or limits for the same channel within the time a
-  frame needs to cross, each server keeps the other's until the next change
-  or relink.
+- **Crossing changes with older or TS6 servers.** If two operators on two
+  servers set different topics, keys or limits for the same channel within the
+  time a frame needs to cross, the servers agree on one of them since 1.17. On
+  a link to a TS6 server, and on some links to an older server, each
+  server keeps the other's until the next change or relink.
+  [S2S protocol → Crossing changes](/reference/s2s-protocol#crossing-changes)
 - **Merged channels can bring a removed ban back.** After a split, a ban or
   mode removed on one side returns if the other side still had it
   ([Federation → Nick collisions](/guide/federation#nick-collisions)). Lists

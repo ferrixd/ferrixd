@@ -602,6 +602,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                     );
                 }
                 housekeeping.nicks.purge_expired();
+                housekeeping.forget_reaped();
                 housekeeping.registration.purge();
                 housekeeping.auth_throttle.purge();
                 housekeeping.web_auth_throttle.purge();

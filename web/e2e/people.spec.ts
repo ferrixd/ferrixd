@@ -71,7 +71,9 @@ test('an operator moderates: kick, ban, delete, settings', async ({ page, server
   bob.send(`JOIN ${channel} sesame`);
   await bob.expect(new RegExp(` 366 \\S+ ${channel} [\\s\\S]*`));
 
-  // The key is known here, too: after a reload one is back in the channel.
+  // The key is known here, too: after a reload one is back in the channel. It
+  // goes out after the topic, and is only known once the server has answered.
+  await expect(line(page, 'sesame')).toBeVisible();
   await page.reload();
   await page.locator('#login-nick').fill(unique('ann'));
   await page.getByRole('button', { name: 'Connect', exact: true }).click();

@@ -94,6 +94,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Linked servers no longer end up with different users or channels.** Several things that
+  happened at the same moment on two servers left them in disagreement for good:
+  - After a nick collision, servers that did not see the collision themselves kept the user
+    who lost it.
+  - If everybody in a channel lost a nick collision when servers linked, only one side
+    dropped the channel. The other kept its topic, modes, lists and age. The user who lost
+    now also leaves at once, not a moment later.
+  - Two operators on two servers changed the same topic or mode, and each server kept the
+    other's change. Both now end up with the same one.
+  - The last user left a channel while somebody on another server joined it. One server
+    then had a new channel, with an operator and without the topic, the others the old one.
+    It now stays the old one everywhere.
+  - Two servers created a channel at nearly the same time, and one of them had it without
+    `+nt`.
+  - A ban, topic or kick by somebody who had just lost a nick collision was ignored by some
+    servers.
+
+  Both servers of a link need this version to be sure of it; with an older one, some of
+  these can still happen.
 - **A SASL login no longer ends up in another account of the same name.** If an account was
   dropped, or replaced by one of the same name, while a login to it was under way, that
   login could still succeed.

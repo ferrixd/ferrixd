@@ -135,6 +135,8 @@ None is made unless configured; see [Updates](/guide/updates),
 | Plugin store writes | every second | fixed | and once more when the server stops |
 | Link reconnect delay | 30 s | fixed | dial-side retry; resolving and connecting have 10 s, the TLS and link handshake 10 s each |
 | Quiet link | `PING` after 60 s, closed after 60 s more | fixed | the link is down and dialled again |
+| Dropped channels remembered | 120 s; 4 per name, 1,024 or 4 MiB in all | fixed | only while servers are linked. Somebody on another server may have joined just before the last member left: the channel then comes back as it was. After that, or when newer ones take its place, the channel is gone for good on this server |
+| Topic and mode changes a peer has not confirmed | 4,096 per link | fixed | the oldest are forgotten: if one of those crossed a change from the peer, the two servers can disagree until the next change or relink |
 | Inbound link TLS handshake | 10 s; 64 at once | fixed | until a peer has shown a pinned certificate; excess connections are closed at once |
 
 ## Web, uploads, calls & E2EE

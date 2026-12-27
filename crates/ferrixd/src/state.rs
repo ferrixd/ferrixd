@@ -17,7 +17,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -32,6 +32,7 @@ use crate::chanreg::{self, ChanRegStore, RegisteredChannel};
 use crate::config::Config;
 use crate::history::History;
 use crate::metrics::Metrics;
+use crate::s2s::LinkMessage;
 use crate::wire::Line;
 
 /// Seconds since the Unix epoch, or 0 if the clock is before it.
@@ -832,6 +833,10 @@ pub struct LinkHandle {
     /// An operator closed the link (`SQUIT`): it goes at once, without
     /// waiting for room for what it leaves behind.
     squit: Arc<AtomicBool>,
+    /// The peer has sent its whole burst (its end is a `PING`).
+    burst_done: Arc<AtomicBool>,
+    /// Topic and mode changes the peer may not have seen yet.
+    unseen: Arc<Mutex<crate::crossing::Unseen>>,
     /// Multi-link reservations in progress on this queue (see
     /// [`hold_on_all`]): slots they take may be given back at once.
     tentative: Arc<AtomicUsize>,
@@ -960,6 +965,8 @@ impl LinkHandle {
             ts6: false,
             overflowed: Arc::new(AtomicBool::new(false)),
             squit: Arc::new(AtomicBool::new(false)),
+            burst_done: Arc::new(AtomicBool::new(false)),
+            unseen: Arc::default(),
             tentative: Arc::new(AtomicUsize::new(0)),
             given_back: Arc::new(AtomicU64::new(0)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -987,6 +994,80 @@ impl LinkHandle {
     /// [`Self::send`], saying whether the line was queued (`false`: not
     /// sendable, or the queue was full and the link is closing).
     pub fn queue(&self, bytes: Bytes) -> bool {
+        let change = self.change_in(&bytes);
+        let queued = self.queue_line(bytes);
+        if queued {
+            self.note_change(change);
+        }
+        queued
+    }
+
+    /// The topic or mode change `line` tells a peer that can be asked
+    /// whether it has seen it (a TS6 server settles such changes its own
+    /// way).
+    fn change_in(&self, line: &Bytes) -> Option<crate::s2s::LinkMessage> {
+        if self.ts6 || !(line.starts_with(b"SMODE ") || line.starts_with(b"STOPIC ")) {
+            return None;
+        }
+        crate::link::parse_line(line)
+    }
+
+    /// `change` was queued: keep it until the peer has seen it.
+    fn note_change(&self, change: Option<crate::s2s::LinkMessage>) {
+        use crate::s2s::LinkMessage;
+        let (channel, changes) = match &change {
+            Some(
+                change @ (LinkMessage::Stopic { channel, .. } | LinkMessage::Smode { channel, .. }),
+            ) => (channel, crate::crossing::changes_of(change)),
+            _ => return,
+        };
+        let mut unseen = self.unseen.lock();
+        unseen.told(channel, changes);
+        self.ask(&mut unseen);
+    }
+
+    /// Ask the peer whether it has seen the changes it was told, if there is
+    /// plenty of room. The question is no line anybody counted on: it must not
+    /// take the last slots, or one held for a block, and close a link that is
+    /// only busy. So it may have to wait for the next change or `PONG`; until
+    /// then more changes count as crossed than were, and are settled for
+    /// nothing. Under the lock of `unseen`: the question goes out after every
+    /// change it covers, and before any other question.
+    fn ask(&self, unseen: &mut crate::crossing::Unseen) {
+        let Some(token) = unseen.question() else {
+            return;
+        };
+        let line = crate::s2s::LinkMessage::Ping { token }.to_line();
+        let mut reserved = self.reserved.lock();
+        let sent = match reserved.as_mut() {
+            // Behind the lines that wait, some of which it may be about.
+            Some(room) if !room.behind.is_empty() => {
+                let roomy = room.behind.len() * 2 < self.tx.max_capacity();
+                if roomy {
+                    room.behind.push_back(line);
+                }
+                roomy
+            }
+            _ => self.tx.capacity() * 2 >= self.tx.max_capacity() && self.tx.try_send(line).is_ok(),
+        };
+        if sent {
+            unseen.asked();
+        }
+    }
+
+    /// The peer answered a `PING`.
+    pub fn answered(&self, own_sid: &str, token: &str) {
+        let mut unseen = self.unseen.lock();
+        if token == own_sid {
+            // The one our burst ends with.
+            unseen.burst_seen();
+        } else {
+            unseen.answered(token);
+        }
+        self.ask(&mut unseen);
+    }
+
+    fn queue_line(&self, bytes: Bytes) -> bool {
         if !self.sendable(&bytes) {
             return false;
         }
@@ -1159,7 +1240,10 @@ impl LinkHandle {
         let mut held = held;
         for line in lines.iter().filter(|b| self.sendable(b)) {
             match held.as_mut().and_then(Iterator::next) {
-                Some(permit) => permit.send(line.clone()),
+                Some(permit) => {
+                    permit.send(line.clone());
+                    self.note_change(self.change_in(line));
+                }
                 None => self.send(line.clone()),
             }
         }
@@ -1559,6 +1643,10 @@ pub struct Server {
     /// Held while a change that other links must see in order is applied
     /// and queued for relay (see [`Server::relay_ordered`]).
     relay_order: parking_lot::Mutex<()>,
+    /// Channels that were just dropped, by folded name: a user of a linked
+    /// server may have joined one before that server heard that it is empty
+    /// (see [`Server::settle_older_channel`]).
+    reaped: parking_lot::Mutex<ReapedChannels>,
     /// Multiline messages whose lines went out, waiting for their
     /// history order to commit (see [`Server::multiline_commits_waiting`]).
     commits_waiting: AtomicUsize,
@@ -1799,6 +1887,7 @@ impl Server {
             persistence_path: OnceLock::new(),
             links: DashMap::new(),
             relay_order: parking_lot::Mutex::new(()),
+            reaped: parking_lot::Mutex::default(),
             commits_waiting: AtomicUsize::new(0),
             #[cfg(test)]
             relay_waits: AtomicUsize::new(0),
@@ -2060,6 +2149,13 @@ impl Server {
     /// connections report the end.
     pub fn teardown_user(&self, user: &Arc<ClientEntry>, reason: &str) {
         if user.torn_down.swap(true, Ordering::SeqCst) {
+            // It was torn down from outside (see `kill_local`). A command its
+            // connection was running then may have joined a channel or taken
+            // a nick since.
+            if self.left_behind(user) {
+                self.withdraw_local(user.id, reason);
+                self.disconnect(user, reason);
+            }
             return;
         }
         self.calls.forget_client(user.id);
@@ -2090,6 +2186,15 @@ impl Server {
             self.withdraw_local(user.id, reason);
         }
         self.disconnect(user, reason);
+    }
+
+    /// Whether a user who was torn down is in a channel or holds a nick.
+    fn left_behind(&self, user: &ClientEntry) -> bool {
+        let (nick, in_channel) = {
+            let d = user.data.lock();
+            (self.fold(&d.nick), !d.channels.is_empty())
+        };
+        in_channel || self.clients.get(&nick).is_some_and(|c| c.id == user.id)
     }
 
     /// End always-on sessions that have had no connection for longer than the
@@ -4212,6 +4317,7 @@ impl Server {
 
     /// [`Self::server_mode`] with UIDs, not nicks, as arguments of `o` and `v`.
     fn server_mode_on_wire(&self, display: &str, flags: &str, wire: &[String]) {
+        let _order = self.relay_order();
         // Locally `*` renders as this server's own name; the propagated frame
         // names it explicitly so peers attribute it here and not to themselves.
         let Some((applied_flags, applied_args, applied_wire)) =
@@ -4243,6 +4349,7 @@ impl Server {
         let Some(entry) = self.find_channel(&self.fold(channel)) else {
             return;
         };
+        let _order = self.relay_order();
         // Always newer than the topic it replaces: a TS6 peer compares the
         // times of a server's topic change and would skip one from the same
         // second.
@@ -4636,6 +4743,45 @@ impl Server {
         }
     }
 
+    /// The peer `sid` has sent its whole burst.
+    pub fn end_burst(&self, sid: &str) {
+        if let Some(link) = self.links.get(sid) {
+            link.burst_done.store(true, Ordering::SeqCst);
+        }
+        self.end_netjoin(sid);
+    }
+
+    /// Whether what peer `sid` bursts about a channel (its topic, modes,
+    /// lists and invitations, which follow the members) is about one that is
+    /// gone by now: every member it had on that side of the network lost a
+    /// nick collision with a user on ours. The peer finds the same losers in
+    /// our burst and drops the channel, so taking its topic or modes over
+    /// would leave them on this side only. A TS6 peer may keep a channel
+    /// without members, or a loser under another nick.
+    #[must_use]
+    pub fn burst_channel_is_gone(&self, sid: &str, channel_name: &str) -> bool {
+        if self
+            .links
+            .get(sid)
+            .is_none_or(|link| link.ts6 || link.burst_done.load(Ordering::SeqCst))
+        {
+            return false;
+        }
+        let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
+            return true;
+        };
+        let sids: HashSet<String> = {
+            let d = channel.data.lock();
+            d.remote_members
+                .values()
+                .map(|m| m.server_sid.clone())
+                .collect()
+        };
+        !sids
+            .iter()
+            .any(|member| self.route_for(member).as_deref() == Some(sid))
+    }
+
     /// The `netjoin` batch a JOIN by a user on `server_sid` belongs to, if
     /// that server's link is still bursting.
     fn netjoin_for(&self, server_sid: &str) -> Option<Arc<crate::deliver::NetBatch>> {
@@ -4739,6 +4885,19 @@ impl Server {
                 .is_some_and(|owner| owner.as_str() == peer_sid),
             None => false,
         }
+    }
+
+    /// The server routed through `peer_sid` that introduced `uid`, by name,
+    /// if we do not know that user (any more).
+    #[must_use]
+    pub fn server_of_unknown_uid(&self, peer_sid: &str, uid: &str) -> Option<String> {
+        let sid = uid.get(..3).filter(|sid| uid.len() > sid.len())?;
+        if self.route_owner(sid).as_deref() != Some(peer_sid)
+            || self.remote_user_by_uid(uid).is_some()
+        {
+            return None;
+        }
+        self.server_name_of_sid(sid)
     }
 
     /// Whether `peer_sid` may relay a message whose display `source` is a
@@ -4915,7 +5074,7 @@ impl Server {
 
         if let Some(local) = self.find_client(&folded) {
             if user.uid < self.local_uid(local.id) {
-                local.request_kill("Nick collision"); // incoming wins
+                self.kill_local(&local, "Nick collision"); // incoming wins
                 let mask = user.hostmask();
                 self.remote_insert(folded, user);
                 self.monitor_online_mask(&mask);
@@ -4928,9 +5087,7 @@ impl Server {
                 self.remote_insert(folded, user); // re-introduction; refresh
                 None
             } else if user.uid < existing.uid {
-                let loser_sid = existing.server_sid.clone();
-                self.send_towards(&loser_sid, kill_for(existing.uid.clone()).to_line());
-                self.purge_remote_memberships(&existing.uid, "Nick collision");
+                self.drop_collided(&existing);
                 let mask = user.hostmask();
                 self.remote_insert(folded, user);
                 self.monitor_online_mask(&mask);
@@ -4946,6 +5103,67 @@ impl Server {
             self.monitor_online_mask(&mask);
             None
         }
+    }
+
+    /// Remove a remote user who lost a nick collision here, and tell every
+    /// link: the one towards its server, which disconnects it, and the others
+    /// too. Those may see no collision (the winner has another nick again by
+    /// then) and would keep the user for ever: its `QUIT` does not get past
+    /// this server, which does not know the user any more.
+    fn drop_collided(&self, loser: &RemoteUser) {
+        let kill = crate::s2s::LinkMessage::Kill {
+            uid: loser.uid.clone(),
+            reason: "Nick collision".to_owned(),
+        };
+        self.propagate_to_links(&kill.to_line());
+        self.purge_remote_memberships(&loser.uid, "Nick collision");
+        self.remote_remove_by_uid(&loser.uid);
+    }
+
+    /// The user `uid` goes with `remove`, because of a line from the peer that
+    /// `sid` is linked through: tell that peer what the channels they were in
+    /// are like. If it knew of the collision before it read our burst, it has
+    /// ignored what that said about a channel nobody else of ours was in (see
+    /// [`Self::burst_channel_is_gone`]). Here the collision only came after
+    /// its burst, with which the channel has been merged by then, so it lives
+    /// on as it was. Nothing is said once the peer has confirmed our burst.
+    pub fn restating_channels_of<R>(&self, uid: &str, sid: &str, remove: impl FnOnce() -> R) -> R {
+        let peer = self
+            .route_for(sid)
+            .and_then(|peer| self.links.get(&peer).map(|link| link.clone()))
+            .filter(|link| !link.ts6 && !link.unseen.lock().has_seen_burst());
+        let channels: Vec<String> = match self.client_by_uid(uid) {
+            Some(client) => client.data.lock().channels.iter().cloned().collect(),
+            None => match (self.remote_channels.get(uid), self.remote_user_by_uid(uid)) {
+                (Some(channels), Some(user))
+                    if self.route_for(&user.server_sid) != self.route_for(sid) =>
+                {
+                    channels.iter().cloned().collect()
+                }
+                _ => Vec::new(),
+            },
+        };
+        let result = remove();
+        for channel in channels.iter().filter_map(|name| self.find_channel(name)) {
+            let Some(link) = &peer else { break };
+            let state = {
+                let d = channel.data.lock();
+                // A user of another server's only goes when that says so.
+                let others = d.members.len()
+                    + d.remote_members
+                        .keys()
+                        .filter(|&member| member != uid)
+                        .count();
+                if others == 0 || d.name.starts_with('&') {
+                    continue;
+                }
+                channel_state(&d)
+            };
+            for msg in state {
+                link.send(msg.to_line());
+            }
+        }
+        result
     }
 
     /// Announce a local user's nick change to all peers (S2S).
@@ -4965,41 +5183,38 @@ impl Server {
     ///
     /// A nick change can collide with an existing holder just like an
     /// introduction; it is resolved by the same deterministic rule (smaller UID
-    /// wins). Returns a `KILL` to send back towards the changer's server if the
-    /// changer loses.
+    /// wins). Returns whether the user still exists, so that the change is to
+    /// be passed on: `false` if it lost (see [`Self::drop_collided`]).
     #[must_use]
-    pub fn remote_nick_change(&self, uid: &str, new_nick: &str) -> Option<crate::s2s::LinkMessage> {
-        let old = self.remote_user_by_uid(uid)?;
+    pub fn remote_nick_change(&self, uid: &str, new_nick: &str) -> bool {
+        let Some(old) = self.remote_user_by_uid(uid) else {
+            return false;
+        };
         if old.nick == new_nick {
-            return None;
+            return true;
         }
         let (old_folded, new_folded) = (self.fold(&old.nick), self.fold(new_nick));
-        let kill_for = |uid: String| crate::s2s::LinkMessage::Kill {
-            uid,
-            reason: "Nick collision".to_owned(),
-        };
 
         // Collision handling (unless this is a pure case change of the same nick).
         if new_folded != old_folded {
             if let Some(local) = self.find_client(&new_folded) {
                 if uid < self.local_uid(local.id).as_str() {
-                    local.request_kill("Nick collision"); // changer wins
+                    let loser = self.local_uid(local.id);
+                    self.restating_channels_of(&loser, &old.server_sid, || {
+                        self.kill_local(&local, "Nick collision"); // changer wins
+                    });
                 } else {
-                    self.purge_remote_memberships(uid, "Nick collision");
-                    self.remote_remove_by_uid(uid);
-                    return Some(kill_for(uid.to_owned())); // incumbent wins
+                    self.drop_collided(&old); // incumbent wins
+                    return false;
                 }
             } else if let Some(existing) = self.remote_users.get(&new_folded).map(|r| r.clone()) {
                 if uid < existing.uid.as_str() {
-                    let loser_sid = existing.server_sid.clone();
-                    self.send_towards(&loser_sid, kill_for(existing.uid.clone()).to_line());
-                    self.purge_remote_memberships(&existing.uid, "Nick collision");
-                    self.remote_by_uid.remove(&existing.uid);
-                    self.remote_epochs.remove(&existing.uid);
+                    self.restating_channels_of(&existing.uid, &old.server_sid, || {
+                        self.drop_collided(&existing);
+                    });
                 } else {
-                    self.purge_remote_memberships(uid, "Nick collision");
-                    self.remote_remove_by_uid(uid);
-                    return Some(kill_for(uid.to_owned()));
+                    self.drop_collided(&old);
+                    return false;
                 }
             }
         }
@@ -5061,7 +5276,7 @@ impl Server {
         self.record_whowas(&old.nick, &old.user, &old.host, &old.realname);
         self.monitor_offline(&old.nick);
         self.monitor_online(new_nick, &format!("{new_nick}!{}@{}", old.user, old.host));
-        None
+        true
     }
 
     /// Drop `folded` from a remote user's channel-membership index (after the
@@ -5139,8 +5354,6 @@ impl Server {
         }
     }
 
-    /// Handle an inbound `KILL` for `uid`: disconnect the local client if the UID
-    /// is ours, otherwise drop the remote user.
     /// Whether `uid` is in this server's own UID namespace (`<our-sid><id>`).
     #[must_use]
     pub fn owns_local_uid(&self, uid: &str) -> bool {
@@ -5149,13 +5362,29 @@ impl Server {
             .is_some()
     }
 
+    /// Disconnect a local client a link message removes, and take it off the
+    /// server at once rather than when its connection notices. The next lines
+    /// of the link depend on it: a channel that only this client was in is
+    /// gone for the peer, and what the peer says of it next is about a new
+    /// one.
+    fn kill_local(&self, client: &Arc<ClientEntry>, reason: &str) {
+        client.request_kill(reason);
+        // One that is still registering is in no channel, and its own
+        // connection may be introducing it right now.
+        if client.data.lock().registered {
+            self.teardown_user(client, reason);
+        }
+    }
+
+    /// Handle an inbound `KILL` for `uid`: disconnect the local client if the UID
+    /// is ours, otherwise drop the remote user.
     pub fn kill_by_uid(&self, uid: &str, reason: &str) {
         if let Some(id) = uid
             .strip_prefix(&self.info.sid)
             .and_then(|rest| rest.parse::<u64>().ok())
         {
             if let Some(client) = self.by_id.get(&id).map(|c| c.clone()) {
-                client.request_kill(reason);
+                self.kill_local(&client, reason);
             }
         } else {
             self.remote_quit(uid, reason);
@@ -5457,12 +5686,141 @@ impl Server {
     /// synchronous work that does not wait; nothing that holds a
     /// channel's lock may call it.
     pub fn relay_ordered<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _order = self.relay_order.try_lock().unwrap_or_else(|| {
+        let _order = self.relay_order();
+        f()
+    }
+
+    /// [`Self::relay_ordered`] for a step that lasts as long as the guard.
+    pub fn relay_order(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.relay_order.try_lock().unwrap_or_else(|| {
             #[cfg(test)]
             self.relay_waits.fetch_add(1, Ordering::SeqCst);
             self.relay_order.lock()
-        });
-        f()
+        })
+    }
+
+    /// The topic or mode `changes` of peer `sid` have been applied (`merged`:
+    /// from a burst). If one crossed a change of ours on the link, the two
+    /// servers have each other's now. One of them tells the other what it has
+    /// (see [`Self::settler_is_behind`]). Call in the ordered step that applied the change, or one made here
+    /// meanwhile is missed (see [`Self::relay_ordered`]).
+    pub fn settle_crossed(
+        &self,
+        sid: &str,
+        channel_name: &str,
+        changes: Vec<crate::crossing::Change>,
+        merged: bool,
+    ) {
+        use crate::crossing::Setting;
+        use crate::s2s::LinkMessage;
+        let Some(link) = self.links.get(sid).map(|l| l.clone()) else {
+            return;
+        };
+        if link.ts6 || self.settler_is_behind(sid) {
+            return;
+        }
+        let folded = self.fold(channel_name);
+        let crossed = link
+            .unseen
+            .lock()
+            .crossed(|name| self.fold(name) == folded, changes, merged);
+        if crossed.is_empty() {
+            return;
+        }
+        let Some(channel) = self.find_channel(&folded) else {
+            return;
+        };
+        let source = self.info.name.clone();
+        let mut accum = ModeAccum::default();
+        let mut args = Vec::new();
+        let mut topic = None;
+        let (name, ts) = {
+            let d = channel.data.lock();
+            for setting in crossed {
+                match setting {
+                    Setting::Topic => {
+                        let ours = d.topic.as_ref();
+                        topic = Some(LinkMessage::Stopic {
+                            channel: d.name.clone(),
+                            source: source.clone(),
+                            set_by: ours.map_or_else(|| source.clone(), |t| t.set_by.clone()),
+                            set_at: ours.map_or_else(now_unix, |t| t.set_at),
+                            text: ours.map(|t| t.text.clone()).unwrap_or_default(),
+                        });
+                    }
+                    Setting::Mode('k') => {
+                        accum.push(d.modes.key.is_some(), 'k');
+                        args.extend(d.modes.key.clone());
+                    }
+                    Setting::Mode('l') => {
+                        accum.push(d.modes.limit.is_some(), 'l');
+                        args.extend(d.modes.limit.map(|l| l.to_string()));
+                    }
+                    Setting::Mode(c) => {
+                        if let Some(mode) = BOOL_MODES.iter().find(|m| m.letter == c) {
+                            accum.push((mode.get)(&d.modes), c);
+                        }
+                    }
+                    Setting::Entry(c @ ('o' | 'v'), uid) => {
+                        let prefix = match self.local_id_of_uid(&uid) {
+                            Some(id) => d.members.get(&id).map(|m| m.prefix),
+                            None => d.remote_members.get(&uid).map(|m| m.prefix),
+                        };
+                        if let Some(prefix) = prefix {
+                            accum.push(if c == 'o' { prefix.op } else { prefix.voice }, c);
+                            args.push(uid);
+                        }
+                    }
+                    Setting::Entry(c, mask) => {
+                        let list = match c {
+                            'b' => &d.bans,
+                            'e' => &d.exceptions,
+                            _ => &d.invex,
+                        };
+                        accum.push(list.iter().any(|entry| entry.mask == mask), c);
+                        args.push(mask);
+                    }
+                }
+            }
+            (d.name.clone(), d.created_at)
+        };
+        if let Some(topic) = topic {
+            link.send(topic.to_line());
+        }
+        if !accum.is_empty() {
+            let msg = LinkMessage::Smode {
+                channel: name,
+                source,
+                ts,
+                flags: accum.flags,
+                args,
+            };
+            link.send(msg.to_line());
+        }
+    }
+
+    /// Whether crossed changes on the link to peer `sid` are settled by the
+    /// peer: the server of the whole network with the smallest SID is on its
+    /// side. So what is settled only ever travels away from that server. If
+    /// each link had a side of its own, two servers linked through a third
+    /// could go on correcting each other through it for ever.
+    fn settler_is_behind(&self, sid: &str) -> bool {
+        let smallest = self
+            .links
+            .iter()
+            .map(|link| link.sid.clone())
+            .chain(self.remote_servers.iter().map(|server| server.sid.clone()))
+            .min();
+        smallest.is_some_and(|smallest| {
+            smallest < self.info.sid && self.route_owner(&smallest).as_deref() == Some(sid)
+        })
+    }
+
+    /// Peer `sid` answered a `PING`.
+    pub fn link_answered(&self, sid: &str, token: &str) {
+        if let Some(link) = self.links.get(sid).map(|l| l.clone()) {
+            link.answered(&self.info.sid, token);
+        }
     }
 
     pub fn forward_to_links(&self, origin_sid: &str, bytes: &Bytes) {
@@ -8710,6 +9068,7 @@ impl Server {
                 if let Some(record) = self.registered_channels.get(folded) {
                     seed_from_registration(&channel, &record);
                 } else {
+                    self.outdate_reaped(folded, &channel);
                     self.history.erase_target(folded);
                 }
                 v.insert(channel.clone());
@@ -8741,6 +9100,7 @@ impl Server {
                 if let Some(record) = self.registered_channels.get(folded) {
                     seed_from_registration(&channel, &record);
                 } else {
+                    self.outdate_reaped(folded, &channel);
                     // A new channel, not the one that used this name before:
                     // its history (persisted rows, or a ring reloaded at
                     // start) belongs to that channel's members, not to
@@ -8766,11 +9126,18 @@ impl Server {
     /// registration record persists). Also forgets the channel's in-memory
     /// history ring so reaped channels do not accumulate rings forever.
     pub fn reap_channel(&self, folded: &str) {
+        let linked = !self.links.is_empty();
         let removed = self.channels.remove_if(folded, |_, ch| {
             let d = ch.data.lock();
-            d.members.is_empty()
+            let empty = d.members.is_empty()
                 && d.remote_members.is_empty()
-                && ch.joining.load(Ordering::Acquire) == 0
+                && ch.joining.load(Ordering::Acquire) == 0;
+            if empty && linked {
+                // One step with the removal: whoever creates the next one of
+                // that name must find it (see `outdate_reaped`).
+                self.reaped.lock().add(Reaped::new(folded, &d));
+            }
+            empty
         });
         // A registered channel keeps its history ring while it is empty, so
         // `CHATHISTORY` still replays it after the next JOIN (its ring is
@@ -8779,6 +9146,79 @@ impl Server {
             self.history.forget(folded);
             // Whoever takes the name next starts anew.
             self.bot_lists.forget(self, folded);
+        }
+    }
+
+    /// A new `channel` is younger than the one of that name before it, even
+    /// if that was made in the same second: a server that still has the old
+    /// one, or somebody joining it, must not take them for the same.
+    fn outdate_reaped(&self, folded: &str, channel: &ChannelEntry) {
+        let last = self.reaped.lock().newest(folded);
+        if let Some(last) = last {
+            let mut d = channel.data.lock();
+            d.created_at = d.created_at.max(last.saturating_add(1));
+        }
+    }
+
+    /// Forget dropped channels no link can bring back any more
+    /// (housekeeping).
+    pub fn forget_reaped(&self) {
+        self.reaped.lock().forget_old();
+    }
+
+    /// A user of peer `sid` has joined a channel created at `ts`, older than
+    /// what we had (created at `before`, 0 if we had none), and not in a
+    /// burst, which says all there is to say about it. Either everybody left
+    /// it here while that user's `JOIN` was on its way: then it was never
+    /// empty, and we have what it was, which nobody else may know to be
+    /// missing here. Or two servers created it at the same time: then it is
+    /// the older one's, as new as ours was, unless that one has given it up
+    /// for a younger one since. Both ways the peer is told what we have now,
+    /// and merges it. Call in the ordered step that added the user.
+    pub fn settle_older_channel(&self, sid: &str, channel_name: &str, before: u64, ts: u64) {
+        if ts == 0 || (before != 0 && before <= ts) {
+            return;
+        }
+        let Some(link) = self.links.get(sid).map(|l| l.clone()) else {
+            return;
+        };
+        if link.ts6 || !link.burst_done.load(Ordering::SeqCst) {
+            return;
+        }
+        let folded = self.fold(channel_name);
+        let reaped = self.reaped.lock().take(&folded, ts);
+        let revived = reaped.is_some();
+        for msg in reaped.map(|old| old.state).unwrap_or_default() {
+            match msg {
+                crate::s2s::LinkMessage::Stopic {
+                    set_by,
+                    set_at,
+                    text,
+                    ..
+                } => self.remote_topic(channel_name, "*", &set_by, set_at, &text),
+                crate::s2s::LinkMessage::Smode { flags, args, .. } => {
+                    self.remote_mode(channel_name, "*", ts, &flags, &args);
+                }
+                _ => {}
+            }
+        }
+        if !revived {
+            if before == 0 {
+                return;
+            }
+            // Ours was wiped: the other one began with these, too.
+            self.remote_mode(channel_name, "*", ts, "+nt", &[]);
+        }
+        let Some(channel) = self.find_channel(&folded) else {
+            return;
+        };
+        let state = channel_state(&channel.data.lock());
+        for msg in state {
+            if revived {
+                self.propagate_to_links(&msg.to_line());
+            } else {
+                link.send(msg.to_line());
+            }
         }
     }
 
@@ -11455,13 +11895,13 @@ impl Server {
     /// and release its nickname.
     pub fn disconnect(&self, entry: &Arc<ClientEntry>, reason: &str) {
         let (nick, user, host, account, channels, registered) = {
-            let d = entry.data.lock();
+            let mut d = entry.data.lock();
             (
                 d.nick.clone(),
                 d.user.clone(),
                 d.host.clone(),
                 d.account.clone(),
-                d.channels.clone(),
+                std::mem::take(&mut d.channels),
                 d.registered,
             )
         };
@@ -12572,17 +13012,143 @@ impl ModeAccum {
 
 /// The ban, exception and invitation lists of a channel, for a peer.
 fn list_lines(d: &ChannelData, ts: u64) -> Vec<Bytes> {
+    list_messages(d, ts)
+        .iter()
+        .map(LinkMessage::to_line)
+        .collect()
+}
+
+/// All a peer has to know of a channel besides its members.
+fn channel_state(d: &ChannelData) -> Vec<LinkMessage> {
+    let mut messages = Vec::new();
+    if let Some(topic) = &d.topic {
+        messages.push(LinkMessage::Stopic {
+            channel: d.name.clone(),
+            source: "*".to_owned(),
+            set_by: topic.set_by.clone(),
+            set_at: topic.set_at,
+            text: topic.text.clone(),
+        });
+    }
+    let (mut flags, args) = d.modes.render(true);
+    flags.push_str(&cleared_default_modes(&d.name, &d.modes));
+    messages.push(LinkMessage::Smode {
+        channel: d.name.clone(),
+        source: "*".to_owned(),
+        ts: d.created_at,
+        flags,
+        args,
+    });
+    messages.extend(list_messages(d, d.created_at));
+    messages
+}
+
+/// A channel that was dropped because nobody was left in it.
+#[derive(Debug)]
+struct Reaped {
+    folded: String,
+    at: Instant,
+    created_at: u64,
+    state: Vec<LinkMessage>,
+    /// About how many bytes this takes.
+    size: usize,
+}
+
+impl Reaped {
+    fn new(folded: &str, d: &ChannelData) -> Self {
+        let state = channel_state(d);
+        let lines: usize = state.iter().map(|msg| msg.to_line().len()).sum();
+        Self {
+            folded: folded.to_owned(),
+            at: Instant::now(),
+            created_at: d.created_at,
+            size: lines + folded.len() + size_of::<Self>() + state.len() * size_of::<LinkMessage>(),
+            state,
+        }
+    }
+}
+
+/// The channels that were dropped lately, oldest first.
+#[derive(Debug, Default)]
+struct ReapedChannels {
+    channels: VecDeque<Reaped>,
+    size: usize,
+}
+
+impl ReapedChannels {
+    /// Remember one more, and forget the oldest ones if there are too many.
+    fn add(&mut self, reaped: Reaped) {
+        let mut same = self
+            .channels
+            .iter()
+            .filter(|old| old.folded == reaped.folded);
+        let oldest = same.next().map(|old| old.created_at);
+        if let Some(oldest) = oldest
+            && same.count() + 1 >= MAX_REAPED_OF_A_NAME
+        {
+            self.take(&reaped.folded, oldest);
+        }
+        self.size += reaped.size;
+        self.channels.push_back(reaped);
+        while self.channels.len() > MAX_REAPED || self.size > MAX_REAPED_BYTES {
+            self.drop_first();
+        }
+    }
+
+    fn drop_first(&mut self) {
+        if let Some(old) = self.channels.pop_front() {
+            self.size -= old.size;
+        }
+    }
+
+    /// When the last one of that name was created.
+    fn newest(&self, folded: &str) -> Option<u64> {
+        let same = self.channels.iter().filter(|old| old.folded == folded);
+        same.map(|old| old.created_at).max()
+    }
+
+    /// The one of that name created at `created_at`, which is forgotten.
+    fn take(&mut self, folded: &str, created_at: u64) -> Option<Reaped> {
+        let it = |old: &Reaped| old.created_at == created_at && old.folded == folded;
+        let at = self.channels.iter().position(it)?;
+        let old = self.channels.remove(at)?;
+        self.size -= old.size;
+        Some(old)
+    }
+
+    fn forget_old(&mut self) {
+        while let Some(old) = self.channels.front()
+            && old.at.elapsed() >= REAPED_KEPT
+        {
+            self.drop_first();
+        }
+    }
+}
+
+/// How long a dropped channel is remembered: a link that is silent for
+/// longer is closed.
+const REAPED_KEPT: Duration = Duration::from_secs(120);
+
+/// How many dropped channels of one name are remembered.
+const MAX_REAPED_OF_A_NAME: usize = 4;
+
+/// How many dropped channels are remembered in all, and how much memory they
+/// may take.
+const MAX_REAPED: usize = 1024;
+const MAX_REAPED_BYTES: usize = 4 * 1024 * 1024;
+
+/// [`list_lines`], not encoded.
+fn list_messages(d: &ChannelData, ts: u64) -> Vec<LinkMessage> {
     let mut lines = Vec::new();
     for (letter, list) in [('b', &d.bans), ('e', &d.exceptions), ('I', &d.invex)] {
         for chunk in list.chunks(LIST_LINE_ENTRIES) {
-            let msg = crate::s2s::LinkMessage::Smode {
+            lines.push(LinkMessage::Smode {
                 channel: d.name.clone(),
                 source: "*".to_owned(),
                 ts,
                 flags: format!("+{}", letter.to_string().repeat(chunk.len())),
                 args: chunk.iter().map(|b| b.mask.clone()).collect(),
-            };
-            lines.push(msg.to_line());
+            });
         }
     }
     lines
@@ -14013,7 +14579,7 @@ mod tests {
         assert!(server.remote_uid_authorized("2BB", "2BBaaa"));
 
         // A nick change re-keys the nick map but the uid index still resolves.
-        assert!(server.remote_nick_change("2BBaaa", "bobby").is_none());
+        assert!(server.remote_nick_change("2BBaaa", "bobby"));
         assert_eq!(server.find_remote_user("bobby").unwrap().uid, "2BBaaa");
         assert!(server.find_remote_user("bob").is_none());
         assert!(server.remote_uid_authorized("2BB", "2BBaaa"));
@@ -15364,7 +15930,7 @@ mod tests {
         );
 
         // Bob renames; alice sees the NICK.
-        assert!(server.remote_nick_change("2BBbob", "bobby").is_none());
+        assert!(server.remote_nick_change("2BBbob", "bobby"));
         let nick = drain_mailbox(&mut alice_rx);
         assert!(
             nick.contains("NICK") && nick.contains("bobby"),
@@ -17833,7 +18399,7 @@ mod tests {
             lost_since: None,
         };
         assert!(server.calls.offer("d2bbx", call));
-        assert!(server.remote_nick_change("2BBaaa", "Anna2").is_none());
+        assert!(server.remote_nick_change("2BBaaa", "Anna2"));
         let call = server.calls.call("d2bbx").unwrap();
         assert_eq!(
             (call.caller.as_str(), call.caller_key.as_str()),
@@ -17859,24 +18425,357 @@ mod tests {
 
         // The smaller uid renames onto "bea": the incumbent (larger uid) is
         // killed and the rename goes through.
-        assert!(server.remote_nick_change("2BBaaa", "bea").is_none());
+        assert!(server.remote_nick_change("2BBaaa", "bea"));
         assert_eq!(server.find_remote_user("bea").unwrap().uid, "2BBaaa");
         assert!(!server.remote_uid_authorized("3CC", "3CCbbb"));
 
-        // A larger uid renaming onto an existing nick loses: a KILL comes back
-        // and the renamer is dropped.
+        // A larger uid renaming onto an existing nick loses and is dropped.
         assert!(
             server
                 .accept_remote_user(remote("3CC", "3CCccc", "cora"))
                 .is_none()
         );
-        let verdict = server.remote_nick_change("3CCccc", "bea");
-        assert!(matches!(
-            verdict,
-            Some(crate::s2s::LinkMessage::Kill { ref uid, .. }) if uid == "3CCccc"
-        ));
+        assert!(!server.remote_nick_change("3CCccc", "bea"));
         assert!(server.find_remote_user("cora").is_none());
         assert_eq!(server.find_remote_user("bea").unwrap().uid, "2BBaaa");
+    }
+
+    /// A server where `alice` (local), and `bob` and `eve` behind two links
+    /// are in `#c`, with what is sent to the links.
+    fn server_with_two_links() -> (Arc<Server>, [mpsc::Receiver<Bytes>; 2]) {
+        let server = test_server();
+        let link = |sid: &str, uid: &str, nick: &str| {
+            let (tx, rx) = mpsc::channel::<Bytes>(64);
+            let name = format!("irc.{sid}");
+            let handle = LinkHandle::new(sid.to_owned(), name, String::new(), tx);
+            server.try_register_link(handle).unwrap();
+            assert!(server.accept_remote_user(remote(sid, uid, nick)).is_none());
+            server.remote_join("#c", uid, MemberPrefix::default(), 0);
+            rx
+        };
+        let links = [link("2BB", "2BBbob", "bob"), link("3CC", "3CCeve", "eve")];
+        (server, links)
+    }
+
+    fn sent_to(link: &mut mpsc::Receiver<Bytes>) -> String {
+        std::iter::from_fn(|| link.try_recv().ok())
+            .map(|line| String::from_utf8_lossy(&line).into_owned())
+            .collect()
+    }
+
+    /// Whoever loses a nick collision here is gone here, so no later line
+    /// about them gets past this server: every link hears of it now, not only
+    /// the one towards their server.
+    #[test]
+    fn every_link_hears_of_the_loser_of_a_collision() {
+        let kill = |uid: &str| format!("KILL {uid} :Nick collision\r\n");
+        // An introduction takes eve's nick.
+        let (server, mut links) = server_with_two_links();
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBnew", "eve"))
+                .is_none()
+        );
+        for link in &mut links {
+            assert_eq!(sent_to(link), kill("3CCeve"));
+        }
+        assert_eq!(server.find_remote_user("eve").unwrap().uid, "2BBnew");
+        // Their server confirms, which must not hit the winner.
+        server.remote_quit("3CCeve", "Nick collision");
+        assert_eq!(server.find_remote_user("eve").unwrap().uid, "2BBnew");
+
+        // bob takes eve's nick, or eve bob's: eve loses both ways.
+        for (uid, nick, survives) in [("2BBbob", "eve", true), ("3CCeve", "bob", false)] {
+            let (server, mut links) = server_with_two_links();
+            for sid in ["2BB", "3CC"] {
+                server.link_answered(sid, "1AA"); // has read our burst
+            }
+            assert_eq!(server.remote_nick_change(uid, nick), survives);
+            for link in &mut links {
+                assert_eq!(sent_to(link), kill("3CCeve"));
+            }
+            assert!(server.remote_user_by_uid("3CCeve").is_none());
+            assert_eq!(server.find_remote_user(nick).unwrap().uid, "2BBbob");
+            let channel = server.find_channel("#c").unwrap();
+            assert_eq!(channel.data.lock().remote_members.len(), 1);
+        }
+    }
+
+    /// A local user a peer's line removes is gone when the next line is read,
+    /// not when the connection's own task gets to it: that line may be about
+    /// a new channel of the name.
+    #[test]
+    fn a_local_user_killed_by_a_link_is_gone_at_once() {
+        type Killer = fn(&Arc<Server>);
+        let killers: [Killer; 3] = [
+            |server| {
+                let winner = remote("0ZZ", "0ZZ1", "alice");
+                assert!(server.accept_remote_user(winner).is_none());
+            },
+            |server| {
+                let other = remote("0ZZ", "0ZZ1", "zoe");
+                assert!(server.accept_remote_user(other).is_none());
+                assert!(server.remote_nick_change("0ZZ1", "alice"));
+            },
+            |server| server.kill_by_uid("1AA1", "Nick collision"),
+        ];
+        for (n, kill) in killers.into_iter().enumerate() {
+            let server = test_server();
+            let (tx, mut link) = mpsc::channel::<Bytes>(64);
+            let handle = LinkHandle::new("0ZZ".to_owned(), "irc.z".to_owned(), String::new(), tx);
+            server.try_register_link(handle).unwrap();
+            server.link_answered("0ZZ", "1AA"); // has read our burst
+            let (alice, _alice_rx) = local_in_channel(&server, 1, "alice", "#mine", true);
+            let (_, mut dave_rx) = local_in_channel(&server, 2, "dave", "#ours", true);
+            let ours = server.find_channel("#ours").unwrap();
+            alice.data.lock().channels.insert("#ours".to_owned());
+            ours.data.lock().members.insert(
+                1,
+                Member {
+                    entry: alice.clone(),
+                    prefix: MemberPrefix::default(),
+                },
+            );
+            kill(&server);
+            assert!(server.find_channel("#mine").is_none(), "{n}");
+            assert!(server.find_client("alice").is_none(), "{n}");
+            assert_eq!(sent_to(&mut link), "QUIT 1AA1 :Nick collision\r\n", "{n}");
+
+            // The connection's end finds nothing left to do.
+            server.teardown_user(&alice, "Nick collision");
+            assert_eq!(sent_to(&mut link), "", "{n}");
+            let quits: String = std::iter::from_fn(|| dave_rx.try_recv().ok())
+                .map(|out| match out {
+                    Outbound::Line(line) => String::from_utf8_lossy(&line).into_owned(),
+                    Outbound::Close(_) => String::new(),
+                })
+                .collect();
+            assert_eq!(quits.matches("QUIT").count(), 1, "{n}: {quits}");
+        }
+    }
+
+    /// Its connection was running a command while the user was removed.
+    #[test]
+    fn what_a_removed_user_still_did_is_undone_at_the_end_of_its_connection() {
+        let server = test_server();
+        let (alice, _rx) = local_in_channel(&server, 1, "alice", "#a", true);
+        server.kill_by_uid("1AA1", "Nick collision");
+        assert!(server.find_channel("#a").is_none());
+
+        let (channel, _, guard) = server.begin_join("#b", "#b");
+        channel.data.lock().members.insert(
+            1,
+            Member {
+                entry: alice.clone(),
+                prefix: MemberPrefix::default(),
+            },
+        );
+        alice.data.lock().channels.insert("#b".to_owned());
+        alice.data.lock().nick = "ally".to_owned();
+        drop(guard);
+        assert!(server.claim_nick("ally", &alice));
+
+        server.teardown_user(&alice, "Nick collision");
+        assert!(server.find_channel("#b").is_none());
+        assert!(server.find_client("ally").is_none());
+    }
+
+    /// One that is still registering keeps its own way out: its connection
+    /// may be introducing it to the links right now.
+    #[test]
+    fn a_client_that_is_still_registering_is_only_asked_to_go() {
+        let server = test_server();
+        let (alice, _rx) = local_client(&server, 1, "alice");
+        alice.data.lock().registered = false;
+        let winner = remote("0ZZ", "0ZZ1", "alice");
+        assert!(server.accept_remote_user(winner).is_none());
+        assert!(alice.was_killed());
+        assert!(server.find_client("alice").is_some());
+        server.teardown_user(&alice, "Nick collision");
+        assert!(server.find_client("alice").is_none());
+        assert_eq!(server.find_remote_user("alice").unwrap().uid, "0ZZ1");
+    }
+
+    /// Dropped channels are kept only as long as a link may be bringing one
+    /// back, and only a few of each name.
+    #[test]
+    fn dropped_channels_do_not_pile_up() {
+        let server = test_server();
+        let drop_one = || {
+            let _ = server.get_or_create_channel("#c", "#c");
+            server.reap_channel("#c");
+        };
+        drop_one();
+        assert!(server.reaped.lock().channels.is_empty(), "nobody is linked");
+        let (tx, _link) = mpsc::channel::<Bytes>(64);
+        server.register_link(LinkHandle::new(
+            "2BB".to_owned(),
+            "irc.b".to_owned(),
+            String::new(),
+            tx,
+        ));
+        for _ in 0..MAX_REAPED + 3 {
+            drop_one();
+        }
+        let kept: Vec<u64> = {
+            let reaped = server.reaped.lock();
+            reaped.channels.iter().map(|old| old.created_at).collect()
+        };
+        assert_eq!(kept.len(), MAX_REAPED_OF_A_NAME);
+        assert!(kept.is_sorted_by(|a, b| a < b), "{kept:?}");
+
+        server.forget_reaped();
+        assert_eq!(server.reaped.lock().channels.len(), MAX_REAPED_OF_A_NAME);
+        let Some(long_ago) = Instant::now().checked_sub(REAPED_KEPT) else {
+            return; // this machine has only just started
+        };
+        for old in server.reaped.lock().channels.iter_mut().take(3) {
+            old.at = long_ago;
+        }
+        server.forget_reaped();
+        let mut reaped = server.reaped.lock();
+        assert_eq!(reaped.newest("#c"), kept.last().copied());
+        assert!(reaped.take("#c", kept[3]).is_some());
+        assert!(reaped.take("#c", kept[3]).is_none());
+        assert_eq!((reaped.channels.len(), reaped.size), (0, 0));
+    }
+
+    /// However many names there are and whatever their lists hold, dropped
+    /// channels take only so much memory: the oldest ones go.
+    #[test]
+    fn dropped_channels_of_many_names_do_not_pile_up() {
+        for (masks, all_fit) in [(0, false), (MAX_LIST_ENTRIES, false), (0, true)] {
+            let server = test_server();
+            let (tx, _link) = mpsc::channel::<Bytes>(64);
+            let link = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), String::new(), tx);
+            server.register_link(link);
+            let count = if all_fit { MAX_REAPED } else { MAX_REAPED + 5 };
+            for n in 0..count {
+                let name = format!("#c{n}");
+                let (channel, _) = server.get_or_create_channel(&name, &name);
+                for mask in 0..masks {
+                    let ban = Ban {
+                        mask: format!("*!*@{mask}.{}", "x".repeat(200)),
+                        set_by: "bob".to_owned(),
+                        set_at: 1,
+                    };
+                    channel.data.lock().bans.push(ban);
+                }
+                server.reap_channel(&name);
+            }
+            let reaped = server.reaped.lock();
+            let sizes: usize = reaped.channels.iter().map(|old| old.size).sum();
+            assert_eq!(sizes, reaped.size);
+            assert!(reaped.size <= MAX_REAPED_BYTES, "{}", reaped.size);
+            assert_eq!(reaped.newest("#c0").is_some(), all_fit);
+            assert!(reaped.newest(&format!("#c{}", count - 1)).is_some());
+            if masks == 0 {
+                assert_eq!(reaped.channels.len(), MAX_REAPED);
+            } else {
+                assert!(reaped.channels.len() < MAX_REAPED);
+                assert!(reaped.size > MAX_REAPED_BYTES / 2, "{}", reaped.size);
+            }
+        }
+    }
+
+    /// Whoever creates a channel anew at the very moment it is dropped gets a
+    /// younger one all the same.
+    #[test]
+    fn a_channel_created_while_the_last_one_is_dropped_is_younger() {
+        let server = Arc::new(test_server());
+        let (tx, _link) = mpsc::channel::<Bytes>(64);
+        let link = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), String::new(), tx);
+        server.register_link(link);
+        let start = Arc::new(std::sync::Barrier::new(2));
+        const ROUNDS: usize = 3000;
+        let dropping = std::thread::spawn({
+            let (server, start) = (server.clone(), start.clone());
+            move || {
+                for n in 0..ROUNDS {
+                    start.wait();
+                    server.reap_channel(&format!("#c{n}"));
+                    start.wait();
+                }
+            }
+        });
+        let mut same = 0;
+        for n in 0..ROUNDS {
+            let name = format!("#c{n}");
+            let (old, _) = server.get_or_create_channel(&name, &name);
+            // Dropped or not, it takes a moment to say what it was like.
+            old.data.lock().bans = vec![
+                Ban {
+                    mask: "*!*@x".to_owned(),
+                    set_by: "bob".to_owned(),
+                    set_at: 1
+                };
+                50
+            ];
+            let created_at = old.data.lock().created_at;
+            start.wait();
+            let new = loop {
+                let (new, created) = server.get_or_create_channel(&name, &name);
+                if created {
+                    break new;
+                }
+            };
+            same += usize::from(new.data.lock().created_at <= created_at);
+            start.wait();
+        }
+        dropping.join().unwrap();
+        assert_eq!(same, 0, "of {ROUNDS} are not younger");
+    }
+
+    /// The question whether a peer has seen a change is an extra line: on a
+    /// link whose queue is held for a block, or just busy, it waits, and
+    /// closes nothing.
+    #[tokio::test]
+    async fn asking_a_busy_peer_takes_nobodys_room() {
+        let change = |n: u32| Bytes::from(format!("SMODE #c irc.a 100 +l {n}\r\n"));
+        let ping = |n: u32| format!("PING :settings:{n}\r\n");
+        let linked = |slots: usize| {
+            let server = Arc::new(test_server());
+            let (tx, rx) = mpsc::channel(slots);
+            let link = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), String::new(), tx);
+            server.register_link(link.clone());
+            (server, link, rx)
+        };
+        let ok = |link: &LinkHandle| !link.overflowed.load(Ordering::SeqCst);
+
+        // A block that takes all the room, one of its lines a change.
+        let (_server, link, mut rx) = linked(4);
+        let block = [change(1), change(2), change(3), change(4)];
+        link.send_reserved(&block).await;
+        assert!(ok(&link));
+        let block: String = block.iter().map(|l| String::from_utf8_lossy(l)).collect();
+        assert_eq!(sent_to(&mut rx), block);
+        // It asks with the next change, or when the peer says anything.
+        link.answered("1AA", "irc.a");
+        assert_eq!(sent_to(&mut rx), ping(4));
+
+        // The same with a room held by who sends.
+        let (server, link, mut rx) = linked(4);
+        let room = server.room_on_links_for(&["2BB".to_owned()], 4).await;
+        for n in 1..=4 {
+            link.send(change(n));
+        }
+        drop(room);
+        assert!(ok(&link));
+        assert_eq!(sent_to(&mut rx), block);
+        link.send(change(5));
+        assert_eq!(
+            sent_to(&mut rx),
+            "SMODE #c irc.a 100 +l 5\r\n".to_owned() + &ping(5)
+        );
+
+        // A queue that is filling up.
+        let (_server, link, mut rx) = linked(4);
+        for _ in 0..3 {
+            link.send(Bytes::from_static(b"X\r\n"));
+        }
+        link.send(change(1));
+        assert!(ok(&link));
+        assert!(!sent_to(&mut rx).contains("PING"));
     }
 
     #[test]
