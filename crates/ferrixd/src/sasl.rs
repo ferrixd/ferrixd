@@ -54,8 +54,9 @@ pub enum ScramPhase {
     AwaitingClientFirst,
     /// Awaiting the client-final message (holds the server exchange state).
     AwaitingClientFinal(Box<crate::scram::Exchange>),
-    /// Awaiting the empty final response; holds the resolved account name.
-    AwaitingFinalAck(String),
+    /// Awaiting the empty final response of the exchange, which proved the
+    /// password.
+    AwaitingFinalAck(Box<crate::scram::Exchange>),
 }
 
 /// The multi-step state of a `WEBAUTHN` exchange.

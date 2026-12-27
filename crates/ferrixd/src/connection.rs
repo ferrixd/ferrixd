@@ -1123,10 +1123,10 @@ mod race_tests {
                 user.log_in(
                     crate::state::Login {
                         account: "bob".to_owned(),
-                        created_ms: server.accounts.info("bob").map(|i| i.created_ms),
+                        key: server.accounts.info("bob").map(|i| i.key),
                         began: server.config_removals(),
                     },
-                    |_| false,
+                    |_| true,
                 );
             });
             old.send(&["CAP END", "PING :there"]).await;
@@ -1140,15 +1140,15 @@ mod race_tests {
         register(&server);
         let _online = Client::connected(&server, "bob", "").await;
         let bob = server.find_client("bob").unwrap();
-        bob.data.lock().account_created_ms = Some(1);
+        bob.data.lock().account_key = Some(1.into());
         let mut new = Client::login(&server, "bob", "", false).await;
         new.send(&["CAP END", "PING :there"]).await;
         let got = new.until("PONG").await;
         assert!(!got.contains(" 001 "), "{got}");
         assert_eq!(bob.live_connections(), 1);
         // One of the same account still joins.
-        let created = server.accounts.info("bob").map(|i| i.created_ms);
-        bob.data.lock().account_created_ms = created;
+        let key = server.accounts.info("bob").map(|i| i.key);
+        bob.data.lock().account_key = key;
         let _second = Client::connected(&server, "bob", "").await;
         assert_eq!(bob.live_connections(), 2);
     }
@@ -1376,10 +1376,10 @@ mod race_tests {
             user.log_in(
                 crate::state::Login {
                     account: "bob".to_owned(),
-                    created_ms: server.accounts.info("bob").map(|i| i.created_ms),
+                    key: server.accounts.info("bob").map(|i| i.key),
                     began: server.config_removals(),
                 },
-                |_| false,
+                |_| true,
             );
         });
         assert!(server.drop_account("bob", None, true));

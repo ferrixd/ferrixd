@@ -123,6 +123,7 @@ instead of on the human-readable `message` (which may be reworded):
 | `multiclient.attach` / `multiclient.detached` / `multiclient.expired` | info | `peer`, `nick`, `connections` / `nick` / `count` |
 | `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
 | `account.removed` | info | `account` (taken out of `[[accounts]]`, noticed by `REHASH`) |
+| `account.load_failed` | error | `err`, `loaded` (how many stored accounts could be read; the others are missing) |
 | `account.verification_failed` | warn | `account`, `err` |
 | `account.expired` | info | `count` |
 | `account.drop_pending` | warn | `count` — dropped accounts whose rows could not be deleted from the database yet; it is retried |

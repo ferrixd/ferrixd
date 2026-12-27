@@ -3925,11 +3925,7 @@ async fn a_forgotten_password_is_reset_by_e_mail() {
     let mut thief = client(&ctx, 13241, "thief", "sasl", &[]).await;
     sasl_as(&mut thief, "alice", pw("old password")).await;
     let token = accounts
-        .issue_login_token(
-            "alice",
-            accounts.info("alice").unwrap().created_ms,
-            3_600_000,
-        )
+        .issue_login_token("alice", accounts.info("alice").unwrap().key, 3_600_000)
         .unwrap()
         .token;
 
@@ -5968,6 +5964,335 @@ async fn rejoin_restores_an_accounts_channels() {
     }
 }
 
+/// The user `nick` has left: a moment after its connection ended, when its
+/// channels are noted for the next login.
+async fn gone(ctx: &ConnContext, nick: &str) {
+    let server = ctx.server.clone();
+    wait_for("the user to be gone", || server.find_client(nick).is_none()).await;
+}
+
+/// The channels the server puts `account` into when it logs in.
+async fn rejoined(ctx: &ConnContext, account: &str) -> Vec<String> {
+    let mut c = Conn::spawn(ctx.clone(), 9988);
+    sasl_register(&mut c, account, pw("pw"), account).await;
+    c.send("PING :in").await;
+    let got = c.expect("PONG").await;
+    // Out of them again, so that nothing is remembered.
+    c.send("JOIN 0").await;
+    c.send("QUIT").await;
+    c.expect("ERROR").await;
+    gone(ctx, account).await;
+    let mut channels: Vec<String> = got
+        .lines()
+        .filter_map(|l| l.trim_end().split_once(" JOIN "))
+        .map(|(_, rest)| rest.split(' ').next().unwrap().to_owned())
+        .collect();
+    channels.sort();
+    channels
+}
+
+/// `account` was in `channel` (a secret one) when it left.
+async fn leave_from(ctx: &ConnContext, account: &str, channel: &str) {
+    let mut c = Conn::spawn(ctx.clone(), 9989);
+    sasl_register(&mut c, account, pw("pw"), account).await;
+    c.send(&format!("JOIN {channel}")).await;
+    c.expect("366").await;
+    c.send(&format!("MODE {channel} +s")).await;
+    c.expect("MODE").await;
+    c.send("QUIT").await;
+    c.expect("ERROR").await;
+    gone(ctx, account).await;
+}
+
+fn rejoin_context(db: &std::path::Path) -> ConnContext {
+    let ctx = persistent_context(db);
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            rejoin: true,
+            ..Default::default()
+        });
+    ctx
+}
+
+fn new_account(ctx: &ConnContext, name: &str) {
+    ctx.server
+        .accounts
+        .register(name, pw("pw"), None, None)
+        .unwrap();
+    assert!(ctx.server.persist_account(name));
+}
+
+/// The channels are those of an account, not of whoever has its name next.
+#[tokio::test]
+async fn rejoin_does_not_hand_the_channels_of_a_deleted_account_to_its_successor() {
+    let dir = empty_dir("rejoin-deleted");
+    let db = dir.path().join("ferrixd.db");
+    let mut ctx = rejoin_context(&db);
+    let none: [&str; 0] = [];
+    for restart in [false, true] {
+        new_account(&ctx, "bob");
+        leave_from(&ctx, "bob", "#secret").await;
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, ["#secret"], "{restart}");
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: only once");
+
+        leave_from(&ctx, "bob", "#secret").await;
+        assert!(ctx.server.drop_account("bob", None, true));
+        new_account(&ctx, "bob");
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: another one");
+
+        // Not dropped, but replaced: another server had one of that name,
+        // registered at the very same time.
+        leave_from(&ctx, "bob", "#secret").await;
+        let mut other = ctx.server.accounts.record("bob").unwrap();
+        other.id = Some(u64::MAX >> 1);
+        let fields = other.encode_fields();
+        let server = &ctx.server;
+        assert!(server.apply_remote_account("bob", other.updated_ms, &fields));
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: replaced");
+        assert!(ctx.server.drop_account("bob", None, true));
+    }
+}
+
+/// Who is still connected when the account is deleted leaves with its
+/// channels, but not for the account that has the name by then.
+#[tokio::test]
+async fn a_user_of_a_deleted_account_leaves_no_channels_to_its_successor() {
+    let dir = empty_dir("rejoin-late");
+    let db = dir.path().join("ferrixd.db");
+    let mut ctx = rejoin_context(&db);
+    let none: [&str; 0] = [];
+    new_account(&ctx, "bob");
+    let channels = |name: &str| vec![name.to_owned()];
+    let made = |ctx: &ConnContext| ctx.server.accounts.info("bob").unwrap().key;
+    let old = made(&ctx);
+    // What it left before goes with the account.
+    ctx.server
+        .remember_account_channels("bob", old, channels("#before"));
+    assert!(ctx.server.drop_account("bob", None, true));
+    assert_eq!(ctx.server.take_account_channels("bob", old), none);
+    // It leaves while nobody has the name, ...
+    ctx.server
+        .remember_account_channels("bob", old, channels("#secret"));
+    new_account(&ctx, "bob");
+    assert_eq!(rejoined(&ctx, "bob").await, none);
+    // ... or once somebody else has: that one's channels stay, too.
+    let new = made(&ctx);
+    assert_ne!(old, new);
+    let server = &ctx.server;
+    server.remember_account_channels("bob", new, channels("#mine"));
+    server.remember_account_channels("bob", old, channels("#secret"));
+    server.remember_account_channels("bob", old, Vec::new());
+    assert_eq!(server.take_account_channels("bob", old), none);
+    ctx = rejoin_context(&db);
+    assert_eq!(rejoined(&ctx, "bob").await, ["#mine"]);
+}
+
+/// What an earlier version stored does not say which account it is of. It
+/// still counts, unless there is no account of that name.
+#[tokio::test]
+async fn rejoin_goes_on_with_what_an_earlier_version_stored() {
+    let dir = empty_dir("rejoin-earlier");
+    let db = dir.path().join("ferrixd.db");
+    let ctx = rejoin_context(&db);
+    new_account(&ctx, "bob");
+    drop(ctx);
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    // As version 1.16 made the table, and wrote to it.
+    raw.execute_batch(
+        "DROP TABLE account_channels;
+         CREATE TABLE account_channels (folded TEXT PRIMARY KEY, channels TEXT NOT NULL);",
+    )
+    .unwrap();
+    let write = |account: &str| {
+        raw.execute(
+            "INSERT OR REPLACE INTO account_channels (folded, channels) VALUES (?1, ?2)",
+            [account, "#one,#two"],
+        )
+        .unwrap();
+    };
+    let stored = || -> Vec<String> {
+        let mut rows = raw
+            .prepare("SELECT folded FROM account_channels ORDER BY folded")
+            .unwrap();
+        let names = rows.query_map([], |r| r.get(0)).unwrap();
+        names.map(Result::unwrap).collect()
+    };
+    // Also after that version ran once more, on the table with the new column.
+    for _ in 0..2 {
+        write("bob");
+        write("gone");
+        let ctx = rejoin_context(&db);
+        assert_eq!(stored(), ["bob"], "nobody is called gone");
+        assert_eq!(rejoined(&ctx, "bob").await, ["#one", "#two"]);
+        assert!(stored().is_empty());
+        new_account(&ctx, "gone");
+        assert!(rejoined(&ctx, "gone").await.is_empty());
+        assert!(ctx.server.drop_account("gone", None, true));
+    }
+    // It is of the account there was at the start, not of one that a linked
+    // server puts in its place.
+    write("bob");
+    let ctx = rejoin_context(&db);
+    let mut other = ctx.server.accounts.record("bob").unwrap();
+    other.id = other.id.map(|id| id ^ 1);
+    other.created_ms += 1_000;
+    other.updated_ms += 1_000;
+    let fields = other.encode_fields();
+    assert!(
+        ctx.server
+            .apply_remote_account("bob", other.updated_ms, &fields)
+    );
+    assert!(rejoined(&ctx, "bob").await.is_empty());
+}
+
+/// An account that was taken out of the configuration takes its channels
+/// along, also if one of its name is added later.
+#[tokio::test]
+async fn rejoin_forgets_accounts_taken_out_of_the_configuration() {
+    for persistent in [false, true] {
+        let dir = empty_dir("rejoin-config");
+        let ctx = if persistent {
+            persistent_context(&dir.path().join("ferrixd.db"))
+        } else {
+            test_context()
+        };
+        let set = |names: &[&str]| ctx.server.apply_config(&rejoin_config(names)).unwrap();
+        set(&["bob"]);
+        leave_from(&ctx, "bob", "#secret").await;
+        // Reading the configuration again changes nothing.
+        set(&["bob", "eve"]);
+        assert_eq!(rejoined(&ctx, "bob").await, ["#secret"], "{persistent}");
+        leave_from(&ctx, "bob", "#secret").await;
+        set(&["eve"]);
+        set(&["bob", "eve"]);
+        assert!(rejoined(&ctx, "bob").await.is_empty(), "{persistent}");
+        // Nor if its user leaves only after that. (Nothing tells two
+        // accounts of one name in the configuration apart.)
+        let mut late = Conn::spawn(ctx.clone(), 9990);
+        sasl_register(&mut late, "bob", pw("pw"), "bob").await;
+        late.send("JOIN #secret").await;
+        late.expect("366").await;
+        set(&["eve"]);
+        late.send("QUIT").await;
+        late.expect("ERROR").await;
+        gone(&ctx, "bob").await;
+        set(&["bob", "eve"]);
+        assert!(rejoined(&ctx, "bob").await.is_empty(), "{persistent}: late");
+    }
+}
+
+/// The multiclient policy of [`rejoin_context`] and the accounts `names`.
+fn rejoin_config(names: &[&str]) -> ferrixd::config::Config {
+    let mut text = "[multiclient]\nenabled = true\nrejoin = true\n".to_owned();
+    for name in names {
+        let secret = pw("pw");
+        text += &format!("[[accounts]]\nname = \"{name}\"\npassword = \"{secret}\"\n");
+    }
+    parse_config(&text).unwrap()
+}
+
+/// An account that could not be read from the database is not a deleted one:
+/// the channels noted for it stay until the accounts are known again.
+#[tokio::test]
+async fn rejoin_survives_accounts_that_cannot_be_read() {
+    let dir = empty_dir("rejoin-unread");
+    let db = dir.path().join("ferrixd.db");
+    let ctx = rejoin_context(&db);
+    let names = ["bob", "zoe", "eve"];
+    for name in names {
+        new_account(&ctx, name);
+        let key = ctx.server.accounts.info(name).unwrap().key;
+        let channels = vec![format!("#of-{name}")];
+        ctx.server.remember_account_channels(name, key, channels);
+    }
+    drop(ctx);
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    let noted = || -> Vec<String> {
+        let sql = "SELECT folded FROM account_channels ORDER BY folded";
+        let mut query = raw.prepare(sql).unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    // One row is damaged at the start, and one is really gone.
+    raw.execute_batch(
+        "DELETE FROM accounts WHERE folded = 'eve';
+         UPDATE accounts SET created_ms = 'x' || created_ms WHERE folded = 'zoe';",
+    )
+    .unwrap();
+    let ctx = rejoin_context(&db);
+    let accounts = &ctx.server.accounts;
+    assert!(accounts.exists("bob") && !accounts.exists("zoe"));
+    assert_eq!(noted(), ["bob", "eve", "zoe"]);
+    // None can be read while it runs.
+    raw.execute_batch("ALTER TABLE accounts RENAME TO away;")
+        .unwrap();
+    ctx.server.apply_config(&rejoin_config(&[])).unwrap();
+    assert_eq!(noted(), ["bob", "eve", "zoe"]);
+    assert!(accounts.exists("bob"), "it goes on");
+    // All can.
+    raw.execute_batch(
+        "ALTER TABLE away RENAME TO accounts;
+         UPDATE accounts SET created_ms = CAST(substr(created_ms, 2) AS INTEGER)
+             WHERE folded = 'zoe';",
+    )
+    .unwrap();
+    ctx.server.apply_config(&rejoin_config(&[])).unwrap();
+    assert_eq!(noted(), ["bob", "zoe"]);
+    for name in ["bob", "zoe"] {
+        assert_eq!(rejoined(&ctx, name).await, [format!("#of-{name}")]);
+    }
+}
+
+/// Accounts are there all the time while the configuration is read again: who
+/// leaves in that moment finds its channels later.
+#[test]
+fn accounts_do_not_go_away_while_the_configuration_is_read() {
+    let dir = empty_dir("rejoin-reload");
+    let ctx = rejoin_context(&dir.path().join("ferrixd.db"));
+    let server = &ctx.server;
+    new_account(&ctx, "bob");
+    // (Hashing the passwords takes a while.)
+    let config = rejoin_config(&["eve", "one", "two", "three"]);
+    server.apply_config(&config).unwrap();
+    let key = |name: &str| server.accounts.info(name).map(|i| i.key);
+    let keys = ["bob", "eve"].map(|name| (name, key(name).unwrap()));
+    let mut looks = 0;
+    std::thread::scope(|threads| {
+        let reading = threads.spawn(|| server.apply_config(&config).unwrap());
+        while !reading.is_finished() {
+            for (name, made) in keys {
+                server.remember_account_channels(name, made, vec!["#here".to_owned()]);
+                let left = server.take_account_channels(name, made);
+                assert_eq!(left, ["#here"], "{name} after {looks}");
+            }
+            looks += 1;
+        }
+    });
+    assert!(looks > 1, "{looks}");
+    // A configuration that is not accepted takes none away, either.
+    let mut broken = rejoin_config(&["eve", "one"]);
+    broken.accounts[1].scram = Some("broken".to_owned());
+    assert!(server.apply_config(&broken).is_err());
+    assert_eq!(keys.map(|(name, _)| key(name)), keys.map(|k| Some(k.1)));
+    // One of the configuration goes before a registered one, which is back
+    // once that is gone.
+    server.apply_config(&rejoin_config(&["bob"])).unwrap();
+    assert!(!server.accounts.is_managed("bob") && !server.accounts.exists("eve"));
+    server.apply_config(&rejoin_config(&[])).unwrap();
+    assert!(server.accounts.is_managed("bob"));
+    assert_eq!(key("bob"), Some(keys[0].1));
+}
+
 #[tokio::test]
 async fn a_batch_reaches_the_sender_s_other_devices_as_each_negotiated() {
     // One device of alice sends multiline batches; another reads batches,
@@ -6926,16 +7251,16 @@ async fn filehost_uploads_over_http() {
 
     // A bearer token is good only for the account it was issued to: one
     // for a missing account, or for an earlier account of the same name
-    // (another creation time), is refused.
+    // (another key), is refused.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    for (account, created_ms, status) in [("alice", 0, 201), ("alice", 5, 401), ("ghost", 0, 401)] {
+    for (account, key, status) in [("alice", 0, 201), ("alice", 5, 401), ("ghost", 0, 401)] {
         let (token, _) = ctx
             .server
             .web_tokens
-            .issue(account, created_ms, now)
+            .issue(account, key.into(), now)
             .unwrap();
         let bearer = format!("Bearer {token}");
         let got = request(
@@ -7218,6 +7543,56 @@ async fn obby_uploads_with_a_token_for_uploads_only() {
     assert_eq!(post(&bearer, &form).await.status, 401);
 }
 
+/// A token is for the account that asked for it, not for another one of the
+/// name, even if both were registered at the same time.
+#[tokio::test]
+async fn a_web_token_does_not_pass_to_the_next_account_of_the_name() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context();
+    let tmp = tempfile::tempdir().unwrap();
+    let optional = ferrixd::config::UploadEncryption::Optional;
+    let base = upload_server(&ctx, tmp.path(), optional).await;
+    let mut zoe = Conn::spawn(ctx.clone(), 9992);
+    zoe.register_caps("zoe", "standard-replies").await;
+    zoe.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
+    zoe.expect("REGISTER").await;
+    zoe.send("TOKEN GENERATE FILEHOST").await;
+    let line = zoe.expect("TOKEN GENERATE FILEHOST").await;
+    let bearer = format!("Bearer {}", line.trim_end().rsplit_once(':').unwrap().1);
+    zoe.send("ACCOUNT TOKEN").await;
+    let line = zoe.expect(" TOKEN ").await;
+    let (_, rest) = line.split_once(" TOKEN ").unwrap();
+    let whole = format!("Bearer {}", rest.split(' ').nth(1).unwrap());
+    let ask = async |method: &str, url: &str, auth: &str| {
+        let headers = [("Authorization", auth), ("Content-Type", "image/png")];
+        let body = (method == "POST").then_some(&b"png"[..]);
+        request(method, url, &headers, body, Limits::default())
+            .await
+            .unwrap()
+    };
+    let upload = format!("{base}/upload");
+    let mut files = Vec::new();
+    for _ in 0..2 {
+        let sent = ask("POST", &upload, &bearer).await;
+        assert_eq!(sent.status, 201);
+        let location = sent.header("location").unwrap();
+        let id = location.split('/').nth(4).unwrap();
+        files.push(format!("{base}/files/{id}"));
+    }
+    assert_eq!(ask("DELETE", &files[0], &whole).await.status, 204);
+
+    // Only the record: her logout is still on its way to the connection.
+    let mut other = ctx.server.accounts.record("zoe").unwrap();
+    other.id = other.id.map(|id| id ^ 1);
+    other.updated_ms += 1;
+    assert!(ctx.server.accounts.apply_record(other, true));
+    assert_eq!(ask("POST", &upload, &bearer).await.status, 401);
+    assert_eq!(ask("POST", &upload, &whole).await.status, 401);
+    assert_eq!(ask("DELETE", &files[1], &whole).await.status, 401);
+    zoe.send("TOKEN GENERATE FILEHOST").await;
+    zoe.expect("FAIL TOKEN ACCOUNT_REQUIRED :").await;
+}
+
 #[tokio::test]
 async fn obby_is_told_that_only_encrypted_uploads_are_taken() {
     use ferrixd::netclient::{Limits, request};
@@ -7240,7 +7615,8 @@ async fn obby_is_told_that_only_encrypted_uploads_are_taken() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let (token, _) = ctx.server.web_tokens.issue("alice", 0, now).unwrap();
+    let key = ctx.server.accounts.info("alice").unwrap().key;
+    let (token, _) = ctx.server.web_tokens.issue("alice", key, now).unwrap();
     let refused = request(
         "POST",
         &format!("{base}/upload"),
@@ -9719,17 +10095,15 @@ async fn profile_saves_stay_on_the_registration_the_session_logged_in_to() {
     assert!(a.expect("761").await.contains("mine"));
 
     // A linked server dropped alice and registered her again: a newer
-    // record of another registration replaces ours while we stay logged in.
+    // record of another registration replaces ours while we are logged in.
     let mut other = ctx.server.accounts.record("alice").unwrap();
+    other.id = other.id.map(|id| id ^ 1);
     other.created_ms += 1_000;
     other.updated_ms += 1_000;
     other.profile = [("status".to_owned(), "theirs".to_owned())].into();
     other.verified = true;
-    // Through the SACCT receiver, as a linked server would deliver it.
-    assert!(
-        ctx.server
-            .apply_remote_account("alice", other.updated_ms, &other.encode_fields())
-    );
+    // Only the record: her logout is still on its way to the connection.
+    assert!(ctx.server.accounts.apply_record(other, true));
 
     a.send("METADATA * SET status :changed").await;
     let refused = a.expect("FAIL").await;
@@ -9987,7 +10361,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
             p256dh: ua.as_ref().to_vec(),
             auth: vec![5; 16],
             updated_ms: ferrixd::state::now_millis(),
-            account_created: 12_345,
+            account_created: 12_345.into(),
         },
     );
     bob.send("PRIVMSG alice :stale?").await;
@@ -10000,7 +10374,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         .accounts
         .register("dave", pw("pw"), None, None)
         .unwrap();
-    let created = ctx.server.accounts.info("dave").unwrap().created_ms;
+    let created = ctx.server.accounts.info("dave").unwrap().key;
     ctx.server.webpush.restore(
         "dave",
         ferrixd::webpush::Subscription {
@@ -10008,7 +10382,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
             p256dh: ua.as_ref().to_vec(),
             auth: vec![5; 16],
             updated_ms: ferrixd::state::now_millis(),
-            account_created: created.wrapping_sub(1),
+            account_created: (created.get() - 1).into(),
         },
     );
     let mut dave = Conn::spawn(ctx.clone(), 9934);
@@ -13205,7 +13579,7 @@ async fn a_registered_channel_keeps_its_lists_and_age() {
     let start = || {
         let ctx = test_context();
         let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
-        for record in store.load_accounts() {
+        for record in store.load_accounts().0 {
             ctx.server.accounts.restore_record(record);
         }
         ctx.server.attach_chanreg(store, records).unwrap();
@@ -15295,6 +15669,51 @@ async fn a_multiline_batch_of_a_bot_is_tagged_on_linked_servers() {
             assert_eq!(tag_names(got, "draft/multiline"), single, "{got}");
         }
     }
+}
+
+/// Whoever is logged in to an account that another one takes the place of is
+/// logged out, and so has nothing of what goes by the name.
+#[tokio::test]
+async fn a_replaced_account_ends_its_logins_only() {
+    let ctx = test_context();
+    new_account(&ctx, "bob");
+    let mut old = Conn::spawn(ctx.clone(), 9777);
+    sasl_register_caps(&mut old, "bob", pw("pw"), "standard-replies").await;
+    let deliver = |record: &ferrixd::account::AccountRecord| {
+        let fields = record.encode_fields();
+        let server = &ctx.server;
+        assert!(server.apply_remote_account("bob", record.updated_ms, &fields));
+    };
+    // A change of the same account leaves the login alone.
+    let mut other = ctx.server.accounts.record("bob").unwrap();
+    other.updated_ms += 1;
+    deliver(&other);
+    // Another one of the name, registered at the very same time.
+    other.id = Some((u64::MAX >> 1) - 1);
+    deliver(&other);
+    old.expect(" 901 ").await;
+    let key = ctx.server.accounts.info("bob").unwrap().key;
+    let registered = ctx.server.register_channel_for("#other", ("bob", key));
+    assert_eq!(registered, Some(true));
+    let mut carol = Conn::spawn(ctx.clone(), 9778);
+    carol.register("carol").await;
+    carol.send("JOIN #other").await;
+    carol.expect(" 366 ").await;
+    old.send("JOIN #other").await;
+    let joined = old.expect(" 366 ").await;
+    assert!(!joined.contains("@bob"), "{joined}");
+    old.send("NICK guest").await;
+    old.expect("NICK").await;
+
+    // A login to the new one stays, also when its record comes once more.
+    let mut new = Conn::spawn(ctx.clone(), 9779);
+    sasl_register_caps(&mut new, "bob", pw("pw"), "standard-replies").await;
+    new.send("JOIN #other").await;
+    assert!(new.expect(" 366 ").await.contains("@bob"));
+    other.updated_ms += 1;
+    deliver(&other);
+    new.send("WHOIS bob").await;
+    assert!(new.expect(" 318 ").await.contains(" 330 "));
 }
 
 /// The changes in the next `obsidianirc/cmdslist` batch.

@@ -173,7 +173,7 @@ impl Session {
             );
             return;
         }
-        let Ok(Ok(created_ms)) = registered else {
+        let Ok(Ok(key)) = registered else {
             self.fail(
                 "REGISTER",
                 "TEMPORARILY_UNAVAILABLE",
@@ -204,10 +204,10 @@ impl Session {
                             "Account created; a verification code was sent to {email}"
                         )),
                 );
-                self.spawn_code_delivery(&name, &email, code, Some(created_ms));
+                self.spawn_code_delivery(&name, &email, code, Some(key));
             }
             _ => {
-                if !self.log_in_registered("REGISTER", &name, created_ms) {
+                if !self.log_in_registered("REGISTER", &name, key) {
                     return;
                 }
                 self.send(
@@ -222,14 +222,14 @@ impl Session {
     }
 
     /// Send `code` to `email` in the background. If delivery fails the user
-    /// is told; a fresh registration (`registered`: when) is then rolled back
+    /// is told; a fresh registration (`registered`: which account it is) is then rolled back
     /// so the name is free again. (Not with `FAIL REGISTER`: clients count the answers to it.)
     fn spawn_code_delivery(
         &self,
         account: &str,
         email: &str,
         code: String,
-        registered: Option<u64>,
+        registered: Option<crate::account::AccountKey>,
     ) {
         let server = self.server.clone();
         // The user may have other devices: the answer is for this one.
@@ -253,9 +253,9 @@ impl Session {
                     "verification code delivery failed"
                 );
                 let mut verified = false;
-                if let Some(created_ms) = registered {
+                if let Some(key) = registered {
                     // Only that one, and not if its code came all the same.
-                    let same = |r: &AccountRecord| r.created_ms == created_ms;
+                    let same = |r: &AccountRecord| r.key() == key;
                     server.drop_account_if(&message.account, |r| same(r) && !r.verified);
                     let now = server.accounts.record(&message.account);
                     verified = now.is_some_and(|r| same(&r) && r.verified);
@@ -304,13 +304,13 @@ impl Session {
         let mut found = None;
         let checked = self.with_auth_slot(|this| {
             let record = this.server.accounts.record(account);
-            let created_ms = record.as_ref().map_or(0, |r| r.created_ms);
+            let key = record.as_ref().map(crate::account::AccountRecord::key);
             let pending = record.and_then(|r| r.pending);
             let valid = pending.as_ref().is_some_and(|p| {
                 p.expires_ms > state::now_millis() && verify::code_matches(code, &p.code_hash)
             });
             if valid {
-                found = Some((created_ms, pending));
+                found = Some((key.unwrap_or_default(), pending));
             } else {
                 this.verify_failures += 1;
                 this.count_source_failure();
@@ -328,7 +328,7 @@ impl Session {
                 "Invalid or expired verification code",
             );
         };
-        let Some((created_ms, pending)) = found else {
+        let Some((key, pending)) = found else {
             invalid(self);
             return;
         };
@@ -338,7 +338,7 @@ impl Session {
         let registration = new_email.is_none();
         // (The code was for the account that had the name then.)
         let verified = self.server.accounts.try_update_managed(account, |r| {
-            if r.created_ms != created_ms {
+            if r.key() != key {
                 return false;
             }
             r.verified = true;
@@ -360,7 +360,7 @@ impl Session {
         self.server.sync_account(&shown);
         tracing::info!(event = "account.verified", account = %shown, "account verified");
         if registration && self.account().is_none() {
-            if !self.log_in_registered("VERIFY", &shown, created_ms) {
+            if !self.log_in_registered("VERIFY", &shown, key) {
                 return;
             }
             self.send(
@@ -448,7 +448,7 @@ impl Session {
         }
         let record = self.server.accounts.record(account);
         if let Some(record) = record.filter(|r| r.verified)
-            && let Some(email) = record.email
+            && let Some(email) = record.email.clone()
         {
             let policy = self.server.registration.config();
             let folded = self.server.fold(account);
@@ -456,7 +456,7 @@ impl Session {
                 self.server
                     .registration
                     .resets
-                    .issue(&folded, record.created_ms, code)
+                    .issue(&folded, record.key(), code)
             });
             if let Some(code) = code {
                 tracing::info!(event = "account.reset_requested", account = %record.display, peer = %self.peer, "password reset code requested");
@@ -510,7 +510,7 @@ impl Session {
             );
             return;
         }
-        let Some(created_ms) = valid else {
+        let Some(key) = valid else {
             self.fail(
                 "ACCOUNT",
                 "INVALID_CODE",
@@ -519,19 +519,19 @@ impl Session {
             );
             return;
         };
-        if self.account_set_password(account, new, &PasswordProof::Reset { created_ms }) {
+        if self.account_set_password(account, new, &PasswordProof::Reset { key }) {
             self.server.registration.resets.spend(&folded);
             tracing::info!(event = "account.password_reset", account = %account, peer = %self.peer, "password reset by e-mail");
         }
     }
 
-    /// Log this client out if its account was dropped or replaced and that
-    /// is still the login it has (see [`state::ClientEntry::force_logout_if`]).
+    /// Log this client out if its account was dropped or replaced and that is
+    /// still the login it has (see [`state::ClientEntry::force_logout_if`]).
     pub(crate) fn apply_forced_logout(&mut self) {
         if !self.entry.take_forced_logout() {
             return;
         }
-        self.account_created_ms = None;
+        self.account_key = None;
         self.announce_account(None);
         let (nick, user, host) = self.identity();
         self.numeric(
@@ -574,11 +574,11 @@ impl Session {
         {
             // Log out of the web endpoints: every token this registration of
             // the account holds ends (not those of a later one of the name).
-            if let Some(created_ms) = self.account_created_ms {
+            if let Some(key) = self.account_key {
                 let server = &self.server;
                 server
                     .web_tokens
-                    .revoke_registration(&server.fold(&account), created_ms, |a| server.fold(a));
+                    .revoke_registration(&server.fold(&account), key, |a| server.fold(a));
             }
             self.note(
                 "ACCOUNT",
@@ -593,11 +593,11 @@ impl Session {
             // Only for the account this connection logged in to: if it was
             // dropped and its name registered again, this login does not
             // speak for the new account.
-            let Some(created_ms) = self.account_created_ms.filter(|c| {
+            let Some(key) = self.account_key.filter(|c| {
                 self.server
                     .accounts
                     .info(&account)
-                    .is_some_and(|i| i.verified && i.created_ms == *c)
+                    .is_some_and(|i| i.verified && i.key == *c)
             }) else {
                 self.fail(
                     "ACCOUNT",
@@ -612,7 +612,7 @@ impl Session {
                 .web_tokens
                 // Keyed by the folded name: a case-only rename of the
                 // account must not open a second quota.
-                .issue(&self.server.fold(&account), created_ms, state::now_millis())
+                .issue(&self.server.fold(&account), key, state::now_millis())
             {
                 Ok((token, expires)) => {
                     // Without standard-replies the NOTE becomes a NOTICE
@@ -743,12 +743,12 @@ impl Session {
         let url = host.upload_url();
         // As for `ACCOUNT TOKEN`: only for the account this connection
         // logged in to, not for a later one of the same name.
-        let login = self.account().zip(self.account_created_ms);
-        let Some((account, created_ms)) = login.filter(|(account, created_ms)| {
+        let login = self.account().zip(self.account_key);
+        let Some((account, key)) = login.filter(|(account, key)| {
             self.server
                 .accounts
                 .info(account)
-                .is_some_and(|i| i.verified && i.created_ms == *created_ms)
+                .is_some_and(|i| i.verified && i.key == *key)
         }) else {
             self.fail(
                 "TOKEN",
@@ -760,7 +760,7 @@ impl Session {
         };
         match self.server.web_tokens.issue_scoped(
             &self.server.fold(&account),
-            created_ms,
+            key,
             state::now_millis(),
             crate::passkey::TokenScope::Upload,
         ) {
@@ -788,13 +788,13 @@ impl Session {
                 // Only for the account this connection logged in to (not a
                 // later one registered under the same name).
                 // (Checked again under the account's lock when issuing.)
-                let current = self.account_created_ms.filter(|&c| {
+                let current = self.account_key.filter(|&c| {
                     self.server
                         .accounts
                         .info(account)
-                        .is_some_and(|i| i.verified && i.created_ms == c)
+                        .is_some_and(|i| i.verified && i.key == c)
                 });
-                let Some(created_ms) = current else {
+                let Some(key) = current else {
                     self.fail(
                         "ACCOUNT",
                         "ACCOUNT_REQUIRED",
@@ -815,17 +815,17 @@ impl Session {
                 // Issuing, saving and a rollback are one step for link
                 // bursts and announcements: none sends the unsaved token.
                 let io = self.server.account_io_guard();
-                match self.server.accounts.issue_login_token(
-                    account,
-                    created_ms,
-                    state::now_millis(),
-                ) {
+                match self
+                    .server
+                    .accounts
+                    .issue_login_token(account, key, state::now_millis())
+                {
                     Ok(issued) => {
                         // A token is only handed out once it is stored: an
                         // isolated server that restarts must still know it.
                         if !self.server.persist_account_holding_held(
                             account,
-                            created_ms,
+                            key,
                             &issued.entry.hash,
                         ) {
                             self.server.accounts.withdraw_login_token(account, &issued);
@@ -843,7 +843,7 @@ impl Session {
                         // A revocation that came in meanwhile (here or from a
                         // linked server) already ended it: say so.
                         let held = self.server.accounts.record(account).is_some_and(|r| {
-                            r.created_ms == created_ms
+                            r.key() == key
                                 && r.login_tokens.iter().any(|t| t.hash == issued.entry.hash)
                         });
                         if !held {
@@ -901,9 +901,9 @@ impl Session {
                     return;
                 }
                 // Only for the registration this connection logged in to.
-                let revoked = self.account_created_ms.and_then(|created_ms| {
-                    self.server.revoke_login_tokens(account, token, created_ms)
-                });
+                let revoked = self
+                    .account_key
+                    .and_then(|key| self.server.revoke_login_tokens(account, token, key));
                 let Some(persisted) = revoked else {
                     self.fail(
                         "ACCOUNT",
@@ -1130,9 +1130,9 @@ impl Session {
             PasswordProof::Current(checked) => {
                 accounts.change_password_if(account, new, Some(checked))
             }
-            PasswordProof::Reset { created_ms } => {
+            PasswordProof::Reset { key } => {
                 accounts.change_password_where(account, new, |r| {
-                    let ours = r.verified && r.created_ms == created_ms;
+                    let ours = r.verified && r.key() == key;
                     if ours {
                         // Later than any other, whatever the clocks say.
                         r.reset_ms = state::now_millis().max(r.reset_ms + 1);
@@ -1169,10 +1169,10 @@ impl Session {
             return false;
         };
         if matches!(proof, PasswordProof::Reset { .. }) {
-            self.server.logout_local_sessions(account);
+            self.server.logout_ended_sessions(account, Some(set.key()));
         }
         self.server.announce_account(account);
-        self.server.revoke_web_tokens_of(account, set.created_ms());
+        self.server.revoke_web_tokens_of(account, set.key());
         if !saved {
             // In effect here (old tokens stay revoked), but not on disk: a
             // restart would bring back the old password and its tokens.
@@ -1285,7 +1285,7 @@ impl Session {
                     }
                 };
                 let encoded = challenge.b64();
-                let Some(created_ms) = self.account_created_ms else {
+                let Some(key) = self.account_key else {
                     self.fail("ACCOUNT", "TEMPORARILY_UNAVAILABLE", &[account], "Try again");
                     return;
                 };
@@ -1293,7 +1293,7 @@ impl Session {
                     challenge,
                     data: String::new(),
                     account: self.server.fold(account),
-                    created_ms,
+                    key,
                     user_handle: handle.clone(),
                 });
                 self.note(
@@ -1329,16 +1329,16 @@ impl Session {
                 let folded = self.server.fold(account);
                 // The challenge must come from this login, to this very
                 // account (not an earlier one of the same name).
-                let current = self.server.accounts.info(account).map(|i| i.created_ms);
-                let login = self.account_created_ms;
+                let current = self.server.accounts.info(account).map(|i| i.key);
+                let login = self.account_key;
                 let Some(crate::session::PasskeyEnrolment {
                     challenge,
                     data,
-                    created_ms,
+                    key,
                     user_handle,
                     ..
                 }) = self.passkey_reg.take().filter(|r| {
-                    r.account == folded && current == Some(r.created_ms) && login == Some(r.created_ms)
+                    r.account == folded && current == Some(r.key) && login == Some(r.key)
                 })
                 else {
                     self.fail("ACCOUNT", "PASSKEY_NO_CHALLENGE", &[account], "Request a challenge first");
@@ -1384,7 +1384,7 @@ impl Session {
                 // never log in, so the challenge is stale.
                 let (mut full, mut too_big, mut stale) = (false, false, false);
                 self.server.accounts.update_managed(account, |r| {
-                    if r.created_ms != created_ms
+                    if r.key() != key
                         || r.user_handle.as_deref() != Some(user_handle.as_str())
                     {
                         stale = true;
@@ -1446,7 +1446,7 @@ impl Session {
                 // Only for the account this connection logged in to (not a
                 // later account of the same name). What changed is kept, so
                 // a failed save undoes exactly this change.
-                let login = self.account_created_ms;
+                let login = self.account_key;
                 let (mut found, mut other_account, mut too_big) = (false, false, false);
                 let mut old_name: Option<String> = None;
                 let mut removed: Option<passkey::Credential> = None;
@@ -1456,7 +1456,7 @@ impl Session {
                 // bursts: none sends the unsaved state.
                 let io = self.server.account_io_guard();
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
-                    if login != Some(r.created_ms) {
+                    if login != Some(r.key()) {
                         other_account = true;
                         return;
                     }
@@ -1507,7 +1507,7 @@ impl Session {
                 // or newer record may have won meanwhile: nothing to save
                 // or undo then, and its upload tokens stay).
                 let shows_change = |r: &crate::account::AccountRecord| {
-                    login == Some(r.created_ms)
+                    login == Some(r.key())
                         && match &old_name {
                             Some(_) => r.passkeys.iter().any(|c| c.id == id && c.name == new_name),
                             None => !r.passkeys.iter().any(|c| c.id == id),
@@ -1528,7 +1528,7 @@ impl Session {
                 if !stored {
                     self.server.accounts.update_managed_at(account, |r, rev| {
                         // Only into the registration it came from.
-                        if login != Some(r.created_ms) {
+                        if login != Some(r.key()) {
                             return false;
                         }
                         if let Some(name) = old_name {
@@ -1559,8 +1559,8 @@ impl Session {
                 if rename {
                     self.note("ACCOUNT", "PASSKEY_RENAMED", &[account, shown], "Passkey renamed");
                 } else {
-                    if let Some(created_ms) = login {
-                        self.server.revoke_web_tokens_of(account, created_ms);
+                    if let Some(key) = login {
+                        self.server.revoke_web_tokens_of(account, key);
                     }
                     self.note("ACCOUNT", "PASSKEY_REMOVED", &[account, shown], "Passkey removed");
                 }
@@ -1579,8 +1579,8 @@ impl Session {
     /// logged in to (checked under the account's lock); an operator's
     /// `ACCOUNT SET … CERT` applies to the account as it is.
     fn account_cert(&mut self, account: &str, args: &[&str], self_service: bool) {
-        let login = self.account_created_ms;
-        let mine = move |created_ms: u64| !self_service || login == Some(created_ms);
+        let login = self.account_key;
+        let mine = move |key: crate::account::AccountKey| !self_service || login == Some(key);
         let action = args.first().map(|a| a.to_ascii_uppercase());
         match action.as_deref() {
             Some("LIST") | None => {
@@ -1641,7 +1641,7 @@ impl Session {
                 // A refused addition leaves the record and its clock alone,
                 // so an empty edit never outranks a peer's real one.
                 let added = self.server.accounts.try_update_managed(account, |r| {
-                    if !mine(r.created_ms) {
+                    if !mine(r.key()) {
                         other_account = true;
                         false
                     } else if r.fingerprints.len() >= MAX_FINGERPRINTS {
@@ -1710,12 +1710,13 @@ impl Session {
                 };
                 let (mut found, mut other_account) = (false, false);
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                let (mut prev_floor, mut registration) = (TokenState::default(), 0);
+                let (mut prev_floor, mut registration) =
+                    (TokenState::default(), crate::account::AccountKey::default());
                 // The removal, its save and a rollback are one step for
                 // link bursts: none sends the unsaved state.
                 let io = self.server.account_io_guard();
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
-                    if !mine(r.created_ms) {
+                    if !mine(r.key()) {
                         other_account = true;
                         return;
                     }
@@ -1727,7 +1728,7 @@ impl Session {
                         // tokens on every server.
                         cleared_tokens = r.login_tokens.clone();
                         prev_floor = TokenState::of(r);
-                        registration = r.created_ms;
+                        registration = r.key();
                         crate::account::void_login_tokens(r);
                         prev_floor.voided = (r.tokens_floor_ms, r.tokens_gen);
                     }
@@ -1753,7 +1754,7 @@ impl Session {
                     return;
                 }
                 let Some(stored) = self.server.persist_account_held_if(account, |r| {
-                    r.created_ms == registration && !r.fingerprints.contains(&fp)
+                    r.key() == registration && !r.fingerprints.contains(&fp)
                 }) else {
                     // A linked server's replacement or newer record won
                     // meanwhile: not this change, and not its tokens.
@@ -1769,7 +1770,7 @@ impl Session {
                 if !stored {
                     self.server.accounts.update_managed_at(account, |r, rev| {
                         // Only into the registration it came from.
-                        if r.created_ms == registration && !r.fingerprints.contains(&fp) {
+                        if r.key() == registration && !r.fingerprints.contains(&fp) {
                             r.fingerprints.push(fp.clone());
                             restore_tokens(r, cleared_tokens, prev_floor, revision, rev);
                         }
@@ -1899,7 +1900,7 @@ enum PasswordProof<'a> {
     /// The user gave the current one.
     Current(&'a crate::account::CheckedPassword),
     /// The user gave a reset code, issued for the registration created then.
-    Reset { created_ms: u64 },
+    Reset { key: crate::account::AccountKey },
     /// An operator sets it.
     Operator,
 }

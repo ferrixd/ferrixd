@@ -78,10 +78,9 @@ pub struct Subscription {
     pub auth: Vec<u8>,
     /// Last registration (epoch ms).
     pub updated_ms: u64,
-    /// Creation time of the account it was registered for (0 for an
-    /// account from the configuration): identifies that account, so a
+    /// The account it was registered for, so that a
     /// later account of the same name never receives its pushes.
-    pub account_created: u64,
+    pub account_created: crate::account::AccountKey,
 }
 
 impl Subscription {
@@ -545,7 +544,7 @@ impl WebPush {
             p256dh,
             auth,
             updated_ms: now_ms.max(previous.saturating_add(1)),
-            account_created: 0,
+            account_created: crate::account::AccountKey::default(),
         })
     }
 

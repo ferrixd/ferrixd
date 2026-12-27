@@ -112,6 +112,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verified all the same. The same went for registrations that nobody completed in time.
 - **Nobody is told that they are logged in to an account that was deleted a moment ago.**
   The login fails now. Before, they were logged in and out again.
+- **A new account no longer joins the channels of a deleted one.** With `[multiclient]
+  rejoin = true`, whoever registered the name of a deleted account was put into the
+  channels that one had been in, secret ones included. The channels are now deleted
+  with the account, and noted for that one account instead of for its name. The
+  database gets a new column by itself, and an older server can go on with it. What an
+  older version stored counts once more, as it does not say which account it is of.
+- **Two accounts of one name are never taken for the same one.** Servers told them apart
+  by the time they were registered. If two servers that were not linked registered a name
+  in the same millisecond, both accounts lived on, each server with its own password, and
+  a login to one counted as a login to the other. A new account now gets a random number
+  as well, and once the servers are linked, all of them keep the same one of the two.
+  Whoever is logged in to the other one is logged out; until now such a login went on,
+  with the rights of the account that took its place.
+  Nor does the deletion of one, arriving late from another server, delete the other.
+  Accounts from before 1.17 have no such number, and an older server in the network does
+  not pass it on when it is linked: for those, the time decides as before.
+- **A login is to the account whose credentials were checked.** Whoever began a SCRAM
+  login and finished it only after the account was deleted and its name registered again
+  was logged in to the new account with the old password. The old password also still
+  worked for a login begun before it was changed. Such a login now fails. And a session
+  that is to be logged out, as its account is gone, stays logged in if it has logged in
+  to another one by then.
+- **`REHASH` no longer takes accounts away for a moment.** While the configuration was
+  read again, no account existed until the passwords in it were hashed: logins failed
+  then, and with `[multiclient] rejoin` a user who left lost its channels. If the
+  configuration was refused, or the database could not be read, self-registered accounts
+  stayed away until the next `REHASH`; without `[persistence]` they always did. Now
+  accounts are exchanged one by one, and a registered one goes on unless the
+  configuration has its name. The log says when stored accounts cannot be read
+  (`account.load_failed`).
 
 ## [1.16.1] — 2026-12-24
 
