@@ -482,6 +482,7 @@ pub async fn serve<S>(
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 ctx.server.metrics.commands.observe(label, micros);
                 session.end_label();
+                session.sync_commands();
                 // A reply larger than the SendQ goes out as the
                 // client reads it; one that cannot drain in time
                 // ends the connection like any SendQ overflow.

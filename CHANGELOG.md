@@ -34,6 +34,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `TOKEN GENERATE FILEHOST` (15 minutes, for uploads only), and takes the form
   uploads that Obby sends. Obby cannot encrypt files the way ferrixd asks for, so it
   needs `encryption = "optional"`.
+- **Clients learn which commands they can use** (#301). With
+  `obsidianirc/cmdslist` and `batch`, the server lists them after the welcome and
+  sends the changes when an operator status, the configuration or a runtime setting
+  changes them. The web client completes `/quote` with them and does not suggest its
+  own commands that the server does not offer.
 
 ### Changed
 
