@@ -49,6 +49,20 @@ describe('the steps of a bot', () => {
     expect(channel.lines.peek().filter((l) => l.kind !== 'join')).toHaveLength(1);
   });
 
+  it('let go of the ones that are not kept', () => {
+    const { says, chat, channel } = setup();
+    const line = channel.lines.peek().find((l) => l.kind === 'privmsg')!;
+    const scope = new Scope();
+    const el = stepsOf(scope, chat, channel, line);
+    const dispose = vi.spyOn(Scope.prototype, 'dispose');
+    for (let i = 0; i < 103; i++) says({ ...start, id: `x${i}` });
+    expect(el.children).toHaveLength(100);
+    expect(dispose).toHaveBeenCalledTimes(3);
+    scope.dispose();
+    expect(dispose).toHaveBeenCalledTimes(104);
+    dispose.mockRestore();
+  });
+
   it('end with the answer', () => {
     const { says, show, feed, channel } = setup();
     says(start);

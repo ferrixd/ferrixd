@@ -343,7 +343,11 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
                     value,
                     lost,
                 }) => (target, Some(value), Some(lost)),
-                Some(Answer::Gone) => return,
+                Some(Answer::Late(target)) => (target, None, None),
+                Some(Answer::Gone) => {
+                    warn!(%plugin, "ferrix.bot_say: the user the workflow was for is not there");
+                    return;
+                }
             };
             for line in lines {
                 let tag = match &first {
@@ -549,6 +553,21 @@ impl People for Server {
     fn nick_of(&self, uid: &str) -> Option<String> {
         self.nick_of_uid(uid)
     }
+
+    fn channel_of(&self, target: &str) -> Option<bottools::Channel> {
+        let (_, name) = crate::command::split_status(self, target);
+        let prefix = target.strip_suffix(name).unwrap_or_default();
+        let channel = self.find_channel(&self.fold(name))?;
+        Some((prefix.to_owned(), Arc::downgrade(&channel)))
+    }
+
+    fn name_of(&self, (prefix, channel): &bottools::Channel) -> Option<String> {
+        let channel = channel.upgrade()?;
+        let name = channel.data.lock().name.clone();
+        // Not one that is gone and has a successor of the same name.
+        let now = self.find_channel(&self.fold(&name))?;
+        Arc::ptr_eq(&now, &channel).then(|| format!("{prefix}{name}"))
+    }
 }
 
 /// Send a report about a workflow to `target`.
@@ -616,7 +635,7 @@ fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<St
         else {
             continue;
         };
-        let Some(place) = workflows.place(&signal) else {
+        let Some(place) = workflows.place(&signal, &**server) else {
             continue;
         };
         let place = crate::command::split_status(server, place).1.to_owned();

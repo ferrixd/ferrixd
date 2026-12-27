@@ -276,7 +276,10 @@ server ends one with `failed` after ten minutes without a report or a decision.
 
 A workflow whose `target` is a nick belongs to that user. If they change their nick,
 the server sends the steps and the answer to the new one; go on using the `target` you
-began with. If they leave, nobody gets them.
+began with. If they leave, nobody gets them. The same goes for a channel that gets
+another name. An answer that comes after the end of its workflow is sent without
+steps, to the same user or channel; one to a nick with an unknown `workflow` is not
+sent.
 
 Decisions of users come to `ferrix_on_bot_action`:
 
