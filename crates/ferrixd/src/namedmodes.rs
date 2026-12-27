@@ -138,7 +138,10 @@ impl<'a> Request<'a> {
             };
             if sign == ' ' {
                 if mode.kind == Kind::List {
-                    request.lists.push(mode.letter);
+                    // (Once is enough.)
+                    if !request.lists.contains(&mode.letter) {
+                        request.lists.push(mode.letter);
+                    }
                 } else {
                     request.problems.push(Problem::NeedsSign(name));
                 }
@@ -245,7 +248,7 @@ mod tests {
                 "-limit=5",
                 "+op",
                 "secret",
-                "+nonsense=1 invex",
+                "+nonsense=1 invex invex",
             ],
         );
         assert_eq!(r.flags, "+m-k+b-l");

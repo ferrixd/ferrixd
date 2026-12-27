@@ -11651,6 +11651,19 @@ async fn modes_have_names_for_clients_that_ask_for_them() {
         "{seen}"
     );
 
+    // A mode that may go without a parameter does not take that of the next.
+    for (command, change) in [
+        ("-key +op=bob", "-k+o * bob"),
+        ("-key=other -voice=bob", "-kv * bob"),
+        ("-limit -key +limit=5 +ban=*!*@y", "-lk+lb * 5 *!*@y"),
+    ] {
+        reply(&mut a, "PROP #m +key=k -op=bob +voice=bob").await;
+        b.sync().await;
+        reply(&mut a, &format!("PROP #m {command}")).await;
+        let seen = b.sync().await;
+        assert!(seen.contains(&format!(" MODE #m {change}\r\n")), "{seen}");
+    }
+
     // What is set, without the key itself.
     reply(&mut a, "PROP #m +key=secret").await;
     let seen = reply(&mut a, "PROP #m").await;
