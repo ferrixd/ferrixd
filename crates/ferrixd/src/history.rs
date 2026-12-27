@@ -1079,6 +1079,20 @@ fn take_first_after(
     page
 }
 
+/// Whether a `TAGMSG` with these client tags is kept in the history: one with
+/// a reaction, its withdrawal or `+draft/persist`, but nothing that looks for
+/// commands of bots or calls one. The steps of a bot are not kept even with
+/// `+draft/persist`: they would push messages out.
+#[must_use]
+pub fn tags_are_kept(tags: &str) -> bool {
+    !crate::botcmds::is_momentary(tags)
+        && tags.split(';').any(|tag| match tag.split('=').next() {
+            Some("+draft/react" | "+draft/unreact") => true,
+            Some("+draft/persist") => !crate::bottools::is_in(tags),
+            _ => false,
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

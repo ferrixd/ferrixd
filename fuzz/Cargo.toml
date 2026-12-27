@@ -68,6 +68,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bot_cmds"
+path = "fuzz_targets/bot_cmds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "multipart"
 path = "fuzz_targets/multipart.rs"
 test = false
