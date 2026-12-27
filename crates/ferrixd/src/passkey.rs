@@ -235,12 +235,12 @@ impl Passkeys {
 /// Short-lived bearer tokens for the web endpoints (`ACCOUNT TOKEN`): a
 /// session that logged in without a password (passkey, certificate) still
 /// needs to authenticate uploads. Only a SHA-256 of each token is kept,
-/// with the account and its creation time (so a token never outlives the
+/// with the account and which one of its name it is (so a token never outlives the
 /// account it was issued for, even if the name is registered again).
 #[derive(Debug, Default)]
 pub struct WebTokens {
     tokens: dashmap::DashMap<[u8; 32], WebToken>,
-    /// Each registration's tokens (account, creation time) in the order
+    /// Each registration's tokens in the order
     /// they were issued. Its lock serializes [`WebTokens::issue`]: the
     /// per-account count, the eviction and the insert must be one step, or
     /// parallel logins overshoot the limit.
@@ -248,14 +248,16 @@ pub struct WebTokens {
 }
 
 /// Token digests per registration and scope, oldest first.
-type IssueIndex =
-    std::collections::HashMap<(String, u64, TokenScope), std::collections::VecDeque<[u8; 32]>>;
+type IssueIndex = std::collections::HashMap<
+    (String, crate::account::AccountKey, TokenScope),
+    std::collections::VecDeque<[u8; 32]>,
+>;
 
 /// A live token, kept under its digest.
 #[derive(Debug, Clone)]
 struct WebToken {
     account: String,
-    created_ms: u64,
+    key: crate::account::AccountKey,
     expires_ms: u64,
     scope: TokenScope,
 }
@@ -301,7 +303,7 @@ pub const MAX_TOKENS_PER_ACCOUNT: usize = 8;
 
 impl WebTokens {
     /// Issue a token for `account` (its folded name: the per-account limit
-    /// counts by it), created at `created_ms`: (token, expiry ms).
+    /// counts by it), `key`: (token, expiry ms).
     ///
     /// # Errors
     ///
@@ -309,10 +311,10 @@ impl WebTokens {
     pub fn issue(
         &self,
         account: &str,
-        created_ms: u64,
+        key: crate::account::AccountKey,
         now_ms: u64,
     ) -> Result<(String, u64), PasskeyError> {
-        self.issue_scoped(account, created_ms, now_ms, TokenScope::Account)
+        self.issue_scoped(account, key, now_ms, TokenScope::Account)
     }
 
     /// [`WebTokens::issue`] for a token of `scope`. Each scope has its own
@@ -325,7 +327,7 @@ impl WebTokens {
     pub fn issue_scoped(
         &self,
         account: &str,
-        created_ms: u64,
+        key: crate::account::AccountKey,
         now_ms: u64,
         scope: TokenScope,
     ) -> Result<(String, u64), PasskeyError> {
@@ -334,9 +336,9 @@ impl WebTokens {
         // One account holds a few live tokens at most: a new one replaces its
         // oldest (by issue order, not expiry, which a clock step can
         // reorder), so no account can use up the shared pool. Counted per
-        // registration: a request of an account dropped meanwhile (a stale
-        // creation time) never evicts a token of the one registered since.
-        let owner = (account.to_owned(), created_ms, scope);
+        // registration: a request of an account dropped meanwhile (another
+        // key) never evicts a token of the one registered since.
+        let owner = (account.to_owned(), key, scope);
         // Expired digests leave the pool along with the index, so dead
         // tokens do not pile up until the pool is full.
         let held = index.get_mut(&owner).map_or(0, |mine| {
@@ -372,39 +374,43 @@ impl WebTokens {
             }
         }
         let expires = now_ms + scope.ttl_ms();
-        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         self.tokens.insert(
-            key,
+            digest,
             WebToken {
                 account: account.to_owned(),
-                created_ms,
+                key,
                 expires_ms: expires,
                 scope,
             },
         );
-        mine.push_back(key);
+        mine.push_back(digest);
         Ok((token, expires))
     }
 
-    /// The account a live token belongs to, and that account's creation
-    /// time when the token was issued. `None` too for a token that is only
+    /// The account a live token belongs to, and which one of
+    /// the name it is. `None` too for a token that is only
     /// for uploads (see [`WebTokens::check_for`]).
     #[must_use]
-    pub fn check(&self, token: &str) -> Option<(String, u64)> {
+    pub fn check(&self, token: &str) -> Option<(String, crate::account::AccountKey)> {
         self.check_for(token, TokenScope::Account)
     }
 
     /// [`WebTokens::check`] for a request that needs `scope`: a token of the
     /// whole account covers uploads too, one for uploads nothing else.
     #[must_use]
-    pub fn check_for(&self, token: &str, scope: TokenScope) -> Option<(String, u64)> {
-        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    pub fn check_for(
+        &self,
+        token: &str,
+        scope: TokenScope,
+    ) -> Option<(String, crate::account::AccountKey)> {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let now = crate::state::now_millis();
         self.tokens
-            .get(&key)
+            .get(&digest)
             .filter(|t| t.expires_ms > now)
             .filter(|t| t.scope == scope || t.scope == TokenScope::Account)
-            .map(|t| (t.account.clone(), t.created_ms))
+            .map(|t| (t.account.clone(), t.key))
     }
 
     /// Revoke every token of `account` (logout everywhere, account drop).
@@ -423,15 +429,15 @@ impl WebTokens {
     }
 
     /// Revoke the tokens of one registration of an account: those issued
-    /// to the account named `account_folded` created at `created_ms`.
+    /// to the account named `account_folded` `key`.
     pub fn revoke_registration(
         &self,
         account_folded: &str,
-        created_ms: u64,
+        key: crate::account::AccountKey,
         fold: impl Fn(&str) -> String,
     ) {
         self.tokens
-            .retain(|_, t| t.created_ms != created_ms || fold(&t.account) != account_folded);
+            .retain(|_, t| t.key != key || fold(&t.account) != account_folded);
         self.forget_revoked();
     }
 }
@@ -1298,10 +1304,10 @@ mod tests {
         let tokens = WebTokens::default();
         let now = crate::state::now_millis();
         let first: Vec<String> = (0..MAX_TOKENS_PER_ACCOUNT as u64)
-            .map(|i| tokens.issue("alice", 1, now + i).unwrap().0)
+            .map(|i| tokens.issue("alice", 1.into(), now + i).unwrap().0)
             .collect();
-        let newest = tokens.issue("alice", 1, now + 100).unwrap().0;
-        tokens.issue("bob", 1, now).unwrap();
+        let newest = tokens.issue("alice", 1.into(), now + 100).unwrap().0;
+        tokens.issue("bob", 1.into(), now).unwrap();
         assert!(tokens.check(&first[0]).is_none(), "oldest replaced");
         assert!(tokens.check(&first[1]).is_some());
         assert!(tokens.check(&newest).is_some());
@@ -1312,9 +1318,9 @@ mod tests {
     fn an_upload_token_is_short_lived_and_only_for_uploads() {
         let tokens = WebTokens::default();
         let now = crate::state::now_millis();
-        let whole = tokens.issue("alice", 1, now).unwrap().0;
+        let whole = tokens.issue("alice", 1.into(), now).unwrap().0;
         let (upload, expires) = tokens
-            .issue_scoped("alice", 1, now, TokenScope::Upload)
+            .issue_scoped("alice", 1.into(), now, TokenScope::Upload)
             .unwrap();
         assert_eq!(expires, now + UPLOAD_TOKEN_TTL_MS);
         assert!(tokens.check(&upload).is_none());
@@ -1323,7 +1329,7 @@ mod tests {
         // They have a limit of their own.
         for _ in 0..=MAX_UPLOAD_TOKENS_PER_ACCOUNT {
             tokens
-                .issue_scoped("alice", 1, now, TokenScope::Upload)
+                .issue_scoped("alice", 1.into(), now, TokenScope::Upload)
                 .unwrap();
         }
         assert!(tokens.check(&whole).is_some());
@@ -1331,13 +1337,13 @@ mod tests {
         assert_eq!(tokens.tokens.len(), MAX_UPLOAD_TOKENS_PER_ACCOUNT + 1);
         // All of a large batch are there when its first upload begins.
         let batch: Vec<String> = (0..200)
-            .map(|_| tokens.issue_scoped("bob", 1, now, TokenScope::Upload))
+            .map(|_| tokens.issue_scoped("bob", 1.into(), now, TokenScope::Upload))
             .map(|issued| issued.unwrap().0)
             .collect();
         let live = |token: &String| tokens.check_for(token, TokenScope::Upload).is_some();
         assert!(batch.iter().all(live));
-        tokens.revoke_registration("bob", 1, str::to_owned);
-        tokens.revoke_registration("alice", 1, str::to_owned);
+        tokens.revoke_registration("bob", 1.into(), str::to_owned);
+        tokens.revoke_registration("alice", 1.into(), str::to_owned);
         assert!(tokens.tokens.is_empty());
     }
 
@@ -1345,12 +1351,12 @@ mod tests {
     fn a_clock_step_back_does_not_reorder_web_token_eviction() {
         let tokens = WebTokens::default();
         let now = crate::state::now_millis();
-        let first = tokens.issue("alice", 1, now).unwrap().0;
+        let first = tokens.issue("alice", 1.into(), now).unwrap().0;
         // The clock steps back: later tokens expire earlier than the first.
         let later: Vec<String> = (1..MAX_TOKENS_PER_ACCOUNT as u64)
-            .map(|i| tokens.issue("alice", 1, now - 60_000 + i).unwrap().0)
+            .map(|i| tokens.issue("alice", 1.into(), now - 60_000 + i).unwrap().0)
             .collect();
-        tokens.issue("alice", 1, now - 50_000).unwrap();
+        tokens.issue("alice", 1.into(), now - 50_000).unwrap();
         assert!(tokens.check(&first).is_none(), "the first issued goes");
         assert!(later.iter().all(|t| tokens.check(t).is_some()));
     }
@@ -1363,7 +1369,7 @@ mod tests {
             .map(|i| {
                 let tokens = tokens.clone();
                 std::thread::spawn(move || {
-                    tokens.issue("alice", 1, now + i).unwrap();
+                    tokens.issue("alice", 1.into(), now + i).unwrap();
                 })
             })
             .collect();
@@ -1377,11 +1383,13 @@ mod tests {
     fn web_tokens_expire_and_map_to_accounts() {
         let tokens = WebTokens::default();
         let now = crate::state::now_millis();
-        let (t, exp) = tokens.issue("alice", 7, now).unwrap();
+        let (t, exp) = tokens.issue("alice", 7.into(), now).unwrap();
         assert!(exp > now);
-        assert_eq!(tokens.check(&t), Some(("alice".to_owned(), 7)));
+        assert_eq!(tokens.check(&t), Some(("alice".to_owned(), 7.into())));
         assert_eq!(tokens.check("nope"), None);
-        let (old, _) = tokens.issue("bob", 7, now - WEB_TOKEN_TTL_MS - 1).unwrap();
+        let (old, _) = tokens
+            .issue("bob", 7.into(), now - WEB_TOKEN_TTL_MS - 1)
+            .unwrap();
         assert_eq!(tokens.check(&old), None);
         tokens.revoke_account("alice", str::to_owned);
         assert_eq!(tokens.check(&t), None);

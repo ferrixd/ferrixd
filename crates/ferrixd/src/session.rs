@@ -26,8 +26,8 @@ pub struct PasskeyEnrolment {
     pub data: String,
     /// The folded account that asked for the challenge.
     pub account: String,
-    /// That account's creation time (its incarnation).
-    pub created_ms: u64,
+    /// Which account of that name it was.
+    pub key: crate::account::AccountKey,
     /// The WebAuthn user handle sent with the challenge.
     pub user_handle: String,
 }
@@ -79,10 +79,11 @@ pub struct Session {
     /// `DATA` → `ADD`). Cleared on every login and logout, so it never
     /// completes for another account.
     pub passkey_reg: Option<PasskeyEnrolment>,
-    /// The creation time of the account this connection logged in to (its
-    /// incarnation): a later account registered under the same name is
+    /// Which account of its name this connection logged in to: a later account registered under the same name is
     /// another account, which this login does not speak for.
-    pub account_created_ms: Option<u64>,
+    pub account_key: Option<crate::account::AccountKey>,
+    /// Which account of its name the SCRAM exchange in progress is about.
+    pub(crate) scram_key: crate::account::AccountKey,
     /// The subscribed metadata keys this connection knows the values of, or
     /// was told to ask for. The subscriptions are the user's, so another
     /// connection may have added some.
@@ -421,7 +422,8 @@ impl Session {
             attempted_nick: None,
             password_failures: 0,
             passkey_reg: None,
-            account_created_ms: None,
+            account_key: None,
+            scram_key: crate::account::AccountKey::default(),
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
             commands_changed: false,
@@ -1605,7 +1607,8 @@ impl Session {
         if let Some(account) = &account
             && self.server.multiclient_policy().rejoin
         {
-            for channel in self.server.take_account_channels(account) {
+            let login = self.account_key.unwrap_or_default();
+            for channel in self.server.take_account_channels(account, login) {
                 self.join_one(&channel, None);
             }
         }
