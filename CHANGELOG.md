@@ -51,6 +51,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sends the changes when an operator status, the configuration or a runtime setting
   changes them. The web client completes `/quote` with them and does not suggest its
   own commands that the server does not offer.
+- **`WHOIS` shows each connection** (#302). With `obby.world/whois` and `batch`, a
+  reply is one batch, and every connection of a user has its own inside: address,
+  encryption, certificate, idle time. Only the user and operators with `inspect` see
+  them; others see how many there are, unless `[multiclient] whois_sessions` is off.
+  The web client lists your connected devices in Settings → Security → Devices.
 
 ### Changed
 
@@ -62,6 +67,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deleted one: the user is logged out, and disconnected where an account is required.
   The same happens to whoever is logged in to a registered account when
   `[[accounts]]` gets one of its name.
+- The idle time in `WHOIS` and `ferrixd ctl clients` no longer starts anew with every
+  `PING` or `PONG`, which clients send by themselves (#302).
 
 ### Fixed
 

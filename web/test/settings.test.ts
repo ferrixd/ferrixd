@@ -103,3 +103,28 @@ describe('settings: nick', () => {
     dispose();
   });
 });
+
+describe('settings: security', () => {
+  it('says nothing about this connection when only others are listed', async () => {
+    const { chat, feed, calls, sent } = fakeCalls();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('obby.world/whois');
+    feed(':srv 001 me :Welcome');
+    const scope = new Scope();
+    const sig = <T,>(v: T) => ({ value: v, peek: () => v });
+    const view = settingsView(scope, { chat, calls, uploadTarget: () => null, theme: sig('system' as const), applyTheme: () => undefined, density: sig('comfortable' as const), showEvents: sig(true), markdown: sig(true), logout: () => undefined }, () => undefined, 'security');
+    document.body.replaceChildren(view);
+    const label = /label=(\w+) WHOIS/.exec(sent.find((l) => l.includes('WHOIS')) ?? '')?.[1];
+    feed(
+      `@label=${label} :srv BATCH +w obby.world/whois me`,
+      '@batch=w :srv BATCH +s obby.world/whois-session 1 1',
+      '@batch=s :srv 671 me me :is using a secure connection (post-quantum key exchange X25519MLKEM768)',
+      '@batch=w :srv BATCH -s',
+      ':srv BATCH -w',
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    const status = view.querySelector('.security-status')!;
+    expect(status.classList.contains('waiting')).toBe(false);
+    expect(status.textContent).not.toContain('X25519MLKEM768');
+    scope.dispose();
+  });
+});
