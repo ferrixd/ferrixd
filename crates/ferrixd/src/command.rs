@@ -1780,45 +1780,55 @@ impl Session {
 
     fn finish_sasl(&mut self, mechanism: Mechanism, data: &[u8]) {
         self.sasl.reset();
-        let mut busy = false;
-        let result = match mechanism {
-            Mechanism::Plain => sasl::decode_plain(data).and_then(|(_authz, authcid, password)| {
-                let accounts = &self.server.accounts;
-                match crate::authlimit::blocking(|| {
+        let server = self.server.clone();
+        let accounts = &server.accounts;
+        match mechanism {
+            Mechanism::Plain => {
+                let Some((_authz, authcid, password)) = sasl::decode_plain(data) else {
+                    return self.auth_failed();
+                };
+                let checked = crate::authlimit::blocking(|| {
                     accounts.verify_login_checked(&authcid, &password)
-                }) {
+                });
+                match checked {
                     // A password admits the login only while it is still
                     // the account's (it may have changed, or the account
                     // been dropped and registered again, while it was
                     // hashed).
-                    Ok(Ok((display, checked))) => checked
-                        .is_none_or(|c| accounts.password_current(&authcid, &c))
-                        .then_some(display),
-                    Ok(Err(_)) => None,
-                    Err(crate::authlimit::Busy) => {
-                        busy = true;
-                        None
+                    Ok(Ok((account, key, checked))) => {
+                        self.sasl_success(&account, key, || match checked {
+                            Some(checked) => accounts.password_current(&account, &checked),
+                            None => accounts
+                                .login_token_account(&account, &password)
+                                .is_some_and(|(_, now)| now == key),
+                        });
                     }
+                    Ok(Err(_)) => self.auth_failed(),
+                    // Too many password checks at once: a temporary refusal
+                    // that costs no attempt (the slot is given back by the
+                    // caller).
+                    Err(crate::authlimit::Busy) => self.numeric(
+                        ERR_SASLFAIL,
+                        &[],
+                        Some("The server is busy, try again shortly"),
+                    ),
                 }
-            }),
+            }
             Mechanism::External => {
                 let requested = String::from_utf8_lossy(data);
-                self.cert_fp
-                    .as_ref()
-                    .and_then(|fp| self.server.accounts.verify_fingerprint(&requested, fp).ok())
+                let Some(cert) = self.cert_fp.clone() else {
+                    return self.auth_failed();
+                };
+                let Ok((account, key)) = accounts.verify_fingerprint(&requested, &cert) else {
+                    return self.auth_failed();
+                };
+                self.sasl_success(&account, key, || {
+                    accounts
+                        .verify_fingerprint(&account, &cert)
+                        .is_ok_and(|(_, now)| now == key)
+                });
             }
-            Mechanism::Scram | Mechanism::WebAuthn => None,
-        };
-        match result {
-            Some(account) => self.sasl_success(&account),
-            // Too many password checks at once: a temporary refusal that
-            // costs no attempt (the slot is given back by the caller).
-            None if busy => self.numeric(
-                ERR_SASLFAIL,
-                &[],
-                Some("The server is busy, try again shortly"),
-            ),
-            None => self.auth_failed(),
+            Mechanism::Scram | Mechanism::WebAuthn => self.auth_failed(),
         }
     }
 
@@ -1900,11 +1910,16 @@ impl Session {
                 };
                 let accounts = &self.server.accounts;
                 let server = &self.server;
+                let scram_key = &mut self.scram_key;
                 match scram::Exchange::start_folded(
                     text,
                     &nonce,
                     |name| server.fold(name),
-                    |user| accounts.scram_lookup(user),
+                    |user| {
+                        let (account, creds, key) = accounts.scram_lookup(user)?;
+                        *scram_key = key;
+                        Some((account, creds))
+                    },
                 ) {
                     Some((exchange, server_first)) => {
                         self.send(
@@ -1924,13 +1939,21 @@ impl Session {
                             .command("AUTHENTICATE")
                             .param(&STANDARD.encode(server_final)),
                     );
-                    self.sasl.scram = ScramPhase::AwaitingFinalAck(exchange.account.clone());
+                    self.sasl.scram = ScramPhase::AwaitingFinalAck(exchange);
                 }
                 None => self.auth_failed(),
             },
-            ScramPhase::AwaitingFinalAck(account) => {
+            ScramPhase::AwaitingFinalAck(proven) => {
                 self.sasl.reset();
-                self.sasl_success(&account);
+                // The account was looked up for the first message: by now it
+                // may have another password, or be another one.
+                let (server, account, key) = (self.server.clone(), &proven.account, self.scram_key);
+                self.sasl_success(account, key, || {
+                    server
+                        .accounts
+                        .scram_lookup(account)
+                        .is_some_and(|(_, creds, now)| now == key && creds == proven.creds)
+                });
             }
             ScramPhase::Idle => {
                 self.sasl.reset();
@@ -1986,7 +2009,7 @@ impl Session {
                 let Some(id) = assertion.credential_id() else {
                     return fail(self);
                 };
-                let Some((owner, credential)) = self.server.accounts.passkey_owner(&id) else {
+                let Some((owner, key, credential)) = self.server.accounts.passkey_owner(&id) else {
                     return fail(self);
                 };
                 if account
@@ -2018,7 +2041,13 @@ impl Session {
                         });
                         self.server.sync_account(&owner);
                         self.sasl.reset();
-                        self.sasl_success(&owner);
+                        let server = self.server.clone();
+                        self.sasl_success(&owner, key, || {
+                            server
+                                .accounts
+                                .passkey_owner(&id)
+                                .is_some_and(|(_, now, _)| now == key)
+                        });
                     }
                     Err(err) => {
                         tracing::debug!(account = %owner, %err, "passkey login refused");
@@ -2030,10 +2059,18 @@ impl Session {
         }
     }
 
-    /// Common success path for any SASL mechanism.
-    fn sasl_success(&mut self, account: &str) {
-        self.entry.data.lock().account = Some(account.to_owned());
-        self.announce_account(Some(account));
+    /// Common success path for any SASL mechanism: the credentials were those
+    /// of `account`, the one `key` of that name, and let in if they
+    /// `still_hold`.
+    fn sasl_success(
+        &mut self,
+        account: &str,
+        key: crate::account::AccountKey,
+        still_hold: impl FnOnce() -> bool,
+    ) {
+        if !self.log_in(account, key, still_hold) {
+            return self.auth_failed();
+        }
         let (nick, user, host) = self.identity();
         let nick = if nick == "*" { "*".to_owned() } else { nick };
         let user = if user.is_empty() {
@@ -9388,13 +9425,53 @@ impl Session {
             .with_oper(self.entry.data.lock().oper)
     }
 
+    /// Log in to `account`, the one `key` of that name, which this connection
+    /// has just registered or verified with `command`. Not if that one is
+    /// there no more: another one may have the name by now. Returns whether it
+    /// did.
+    fn log_in_registered(
+        &mut self,
+        command: &str,
+        account: &str,
+        key: crate::account::AccountKey,
+    ) -> bool {
+        let server = self.server.clone();
+        let done = self.log_in(account, key, || {
+            let now = server.accounts.info(account);
+            now.is_some_and(|now| now.verified && now.key == key)
+        });
+        if !done {
+            self.fail(
+                command,
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "The account is not available any more",
+            );
+        }
+        done
+    }
+
+    /// Log in ([`state::ClientEntry::log_in`]), and tell everybody. Returns
+    /// whether it did.
+    fn log_in(
+        &mut self,
+        account: &str,
+        key: crate::account::AccountKey,
+        still_hold: impl FnOnce() -> bool,
+    ) -> bool {
+        if !self.entry.log_in(account, key, still_hold) {
+            return false;
+        }
+        self.account_key = Some(key);
+        self.announce_account(Some(account));
+        true
+    }
+
     /// Tell co-members with `account-notify` that this client's login state
     /// changed: `:nick!user@host ACCOUNT <account|*>`.
     fn announce_account(&mut self, account: Option<&str>) {
         // A passkey challenge belongs to the login that asked for it.
         self.passkey_reg = None;
-        self.account_key = account.and_then(|a| self.server.accounts.info(a).map(|i| i.key));
-        self.entry.data.lock().account_key = self.account_key;
         match account {
             Some(account) => self.load_profile(account),
             None => self.unload_profile(),
@@ -9554,6 +9631,7 @@ mod stored_lines_tests {
 mod batch_recipient_tests {
     use super::*;
     use crate::state::{ClientEntry, Server, ServerInfo};
+    use crate::test_secret::pw;
 
     fn server() -> Arc<Server> {
         Server::new(ServerInfo {
@@ -9609,6 +9687,174 @@ mod batch_recipient_tests {
         );
         session.registered = true;
         session
+    }
+
+    /// A session of alice's connection that may use SASL, as a guest.
+    fn sasl_session(server: &Arc<Server>) -> (Session, crate::state::MailboxRx) {
+        let (alice, rx) = client(server, 1, "alice");
+        let mut session = session_for(server, alice);
+        run(&mut session, "CAP REQ :sasl");
+        (session, rx)
+    }
+
+    fn run(session: &mut Session, line: &str) {
+        dispatch(session, &Message::parse(line.as_bytes()).unwrap());
+    }
+
+    fn plain_login(session: &mut Session, account: &str, password: &str) {
+        let payload = STANDARD.encode(format!("\0{account}\0{password}"));
+        run(session, "AUTHENTICATE PLAIN");
+        run(session, &format!("AUTHENTICATE {payload}"));
+    }
+
+    /// The account `name` is deleted, and somebody else has it.
+    fn replace_account(server: &Arc<Server>, name: &str, password: &str) {
+        assert!(server.accounts.take_managed(name, None).is_some());
+        server
+            .accounts
+            .register(name, password, None, None)
+            .unwrap();
+    }
+
+    /// A logout that a connection is asked for while a command of it logs it
+    /// in again was for the login before.
+    #[test]
+    fn a_forced_logout_is_only_for_the_login_it_was_asked_for() {
+        for (case, then) in [
+            ("no other login", None),
+            ("the next account of the name", Some(("zoe", pw("new")))),
+            ("another account", Some(("eve", pw("eve")))),
+            ("a login that fails", Some(("zoe", pw("wrong")))),
+        ] {
+            let server = server();
+            let (mut session, _rx) = sasl_session(&server);
+            for (name, password) in [("zoe", pw("old")), ("eve", pw("eve"))] {
+                let accounts = &server.accounts;
+                accounts.register(name, password, None, None).unwrap();
+            }
+            plain_login(&mut session, "zoe", pw("old"));
+            let first = session.account_key;
+            assert!(first.is_some());
+            replace_account(&server, "zoe", pw("new"));
+            server.logout_ended_sessions("zoe", first);
+            assert!(session.entry.logout_pending(), "{case}");
+            if let Some((name, password)) = then {
+                plain_login(&mut session, name, password);
+            }
+            session.apply_forced_logout();
+            let stays = then.filter(|_| !case.ends_with("fails")).map(|t| t.0);
+            assert_eq!(session.account().as_deref(), stays, "{case}");
+            let key = stays.map(|name| server.accounts.info(name).unwrap().key);
+            assert_eq!(session.account_key, key, "{case}");
+            assert_eq!(session.entry.data.lock().account_key, key, "{case}");
+            assert!(!session.entry.logout_pending(), "{case}");
+        }
+    }
+
+    /// SCRAM takes several messages. Who begins it with the password of an
+    /// account is not let in once that is not its password any more, let
+    /// alone to another account that has the name by then.
+    #[test]
+    fn a_login_is_to_the_account_whose_password_was_checked() {
+        type Change = fn(&Arc<Server>);
+        let cases: [(&str, bool, Change); 6] = [
+            ("nothing", true, |_| {}),
+            ("another field", true, |server| {
+                let mail = Some("z@example.test".to_owned());
+                assert!(server.accounts.update_managed("zoe", |r| r.email = mail));
+            }),
+            ("another account", false, |server| {
+                replace_account(server, "zoe", pw("new"));
+            }),
+            ("deleted", false, |server| {
+                assert!(server.accounts.take_managed("zoe", None).is_some());
+            }),
+            ("not verified", false, |server| {
+                assert!(
+                    server
+                        .accounts
+                        .update_managed("zoe", |r| r.verified = false)
+                );
+            }),
+            ("another password", false, |server| {
+                assert!(server.accounts.change_password("zoe", pw("new")).is_ok());
+            }),
+        ];
+        for (case, let_in, change) in cases {
+            // Before the proof is sent, or before the last message.
+            for late in [false, true] {
+                let server = server();
+                let (mut session, mut rx) = sasl_session(&server);
+                let accounts = &server.accounts;
+                accounts.register("zoe", pw("old"), None, None).unwrap();
+                let creds = accounts.record("zoe").unwrap().scram.unwrap();
+                run(&mut session, "AUTHENTICATE SCRAM-SHA-256");
+                let bare = "n=zoe,r=nonce";
+                let _ = received(&mut rx);
+                let first = STANDARD.encode(format!("n,,{bare}"));
+                run(&mut session, &format!("AUTHENTICATE {first}"));
+                let got = received(&mut rx);
+                let (_, rest) = got.split_once("AUTHENTICATE ").unwrap();
+                let end = |c: char| !c.is_ascii_alphanumeric() && !"+/=".contains(c);
+                let encoded = rest.split(end).next().unwrap();
+                let decoded = STANDARD.decode(encoded).unwrap();
+                let server_first = String::from_utf8(decoded).unwrap();
+                let last =
+                    crate::scram::tests::client_final(&creds, bare, &server_first, pw("old"));
+                if !late {
+                    change(&server);
+                }
+                let last = STANDARD.encode(last);
+                run(&mut session, &format!("AUTHENTICATE {last}"));
+                if late {
+                    change(&server);
+                }
+                run(&mut session, "AUTHENTICATE +");
+                let got = received(&mut rx);
+                let case = format!("{case}, late: {late}");
+                assert_eq!(got.contains(" 903 "), let_in, "{case}: {got}");
+                assert_eq!(got.contains(" 904 "), !let_in, "{case}: {got}");
+                assert_eq!(session.account().is_some(), let_in, "{case}");
+            }
+        }
+    }
+
+    /// The same with a password in one message: checking it takes a while.
+    #[test]
+    fn a_login_fails_if_its_account_goes_while_the_password_is_checked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let made = server();
+        made.accounts
+            .register("zoe", pw("new"), None, None)
+            .unwrap();
+        let next = made.accounts.record("zoe").unwrap();
+        // (Should the check be over first, that says nothing: once more.)
+        let came_meanwhile = (0..20).any(|_| {
+            let server = server();
+            let (mut session, _rx) = sasl_session(&server);
+            server
+                .accounts
+                .register("zoe", pw("old"), None, None)
+                .unwrap();
+            let done = AtomicBool::new(false);
+            let replaced = std::thread::scope(|threads| {
+                let replacing = threads.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    if done.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    assert!(server.accounts.take_managed("zoe", None).is_some());
+                    server.accounts.restore_record(next.clone());
+                    true
+                });
+                plain_login(&mut session, "zoe", pw("old"));
+                done.store(true, Ordering::SeqCst);
+                replacing.join().unwrap()
+            });
+            assert!(!replaced || session.account().is_none());
+            replaced
+        });
+        assert!(came_meanwhile, "the password was always checked before");
     }
 
     /// Bob becomes robert, and eve takes "bob".

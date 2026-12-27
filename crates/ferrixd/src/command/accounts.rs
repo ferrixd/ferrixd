@@ -173,7 +173,7 @@ impl Session {
             );
             return;
         }
-        if !matches!(registered, Ok(Ok(_))) {
+        let Ok(Ok(key)) = registered else {
             self.fail(
                 "REGISTER",
                 "TEMPORARILY_UNAVAILABLE",
@@ -181,7 +181,7 @@ impl Session {
                 "Registration failed",
             );
             return;
-        }
+        };
         // Persist and announce to the network (an unverified account is
         // synced too, so VERIFY works on any server).
         self.server.sync_account(&name);
@@ -207,8 +207,9 @@ impl Session {
                 self.spawn_code_delivery(&name, &email, code, true);
             }
             _ => {
-                self.entry.data.lock().account = Some(name.clone());
-                self.announce_account(Some(&name));
+                if !self.log_in_registered("REGISTER", &name, key) {
+                    return;
+                }
                 self.send(
                     Line::server(self.server_name())
                         .command("REGISTER")
@@ -280,16 +281,14 @@ impl Session {
         }
         let mut found = None;
         let checked = self.with_auth_slot(|this| {
-            let pending = this
-                .server
-                .accounts
-                .record(account)
-                .and_then(|r| r.pending.clone());
+            let record = this.server.accounts.record(account);
+            let key = record.as_ref().map(crate::account::AccountRecord::key);
+            let pending = record.and_then(|r| r.pending);
             let valid = pending.as_ref().is_some_and(|p| {
                 p.expires_ms > state::now_millis() && verify::code_matches(code, &p.code_hash)
             });
             if valid {
-                found = Some(pending);
+                found = Some((key.unwrap_or_default(), pending));
             } else {
                 this.verify_failures += 1;
                 this.count_source_failure();
@@ -299,24 +298,36 @@ impl Session {
             refuse(self);
             return;
         }
-        let Some(pending) = found else {
-            self.fail(
+        let invalid = |this: &mut Self| {
+            this.fail(
                 "VERIFY",
                 "INVALID_CODE",
                 &[account],
                 "Invalid or expired verification code",
             );
+        };
+        let Some((key, pending)) = found else {
+            invalid(self);
             return;
         };
         let new_email = pending.and_then(|p| p.new_email);
         let registration = new_email.is_none();
-        self.server.accounts.update_managed(account, |r| {
+        // (The code was for the account that had the name then.)
+        let verified = self.server.accounts.try_update_managed(account, |r| {
+            if r.key() != key {
+                return false;
+            }
             r.verified = true;
             r.pending = None;
             if let Some(email) = new_email {
                 r.email = Some(email);
             }
+            true
         });
+        if !verified {
+            invalid(self);
+            return;
+        }
         let shown = self
             .server
             .accounts
@@ -325,8 +336,9 @@ impl Session {
         self.server.sync_account(&shown);
         tracing::info!(event = "account.verified", account = %shown, "account verified");
         if registration && self.account().is_none() {
-            self.entry.data.lock().account = Some(shown.clone());
-            self.announce_account(Some(&shown));
+            if !self.log_in_registered("VERIFY", &shown, key) {
+                return;
+            }
             self.send(
                 Line::server(self.server_name())
                     .command("VERIFY")
@@ -489,13 +501,13 @@ impl Session {
         }
     }
 
-    /// Log this client out because its account was dropped or replaced
-    /// (see [`state::ClientEntry::force_logout`]).
+    /// Log this client out if its account was dropped or replaced and that is
+    /// still the login it has (see [`state::ClientEntry::force_logout_if`]).
     pub(crate) fn apply_forced_logout(&mut self) {
-        if self.account().is_none() {
+        if !self.entry.take_forced_logout() {
             return;
         }
-        self.entry.data.lock().account = None;
+        self.account_key = None;
         self.announce_account(None);
         let (nick, user, host) = self.identity();
         self.numeric(

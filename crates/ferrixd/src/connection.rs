@@ -387,9 +387,7 @@ pub async fn serve<S>(
             // A server-forced nick change (nick reservation), applied here so
             // it runs through this session's ordinary NICK path.
             () = user.nudge.notified() => {
-                if user.take_forced_logout() {
-                    session.apply_forced_logout();
-                }
+                session.apply_forced_logout();
                 if let Some(forced) = user.take_forced_nick() {
                     session.apply_forced_nick(forced);
                 }
@@ -471,9 +469,7 @@ pub async fn serve<S>(
                 };
                 // A logout forced while the command waited (its
                 // account was dropped, say) applies before it runs.
-                if session.entry.take_forced_logout() {
-                    session.apply_forced_logout();
-                }
+                session.apply_forced_logout();
                 session.begin_label(&message);
                 let label = command::metric_label(&message);
                 let started = Instant::now();

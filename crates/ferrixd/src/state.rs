@@ -7333,15 +7333,10 @@ impl Server {
     ) {
         let folded = self.fold(account);
         for entry in self.by_id.iter() {
-            let login = {
-                let data = entry.data.lock();
+            entry.force_logout_if(|data| {
                 let name = data.account.as_deref();
-                name.is_some_and(|a| self.fold(a) == folded)
-                    .then_some(data.account_key)
-            };
-            if login.is_some_and(&which) {
-                entry.force_logout();
-            }
+                name.is_some_and(|a| self.fold(a) == folded) && which(data.account_key)
+            });
         }
     }
 
@@ -10725,17 +10720,49 @@ impl ClientEntry {
         self.forced_logout.load(Ordering::SeqCst)
     }
 
-    /// Ask the connection's task to log this client out (its account was
-    /// dropped or changed underneath it).
-    pub fn force_logout(&self) {
-        self.forced_logout.store(true, Ordering::SeqCst);
-        self.nudge.notify_one();
+    /// Ask the connection's task to log this client out if its login has
+    /// `ended` (its account was dropped or changed underneath it). Looked at
+    /// and asked in one step: the request is for that login only, see
+    /// [`Self::log_in`].
+    pub(crate) fn force_logout_if(&self, ended: impl FnOnce(&ClientData) -> bool) {
+        let data = self.data.lock();
+        if ended(&data) {
+            self.forced_logout.store(true, Ordering::SeqCst);
+            self.nudge.notify_one();
+        }
     }
 
-    /// Take a pending forced logout.
-    #[must_use]
-    pub fn take_forced_logout(&self) -> bool {
-        self.forced_logout.swap(false, Ordering::SeqCst)
+    /// This client is logged in to `account`, the one `key` of that name, if
+    /// its credentials `still_hold`; otherwise nothing changes. A logout still
+    /// pending was for the login before. Looked at and logged in in one step:
+    /// whoever ends the account after this finds the login
+    /// ([`Self::force_logout_if`]). Returns whether it is logged in.
+    pub(crate) fn log_in(
+        &self,
+        account: &str,
+        key: crate::account::AccountKey,
+        still_hold: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut data = self.data.lock();
+        if !still_hold() {
+            return false;
+        }
+        data.account = Some(account.to_owned());
+        data.account_key = Some(key);
+        self.forced_logout.store(false, Ordering::SeqCst);
+        true
+    }
+
+    /// Take a pending forced logout: whether there was one, and the client is
+    /// not logged in any more.
+    pub(crate) fn take_forced_logout(&self) -> bool {
+        let mut data = self.data.lock();
+        let due = self.forced_logout.swap(false, Ordering::SeqCst) && data.account.is_some();
+        if due {
+            data.account = None;
+            data.account_key = None;
+        }
+        due
     }
 
     /// Take a pending forced nick change, if any.
@@ -13303,7 +13330,7 @@ mod tests {
         let server = test_server();
         let accounts = &server.accounts;
         let password = pw("secret");
-        let check = || accounts.verify_login_checked("bob", password).unwrap().1;
+        let check = || accounts.verify_login_checked("bob", password).unwrap().2;
         accounts.register("bob", password, None, None).unwrap();
         let checked = check();
         assert!(checked.is_some());
@@ -13505,7 +13532,6 @@ mod tests {
             server.apply_remote_account("zoe", r.updated_ms, &r.encode_fields())
         };
         let (session, _rx) = local_in_channel(&server, 1, "zoe", "#g", false);
-        session.data.lock().account = Some("zoe".to_owned());
         for (case, change) in [
             ("replaced", Some(other(1))),
             ("replaced by one that is not verified", Some(unverified)),
@@ -13519,7 +13545,7 @@ mod tests {
             };
             for goes_on in [false, true] {
                 accounts.restore_record(first.clone());
-                session.data.lock().account_key = Some(first.key());
+                assert!(session.log_in("zoe", first.key(), || true));
                 // The end of the account waits here, for this session.
                 let mut held = session.data.lock();
                 std::thread::scope(|threads| {

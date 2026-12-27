@@ -82,6 +82,8 @@ pub struct Session {
     /// Which account of its name this connection logged in to: a later account registered under the same name is
     /// another account, which this login does not speak for.
     pub account_key: Option<crate::account::AccountKey>,
+    /// Which account of its name the SCRAM exchange in progress is about.
+    pub(crate) scram_key: crate::account::AccountKey,
     /// The subscribed metadata keys this connection knows the values of, or
     /// was told to ask for. The subscriptions are the user's, so another
     /// connection may have added some.
@@ -392,6 +394,7 @@ impl Session {
             password_failures: 0,
             passkey_reg: None,
             account_key: None,
+            scram_key: crate::account::AccountKey::default(),
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
             setname_times: Vec::new(),

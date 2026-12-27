@@ -51,6 +51,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Nor does the deletion of one, arriving late from another server, delete the other.
   Accounts from before 1.17 have no such number, and an older server in the network does
   not pass it on when it is linked: for those, the time decides as before.
+- **A login is to the account whose credentials were checked.** Whoever began a SCRAM
+  login and finished it only after the account was deleted and its name registered again
+  was logged in to the new account with the old password. The old password also still
+  worked for a login begun before it was changed. Such a login now fails. And a session
+  that is to be logged out, as its account is gone, stays logged in if it has logged in
+  to another one by then.
 - **`REHASH` no longer takes accounts away for a moment.** While the configuration was
   read again, no account existed until the passwords in it were hashed: logins failed
   then, and with `[multiclient] rejoin` a user who left lost its channels. If the
