@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { readCommands, readOptions } from '../src/botcmds';
 import { toBase64 } from '../src/irc/sasl';
@@ -42,6 +42,11 @@ describe('commands of bots', () => {
     expect(read(WEATHER, { ...WEATHER, name: 'two words' }, { ...WEATHER, name: 'x', contexts: [] })).toEqual(['weather']);
     // An option nobody could fill in: the call would be refused.
     expect(read({ ...WEATHER, options: [{ name: 'a', type: 'date', required: true }] })).toEqual([]);
+    // Nor one with a choice of another type.
+    const choices = (type: string, ...values: unknown[]) => read({ ...WEATHER, options: [{ name: 'a', type, choices: values }] });
+    for (const [type, value] of [['string', 'x y'], ['int', 5], ['bool', false], ['user', 'bob'], ['channel', '#c']] as const) expect(choices(type, value)).toEqual(['weather']);
+    for (const [type, value] of [['string', 1], ['int', 'one'], ['int', 1.5], ['bool', 'yes'], ['user', '#c'], ['user', 'a b'], ['channel', 'c'], ['string', null]] as const) expect(choices(type, 'x', value)).toEqual([]);
+    expect(choices('int', 1, 'one')).toEqual([]);
     expect(readCommands('%%%')).toBeNull();
     expect(readCommands(b64({ commands: 'x' }))).toBeNull();
     expect(readCommands('A'.repeat(70_000))).toBeNull();
@@ -77,6 +82,16 @@ describe('commands of bots', () => {
     expect(sent.at(-1)!.trim()).toBe('@+draft/bot-cmds-query TAGMSG late');
     feed('@+draft/bot-cmds-changed :late!b@h TAGMSG #c');
     expect(sent).toHaveLength(3);
+  });
+
+  it('are asked for again when the question could not be sent', () => {
+    const { chat, channel, sent } = setup();
+    const full = vi.spyOn(chat.client, 'send').mockReturnValueOnce(false);
+    chat.bots.want(chat.placeOf(channel));
+    full.mockRestore();
+    expect(sent).toEqual([]);
+    chat.bots.want(chat.placeOf(channel));
+    expect(sent.map((l) => l.trim())).toEqual(['@+draft/bot-cmds-query TAGMSG #c']);
   });
 
   it('are left alone without an echo of our calls', () => {
