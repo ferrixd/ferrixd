@@ -6,7 +6,7 @@ keywords: [channel modes, user modes, ISUPPORT, 005]
 
 ## Channel modes
 
-Advertised as `CHANMODES=beI,k,l,Caimnpqst` (list, param-when-set-and-unset,
+Advertised as `CHANMODES=beI,k,l,CWaimnpqst` (list, param-when-set-and-unset,
 param-when-set, flags). Up to **6** mode changes per `MODE` command
 (`MODES=6`).
 
@@ -24,6 +24,7 @@ param-when-set, flags). Up to **6** mode changes per `MODE` command
 | `i` | off | invite-only; join requires `INVITE` or matching `+I` |
 | `a` | off | anonymous (RFC 2811) — **`&` channels only**; other members see every message, typing notice, reaction, redaction, join, part, kick, topic and mode change as from `anonymous!anonymous@anonymous.` (nicks in `+o`/`+v` are masked too, and no invite-notify is sent), and `NAMES`/`WHO` show only yourself. The nick `anonymous` is reserved |
 | `C` | off | no CTCP: a `PRIVMSG` to the channel that starts with `\x01` is refused with `404`, except `ACTION` (`/me`); a CTCP `NOTICE` is dropped silently, as nothing answers a `NOTICE`. Applies to everyone, to `@#channel` messages, and to a multi-line message if any of its lines is a CTCP |
+| `W` | off | no [link previews](/guide/link-previews) in this channel <Maturity since="1.17" /> |
 | `m` | off | moderated; only `+o`/`+v` may speak |
 | `n` | **on** | no external messages (must be a member to send) |
 | `p` | off | private (RFC 2811) — listed in `LIST` but with its topic withheld from non-members; hidden from non-members' `WHOIS`/`NAMES`/`WHO`; `NAMES` symbol `*` |
@@ -97,7 +98,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `NETWORK` | from config | network name |
 | `CASEMAPPING` | `ascii` \| `rfc1459` | how nicks/channels case-fold |
 | `CHANTYPES` | `server.chantypes` (default `#&`) | accepted channel prefixes — see [Channel types](#channel-types-chantypes) |
-| `CHANMODES` | `beI,k,l,Caimnpqst` | mode classes as above |
+| `CHANMODES` | `beI,k,l,CWaimnpqst` | mode classes as above |
 | `PREFIX` | `(ov)@+` | member modes and their prefixes |
 | `MODES` | `6` | max mode changes per `MODE` |
 | `EXCEPTS` | `e` | ban exceptions supported |
