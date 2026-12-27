@@ -2145,6 +2145,7 @@ impl Server {
         }
         self.apply_toggles();
         self.announce_cap_changes(&before);
+        self.sync_all_commands();
         if let Some(path) = self.overrides_path.read().clone() {
             // The change is already live; say so rather than suggest it failed.
             self.overrides
@@ -6845,6 +6846,7 @@ impl Server {
         };
         self.apply_toggles();
         self.announce_cap_changes(&offered_before);
+        self.sync_all_commands();
 
         if all_known {
             self.forget_channels_of_gone_accounts();
@@ -10698,6 +10700,12 @@ pub struct ClientEntry {
     pub nudge: Notify,
     forced_nick: Mutex<Option<ForcedNick>>,
     forced_logout: AtomicBool,
+    /// Which commands this connection was told it can use (see
+    /// [`Server::sync_commands`]); `None` before the first list.
+    pub(crate) commands_told: Mutex<Option<u128>>,
+    /// When this connection last sent a command (Unix seconds). The user's
+    /// `last_active` is that of all its connections.
+    pub last_command: AtomicU64,
     /// Orders the user's identity against its multiline messages: held by
     /// a nick change and by a batch from its first line to its relay, so
     /// linked servers get the batch under the source they still know.
@@ -10750,6 +10758,8 @@ impl ClientEntry {
             forced_nick: Mutex::new(None),
             forced_logout: AtomicBool::new(false),
             bots_shown: Mutex::default(),
+            commands_told: Mutex::new(None),
+            last_command: AtomicU64::new(now_unix()),
             data: Mutex::new(ClientData::new(host)),
         });
         (entry, rx)
@@ -11279,6 +11289,8 @@ pub struct ClientData {
     pub secure: bool,
     /// The TLS key exchange group (e.g. `X25519MLKEM768`), when known.
     pub tls_kx: Option<String>,
+    /// The SHA-256 fingerprint of the client certificate, if it has one.
+    pub cert_fingerprint: Option<String>,
     /// Umode `+i`: invisible (excluded from the LUSERS visible count and from
     /// mask-based WHO by non-co-members).
     pub invisible: bool,
@@ -11316,6 +11328,7 @@ pub struct ClientData {
     /// When the client connected (Unix seconds).
     pub connected_at: u64,
     /// Last time the client sent a command (Unix seconds), for WHOIS idle.
+    /// `PING` and `PONG` do not count.
     pub last_active: u64,
     /// `user@host` values this session showed before a host change
     /// (`CHGHOST`, a cloak), newest last, at most [`MAX_FORMER_MASKS`]: its
@@ -11357,6 +11370,7 @@ impl ClientData {
             topics: crate::oper::Watches::default(),
             secure: false,
             tls_kx: None,
+            cert_fingerprint: None,
             invisible: false,
             wallops: false,
             bot: false,

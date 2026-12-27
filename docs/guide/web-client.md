@@ -107,7 +107,8 @@ through. Mind two more things:
 - **Conversations**: channels and direct messages, a member list with
   prefixes and away state that can be searched, topics, nick changes, `/join`,
   `/msg`, `/me`, `/topic`, `/away`, `/nick`, `/quote` (`/help` lists them all,
-  and Tab completes commands and names). `Ctrl+K` goes to a conversation by a
+  and Tab completes commands and names; on ferrixd 1.17 and later also what
+  follows `/quote`). `Ctrl+K` goes to a conversation by a
   few letters. Each one keeps its unsent text and its reading position. After
   a reload, the channels and the direct conversations are back, those with a
   channel key too.
@@ -148,7 +149,7 @@ through. Mind two more things:
   `server-time`, `echo-message`. Broadcasts of operators (`WALLOPS`) are shown
   to those who set `/mode <your nick> +w`.
 - **Your account** (Settings → Security): change password and e-mail address,
-  log out other devices, delete the account. A forgotten password can be
+  see your connected devices and log out the others, delete the account. A forgotten password can be
   [reset](/guide/accounts#forgotten-password) from the login screen when the
   server sends mail. The IRC command behind it cannot carry a *current*
   password that contains a space or begins with a colon: reset such a password

@@ -94,6 +94,9 @@ pub struct Session {
     /// Whether `RPL_ISUPPORT` has already been sent (draft/extended-isupport
     /// sends it during CAP negotiation; the registration burst then skips it).
     pub isupport_sent: bool,
+    /// This command may have changed which commands the client can use:
+    /// see [`Session::sync_commands`].
+    pub(crate) commands_changed: bool,
     /// When this connection's recent `SETNAME` changes happened (rate limit,
     /// see [`crate::command::SETNAME_BURST`]).
     pub setname_times: Vec<std::time::Instant>,
@@ -411,6 +414,7 @@ impl Session {
             scram_key: crate::account::AccountKey::default(),
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
+            commands_changed: false,
             setname_times: Vec::new(),
             quit: None,
             first_command_received: false,
@@ -1176,6 +1180,37 @@ impl Session {
         );
     }
 
+    /// Open a batch inside the open reply batch; the replies that follow
+    /// belong to it. `tag` goes on its opening line. Returns what
+    /// [`Session::close_nested_batch`] needs, `None` without an open batch.
+    #[must_use]
+    pub fn open_nested_batch(&self, kind: &str, params: &[&str], tag: &str) -> Option<String> {
+        let outer = self.reply_batch.borrow().clone()?;
+        let reference = self.server.history.next_msgid();
+        let mut line = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param(kind);
+        for param in params {
+            line = line.param(param);
+        }
+        self.emit(prepend_tag(&line.build(), tag));
+        *self.reply_batch.borrow_mut() = Some(reference);
+        Some(outer)
+    }
+
+    /// Close the innermost batch and go on in `outer`.
+    pub fn close_nested_batch(&self, outer: String) {
+        let Some(reference) = self.reply_batch.borrow_mut().replace(outer) else {
+            return;
+        };
+        self.send(
+            Line::server(self.server_name())
+                .command("BATCH")
+                .param(&format!("-{reference}")),
+        );
+    }
+
     /// The client's logged-in account name, if any.
     #[must_use]
     pub fn account(&self) -> Option<String> {
@@ -1638,6 +1673,15 @@ impl Session {
         crate::botlist::show(self, None);
     }
 
+    /// Tell the client which commands it can use now, if that may have
+    /// changed (`obsidianirc/cmdslist`). Runs after the answer to a command:
+    /// this is no part of it.
+    pub fn sync_commands(&mut self) {
+        if std::mem::take(&mut self.commands_changed) {
+            self.server.sync_commands(&self.entry);
+        }
+    }
+
     /// The registration burst: 001–005, LUSERS and MOTD.
     fn send_welcome_burst(&mut self) {
         let nick = self.nick_or_star();
@@ -1721,6 +1765,7 @@ impl Session {
             self.close_reply_batch();
         }
         self.send_motd();
+        self.commands_changed = true;
     }
 
     /// Send `RPL_ISUPPORT` (005) with the tokens we advertise, split across as
