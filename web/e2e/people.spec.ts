@@ -101,6 +101,29 @@ test('finds channels and asks for a key', async ({ page, server, irc }) => {
   await expect(composer(page, locked)).toBeVisible();
 });
 
+test('the settings list the connected devices', async ({ page, server, browser }) => {
+  const account = unique('ann');
+  await register(page, server, account, PASSWORD, true);
+  const context = await browser.newContext();
+  const other = await context.newPage();
+  await other.goto(server.url);
+  await other.getByRole('tab', { name: 'Log in with an account' }).click();
+  await other.locator('#login-nick').fill(account);
+  await other.locator('#login-account').fill(account);
+  await other.locator('#login-password').fill(PASSWORD);
+  await other.locator('#login-panel button[type=submit]').click();
+  await expect(other.locator('.shell .state')).toHaveText('Connected');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Security' }).click();
+  await page.locator('#account-devices summary').click();
+  const devices = page.getByRole('list', { name: 'Connected now' }).getByRole('listitem');
+  await expect(devices).toHaveCount(2);
+  await expect(devices.first()).toContainText('This device');
+  await expect(devices.last()).toContainText('Last active');
+  await expect(devices.last()).toContainText('127.0.0.1');
+  await context.close();
+});
+
 test('says so when the current password is wrong', async ({ page, server }) => {
   const account = unique('ann');
   await register(page, server, account, PASSWORD, true);

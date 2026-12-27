@@ -548,6 +548,10 @@ rejoin = true                # rejoin the account's channels on next login
   across restarts, with `[persistence]`) and joins them again on the next
   login.
 - `KILL` and server bans end the user on every device, always-on or not.
+- `WHOIS` on yourself lists your devices, for a client that supports
+  [`WHOIS` in batches](/reference/commands#whois-in-batches). The web client shows
+  them in Settings → Security → Devices. Others only see how many there are;
+  `whois_sessions = false` hides that too.
 
 ## Nick protection
 
