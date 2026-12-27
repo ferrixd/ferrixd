@@ -4,6 +4,7 @@
  * them, {@link attachCompletion} shows them above the text field.
  */
 
+import { type Offer, usage } from '../botcmds';
 import { i18n, t } from '../i18n';
 import type { Buffer, Chat } from '../state';
 import { type Scope, h } from './dom';
@@ -23,36 +24,70 @@ export interface Completions {
   items: Completion[];
 }
 
-/** The slash commands, with what they take. */
-export const COMMANDS: { name: string; args: string }[] = [
-  { name: 'join', args: '#channel [key]' },
-  { name: 'part', args: '[reason]' },
-  { name: 'msg', args: 'nick text' },
-  { name: 'me', args: 'text' },
-  { name: 'topic', args: '[text]' },
-  { name: 'nick', args: 'nick' },
-  { name: 'list', args: '[text]' },
-  { name: 'invite', args: 'nick [#channel]' },
+/** The slash commands, with what they take, and the IRC command they send:
+ * one the server does not offer is not suggested. */
+export const COMMANDS: { name: string; args: string; irc?: string }[] = [
+  { name: 'join', args: '#channel [key]', irc: 'JOIN' },
+  { name: 'part', args: '[reason]', irc: 'PART' },
+  { name: 'msg', args: 'nick text', irc: 'PRIVMSG' },
+  { name: 'me', args: 'text', irc: 'PRIVMSG' },
+  { name: 'topic', args: '[text]', irc: 'TOPIC' },
+  { name: 'nick', args: 'nick', irc: 'NICK' },
+  { name: 'list', args: '[text]', irc: 'LIST' },
+  { name: 'bots', args: '' },
+  { name: 'invite', args: 'nick [#channel]', irc: 'INVITE' },
   { name: 'ignore', args: 'nick' },
   { name: 'unignore', args: 'nick' },
-  { name: 'kick', args: 'nick [reason]' },
-  { name: 'ban', args: 'nick' },
-  { name: 'unban', args: 'nick' },
-  { name: 'mute', args: 'nick' },
-  { name: 'unmute', args: 'nick' },
-  { name: 'op', args: 'nick' },
-  { name: 'deop', args: 'nick' },
-  { name: 'voice', args: 'nick' },
-  { name: 'devoice', args: 'nick' },
-  { name: 'mode', args: '[modes]' },
-  { name: 'away', args: '[text]' },
-  { name: 'back', args: '' },
-  { name: 'search', args: '[text]' },
+  { name: 'kick', args: 'nick [reason]', irc: 'KICK' },
+  { name: 'ban', args: 'nick', irc: 'MODE' },
+  { name: 'unban', args: 'nick', irc: 'MODE' },
+  { name: 'mute', args: 'nick', irc: 'MODE' },
+  { name: 'unmute', args: 'nick', irc: 'MODE' },
+  { name: 'op', args: 'nick', irc: 'MODE' },
+  { name: 'deop', args: 'nick', irc: 'MODE' },
+  { name: 'voice', args: 'nick', irc: 'MODE' },
+  { name: 'devoice', args: 'nick', irc: 'MODE' },
+  { name: 'mode', args: '[modes]', irc: 'MODE' },
+  { name: 'away', args: '[text]', irc: 'AWAY' },
+  { name: 'back', args: '', irc: 'AWAY' },
+  { name: 'search', args: '[text]', irc: 'SEARCH' },
   { name: 'quote', args: 'line' },
   { name: 'help', args: '' },
 ];
 
 const MAX = 8;
+
+/** Words the client takes itself, besides those it lists. */
+const OTHER_NAMES = new Set(['j', 'leave', 'query', 'raw']);
+export const isOwnCommand = (name: string): boolean => OTHER_NAMES.has(name) || COMMANDS.some((c) => c.name === name);
+
+const offersIn = (chat: Chat, buffer: Buffer): Offer[] => (buffer.kind === 'server' ? [] : chat.bots.offers(chat.placeOf(buffer), isOwnCommand));
+
+/** Whose command it is, and what that is worth. */
+const from = ({ bot }: Offer): string => t(bot.marked ? 'bots.from' : 'bots.fromUnmarked', { nick: bot.nick });
+
+/** What fits at the caret behind a bot's command: its options, and the
+ * choices of the one being typed. */
+function optionsAt(chat: Chat, buffer: Buffer, before: string, word: string, tab: boolean): Completion[] {
+  const verb = /^\/(\S+)\s/.exec(before)?.[1]?.toLowerCase();
+  const offer = verb && offersIn(chat, buffer).find((o) => [o.written, `${o.command.name}@${o.bot.nick}`].some((w) => w.toLowerCase() === verb));
+  if (!offer) return [];
+  const { options } = offer.command;
+  const [, name, typed = ''] = /^([^:]+):(.*)$/.exec(word) ?? [];
+  const option = options.find((o) => o.name === name);
+  if (option) {
+    const choices = option.choices.length ? option.choices.map(String) : option.type === 'bool' ? ['true', 'false'] : [];
+    return choices
+      .filter((c) => c.toLowerCase().startsWith(typed.toLowerCase()))
+      .map((c) => ({ value: `${option.name}:${/\s/.test(c) ? `"${c}"` : c} `, label: c, hint: option.name }));
+  }
+  const open = options.filter((o) => !before.includes(` ${o.name}:`));
+  // Complete as it is: Enter sends it, Tab shows what else there is.
+  if (!word && !tab && !open.some((o) => o.required)) return [];
+  return open
+    .filter((o) => o.name.startsWith(word))
+    .map((o) => ({ value: `${o.name}:`, label: o.required ? o.name : `[${o.name}]`, hint: [o.description, o.choices.join(', ')].filter(Boolean).join(' · ').slice(0, 120) }));
+}
 
 export function completionsAt(chat: Chat, buffer: Buffer, text: string, caret: number, tab = false): Completions | null {
   const before = text.slice(0, caret);
@@ -60,12 +95,22 @@ export function completionsAt(chat: Chat, buffer: Buffer, text: string, caret: n
   const start = caret - word.length;
   const result = (items: Completion[]): Completions | null => (items.length ? { start, end: caret, items: items.slice(0, MAX) } : null);
 
-  if (start === 0 && /^\/[a-z]*$/i.test(word)) {
+  if (start === 0 && /^\/[^/\s]*$/.test(word)) {
     const typed = word.slice(1).toLowerCase();
-    return result(
-      COMMANDS.filter((c) => c.name.startsWith(typed)).map((c) => ({ value: `/${c.name}${c.args ? ' ' : ''}`, label: `/${c.name} ${c.args}`.trim(), hint: t(`commands.${c.name}`) })),
-    );
+    const own = COMMANDS.filter((c) => c.name.startsWith(typed) && (!c.irc || chat.client.offers(c.irc))).map((c) => ({ value: `/${c.name}${c.args ? ' ' : ''}`, label: `/${c.name} ${c.args}`.trim(), hint: t(`commands.${c.name}`) }));
+    const bots = offersIn(chat, buffer)
+      .filter((o) => o.written.toLowerCase().startsWith(typed))
+      .map((o) => ({ value: `/${o.written}${o.command.options.length ? ' ' : ''}`, label: `/${o.written} ${usage(o.command)}`.trim(), hint: `${o.command.description} · ${from(o)}` }));
+    // Both have a place in the list, however many the client has.
+    return result([...own.slice(0, MAX - Math.min(bots.length, MAX / 2)), ...bots]);
   }
+  if (word && /^\/(quote|raw) \S+$/i.test(before) && chat.client.commands) {
+    const typed = word.toLowerCase();
+    const names = [...chat.client.commands].filter((name) => name.startsWith(typed)).sort();
+    return result(names.map((name) => ({ value: `${name.toUpperCase()} `, label: name.toUpperCase() })));
+  }
+  const options = optionsAt(chat, buffer, before, word, tab);
+  if (options.length) return result(options);
   if (/^:[^\s:]{2,}$/.test(word)) {
     return result(searchEmoji(word.slice(1).replaceAll('_', ' '), MAX).map((e) => ({ value: `${e.char} `, label: `${e.char} ${i18n.$locale.peek() === 'de' ? e.de : e.en}` })));
   }
@@ -141,7 +186,14 @@ export function attachCompletion(scope: Scope, chat: Chat, buffer: Buffer, input
   };
   input.addEventListener('input', () => {
     const caret = input.selectionStart ?? input.value.length;
+    // Only who types a command asks the bots.
+    if (/^\/(?!\/)/.test(input.value) && buffer.kind !== 'server') chat.bots.want(chat.placeOf(buffer));
     show(caret === input.selectionEnd ? completionsAt(chat, buffer, input.value, caret) : null);
+  });
+  // The answers come while the command is being typed.
+  scope.effect(() => {
+    void chat.bots.known.value;
+    if (document.activeElement === input && /^\/[^/\s]*$/.test(input.value)) show(completionsAt(chat, buffer, input.value, input.value.length));
   });
   const blur = () => close();
   input.addEventListener('blur', blur);
