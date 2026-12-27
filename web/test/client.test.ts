@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { joinMultiline } from '../src/irc/client';
+import { type IrcClient, joinMultiline, WANTED_CAPS } from '../src/irc/client';
 import { parse } from '../src/irc/message';
 import { fakeChat } from './helpers';
 
@@ -15,6 +15,72 @@ describe('client', () => {
     expect(msg.params).toEqual(['#c', 'first half\nsecond']);
     expect(msg.tags.msgid).toBe('m1');
     expect(msg.source?.name).toBe('a');
+  });
+});
+
+describe('capabilities', () => {
+  /** A client in the registration, with an account to log in to if `login`. */
+  function registering(login = true) {
+    const { chat, feed, sent } = fakeChat();
+    const raw = chat.client as unknown as { capListing: boolean; caps: Set<string>; options: Parameters<IrcClient['connect']>[0] };
+    raw.capListing = true;
+    raw.caps.clear();
+    raw.options = { url: 'ws://irc.test', nick: 'me', ...(login ? { credentials: { account: 'me', password: 'pw' } } : {}) };
+    const requests = () => sent.filter((l) => l.startsWith('CAP REQ ')).map((l) => l.slice('CAP REQ '.length).replace(/^:/, ''));
+    return { chat, feed, sent, requests };
+  }
+  const all = WANTED_CAPS.map((c) => (c === 'sasl' ? 'sasl=PLAIN' : c)).join(' ');
+
+  it('asks for all it wants in lines that are not too long, answers included', () => {
+    const { feed, sent, requests } = registering();
+    feed(`:irc.test CAP * LS :${all}`);
+    const wanted = WANTED_CAPS.filter((c) => c !== 'draft/metadata-2');
+    expect(requests().flatMap((r) => r.split(' '))).toEqual(wanted);
+    for (const line of sent) expect(line.length).toBeLessThanOrEqual(510);
+    for (const names of requests()) expect(`:${'s'.repeat(63)} CAP ${'n'.repeat(32)} ACK :${names}`.length).toBeLessThanOrEqual(510);
+  });
+
+  it('logs in once every request is answered, whichever way', () => {
+    for (const refused of [-1, 1]) {
+      const { chat, feed, sent, requests } = registering();
+      feed(`:irc.test CAP * LS :${all}`);
+      const lists = requests();
+      expect(lists.length).toBeGreaterThan(1);
+      lists.forEach((names, i) => {
+        expect(sent.filter((l) => l.startsWith('AUTHENTICATE'))).toEqual([]);
+        feed(`:irc.test CAP * ${i === refused ? 'NAK' : 'ACK'} :${names}`);
+      });
+      expect(sent.filter((l) => l.startsWith('AUTHENTICATE'))).toEqual(['AUTHENTICATE PLAIN']);
+      expect(sent).not.toContain('CAP END');
+      // Only what a refused request asked for is missing.
+      const caps = (chat.client as unknown as { caps: Set<string> }).caps;
+      expect([...caps]).toEqual(lists.filter((_, i) => i !== refused).flatMap((names) => names.split(' ')));
+    }
+  });
+
+  it('ends the negotiation once, also with nothing to ask for', () => {
+    const { feed, sent, requests } = registering(false);
+    feed(`:irc.test CAP * LS :${all}`);
+    for (const names of requests()) {
+      expect(sent).not.toContain('CAP END');
+      feed(`:irc.test CAP * ACK :${names}`);
+    }
+    // What is new later is asked for, and its answer ends nothing.
+    feed(':irc.test CAP me DEL :batch', ':irc.test CAP me NEW :batch', ':irc.test CAP me ACK :batch');
+    expect(requests().at(-1)).toBe('batch');
+    expect(sent.filter((l) => l === 'CAP END')).toHaveLength(1);
+
+    const bare = registering(false);
+    bare.feed(':irc.test CAP * LS :example/unknown');
+    expect(bare.sent).toEqual(['CAP END']);
+  });
+
+  it('waits for what became available during the registration', () => {
+    const { feed, sent } = registering(false);
+    feed(':irc.test CAP * LS :batch', ':irc.test CAP * NEW :setname', ':irc.test CAP * ACK :batch');
+    expect(sent).not.toContain('CAP END');
+    feed(':irc.test CAP * ACK :setname');
+    expect(sent.at(-1)).toBe('CAP END');
   });
 });
 
