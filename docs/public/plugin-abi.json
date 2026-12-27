@@ -36,7 +36,8 @@
     "ferrix_on_bot_message": { "since": 4, "kind": "observe", "payload": "json", "fields": ["source", "account", "target", "channel", "private", "text", "msgid"] },
     "ferrix_on_tagmsg": { "since": 5, "kind": "veto", "payload": "json", "fields": ["source", "target", "tags"] },
     "ferrix_on_bot_status": { "since": 5, "kind": "observe", "payload": "json", "fields": ["nick", "connected", "reason"] },
-    "ferrix_on_bot_command": { "since": 6, "kind": "observe", "payload": "json", "fields": ["source", "account", "context", "channel", "command", "options", "msgid"] }
+    "ferrix_on_bot_command": { "since": 6, "kind": "observe", "payload": "json", "fields": ["source", "account", "context", "channel", "command", "options", "msgid"] },
+    "ferrix_on_bot_action": { "since": 6, "kind": "observe", "payload": "json", "fields": ["source", "account", "operator", "target", "action", "workflow", "step", "content"] }
   },
   "imports": {
     "log": { "since": 1, "params": ["i32", "i32"], "results": [] },
@@ -66,7 +67,8 @@
     "bot_join": { "since": 4, "params": ["i32", "i32"], "results": ["i32"], "capability": "bot" },
     "bot_part": { "since": 4, "params": ["i32", "i32", "i32", "i32"], "results": ["i32"], "capability": "bot" },
     "bot_say": { "since": 4, "params": ["i32", "i32"], "results": ["i32"], "capability": "bot" },
-    "bot_commands": { "since": 6, "params": ["i32", "i32"], "results": ["i32"], "capability": "bot" }
+    "bot_commands": { "since": 6, "params": ["i32", "i32"], "results": ["i32"], "capability": "bot" },
+    "bot_workflow": { "since": 6, "params": ["i32", "i32"], "results": ["i32"], "capability": "bot" }
   },
   "deprecated": []
 }

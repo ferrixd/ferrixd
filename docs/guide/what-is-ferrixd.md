@@ -21,7 +21,7 @@ A single static binary that is:
   MOTD, LUSERS, MONITOR, LIST — the full classic surface, including the RFC
   2811 channel types (`&` local, `+` modeless) and the RFC 2812 service and
   `TRACE` commands, with consistent `ascii` or `rfc1459` case mapping.
-- **An IRCv3 server.** 36 negotiable capabilities (32 always offered, plus
+- **An IRCv3 server.** 37 negotiable capabilities (33 always offered, plus
   search, calls, E2EE and Web Push when those features are on), including
   `server-time`, `message-tags`, `batch`, `echo-message`,
   `labeled-response`, `standard-replies`, `draft/chathistory`,

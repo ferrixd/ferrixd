@@ -73,17 +73,18 @@ export interface Offer {
 const NAME = /^[\p{L}\p{N}_-]{1,32}$/u;
 const CONTEXTS = new Set<unknown>(['public', 'private', 'pm']);
 const TYPES = new Set<unknown>(['string', 'int', 'bool', 'user', 'channel']);
-const record = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
-const list = (v: unknown, max: number): unknown[] => (Array.isArray(v) ? v.slice(0, max) : []);
+export const record = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+export const list = (v: unknown, max: number): unknown[] => (Array.isArray(v) ? v.slice(0, max) : []);
 /** One line of plain text (no control characters, nor those that turn the
  * reading direction). */
-const plain = (v: unknown): string =>
+export const plain = (v: unknown): string =>
   typeof v === 'string'
     ? // eslint-disable-next-line no-control-regex
       v.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]+/g, ' ').trim().slice(0, MAX_TEXT)
     : '';
 
-function decode(value: string | undefined): Record<string, unknown> | null {
+/** The JSON object in the value of a tag. */
+export function decode(value: string | undefined): Record<string, unknown> | null {
   if (!value || value.length > MAX_LIST) return null;
   try {
     return record(JSON.parse(new TextDecoder().decode(fromBase64(value))));

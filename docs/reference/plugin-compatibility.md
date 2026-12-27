@@ -123,9 +123,9 @@ taking, and the form a required one would have.
 
 ### To ABI 6 from ABI 5
 
-Nothing has to change. The hook `ferrix_on_bot_command` and the field
-`channel_context` do nothing on older servers, but a module that imports
-`bot_commands` does not load there. State `abi = 6` and ferrixd 1.17.0 then.
+Nothing has to change. The hooks `ferrix_on_bot_command` and `ferrix_on_bot_action`
+and the new fields of `bot_say` do nothing on older servers, but a module that imports
+`bot_commands` or `bot_workflow` does not load there. State `abi = 6` and ferrixd 1.17.0 then.
 
 ### To ABI 5 from ABI 4
 

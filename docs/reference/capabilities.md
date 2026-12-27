@@ -4,7 +4,7 @@ keywords: [IRCv3, draft/metadata-3, draft/multiline]
 
 # IRCv3 Capabilities
 
-ferrixd implements **36 negotiable capabilities**. 32 of them are always
+ferrixd implements **37 negotiable capabilities**. 33 of them are always
 advertised in `CAP LS 302`; the other four — `soju.im/search`,
 `draft/webpush`, `ferrix.chat/calls` and `ferrix.chat/e2ee` — only when
 their feature is enabled (search is on by default whenever `[persistence]`
@@ -84,10 +84,11 @@ experimental) is a separate question, answered in
 | `draft/webpush` | proposed | [open proposal](https://github.com/ircv3/ircv3-specifications/pulls?q=webpush) | `[webpush] enabled = true` | Web Push subscriptions via `WEBPUSH REGISTER`/`UNREGISTER`; direct messages and mentions are pushed, encrypted for the browser (RFC 8291), to a closed tab. Also offered as `soju.im/webpush`; the VAPID key is in `ISUPPORT VAPID` — [guide](/guide/web-push). Offered only with `[webpush] enabled = true` |
 | `soju.im/search` | vendor | [soju docs](https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md) | `[persistence]` with `search = true` (default on) | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
 | `draft/bot-cmds` | vendor | [Obby project](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/bot-tools-and-workflow.md) | always | commands of bots: a client asks for them, completes them and calls them with checked options, all in tags of `TAGMSG`. A list too long for one message comes in a `draft/bot-cmds` batch, for clients that also have `batch` and `message-tags`; the other tags need `message-tags` only. The name says draft, but no IRCv3 draft exists — [guide](/guide/bot-commands) |
+| `draft/bot-tools` | vendor | [Obby project](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/bot-tools-and-workflow.md) | always | bots show the steps of their work, and users stop them or allow a step, all in the tag `+draft/bot-tools`. Only clients with this capability get that tag; others get the rest of the message. The steps are never kept in the history. The batches `draft/bot-tools-workflow` and `draft/bot-tools-content-stream` go to clients that also have `batch` and `message-tags` — [guide](/guide/bot-steps) |
 | `ferrix.chat/calls` | vendor | [ferrixd docs](/guide/calls-e2ee#calls) | `[calls] enabled = true` | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
 | `ferrix.chat/e2ee` | vendor | [ferrixd docs](/guide/calls-e2ee#end-to-end-encryption-key-directory) | `[e2ee] enabled = true` | **experimental**: end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
 
-Counted as **36**: every row except `sts`. The matrix is checked
+Counted as **37**: every row except `sts`. The matrix is checked
 against the implementation by a unit test (`cap::tests::capability_matrix_matches_the_implementation`):
 a capability added to the code without a row here, a row for a capability the
 server does not implement, a spec status that contradicts the name, or a

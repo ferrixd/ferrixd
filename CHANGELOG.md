@@ -16,9 +16,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Commands of bots** (#303, `draft/bot-cmds`). A bot says which commands it has;
   clients complete them, check the options, and show the answer with the call.
   Works across linked servers. The web client offers them after `/`.
+- **Steps of bots** (#304, `draft/bot-tools`). A bot shows what it is doing before it
+  answers, and the person who asked or a channel operator can stop it, or allow or
+  refuse a step. Works across linked servers. The steps are not kept in the history.
 - **Plugin ABI 6**: the bot of a plugin has commands, too (`bot_commands`, hook
   `ferrix_on_bot_command`). The server checks each call before the plugin sees it.
-  `bot_say` takes a `channel_context`. Older plugins run unchanged.
+  `bot_say` takes a `channel_context`. The bot also reports its steps (`bot_workflow`)
+  and gets the decisions of those who may decide (`ferrix_on_bot_action`). Older
+  plugins run unchanged.
 
 ### Changed
 

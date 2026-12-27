@@ -455,6 +455,19 @@ fn actions_work_for_plugins_of_every_level() {
                 reply_to: Some(s("m1")),
                 notice: false,
                 context: None,
+                workflow: None,
+            },
+        ),
+        (
+            "bot_workflow",
+            Action::BotWorkflow {
+                plugin: s("frozen"),
+                report: Box::new(
+                    ferrixd::bottools::Report::parse(
+                        r##"{"workflow":"w","state":"start","target":"#c"}"##,
+                    )
+                    .unwrap(),
+                ),
             },
         ),
         (
@@ -546,6 +559,7 @@ fn the_llm_assistant_of_1_4_0_works() {
             reply_to: Some("m7".to_owned()),
             notice: false,
             context: None,
+            workflow: None,
         }]
     );
 }
