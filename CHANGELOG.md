@@ -51,6 +51,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sends the changes when an operator status, the configuration or a runtime setting
   changes them. The web client completes `/quote` with them and does not suggest its
   own commands that the server does not offer.
+- **`WHOIS` shows each connection** (#302). With `obby.world/whois` and `batch`, a
+  reply is one batch, and every connection of a user has its own inside: address,
+  encryption, certificate, idle time. Only the user and operators with `inspect` see
+  them; others see how many there are, unless `[multiclient] whois_sessions` is off.
+  The web client lists your connected devices in Settings → Security → Devices.
 
 ### Changed
 
@@ -60,6 +65,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to that message. Other reactions keep their place.
 - A client with `draft/event-playback` but without `message-tags` no longer gets
   `TAGMSG` lines without their tags in the history.
+- The idle time in `WHOIS` and `ferrixd ctl clients` no longer starts anew with every
+  `PING` or `PONG`, which clients send by themselves (#302).
 
 ### Fixed
 

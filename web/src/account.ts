@@ -6,7 +6,7 @@
  */
 
 import { t } from './i18n';
-import type { IrcClient } from './irc/client';
+import { type IrcClient, WHOIS_SESSION } from './irc/client';
 import { type Message, parse, serialize } from './irc/message';
 
 type Client = Pick<IrcClient, 'request' | 'has' | 'state'>;
@@ -61,6 +61,45 @@ export async function currentEmail(client: Client): Promise<string | null> {
   const answer = await client.request('ACCOUNT', ['INFO'], {}, { quiet: true });
   const address = answer.find((m) => m.command === 'NOTE' && m.params[1] === 'INFO' && m.params[3] === 'email')?.params[4];
   return address && address !== '-' ? address : null;
+}
+
+/** One of my connections to this server. */
+export interface Device {
+  /** The one of this page. */
+  here: boolean;
+  /** When it connected, and when it last did something (Unix ms). */
+  since: number;
+  active: number;
+  /** Its host name or address. */
+  address: string;
+  secure: boolean;
+}
+
+/** The lines of a `WHOIS` answer by connection (`obby.world/whois`); none
+ * from a server that does not tell. */
+export function whoisSessions(answer: readonly Message[]): Message[][] {
+  const sessions = new Map<string, Message[]>();
+  for (const m of answer) {
+    const number = m.tags[WHOIS_SESSION];
+    if (number) sessions.set(number, [...(sessions.get(number) ?? []), m]);
+  }
+  return [...sessions.values()];
+}
+
+/** Whether these lines are about the connection of this page. */
+export const isHere = (session: readonly Message[]): boolean => session.some((m) => 'ferrix.chat/this-connection' in m.tags);
+
+/** My connections, this one first; none if the server does not tell. */
+export async function ownDevices(client: Pick<IrcClient, 'request' | 'nick'>, now = Date.now()): Promise<Device[]> {
+  const answer = await client.request('WHOIS', [client.nick.peek()], {}, { quiet: true });
+  const devices = whoisSessions(answer).map((session): Device => {
+    const line = (numeric: string) => session.find((m) => m.command === numeric);
+    const [, , idle = '0', connected = '0'] = line('317')?.params ?? [];
+    // "is connecting from <user>@<host> <ip>"
+    const address = /@(\S+)(?: \S+)?$/.exec(line('378')?.params.at(-1) ?? '')?.[1] ?? '';
+    return { here: isHere(session), since: Number(connected) * 1000, active: now - Number(idle) * 1000, address, secure: Boolean(line('671')) };
+  });
+  return devices.sort((a, b) => Number(b.here) - Number(a.here) || b.active - a.active);
 }
 
 /** The least length of a password, as this server announces it. */

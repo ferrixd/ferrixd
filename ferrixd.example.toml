@@ -273,6 +273,7 @@ nick_change_window_secs = 20
 # always_on = false               # stay present (away) without connections
 # always_on_expiry_secs = 604800
 # rejoin = false                  # rejoin the account's channels on login
+# whois_sessions = true           # WHOIS tells others how many connections a user has
 
 # --- Built-in HTTP(S) server: web client, IRC over WebSocket, uploads ---
 # [web]
