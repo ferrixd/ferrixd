@@ -154,21 +154,27 @@ impl Bots {
     /// All bots of plugins, by nick.
     #[must_use]
     pub fn offers(&self, server: &Server) -> Vec<Offer> {
+        // The lock of the map is not held while a client is looked at: others
+        // look here with a client locked.
         let mut offers: Vec<Offer> = self
             .known
             .iter()
             .map(|k| {
                 let (config, id) = k.value();
-                let client = id.and_then(|id| server.client_by_id(id));
                 Offer {
                     plugin: k.key().clone(),
-                    nick: client.map_or_else(|| config.nick.clone(), |c| c.nick()),
+                    nick: config.nick.clone(),
                     realname: config.realname.clone(),
                     id: *id,
                     masks: config.offered_in.clone(),
                 }
             })
             .collect();
+        for offer in &mut offers {
+            if let Some(client) = offer.id.and_then(|id| server.client_by_id(id)) {
+                offer.nick = client.nick();
+            }
+        }
         offers.sort_by(|a, b| a.nick.cmp(&b.nick));
         offers
     }

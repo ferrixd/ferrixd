@@ -5132,6 +5132,68 @@ async fn a_bot_goes_from_the_lists_by_the_id_it_came_with() {
     }
 }
 
+#[tokio::test]
+async fn a_channel_that_hides_its_members_hides_its_bots() {
+    let ctx = test_context_with_oper("root", pw("pw"));
+    let mut op = client(&ctx, 13546, "op", "", &["#c"]).await;
+    op.send(&format!("OPER root {}", pw("pw"))).await;
+    op.expect(" 381 ").await;
+    let mut bot = client(&ctx, 13547, "robot", "", &["#c"]).await;
+    bot.send("MODE robot +B").await;
+    bot.sync().await;
+    let mut alice = client(&ctx, 13548, "alice", BOT_LISTS, &["#c"]).await;
+    alice.sync().await;
+    op.send("MODE #c +q").await;
+    let got = alice.expect("BATCH -").await;
+    assert!(
+        got.contains(r"bot-info=") && got.contains("MODE #c +q"),
+        "{got}"
+    );
+    assert!(alice.sync().await.find("robot").is_none());
+    op.send("MODE #c -q").await;
+    let got = alice.expect("BATCH -").await;
+    assert!(got.contains("robot"), "{got}");
+    // From another server, and when an older channel of the name takes over.
+    // (Nothing that was on its way before counts.)
+    let settled = Duration::from_secs(3);
+    tokio::time::sleep(settled).await;
+    alice.sync().await;
+    ctx.server.remote_mode("#c", "*", 0, "+q", &[]);
+    alice.expect("BATCH -").await;
+    tokio::time::sleep(settled).await;
+    alice.sync().await;
+    ctx.server.remote_mode("#c", "*", 1, "+n", &[]);
+    let got = alice.expect("BATCH -").await;
+    assert!(got.contains("robot"), "{got}");
+}
+
+/// Who builds the lists has a client locked and looks at the bots; who lists
+/// the bots looks at their clients. Neither waits for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bots_can_be_listed_while_a_client_is_locked() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &[]).await;
+    let bot = ctx.server.find_client("helper").unwrap();
+    let locked = bot.data.lock();
+    let server = ctx.server.clone();
+    let lists = std::thread::spawn(move || server.bots.offers(&server).len());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!lists.is_finished(), "it waits for the client");
+    // Something else changes the bots meanwhile.
+    let (done, changed) = std::sync::mpsc::channel();
+    let (server, runtime) = (ctx.server.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
+        let _in = runtime.enter();
+        let config = serde_json::from_str(r#"{"nick":"helper"}"#).unwrap();
+        ferrixd::bot::spawn(&server, "weather", &config);
+        let _ = done.send(());
+    });
+    let changed = changed.recv_timeout(Duration::from_secs(2));
+    drop(locked);
+    assert!(changed.is_ok(), "the bots stay locked");
+    assert_eq!(lists.join().unwrap(), 1);
+}
+
 /// What does not fit is left out, and the client asks the bot.
 #[tokio::test]
 async fn a_long_description_of_commands_is_not_in_the_lists() {

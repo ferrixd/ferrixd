@@ -9423,6 +9423,8 @@ impl Server {
         if changes.is_empty() {
             return;
         }
+        let flags: String = changes.iter().map(|(letter, _)| *letter).collect();
+        self.bot_lists.modes_changed(&flags);
         let channel_name: &str = &display;
         tracing::info!(
             channel = channel_name,
@@ -9960,6 +9962,7 @@ impl Server {
         if accum.is_empty() {
             return Ok(None);
         }
+        self.bot_lists.modes_changed(&accum.flags);
         let mask = self.remote_source_mask(source);
         for (flags, args) in mode_lines(&accum.flags, &applied_args) {
             let mut line = Line::server(&mask)

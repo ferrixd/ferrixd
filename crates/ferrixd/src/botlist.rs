@@ -227,6 +227,14 @@ impl BotLists {
         self.wake.notify_one();
     }
 
+    /// These modes of a channel changed: `+q` and `+a` say who learns which
+    /// bots are in it.
+    pub fn modes_changed(&self, flags: &str) {
+        if flags.contains(['q', 'a']) {
+            self.touch();
+        }
+    }
+
     /// The task that tells of changes, once somebody wants to hear of them.
     fn start(&self, server: &Arc<Server>) {
         if self.running.swap(true, Ordering::SeqCst) {
@@ -358,6 +366,8 @@ fn all_bots(server: &Server) -> Vec<Seen> {
     });
     for user in server.clients_snapshot() {
         let mask = user.hostmask();
+        // (Before the lock: see `Bots::offers`.)
+        let plugin = server.bots.plugin_of(user.id);
         let d = user.data.lock();
         if d.bot && d.registered {
             bots.push(Seen {
@@ -366,7 +376,7 @@ fn all_bots(server: &Server) -> Vec<Seen> {
                 mask,
                 realname: d.realname.clone(),
                 channels: d.channels.clone(),
-                plugin: server.bots.plugin_of(user.id),
+                plugin,
             });
         }
     }

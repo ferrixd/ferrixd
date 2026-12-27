@@ -6226,6 +6226,7 @@ impl Session {
         if accum.is_empty() {
             return false;
         }
+        self.server.bot_lists.modes_changed(&accum.flags);
         let (nick, user, host) = self.identity();
         let mut line = Line::user(&nick, &user, &host)
             .command("MODE")
