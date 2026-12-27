@@ -66,6 +66,7 @@ behaviour is solid, but the name and details follow upstream.
 | [Password reset by e-mail](/guide/accounts#forgotten-password) (`ACCOUNT RESET`) | Beta | 1.16 | ends all sessions only on servers from 1.16 on |
 | Passkeys (SASL `WEBAUTHN`) and login tokens | Beta | 1.6 / 1.8 | |
 | Mutes (`+b ~m:`), no CTCP (`+C`) | Beta | 1.15 | needs 1.15 on [every server](/reference/server-compatibility) of a network |
+| Speaking with an account only (`+M`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |
 | Account profiles (`draft/metadata-3` keys) | Beta | 1.6 | |
 | Multiclient / always-on sessions, nick protection | Beta | 1.4 | |
 | Channel registration | Stable | 1.0 | |

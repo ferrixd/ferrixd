@@ -21,6 +21,27 @@ test('joins a channel; messages arrive both ways', async ({ page, server, irc })
   await expect(line(page, 'Hello from IRC')).toContainText(bob.nick);
 });
 
+test('says that writing needs an account', async ({ page, server, irc }) => {
+  const channel = `#${unique('reg')}`;
+  const bob = await irc(unique('bob'), channel);
+  bob.send(`MODE ${channel} +M`);
+  await bob.expect(/ MODE \S+ \+M/);
+  const nick = unique('ann');
+  await connect(page, server, nick);
+  await open(page, channel);
+  await bob.say(channel, 'You can read this');
+  await expect(line(page, 'You can read this')).toBeVisible();
+  await say(page, channel, 'May I?');
+  const refused = page.locator('.line.outgoing.failed');
+  await expect(refused).toContainText(`Only people with an account can write in ${channel}.`);
+  // With voice, the same message arrives.
+  bob.send(`MODE ${channel} +v ${nick}`);
+  await bob.expect(/ MODE \S+ \+v/);
+  await refused.getByRole('button', { name: 'Try again' }).click();
+  await bob.expect(/PRIVMSG \S+ :May I\?$/);
+  await expect(refused).toHaveCount(0);
+});
+
 test('shows a mention as unread in another conversation', async ({ page, server, irc, isMobile }) => {
   const [one, two] = [`#${unique('one')}`, `#${unique('two')}`];
   const bob = await irc(unique('bob'), one, two);

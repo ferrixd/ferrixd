@@ -10,11 +10,13 @@ import { openSheet } from './dialog';
 import { type Scope, h, icon } from './dom';
 
 /** The switches, in this order (`docs/reference/modes.md`). */
-const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C', 'E', 'W'] as const;
+const SWITCHES = ['i', 'm', 'M', 'n', 't', 's', 'p', 'C', 'E', 'W'] as const;
 /** Their names, if the server has names: a letter can mean something else there. */
 const NAMES: Record<string, (typeof SWITCHES)[number]> = {
-  inviteonly: 'i', moderated: 'm', noextmsg: 'n', topiclock: 't', secret: 's', private: 'p', noctcp: 'C', 'ferrix.chat/encrypted': 'E', 'ferrix.chat/nolinkpreviews': 'W',
+  inviteonly: 'i', moderated: 'm', 'obsidianirc/regonlyspeak': 'M', noextmsg: 'n', topiclock: 't', secret: 's', private: 'p', noctcp: 'C', 'ferrix.chat/encrypted': 'E', 'ferrix.chat/nolinkpreviews': 'W',
 };
+/** Only offered to servers without names if they say they have them. */
+const RARE = new Set<string>(['M', 'W']);
 /** Not for operators of a channel, or not for most channels. */
 const HIDDEN = new Set(['ferrix.chat/quiet', 'ferrix.chat/anonymous']);
 
@@ -24,8 +26,8 @@ function switchesOf(chat: Chat, modes: ReadonlyMap<string, unknown>): { mode: st
   // (Encryption only where the server carries encrypted messages.)
   const useful = (mode: string | undefined) => mode !== 'E' || modes.has('E') || chat.encryption.policy.peek() !== 'off';
   const names = [...chat.client.modeNames].filter(([name, { type }]) => type === 4 && useful(NAMES[name]));
-  // (Not every server has link previews to switch off.)
-  const offered = SWITCHES.filter((mode) => useful(mode) && (mode !== 'W' || chat.client.isupport.get('CHANMODES')?.includes('W')));
+  // (Not every server has these.)
+  const offered = SWITCHES.filter((mode) => useful(mode) && (!RARE.has(mode) || chat.client.isupport.get('CHANMODES')?.includes(mode)));
   if (!names.length) return offered.map((mode) => ({ mode, named: false, label: t(`channel.mode_${mode}`) }));
   const order = (name: string) => (name in NAMES ? SWITCHES.indexOf(NAMES[name]!) : SWITCHES.length);
   return names

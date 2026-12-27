@@ -10,7 +10,7 @@ import { isCallFailure } from './calls/codes';
 import type { Kept } from './e2ee/engine';
 import { type Content, FALLBACK_TEXT, MESSAGE_TAG, cutText } from './e2ee/wire';
 import { type Crypt, Encryption } from './encryption';
-import { plainError } from './errors';
+import { plainError, whyRefused } from './errors';
 import { type Cursor, type Gap, HISTORY_CONTEXT, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
 import { type BotNews, readBotNews } from './channelbots';
 import { BOT_CMDS, Bots, CALL_ERROR, type Place, callError, readCall } from './botcmds';
@@ -533,7 +533,7 @@ export class Chat {
     this.sending.delete(label);
     const refused = msg.command === 'FAIL' || /^[45]\d\d$/.test(msg.command);
     if (refused) {
-      this.outgoingFailed(sent.buffer, sent.id, msg.params.at(-1) ?? '');
+      this.outgoingFailed(sent.buffer, sent.id, whyRefused(msg));
     } else {
       // (Also late, or after another part was refused: only what is left is
       // sent again.)

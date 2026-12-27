@@ -76,6 +76,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Modes with names** (#309, `draft/named-modes`). `PROP #chan +moderated` does what
   `MODE #chan +m` does. Clients with the capability get a list of all names, and mode
   changes with them; others and linked servers see `MODE` as before.
+- **Channel mode `+M`** (#319): everybody can join and read, but only people with an
+  account, voice or operator status speak. The web client tells who is refused to log in.
+  Every server of a network needs this version to hold its users to it.
 
 ### Changed
 
