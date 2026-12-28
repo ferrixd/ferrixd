@@ -69,7 +69,22 @@ impl Net {
         net
     }
 
+    /// Two pairs of servers that have linked, but not with each other.
+    async fn halves(seed: u64) -> Self {
+        let mut net = Self::chain(0, seed).await;
+        net.servers = (0..4).map(server).collect();
+        net.link(0, 1).await;
+        net.link(2, 3).await;
+        net
+    }
+
     async fn link(&mut self, a: usize, b: usize) {
+        self.connect(a, b);
+        self.settle().await;
+    }
+
+    /// Two servers link, and their bursts are on the way.
+    fn connect(&mut self, a: usize, b: usize) {
         let mut links = Vec::new();
         for (from, to) in [(a, b), (b, a)] {
             let (tx, lines) = mpsc::channel(1024);
@@ -83,7 +98,6 @@ impl Net {
             self.servers[from].announce_link_to_others(&link);
             self.servers[from].burst_to_peer(&self.servers[to].info.sid);
         }
-        self.settle().await;
     }
 
     /// Everything on its way arrives.
@@ -335,11 +349,11 @@ async fn two_new_channels_with_a_topic_each_become_one() {
 
 /// Whatever users do to a channel at the same time, all servers hold the same
 /// of it in the end.
-///
-/// Not the topic: an `STOPIC` does not say how old its channel is, so one from
-/// a channel that is gone by now can still set it on some of the servers.
 async fn servers_agree(registered: bool) {
-    const DO: [&str; 12] = [
+    const DO: [&str; 15] = [
+        "TOPIC #reg :one",
+        "TOPIC #reg :two",
+        "TOPIC #reg :",
         "JOIN #reg",
         "JOIN #reg",
         "JOIN #reg",
@@ -353,8 +367,7 @@ async fn servers_agree(registered: bool) {
         "MODE #reg +b mallory!*@*",
         "MODE #reg -b mallory!*@*",
     ];
-    // The last four are orders that once went wrong, which few do.
-    for seed in (0..1500).chain([101_418, 102_252, 202_061, 205_167]) {
+    for seed in 0..1500 {
         let mut net = Net::chain(3, seed).await;
         net.user(0, "alice", Some("alice"), &["JOIN #reg"]);
         net.run_users().await;
@@ -380,4 +393,35 @@ async fn servers_agree_on_a_channel_whatever_overtakes_what() {
 #[tokio::test]
 async fn servers_agree_on_a_registered_channel_whatever_overtakes_what() {
     servers_agree(true).await;
+}
+
+/// Two halves of a network link while users are at it. What each half had is
+/// merged, and all servers hold the same in the end.
+#[tokio::test]
+async fn servers_agree_on_a_topic_after_a_netjoin_whatever_overtakes_what() {
+    const DO: [&str; 5] = [
+        "TOPIC #c :one",
+        "TOPIC #c :two",
+        "TOPIC #c :",
+        "TOPIC #c :three",
+        "PART #c",
+    ];
+    for seed in 0..1500 {
+        let mut net = Net::halves(seed).await;
+        for (on, nick) in ["alice", "bob", "carol", "dave"].into_iter().enumerate() {
+            net.user(on, nick, None, &["JOIN #c"]);
+        }
+        for user in 0..4 {
+            let lines: Vec<_> = (0..2).map(|_| DO[net.order.below(4)]).collect();
+            net.send(user, &lines);
+        }
+        net.run().await;
+        for user in 0..4 {
+            let lines: Vec<_> = (0..3).map(|_| DO[net.order.below(DO.len())]).collect();
+            net.send(user, &lines);
+        }
+        net.connect(1, 2);
+        net.run().await;
+        net.agreed("#c");
+    }
 }

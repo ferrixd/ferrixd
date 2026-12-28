@@ -79,6 +79,31 @@ pub fn without_defaults<'a>(flags: &str, args: &'a [String]) -> Option<(String, 
     (more == [DEFAULTS]).then(|| (flags.replace(['n', 't'], ""), set))
 }
 
+/// The modes of an `SMODE` without those of members (`o` and `v`).
+#[must_use]
+pub fn without_status(flags: &str, args: &[String]) -> (String, Vec<String>) {
+    let (mut kept, mut kept_args) = (String::new(), Vec::new());
+    let mut args = args.iter();
+    let mut sign = '+';
+    for c in flags.chars() {
+        let takes = match c {
+            '+' | '-' => {
+                sign = c;
+                false
+            }
+            'o' | 'v' | 'b' | 'e' | 'I' => true,
+            'k' | 'l' => sign == '+',
+            _ => false,
+        };
+        let arg = if takes { args.next() } else { None };
+        if !matches!(c, 'o' | 'v') {
+            kept.push(c);
+            kept_args.extend(arg.cloned());
+        }
+    }
+    (kept, kept_args)
+}
+
 /// The changes of a mode string in wire form.
 fn mode_changes(flags: &str, args: &[String]) -> Vec<Change> {
     let mut changes = Vec::new();
@@ -225,6 +250,20 @@ mod tests {
         );
         // Missing arguments change nothing.
         assert_eq!(modes("+lbk", &[]), vec![]);
+    }
+
+    #[test]
+    fn modes_without_those_of_members() {
+        let args = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        for (flags, given, kept, left) in [
+            ("+nob-kv", &["1", "x!*@*", "2"][..], "+nb-k", &["x!*@*"][..]),
+            ("+olk-l", &["1", "5", "key"], "+lk-l", &["5", "key"]),
+            ("+ov", &["1", "2"], "+", &[]),
+            ("+b", &[], "+b", &[]),
+        ] {
+            let expected = (kept.to_owned(), args(left));
+            assert_eq!(without_status(flags, &args(given)), expected, "{flags}");
+        }
     }
 
     #[test]

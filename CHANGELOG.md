@@ -120,6 +120,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     then had a new channel, with an operator and without the topic, the others the old one.
     It now stays the old one everywhere. If the channel was registered, the server with
     the registration could even lose the saved modes and bans.
+  - A topic, mode or ban set at the moment the last user of another server left the
+    channel, or while two halves of the network linked, could stay on some servers only.
   - Two servers created a channel at nearly the same time, and one of them had it without
     `+nt`.
   - A ban, topic or kick by somebody who had just lost a nick collision was ignored by some

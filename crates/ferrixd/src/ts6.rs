@@ -1163,6 +1163,7 @@ pub fn encode_outbound(
             set_by,
             set_at,
             text,
+            ..
         } => {
             let from_server = source == "*" || server.sid_of_server_name(source).is_some();
             let Some(src) = actor(mapper, source) else {
@@ -1375,7 +1376,7 @@ pub fn encode_outbound(
                 .trailing(reason)
                 .build(),
         ],
-        LinkMessage::Ping { token } => vec![
+        LinkMessage::Ping { token, .. } => vec![
             Line::server(our_sid)
                 .command("PING")
                 .trailing(token)

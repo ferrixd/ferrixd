@@ -457,7 +457,14 @@ impl Keepalive {
             None if self.quiet_since.elapsed() >= LINK_PING_AFTER => {
                 self.asked = Some(tokio::time::Instant::now());
                 let token = server.info.name.clone();
-                server.send_to_link(peer_sid, LinkMessage::Ping { token }.to_line());
+                server.send_to_link(
+                    peer_sid,
+                    LinkMessage::Ping {
+                        token,
+                        topic_ts: false,
+                    }
+                    .to_line(),
+                );
                 Ok(())
             }
             _ => Ok(()),
@@ -576,6 +583,18 @@ where
         let link_msg = from_known_source(server, peer_sid, link_msg);
         let raw = link_msg.to_line();
         let changes = crate::crossing::changes_of(&link_msg);
+        if let LinkMessage::Stopic {
+            channel, source, ..
+        }
+        | LinkMessage::Smode {
+            channel, source, ..
+        } = &link_msg
+            && server.channel_ts(channel) == 0
+            && link_source_authorized(server, peer_sid, source)
+            && !server.burst_channel_is_gone(peer_sid, channel)
+        {
+            server.relay_ordered(|| server.note_late_change(link_msg.clone()));
+        }
         match link_msg {
             LinkMessage::Uid {
                 sid,
@@ -954,27 +973,59 @@ where
                 }
             }
             LinkMessage::Stopic {
+                ts,
                 channel,
                 source,
                 set_by,
                 set_at,
                 text,
             } => {
+                let said = ts;
+                let ts = server.topic_ts(peer_sid, ts);
+                // What we take is the topic of our channel, whose age may be
+                // another than that of the peer's.
+                let relayed = |source: &str| {
+                    LinkMessage::Stopic {
+                        // (or it is gone here, and may live on behind us)
+                        ts: match server.channel_ts(&channel) {
+                            0 => ts,
+                            ours => ours,
+                        },
+                        channel: channel.clone(),
+                        source: source.to_owned(),
+                        set_by: set_by.clone(),
+                        set_at,
+                        text: text.clone(),
+                    }
+                    .to_line()
+                };
                 if source == "*" {
                     if server.burst_channel_is_gone(peer_sid, &channel) {
                         continue;
                     }
                     server.relay_ordered(|| {
+                        server.give_way_to_older_channel(peer_sid, &channel, ts);
+                        if server.is_of_younger_channel(&channel, ts) {
+                            server.tell_of_older_topic(peer_sid, &channel, said);
+                            return;
+                        }
                         let outcome =
                             server.remote_burst_topic(peer_sid, &channel, &set_by, set_at, &text);
-                        relay_burst(server, peer_sid, outcome, &raw);
+                        relay_burst(server, peer_sid, outcome, &relayed(&source));
                         server.settle_crossed(peer_sid, &channel, changes, true);
+                        server.tell_of_older_topic(peer_sid, &channel, said);
                     });
                 } else if link_source_authorized(server, peer_sid, &source) {
                     server.relay_ordered(|| {
+                        server.give_way_to_older_channel(peer_sid, &channel, ts);
+                        if server.is_of_younger_channel(&channel, ts) {
+                            server.tell_of_older_topic(peer_sid, &channel, said);
+                            return;
+                        }
                         server.remote_topic(&channel, &source, &set_by, set_at, &text);
-                        server.forward_to_links(peer_sid, &raw);
+                        server.forward_to_links(peer_sid, &relayed(&source));
                         server.settle_crossed(peer_sid, &channel, changes, false);
+                        server.tell_of_older_topic(peer_sid, &channel, said);
                     });
                 } else {
                     warn!(%peer_sid, %source, "rejecting STOPIC with unauthorised origin");
@@ -1195,10 +1246,10 @@ where
                     }
                 }
             }
-            LinkMessage::Ping { token } => {
+            LinkMessage::Ping { token, topic_ts } => {
                 // The peer's burst ends with a PING carrying its own SID.
                 if token == peer_sid {
-                    server.end_burst(peer_sid);
+                    server.end_burst(peer_sid, topic_ts);
                 }
                 server.send_to_link(peer_sid, LinkMessage::Pong { token }.to_line());
             }
@@ -1542,6 +1593,7 @@ where
     server.send_to_link(
         &sid,
         LinkMessage::Ping {
+            topic_ts: false,
             token: server.info.name.clone(),
         }
         .to_line(),
@@ -1818,7 +1870,8 @@ where
                     .iter()
                     .filter(|(uid, _)| server.remote_uid_authorized(peer_sid, uid))
                     .count()
-                    + 1
+                    // The modes, and the topic of a channel that was younger.
+                    + 2
                     // A registered channel's saved topic, modes and lists. A
                     // new one may be registered while this waits.
                     + server.saved_lines(&server.fold(&channel));
@@ -1830,6 +1883,7 @@ where
                 server
                     .forward_reserved(peer_sid, max_lines, || {
                         let mut forward = Vec::with_capacity(max_lines);
+                        let before = server.channel_ts(&channel);
                         for (uid, prefix) in members {
                             if !server.remote_uid_authorized(peer_sid, &uid) {
                                 warn!(%peer_sid, %uid, "rejecting SJOIN member with unauthorised origin");
@@ -1847,6 +1901,11 @@ where
                                 }
                                 .to_line(),
                             );
+                        }
+                        // The servers behind us give up the topic with their
+                        // younger channel. TS6 keeps it, and so do we.
+                        if ts != 0 && ts < before {
+                            forward.extend(server.topic_line(&channel));
                         }
                         let is_new = created.is_some();
                         let (mut flags, args) =
@@ -2111,6 +2170,7 @@ where
                     server.forward_to_links(
                         peer_sid,
                         &LinkMessage::Stopic {
+                            ts: server.channel_ts(&channel),
                             channel,
                             source,
                             set_by,
@@ -2130,6 +2190,7 @@ where
                 let _order = server.relay_order();
                 let outcome = server.remote_burst_topic(peer_sid, &channel, &set_by, set_at, &text);
                 let msg = LinkMessage::Stopic {
+                    ts: server.channel_ts(&channel),
                     channel,
                     source: "*".to_owned(),
                     set_by,
@@ -2404,13 +2465,22 @@ mod tests {
     /// A link to `sid` whose burst is over on both sides, with bob (`<sid>1`)
     /// and eve (`<sid>2`) behind it, and what is sent to it.
     async fn linked(server: &Arc<Server>, sid: &str) -> mpsc::Receiver<Bytes> {
+        linked_by(server, sid, "@topic-ts PING").await
+    }
+
+    /// [`linked`] to a server from before 1.17.
+    async fn linked_to_old(server: &Arc<Server>, sid: &str) -> mpsc::Receiver<Bytes> {
+        linked_by(server, sid, "PING").await
+    }
+
+    async fn linked_by(server: &Arc<Server>, sid: &str, ping: &str) -> mpsc::Receiver<Bytes> {
         let mut sent = bursting(server, sid);
         feed(
             server,
             sid,
             &format!(
                 "UID {sid} {sid}1 0 bob{sid} u h * :r\nUID {sid} {sid}2 0 eve{sid} u h * :r\n\
-                 PING :{sid}\nPONG :1AA"
+                 {ping} :{sid}\nPONG :1AA"
             ),
         )
         .await;
@@ -2515,9 +2585,17 @@ mod tests {
     #[tokio::test]
     async fn topics_that_cross_on_a_link_are_settled() {
         for (ours, theirs, told) in [
-            ("7 :ours", "9 :theirs", "STOPIC #c irc.a eve 9 :theirs"),
+            (
+                "7 :ours",
+                "9 :theirs",
+                "@ts=100 STOPIC #c irc.a eve 9 :theirs",
+            ),
             // Not the newer one: that both have taken the peer's is enough.
-            ("9 :ours", "7 :theirs", "STOPIC #c irc.a eve 7 :theirs"),
+            (
+                "9 :ours",
+                "7 :theirs",
+                "@ts=100 STOPIC #c irc.a eve 7 :theirs",
+            ),
         ] {
             let server = test_server();
             let mut sent = linked(&server, "2BB").await;
@@ -2540,7 +2618,7 @@ mod tests {
         let told = drained(&mut sent);
         assert!(
             told.len() == 1
-                && told[0].starts_with("STOPIC #c irc.a irc.a ")
+                && told[0].starts_with("@ts=100 STOPIC #c irc.a irc.a ")
                 && told[0].ends_with(" :"),
             "{told:?}"
         );
@@ -2780,7 +2858,7 @@ mod tests {
                 assert_eq!(
                     told[relayed..],
                     [
-                        "STOPIC #c * bob 7 :kept",
+                        "@ts=100 STOPIC #c * bob 7 :kept",
                         "SMODE #c * 100 +tl-n 5",
                         "SMODE #c * 100 +b *!*@x"
                     ]
@@ -2938,31 +3016,33 @@ mod tests {
         assert_eq!(drained(&mut peer), Vec::<String>::new());
     }
 
-    /// Two channels of one name have a topic each. The one set last stays,
-    /// whichever channel is older and whichever line comes first, also if the
-    /// older one was dropped here and comes back.
+    /// Two channels of one name have a topic each. The older channel's stays,
+    /// whichever was set last and whichever line comes first, also if the
+    /// older one was dropped here and comes back. If it has none, there is none.
     #[tokio::test]
-    async fn a_topic_counts_by_its_own_age_not_by_its_channel_s() {
+    async fn a_topic_goes_with_its_channel() {
         for dropped in [false, true] {
-            for (theirs, stays) in [(5, "ours"), (12, "theirs")] {
+            for theirs in ["", "bob 5 :theirs", "bob 12 :theirs"] {
                 for topic_first in [true, false] {
                     let server = test_server();
                     let mut peer = linked(&server, "2BB").await;
-                    let _far = linked(&server, "3DD").await;
-                    let topic = format!("{theirs} :theirs");
+                    let mut far = linked(&server, "3DD").await;
+                    let mut old = linked_to_old(&server, "4EE").await;
+                    let topic = |source: &str| match theirs {
+                        "" => "PING :x".to_owned(),
+                        theirs => format!("@ts=100 STOPIC #c {source} {theirs}"),
+                    };
                     if dropped {
-                        let lines = format!(
-                            "SJOIN #c 2BB1 o 100\nSTOPIC #c 2BB1 bob {topic}\nSPART #c 2BB1 :bye"
-                        );
+                        let set = topic("2BB1");
+                        let lines = format!("SJOIN #c 2BB1 o 100\n{set}\nSPART #c 2BB1 :bye");
                         feed(&server, "2BB", &lines).await;
                     }
-                    let ours = "SJOIN #c 3DD1 o 105\nSTOPIC #c 3DD1 eve 9 :ours";
+                    let ours = "SJOIN #c 3DD1 o 105\n@ts=105 STOPIC #c 3DD1 eve 9 :ours";
                     feed(&server, "3DD", ours).await;
-                    drained(&mut peer);
-                    let mut lines = [
-                        format!("STOPIC #c * bob {topic}"),
-                        "SMODE #c * 100 +m".to_owned(),
-                    ];
+                    for link in [&mut peer, &mut far, &mut old] {
+                        drained(link);
+                    }
+                    let mut lines = [topic("*"), "SMODE #c * 100 +m".to_owned()];
                     if dropped {
                         // Only we know that topic.
                         lines[0] = "PING :x".to_owned();
@@ -2974,14 +3054,234 @@ mod tests {
                     let state = state_of_c(&server);
                     let case = format!("{dropped} {theirs} {topic_first}: {state}");
                     assert!(state.starts_with("100 +m"), "{case}");
-                    assert!(state.contains(&format!("Some(\"{stays}\")")), "{case}");
-                    // The peer hears of ours, if that stays.
-                    let told = drained(&mut peer)
-                        .iter()
-                        .any(|l| l == "STOPIC #c * eve 9 :ours");
-                    assert!(told || stays == "theirs", "{case}");
+                    let stays = if theirs.is_empty() {
+                        "None"
+                    } else {
+                        "Some(\"theirs\")"
+                    };
+                    assert!(state.contains(stays), "{case}");
+                    // An older server would keep the topic we gave up.
+                    let told = drained(&mut old);
+                    let last = told.iter().rfind(|l| l.contains("STOPIC")).unwrap();
+                    let end = theirs.split(':').nth(1).unwrap_or_default();
+                    assert!(last.ends_with(&format!(":{end}")), "{case}: {told:?}");
+                    let ours = "STOPIC #c irc.a ";
+                    assert!(told.iter().any(|l| l.contains(ours)), "{case}: {told:?}");
+                    // A late one from the younger channel is void.
+                    drained(&mut peer);
+                    feed(&server, "3DD", "@ts=105 STOPIC #c 3DD1 eve 99 :late").await;
+                    assert_eq!(state_of_c(&server), state, "{case}");
+                    assert_eq!(drained(&mut peer), [""; 0], "{case}");
                 }
             }
+        }
+    }
+
+    /// A server from before 1.17 does not give up a topic. The one set last
+    /// stays on both sides then, and the servers behind us hear of it.
+    #[tokio::test]
+    async fn an_older_server_keeps_the_topic_of_a_younger_channel() {
+        for (theirs, stays) in [(5, "ours"), (12, "theirs")] {
+            for topic_first in [true, false] {
+                let server = test_server();
+                let mut peer = linked_to_old(&server, "2BB").await;
+                let mut far = linked(&server, "3DD").await;
+                let ours = "SJOIN #c 3DD1 o 105\n@ts=105 STOPIC #c 3DD1 eve 9 :ours";
+                feed(&server, "3DD", ours).await;
+                drained(&mut peer);
+                drained(&mut far);
+                // It passes on the age some other server gave a topic.
+                let mut lines = [
+                    format!("@ts=100 STOPIC #c * bob {theirs} :theirs"),
+                    "SMODE #c * 100 +m".to_owned(),
+                ];
+                if !topic_first {
+                    lines.reverse();
+                }
+                feed(&server, "2BB", &lines.join("\n")).await;
+                let state = state_of_c(&server);
+                let case = format!("{theirs} {topic_first}: {state}");
+                assert!(state.starts_with("100 +m"), "{case}");
+                assert!(state.contains(&format!("Some(\"{stays}\")")), "{case}");
+                let told = drained(&mut far);
+                let last = told.iter().rfind(|l| l.contains("STOPIC")).unwrap();
+                assert!(last.starts_with("@ts=100 STOPIC #c * "), "{case}: {told:?}");
+                assert!(last.ends_with(stays), "{case}: {told:?}");
+                // Whatever it says of a topic's age does not count.
+                feed(&server, "2BB", "@ts=105 STOPIC #c 2BB1 bob 20 :new").await;
+                assert!(state_of_c(&server).contains("new"), "{case}");
+                assert_eq!(drained(&mut far), ["@ts=100 STOPIC #c 2BB1 bob 20 :new"]);
+            }
+        }
+    }
+
+    /// Somebody changes a channel far away before hearing that the last member
+    /// here left. If the channel lives on, it comes back with that change.
+    #[tokio::test]
+    async fn a_dropped_channel_comes_back_with_what_was_changed_since() {
+        for (late, state) in [
+            (
+                "SMODE #c 3DD2 100 +mb *!*@x",
+                "+mnt [] [\"*!*@x\"] Some(\"old\")",
+            ),
+            (
+                "SMODE #c irc.3dd 100 +l-t 5",
+                "+nl [\"5\"] [] Some(\"old\")",
+            ),
+            ("SMODE #c * 100 +m *", "+mnt [] [] Some(\"old\")"),
+            (
+                "@ts=100 STOPIC #c 3DD2 eve 3 :new",
+                "+nt [] [] Some(\"new\")",
+            ),
+            ("@ts=100 STOPIC #c 3DD2 eve 9 :", "+nt [] [] None"),
+            // Restated, so the one set last stays.
+            ("@ts=100 STOPIC #c * eve 3 :new", "+nt [] [] Some(\"old\")"),
+            ("@ts=100 STOPIC #c * eve 9 :new", "+nt [] [] Some(\"new\")"),
+            // Of another channel of that name, or one of unknown age.
+            ("SMODE #c 3DD2 99 +m", "+nt [] [] Some(\"old\")"),
+            ("STOPIC #c 3DD2 eve 9 :new", "+nt [] [] Some(\"old\")"),
+            // Of somebody who left, or by somebody who is not there.
+            ("SMODE #c 3DD2 100 +o 3DD1", "+nt [] [] Some(\"old\")"),
+            ("SMODE #c 4EE1 100 +m", "+nt [] [] Some(\"old\")"),
+        ] {
+            let server = test_server();
+            let _peer = linked(&server, "2BB").await;
+            let _far = linked(&server, "3DD").await;
+            let mut behind = linked(&server, "4EE").await;
+            let before = "SJOIN #c 2BB1 o 100\nSMODE #c 2BB1 100 +nt\n\
+                          @ts=100 STOPIC #c 2BB1 bob 7 :old\nSPART #c 2BB1 :bye";
+            feed(&server, "2BB", before).await;
+            drained(&mut behind);
+            feed(&server, "3DD", late).await;
+            assert_eq!(state_of_c(&server), "none", "{late}");
+            // Others may still have the channel, so it is passed on as it is.
+            let told = drained(&mut behind);
+            let passed_on = told.iter().any(|l| l == late);
+            assert_eq!(passed_on, !late.contains("4EE1"), "{late}: {told:?}");
+            feed(&server, "3DD", "SJOIN #c 3DD1 - 100").await;
+            let expected = format!("100 {state} [\"3DD1\"]");
+            assert_eq!(state_of_c(&server), expected, "{late}");
+        }
+    }
+
+    /// What is remembered of a dropped channel stays within bounds.
+    #[tokio::test]
+    async fn changes_of_a_dropped_channel_are_limited() {
+        let server = test_server();
+        let _peer = linked(&server, "2BB").await;
+        feed(&server, "2BB", "SJOIN #c 2BB1 o 100\nSPART #c 2BB1 :bye").await;
+        let lines: Vec<_> = (0..99)
+            .map(|n| format!("SMODE #c 2BB1 100 +b *!*@{n}"))
+            .collect();
+        feed(&server, "2BB", &lines.join("\n")).await;
+        feed(&server, "2BB", "SJOIN #c 2BB1 - 100").await;
+        let channel = server.find_channel("#c").unwrap();
+        assert_eq!(channel.data.lock().bans.len(), 64);
+    }
+
+    /// A peer whose channel is younger than ours changes its topic before it
+    /// has heard of ours. It is told what the topic is.
+    #[tokio::test]
+    async fn a_topic_of_a_younger_channel_is_answered_with_ours() {
+        // Whether the peer has read our burst: until then the change counts.
+        for (seen, answer) in [
+            (true, "@ts=100 STOPIC #c * eve 7 :ours"),
+            (false, "@ts=100 STOPIC #c * bob 9 :theirs"),
+        ] {
+            let server = test_server();
+            let _far = linked(&server, "3DD").await;
+            let ours = "SJOIN #c 3DD1 o 100\n@ts=100 STOPIC #c 3DD1 eve 7 :ours";
+            feed(&server, "3DD", ours).await;
+            let mut peer = bursting(&server, "2BB");
+            let burst = "UID 2BB 2BB1 0 bob u h * :r\n@topic-ts PING :2BB";
+            feed(&server, "2BB", burst).await;
+            if seen {
+                feed(&server, "2BB", "PONG :1AA").await;
+            }
+            drained(&mut peer);
+            feed(&server, "2BB", "@ts=105 STOPIC #c 2BB1 bob 9 :theirs").await;
+            let told = drained(&mut peer);
+            let last = told.iter().rfind(|l| l.contains("STOPIC"));
+            assert_eq!(last.map(String::as_str), Some(answer), "{told:?}");
+            // It has the older channel now, so there is nothing to answer.
+            feed(&server, "2BB", "@ts=100 STOPIC #c 2BB1 bob 9 :theirs").await;
+            let told = drained(&mut peer);
+            assert!(!told.iter().any(|l| l.contains("STOPIC #c * ")), "{told:?}");
+        }
+    }
+
+    /// A peer may drop a channel right after its burst, and come back to it by
+    /// ours: so it is told of the topic we took from it, if others have it, too.
+    #[tokio::test]
+    async fn a_topic_taken_from_a_burst_is_confirmed() {
+        for shared in [true, false] {
+            let server = test_server();
+            let _far = linked(&server, "3DD").await;
+            if shared {
+                feed(&server, "3DD", "SJOIN #c 3DD1 o 100").await;
+            }
+            let mut peer = bursting(&server, "2BB");
+            drained(&mut peer);
+            let burst = "UID 2BB 2BB1 0 bob u h * :r\nSJOIN #c 2BB1 o 100\n\
+                         @ts=100 STOPIC #c * bob 9 :theirs";
+            feed(&server, "2BB", burst).await;
+            let told = drained(&mut peer);
+            let confirmed = told
+                .iter()
+                .any(|l| l == "@ts=100 STOPIC #c * bob 9 :theirs");
+            assert_eq!(confirmed, shared, "{told:?}");
+        }
+        // Only then: later, the peer knows what it has.
+        let server = test_server();
+        let _far = linked(&server, "3DD").await;
+        let mut peer = linked(&server, "2BB").await;
+        feed(&server, "3DD", "SJOIN #c 3DD1 o 100").await;
+        feed(&server, "2BB", "SJOIN #c 2BB1 o 100").await;
+        drained(&mut peer);
+        feed(&server, "2BB", "@ts=100 STOPIC #c * bob 9 :theirs").await;
+        assert_eq!(drained(&mut peer), [""; 0]);
+    }
+
+    /// Two channels that were both in use become one when servers link: our
+    /// topic stays if the older one has none. The servers behind us have given
+    /// it up by then, so they are told, also if the peer is a TS6 server.
+    #[tokio::test]
+    async fn a_topic_that_survives_a_netjoin_is_restated() {
+        for ts6 in [false, true] {
+            let server = test_server();
+            let mut far = linked(&server, "3DD").await;
+            feed(
+                &server,
+                "3DD",
+                "SJOIN #c 3DD1 o 1748000105\n@ts=1748000105 STOPIC #c 3DD1 eve 9 :ours",
+            )
+            .await;
+            let restated = "@ts=1748000001 STOPIC #c * eve 9 :ours";
+            if ts6 {
+                let (tx, _rx) = mpsc::channel::<Bytes>(256);
+                let link = LinkHandle::new("42X".to_owned(), "irc.x".to_owned(), String::new(), tx);
+                server.try_register_link(link.bridged()).unwrap();
+                drained(&mut far);
+                let lines = [
+                    ":42X EUID bob 1 1 +i u h 0 42XAAAAAB * * :r",
+                    ":42X SJOIN 1748000001 #c +nt :@42XAAAAAB",
+                ];
+                apply_ts6(&server, &lines).await.unwrap();
+            } else {
+                let mut peer = bursting(&server, "2BB");
+                drained(&mut far);
+                let burst = "UID 2BB 2BB1 0 bob u h * :r\nSJOIN #c 2BB1 o 1748000001\n\
+                             SMODE #c * 1748000001 +nt\n@topic-ts PING :2BB";
+                feed(&server, "2BB", burst).await;
+                let told = drained(&mut peer);
+                assert!(told.iter().any(|l| l == restated), "{told:?}");
+            }
+            let told = drained(&mut far);
+            let at = |part: &str| told.iter().position(|l| l.contains(part));
+            assert!(at("SJOIN #c") < at(restated), "{ts6}: {told:?}");
+            assert!(at(restated).is_some(), "{ts6}: {told:?}");
+            assert!(state_of_c(&server).starts_with("1748000001 +nt"));
+            assert!(state_of_c(&server).contains("Some(\"ours\")"));
         }
     }
 
@@ -3057,7 +3357,7 @@ mod tests {
             told,
             [
                 "SMODE #c irc.2bb 100 +b *!*@x",
-                "STOPIC #c irc.2bb bob 7 :his",
+                "@ts=100 STOPIC #c irc.2bb bob 7 :his",
                 "SKICK #c irc.2bb 2BB2 :out"
             ]
         );
@@ -3385,6 +3685,7 @@ mod tests {
         .unwrap();
         peer.write_all(
             &LinkMessage::Stopic {
+                ts: 0,
                 channel: "#g".to_owned(),
                 source: "2BBbob".to_owned(),
                 set_by: "bob".to_owned(),
@@ -4229,6 +4530,7 @@ mod tests {
 
         // (a native message, what goes out)
         let topic = |source: &str| LinkMessage::Stopic {
+            ts: 5,
             channel: "#g".to_owned(),
             source: source.to_owned(),
             set_by: "bob".to_owned(),
