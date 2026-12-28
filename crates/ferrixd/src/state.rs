@@ -887,6 +887,9 @@ pub struct LinkHandle {
     /// The peer says of a topic how old its channel is, and gives it up with
     /// the channel (since 1.17; known once `burst_done`).
     topic_ts: Arc<AtomicBool>,
+    /// Modes of users the peer has not introduced yet: see
+    /// [`Server::keep_early_umodes`].
+    early_umodes: Arc<Mutex<HashMap<String, String>>>,
     /// Topic and mode changes the peer may not have seen yet.
     unseen: Arc<Mutex<crate::crossing::Unseen>>,
     /// Multi-link reservations in progress on this queue (see
@@ -1019,6 +1022,7 @@ impl LinkHandle {
             squit: Arc::new(AtomicBool::new(false)),
             burst_done: Arc::new(AtomicBool::new(false)),
             topic_ts: Arc::default(),
+            early_umodes: Arc::default(),
             unseen: Arc::default(),
             tentative: Arc::new(AtomicUsize::new(0)),
             given_back: Arc::new(AtomicU64::new(0)),
@@ -1862,6 +1866,13 @@ pub struct Server {
 /// What tells other servers that a user is the bot of a plugin. Only between
 /// servers: no client can set it, or sees it.
 const OF_SERVER_UMODE: char = 'S';
+
+/// For how many users modes are kept that came before them, and how much for
+/// each: see [`Server::keep_early_umodes`]. Far more than there are bots of
+/// plugins in a network, as nobody tells us again what is left out. (It takes
+/// less than the users themselves, of whom a peer can introduce any number.)
+pub(crate) const MAX_EARLY_UMODES: usize = 65_536;
+const MAX_EARLY_UMODE_BYTES: usize = 64;
 
 /// The umodes other servers know of a user, or `None` when none is set (so a
 /// burst does not carry a pointless frame per plain user).
@@ -4958,6 +4969,7 @@ impl Server {
         if let Some(link) = self.links.get(sid) {
             link.topic_ts.store(topic_ts, Ordering::SeqCst);
             link.burst_done.store(true, Ordering::SeqCst);
+            link.early_umodes.lock().clear();
         }
         self.end_netjoin(sid);
     }
@@ -10576,6 +10588,55 @@ impl Server {
             flags: flags.to_owned(),
         };
         self.propagate_to_links(&msg.to_line());
+    }
+
+    /// A server has appeared behind `peer_sid`: tell it which of our users are
+    /// bots of plugins. One in between from before 1.17 has passed that on, but
+    /// does not know it any more when it introduces our users to a new server.
+    pub fn tell_of_plugin_bots(&self, peer_sid: &str) {
+        let is_bot = |entry: &Arc<ClientEntry>| {
+            let d = entry.data.lock();
+            d.registered && d.of_server
+        };
+        let bots = self.clients.iter().filter(|entry| is_bot(entry));
+        let ids: Vec<u64> = bots.map(|entry| entry.id).collect();
+        for id in ids {
+            let msg = crate::s2s::LinkMessage::Sumode {
+                uid: self.local_uid(id),
+                flags: format!("+{OF_SERVER_UMODE}"),
+            };
+            self.send_to_link(peer_sid, msg.to_line());
+        }
+    }
+
+    /// `peer_sid` told us the modes of a user we do not know. While it bursts
+    /// it may still introduce them: up to 1.4 a line from a server behind it,
+    /// such as that of [`Self::tell_of_plugin_bots`], can overtake its burst.
+    /// So the modes are kept until then. Returns whether they are.
+    pub fn keep_early_umodes(&self, peer_sid: &str, uid: &str, flags: &str) -> bool {
+        let known = self.client_by_uid(uid).is_some() || self.remote_user_by_uid(uid).is_some();
+        let Some(link) = self
+            .links
+            .get(peer_sid)
+            .filter(|link| !known && !link.ts6 && !link.burst_done.load(Ordering::SeqCst))
+        else {
+            return false;
+        };
+        let mut early = link.early_umodes.lock();
+        let room = early.len() < MAX_EARLY_UMODES || early.contains_key(uid);
+        let kept = early.get(uid).map_or(0, String::len);
+        if !room || kept + flags.len() > MAX_EARLY_UMODE_BYTES {
+            return false;
+        }
+        early.entry(uid.to_owned()).or_default().push_str(flags);
+        true
+    }
+
+    /// The modes [`Self::keep_early_umodes`] has for a user whom `peer_sid`
+    /// introduces now.
+    #[must_use]
+    pub fn take_early_umodes(&self, peer_sid: &str, uid: &str) -> Option<String> {
+        self.links.get(peer_sid)?.early_umodes.lock().remove(uid)
     }
 
     /// Apply a remote user's umode change (`+o`, `-i`, …).

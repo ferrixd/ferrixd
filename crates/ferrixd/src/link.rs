@@ -614,9 +614,10 @@ where
                     warn!(%peer_sid, %sid, %uid, "rejecting UID with unauthorised origin");
                     continue;
                 }
+                let early = server.take_early_umodes(peer_sid, &uid);
                 match server.accept_remote_user(RemoteUser {
                     server_sid: sid,
-                    uid,
+                    uid: uid.clone(),
                     nick,
                     user,
                     host,
@@ -635,7 +636,14 @@ where
                         // origin instead of forwarding the introduction.
                         server.send_to_link(peer_sid, kill.to_line());
                     }
-                    None => server.forward_to_links(peer_sid, &raw),
+                    None => {
+                        server.forward_to_links(peer_sid, &raw);
+                        if let Some(flags) = early {
+                            server.remote_umode(&uid, &flags);
+                            let msg = LinkMessage::Sumode { uid, flags };
+                            server.forward_to_links(peer_sid, &msg.to_line());
+                        }
+                    }
                 }
             }
             LinkMessage::Service {
@@ -1157,7 +1165,7 @@ where
                 if server.remote_uid_authorized(peer_sid, &uid) {
                     server.remote_umode(&uid, &flags);
                     server.forward_to_links(peer_sid, &raw);
-                } else {
+                } else if !server.keep_early_umodes(peer_sid, &uid, &flags) {
                     warn!(%peer_sid, %uid, "rejecting SUMODE with unauthorised origin");
                 }
             }
@@ -1238,7 +1246,10 @@ where
                         description,
                     },
                 ) {
-                    Ok(()) => server.forward_to_links(peer_sid, &raw),
+                    Ok(()) => {
+                        server.forward_to_links(peer_sid, &raw);
+                        server.tell_of_plugin_bots(peer_sid);
+                    }
                     Err(reason) => {
                         warn!(%peer_sid, %reason, "dropping link: topology cycle detected");
                         server.send_to_link(peer_sid, LinkMessage::Error { reason }.to_line());
@@ -2510,6 +2521,116 @@ mod tests {
         std::iter::from_fn(|| sent.try_recv().ok())
             .map(|line| String::from_utf8(line.to_vec()).unwrap().trim().to_owned())
             .collect()
+    }
+
+    /// Each server that appears behind a peer is told, through that peer only,
+    /// which of our users are bots of plugins.
+    #[tokio::test]
+    async fn a_new_server_is_told_of_our_plugin_bots() {
+        let server = test_server();
+        let mut near = linked(&server, "2BB").await;
+        let mut other = linked(&server, "3CC").await;
+        for (id, nick, of_server) in [(1, "warden", true), (2, "ann", false), (3, "new", true)] {
+            let (entry, _rx) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
+            let mut d = entry.data.lock();
+            (d.nick, d.of_server) = (nick.to_owned(), of_server);
+            // (One is not registered yet: nobody knows it.)
+            d.registered = nick != "new";
+            drop(d);
+            assert!(server.claim_nick(nick, &entry));
+        }
+        drained(&mut near);
+        feed(&server, "2BB", "SSERVER irc.d 4DD 2BB :further").await;
+        let bot = format!("SUMODE {} +S", server.local_uid(1));
+        assert_eq!(drained(&mut near), [bot]);
+        assert_eq!(drained(&mut other), ["SSERVER irc.d 4DD 2BB :further"]);
+    }
+
+    /// What a server behind an old peer says of its user can come before the
+    /// burst of that peer introduces them. It counts then, here and further on.
+    #[tokio::test]
+    async fn modes_that_come_before_their_user_count() {
+        let server = test_server();
+        let mut other = linked(&server, "3CC").await;
+        let _sent = bursting(&server, "2BB");
+        feed(
+            &server,
+            "2BB",
+            "SUMODE 4DDAAAAAA +S\nSUMODE 4DDAAAAAB +S\nSUMODE 4DDAAAAAB -S+i\n\
+             SUMODE 3CC1 +S\nSSERVER irc.d 4DD 2BB :further",
+        )
+        .await;
+        drained(&mut other);
+        feed(
+            &server,
+            "2BB",
+            "UID 4DD 4DDAAAAAA 0 warden u h * :r\nUID 4DD 4DDAAAAAB 0 ann u h * :r\n\
+             UID 4DD 4DDAAAAAC 0 bob u h * :r",
+        )
+        .await;
+        let is = |nick: &str| {
+            let user = server.find_remote_user(&server.fold(nick)).unwrap();
+            (user.of_server, user.invisible)
+        };
+        assert_eq!(is("warden"), (true, false));
+        assert_eq!(is("ann"), (false, true));
+        assert_eq!(is("bob"), (false, false));
+        assert_eq!(is("bob3CC"), (false, false), "is not behind this peer");
+        let modes: Vec<String> = drained(&mut other)
+            .into_iter()
+            .filter(|line| !line.starts_with("UID 4DDAAAAAC"))
+            .collect();
+        let at = |start: &str| modes.iter().position(|line| line.starts_with(start));
+        for (uid, flags) in [("4DDAAAAAA", "+S"), ("4DDAAAAAB", "+S-S+i")] {
+            let told = at(&format!("SUMODE {uid} {flags}"));
+            assert!(told > at(&format!("UID 4DD {uid} ")), "{modes:?}");
+        }
+    }
+
+    /// None of many bots is forgotten: nobody would tell us again.
+    #[tokio::test]
+    async fn modes_that_come_before_many_users_count() {
+        let server = test_server();
+        let _sent = bursting(&server, "2BB");
+        let each = |line: &dyn Fn(usize) -> String| (0..1000).map(line).collect::<Vec<_>>();
+        let modes = each(&|i| format!("SUMODE 4DD{i:06} +S")).join("\n");
+        let users = each(&|i| format!("UID 4DD 4DD{i:06} 0 bot{i} u h * :r")).join("\n");
+        feed(&server, "2BB", &modes).await;
+        feed(&server, "2BB", &users).await;
+        for i in 0..1000 {
+            let bot = server.find_remote_user(&format!("bot{i}")).unwrap();
+            assert!(bot.of_server, "{i}");
+        }
+    }
+
+    /// They are kept while the peer bursts, for some users, and not for ever.
+    #[tokio::test]
+    async fn modes_without_a_user_are_limited() {
+        let server = test_server();
+        let _sent = bursting(&server, "2BB");
+        let max = crate::state::MAX_EARLY_UMODES;
+        for i in 0..max + 2 {
+            let kept = server.keep_early_umodes("2BB", &format!("4DD{i:06}"), "+S");
+            assert_eq!(kept, i < max, "{i}");
+        }
+        // Not for users who are known: ours, or those behind another peer.
+        let _other = linked(&server, "3CC").await;
+        let _new = bursting(&server, "5EE");
+        let (ann, _rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        assert!(server.claim_nick("ann", &ann));
+        for known in ["3CC1".to_owned(), server.local_uid(1)] {
+            assert!(!server.keep_early_umodes("5EE", &known, "+S"), "{known}");
+        }
+        // More for the same one, up to a length.
+        assert!(server.keep_early_umodes("2BB", "4DD000000", "-S"));
+        assert!(!server.keep_early_umodes("2BB", "4DD000000", &"+".repeat(61)));
+        assert_eq!(
+            server.take_early_umodes("2BB", "4DD000000").as_deref(),
+            Some("+S-S")
+        );
+        feed(&server, "2BB", "PING :2BB").await;
+        assert_eq!(server.take_early_umodes("2BB", "4DD000001"), None);
+        assert!(!server.keep_early_umodes("2BB", "4DD000001", "+S"));
     }
 
     /// What `#c` is like: creation time, modes, bans, topic, and the members

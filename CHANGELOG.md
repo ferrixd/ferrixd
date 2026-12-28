@@ -55,7 +55,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   plugins run unchanged.
 - **User mode `+R`** (#321): private messages, notices and calls only from people with an
   account. Others are told so (`486`), also on linked servers. IRC operators, services and
-  plugin bots still get through.
+  plugin bots still get through, also with an older server in between.
 - **Bans, mutes and exceptions that end** (#322): `MODE #chan +b ~t:60:<mask>` bans for 60
   minutes. The server lifts it then and tells the channel, on linked servers and after a
   restart, too. The web client asks for how long, `/ban nick 2h` works as well, and the
