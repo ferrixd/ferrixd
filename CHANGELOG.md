@@ -56,6 +56,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **User mode `+R`** (#321): private messages, notices and calls only from people with an
   account. Others are told so (`486`), also on linked servers. IRC operators, services and
   plugin bots still get through.
+- **Bans, mutes and exceptions that end** (#322): `MODE #chan +b ~t:60:<mask>` bans for 60
+  minutes. The server lifts it then and tells the channel, on linked servers and after a
+  restart, too. The web client asks for how long, `/ban nick 2h` works as well, and the
+  channel settings show the end. `ISUPPORT EXTBAN` is now `~,amt`.
 - **Uploads for Obby** (#308). With `[filehost]`, the server also names its upload
   address as `obby.world/FILEHOST`, gives tokens for it with
   `TOKEN GENERATE FILEHOST` (15 minutes, for uploads only), and takes the form

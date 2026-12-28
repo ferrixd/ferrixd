@@ -11520,7 +11520,7 @@ async fn isupport_advertises_accountextban_and_namelen() {
     let mut a = Conn::spawn(test_context(), 12001);
     let burst = a.register("alice").await;
     let burst = burst + &a.expect(" 422 ").await;
-    assert!(burst.contains("EXTBAN=~,a"), "{burst}");
+    assert!(burst.contains(" EXTBAN=~,amt "), "{burst}");
     assert!(burst.contains("ACCOUNTEXTBAN=a"), "{burst}");
     assert!(burst.contains("NAMELEN=150"), "{burst}");
 }
@@ -17539,4 +17539,227 @@ async fn guests_do_not_ring_who_wants_accounts_only() {
     // A call that only the other server knows, as after a restart of this one.
     let sent = reply(&mut far, &frame("candidate", "old1", "zed")).await;
     assert!(!sent.contains(" 486 ") && !sent.contains("FAIL"), "{sent}");
+}
+
+/// How the list of a channel shows `mask` with an end in `secs` seconds. A
+/// client can set it like this, too.
+fn ends_in(secs: u64, mask: &str) -> String {
+    ferrixd::timedban::with_end(ferrixd::state::now_unix() + secs, mask)
+}
+
+/// The masks in the ban list (or, with `e` or `I`, another) of a channel.
+async fn list_masks(conn: &mut Conn, channel: &str, list: char) -> Vec<String> {
+    let number = match list {
+        'b' => " 367 ",
+        'e' => " 348 ",
+        _ => " 346 ",
+    };
+    reply(conn, &format!("MODE {channel} {list}"))
+        .await
+        .lines()
+        .filter(|l| l.contains(number))
+        .map(|l| l.split(' ').nth(4).unwrap().to_owned())
+        .collect()
+}
+
+/// Bans, mutes and exceptions that end: the server takes them away and says
+/// so, and none counts for a moment longer.
+#[tokio::test]
+async fn bans_can_end_by_themselves() {
+    let ctx = test_context();
+    let mut op = client(&ctx, 13830, "opal", "", &["#c"]).await;
+    let mut bob = client(&ctx, 13831, "bob", "", &["#c"]).await;
+    op.sync().await;
+
+    // Minutes become the time of the end, for whoever sees it.
+    let set = reply(&mut op, "MODE #c +b ~t:60:evil.example").await;
+    let bans = list_masks(&mut bob, "#c", 'b').await;
+    assert!(
+        set.contains(&format!("MODE #c +b {}\r\n", bans[0])),
+        "{set}"
+    );
+    let (end, mask) = ferrixd::timedban::split(&bans[0]).unwrap();
+    assert_eq!(mask, "*!*@evil.example");
+    let hour = ferrixd::state::now_unix() + 3600;
+    assert!((hour - 10..=hour).contains(&end), "{end}");
+    for lift in ["evil.example", "~t:5:evil.example", bans[0].as_str()] {
+        let lifted = reply(&mut op, &format!("MODE #c -b {lift}")).await;
+        assert!(
+            lifted.contains(&format!("MODE #c -b {}", bans[0])),
+            "{lifted}"
+        );
+        assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 0);
+        reply(&mut op, &format!("MODE #c +b {}", bans[0])).await;
+    }
+    // Another end, or none, takes the place of the one before.
+    let sooner = ends_in(600, "*!*@EVIL.example");
+    let changed = reply(&mut op, &format!("MODE #c +b {sooner}")).await;
+    assert!(
+        changed.contains(&format!("MODE #c -b+b {} {sooner}\r\n", bans[0])),
+        "{changed}"
+    );
+    let changed = reply(&mut op, "MODE #c +b evil.example").await;
+    assert!(
+        changed.contains(&format!("MODE #c -b+b {sooner} *!*@evil.example\r\n")),
+        "{changed}"
+    );
+    // The longest mask that fits a line can be lifted, though its end makes
+    // it longer in the list.
+    let long = "x".repeat(510 - "MODE #c +b ~t:60:".len() - "!*@*".len());
+    for lift in [format!("{long}!*@*"), format!("~t:1:{long}!*@*")] {
+        let set = reply(&mut op, &format!("MODE #c +b ~t:60:{long}!*@*")).await;
+        assert!(set.contains(&format!("Z:{long}!*@*\r\n")), "{set}");
+        assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 2);
+        reply(&mut op, &format!("MODE #c -b {lift}")).await;
+        assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 1);
+    }
+    // A ban without an end is not lifted with one.
+    let kept = reply(&mut op, "MODE #c -b ~t:60:evil.example").await;
+    assert!(!kept.contains("MODE #c -b"), "{kept}");
+    reply(&mut op, "MODE #c -b evil.example").await;
+
+    for bad in [
+        "+b ~t:60",
+        "+b ~t:0:bob",
+        "+b ~t:1h:bob",
+        "+b ~t:60:~m:",
+        "+b ~t:60:~t:60:bob",
+        "+b ~m:~t:60:bob",
+        "+I ~t:60:~m:bob",
+        "+b ~t:2020-01-01T00:00:00Z:bob",
+        "-b ~t:x:bob",
+    ] {
+        let refused = reply(&mut op, &format!("MODE #c {bad}")).await;
+        assert!(refused.contains(" 696 opal #c "), "{bad}: {refused}");
+    }
+
+    // A mute and a ban count until their end, before anybody removes them.
+    let ends = [
+        ends_in(2, "~m:bob!*@*"),
+        ends_in(2, "bob!*@*"),
+        ends_in(2, "*!*@127.0.0.1"),
+        ends_in(2, "x!*@*"),
+    ];
+    let set = format!("MODE #c +b {}", ends[0]);
+    reply(&mut op, &set).await;
+    assert!(reply(&mut bob, "PRIVMSG #c :hi").await.contains(" 404 "));
+    reply(&mut op, &format!("MODE #c +beI {}", ends[1..].join(" "))).await;
+    bob.send("PART #c").await;
+    bob.send("JOIN #c").await;
+    assert!(bob.sync().await.contains("JOIN #c"), "the exception counts");
+    reply(&mut op, "MODE #c -e *!*@127.0.0.1").await;
+    bob.send("PART #c").await;
+    bob.send("JOIN #c").await;
+    assert!(bob.sync().await.contains(" 474 "));
+    ctx.server.end_timed_bans();
+    assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 2);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    reply(&mut op, "WHO #c").await;
+    let back = reply(&mut bob, "JOIN #c").await;
+    assert!(back.contains("JOIN #c"), "{back}");
+    let said = reply(&mut bob, "PRIVMSG #c :hi").await;
+    assert!(!said.contains(" 404 "), "{said}");
+    assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 2);
+
+    // Then the server removes them, and once.
+    ferrixd::state::spawn_ban_timer(&ctx.server);
+    op.expect(&format!("MODE #c -I {}", ends[3])).await;
+    let seen = bob.sync().await;
+    assert!(
+        seen.contains(&format!(
+            ":irc.test MODE #c -bb {} {}\r\n",
+            ends[0], ends[1]
+        )),
+        "{seen}"
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!bob.sync().await.contains("MODE"));
+    for list in ['b', 'e', 'I'] {
+        assert_eq!(list_masks(&mut op, "#c", list).await.len(), 0, "{list}");
+    }
+}
+
+/// More masks than fit one message, each in the place of another: every
+/// change is told, and `PROP` has a name for them.
+#[tokio::test]
+async fn long_bans_with_an_end_are_told_whole() {
+    let ctx = test_context();
+    let mut op = client(&ctx, 13832, "opal", "", &["#c"]).await;
+    let mut bob = client(&ctx, 13833, "bob", "", &["#c"]).await;
+    let names = "batch draft/named-modes";
+    let mut zed = client(&ctx, 13834, "zed", names, &["#c"]).await;
+    let masks: Vec<String> = (0..3)
+        .map(|i| format!("*!*@{}{i}.example", "x".repeat(120)))
+        .collect();
+    reply(&mut op, &format!("MODE #c +bbb {}", masks.join(" "))).await;
+    bob.sync().await;
+    let timed: Vec<String> = masks.iter().map(|m| format!("~t:9:{m}")).collect();
+    let echo = reply(&mut op, &format!("MODE #c +bbb {}", timed.join(" "))).await;
+    let bans = list_masks(&mut op, "#c", 'b').await;
+    for seen in [echo, bob.sync().await] {
+        assert!(seen.lines().all(|l| l.len() <= 510), "{seen}");
+        for mask in masks.iter().chain(&bans) {
+            assert_eq!(seen.matches(&format!(" {mask}")).count(), 1, "{seen}");
+        }
+    }
+
+    let set = "PROP #c +obsidianirc/timedban=5:zoe";
+    zed.sync().await;
+    assert!(reply(&mut zed, set).await.contains(" 482 "));
+    reply(&mut op, "MODE #c +o zed").await;
+    let set = reply(&mut zed, set).await;
+    let ban = list_masks(&mut op, "#c", 'b').await.pop().unwrap();
+    assert!(
+        ban.starts_with("~t:") && ban.ends_with("Z:zoe!*@*"),
+        "{ban}"
+    );
+    assert!(set.contains(&format!("PROP #c +ban={ban}\r\n")), "{set}");
+    let list = reply(&mut zed, "PROP #c obsidianirc/timedban").await;
+    assert!(list.contains(&format!(" 963 zed #c ban {ban} ")), "{list}");
+    let lifted = reply(&mut zed, "PROP #c -obsidianirc/timedban=5:zoe").await;
+    assert!(
+        lifted.contains(&format!("PROP #c -ban={ban}\r\n")),
+        "{lifted}"
+    );
+}
+
+/// The end outlives the server in a registered channel, and also comes while
+/// it is down or nobody is in the channel.
+#[tokio::test]
+async fn bans_of_a_registered_channel_end_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrixd.db").display().to_string();
+    let start = || {
+        let ctx = test_context();
+        let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
+        ctx.server.attach_chanreg(store, records).unwrap();
+        ctx
+    };
+    let ctx = start();
+    let mut op = account_user(&ctx, 13835, "olga").await;
+    reply(&mut op, "JOIN #kept").await;
+    assert!(reply(&mut op, "REGISTER #kept").await.contains("SUCCESS"));
+    let (soon, later) = (ends_in(2, "bob!*@*"), ends_in(4, "~m:zed!*@*"));
+    let last = ends_in(3600, "eve!*@*");
+    reply(&mut op, &format!("MODE #kept +bbb {soon} {later} {last}")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(op);
+
+    let ctx = start();
+    let mut eve = client(&ctx, 13836, "eve", "", &[]).await;
+    assert!(reply(&mut eve, "JOIN #kept").await.contains(" 474 "));
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    // `soon` was over before anybody was here.
+    let mut bob = client(&ctx, 13837, "bob", "", &["#kept"]).await;
+    assert_eq!(
+        list_masks(&mut bob, "#kept", 'b').await,
+        [later.clone(), last.clone()]
+    );
+    ferrixd::state::spawn_ban_timer(&ctx.server);
+    bob.expect(&format!("MODE #kept -b {later}")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(bob);
+    let ctx = start();
+    let mut bob = client(&ctx, 13838, "bob", "", &["#kept"]).await;
+    assert_eq!(list_masks(&mut bob, "#kept", 'b').await, [last]);
 }

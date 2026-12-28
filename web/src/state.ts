@@ -116,6 +116,9 @@ export interface Member {
   prefix: string;
   away: boolean;
   account?: string;
+  /** Always the same object for a person while we see them, whatever nick they
+   * have, and another one for whoever takes their nick. */
+  who?: object;
 }
 
 export type BufferKind = 'server' | 'channel' | 'query';
@@ -1190,7 +1193,7 @@ export class Chat {
       this.presence.forget(channel);
       // Whoever has a nick now need not be who had it before.
       buffer.setMembers((m) => {
-        for (const [key, { account: _, ...member }] of m) m.set(key, member);
+        for (const [key, { account: _, ...member }] of m) m.set(key, { ...member, who: {} });
       });
       this.inChannel(channel);
       this.requestHistory(buffer);
@@ -1201,7 +1204,7 @@ export class Chat {
       }
     } else {
       buffer.setMembers((m) => {
-        const member: Member = { nick, prefix: '', away: false };
+        const member: Member = { nick, prefix: '', away: false, who: {} };
         const account = p[1];
         if (account && account !== '*') member.account = account;
         m.set(this.client.fold(nick), member);
@@ -1282,7 +1285,7 @@ export class Chat {
       let i = 0;
       while (i < raw.length && prefixes.includes(raw[i] ?? '')) i++;
       const nick = raw.slice(i).split('!')[0] ?? '';
-      pending.set(this.client.fold(nick), { nick, prefix: raw.slice(0, i), away: false });
+      pending.set(this.client.fold(nick), { nick, prefix: raw.slice(0, i), away: false, who: {} });
     }
     this.pendingNames.set(channel, pending);
   }

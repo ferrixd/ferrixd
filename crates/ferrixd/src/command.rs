@@ -36,6 +36,7 @@ use crate::sasl::{self, ChunkResult, Mechanism, ScramPhase};
 use crate::scram;
 use crate::session::{HistoryDestination, MultilineBatch, PendingHistory, Session};
 use crate::state::{self, ChannelEntry, ClientEntry, Member, MemberPrefix, Topic, now_unix};
+use crate::timedban;
 use crate::wire::Line;
 
 mod accounts;
@@ -6357,7 +6358,7 @@ impl Session {
             return;
         }
         let mut args = vec![request.flags.as_str()];
-        args.extend(request.args);
+        args.extend(request.args.iter().map(AsRef::as_ref));
         match channel {
             Some(channel) => self.change_channel_modes(&channel, target, &args),
             None => self.user_mode(target, &args),
@@ -6670,19 +6671,30 @@ impl Session {
                     }
                     'b' | 'e' | 'I' => {
                         let Some(raw) = rest.next() else { continue };
-                        let mask = normalize_ban_mask(raw);
-                        if adding && !state::valid_list_mask(c, &mask) {
-                            self.numeric(
-                                ERR_INVALIDMODEPARAM,
-                                &[
-                                    display,
-                                    &c.to_string(),
-                                    if raw.is_empty() { "*" } else { raw },
-                                ],
-                                Some("Invalid mask: a mute (~m:) takes one mask, in +b or +e"),
-                            );
-                            continue;
-                        }
+                        let read = match timedban::read(raw, adding) {
+                            Some(entry) => entry,
+                            None => Ok(normalize_ban_mask(raw)),
+                        };
+                        let read = read.and_then(|mask| {
+                            let valid = !adding
+                                || state::valid_list_mask(c, timedban::mask(&mask))
+                                    && !timedban::is_inside(&mask);
+                            valid.then_some(mask).ok_or_else(|| {
+                                "Invalid mask: a mute (~m:) takes one mask, in +b or +e".to_owned()
+                            })
+                        });
+                        let mask = match read {
+                            Ok(mask) => mask,
+                            Err(why) => {
+                                let shown = if raw.is_empty() { "*" } else { raw };
+                                self.numeric(
+                                    ERR_INVALIDMODEPARAM,
+                                    &[display, &c.to_string(), shown],
+                                    Some(&why),
+                                );
+                                continue;
+                            }
+                        };
                         let by = self.entry.nick();
                         let list = match c {
                             'b' => &mut data.bans,
@@ -6698,6 +6710,7 @@ impl Session {
                             &mut accum,
                             &mut applied_args,
                             c,
+                            state::ListChanger::User,
                         );
                         if change == state::ListChange::Full {
                             self.numeric(
@@ -6706,9 +6719,7 @@ impl Session {
                                 Some(&format!("Channel +{c} list is full")),
                             );
                         }
-                        if applied_args.len() != before {
-                            wire_args.push(applied_args[before].clone());
-                        }
+                        wire_args.extend_from_slice(&applied_args[before..]);
                     }
                     // Simple boolean modes (i/m/n/s/t) are driven by the single
                     // `BOOL_MODES` table; anything else is unknown.
@@ -6754,14 +6765,26 @@ impl Session {
             .propagate_mode(self.entry.id, display, &accum.flags, wire_args);
         self.server.bot_lists.modes_changed(&accum.flags);
         let (nick, user, host) = self.identity();
-        let mut line = Line::user(&nick, &user, &host)
-            .command("MODE")
-            .param(display)
-            .param(&accum.flags);
-        for arg in &applied_args {
-            line = line.param(arg);
-        }
-        let event = self.event(line.body());
+        // (More than one if the masks are long, or replace others.)
+        let lines = |(nick, user, host): (&str, &str, &str), args: &[String]| {
+            state::mode_lines(&accum.flags, args)
+                .into_iter()
+                .map(|(flags, args)| {
+                    let mut line = Line::user(nick, user, host)
+                        .command("MODE")
+                        .param(display)
+                        .param(&flags);
+                    for arg in args {
+                        line = line.param(arg);
+                    }
+                    line.body()
+                })
+                .collect::<Vec<_>>()
+        };
+        let events: Vec<Event> = lines((&nick, &user, &host), &applied_args)
+            .into_iter()
+            .map(|body| self.event(body))
+            .collect();
         // RFC 2811 `+a`: the other members see neither who changed the modes
         // nor whom a `+o`/`+v` names.
         let anonymous = channel.data.lock().modes.anonymous;
@@ -6777,21 +6800,19 @@ impl Session {
             })
             .collect();
         if anonymous {
-            let (n, u, h) = state::ANONYMOUS;
-            let mut masked = Line::user(n, u, h)
-                .command("MODE")
-                .param(display)
-                .param(&accum.flags);
-            for arg in &shown_args {
-                masked = masked.param(arg);
+            for masked in lines(state::ANONYMOUS, &shown_args) {
+                // Without the account and oper tags `self.event` would add.
+                let masked = Event::new(masked).with_time(self.now_time());
+                deliver::to_channel(channel, &masked, Some(self.entry.id));
             }
-            // Without the account and oper tags `self.event` would add.
-            let masked = Event::new(masked.body()).with_time(self.now_time());
-            deliver::to_channel(channel, &masked, Some(self.entry.id));
         } else {
-            deliver::to_channel(channel, &event, Some(self.entry.id));
+            for event in &events {
+                deliver::to_channel(channel, event, Some(self.entry.id));
+            }
         }
-        self.deliver_self(&event);
+        for event in &events {
+            self.deliver_self(event);
+        }
         let mode_text = if shown_args.is_empty() {
             accum.flags.clone()
         } else {

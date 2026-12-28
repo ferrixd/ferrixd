@@ -80,7 +80,12 @@ querying without a parameter returns the list (`367/368`, `348/349`,
   name instead of the hostmask. [Guide](/guide/channels#account-extbans-a);
 - `~m:<mask>` — **mute**, in `+b` and `+e` only: `+b` silences who matches,
   but lets them join; `+e` exempts them from being silenced. `<mask>` is one
-  of the forms above, `~m:~a:<glob>` included. [Guide](/guide/channels#mutes-m).
+  of the forms above, `~m:~a:<glob>` included. [Guide](/guide/channels#mutes-m);
+- `~t:<minutes>:<mask>` — an **end** <Maturity since="1.17" />: the server removes the
+  entry after that time (at most 5,270,400 minutes, ten years). `<mask>` is one of the
+  forms above. `~time:` works, too. The list shows when it ends, in UTC:
+  `~t:2027-01-31T18:00:00Z:<mask>`. You can also set it like that. Anything else gives
+  `696`. [Guide](/guide/channels#bans-that-end-t).
 
 ## User modes
 
@@ -151,11 +156,11 @@ The Obby project has [names](https://github.com/obbyworld/extensions/blob/388100
 for the modes of its server, such as `obsidianirc/nocolor`. ferrixd uses a name only for
 a mode that does the same: `obsidianirc/regonlyspeak`, `obsidianirc/nocolor` and
 `obsidianirc/regonlymsg`. `obsidianirc/noctcp` is `noctcp` here, the name from the
-proposal. ferrixd does not have the others:
+proposal. `+obsidianirc/timedban=60:<mask>` is a short way to write
+`+ban=~t:60:<mask>`; it is shown and listed as `ban`. ferrixd does not have the others:
 
 | Mode | In ferrixd |
 | --- | --- |
-| `timedban` | planned: [#322](https://github.com/ferrixd/ferrixd/issues/322) |
 | `isregistered` | no mode; the channel's registration is shown by `CHANNEL` |
 | `history` | set for the whole server, in [`[persistence]`](/reference/config#persistence-optional) |
 | `floodprot`, `floodprot-profile`, `censor`, `stripcolor` | not planned; a [plugin](/guide/plugins) can do this |
@@ -177,7 +182,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `EXCEPTS` | `e` | ban exceptions supported |
 | `INVEX` | `I` | invite exceptions supported |
 | `ACCOUNTEXTBAN` | `a` | which extban matches accounts (IRCv3 account-extban) |
-| `EXTBAN` | `~,am` | extended bans: `~a:<account>`, honoured in `+b`/`+e`/`+I`, and the mute `~m:<mask>`, in `+b`/`+e` |
+| `EXTBAN` | `~,amt` | extended bans: `~a:<account>`, honoured in `+b`/`+e`/`+I`, the mute `~m:<mask>`, in `+b`/`+e`, and the end `~t:<minutes>:<mask>`, in all three |
 | `MAXLIST` | `b:100,e:100,I:100` | list-mode caps |
 | `NICKLEN` | `30` | max nick length |
 | `CHANNELLEN` | `50` | max channel-name length |

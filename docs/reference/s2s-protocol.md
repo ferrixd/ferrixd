@@ -102,7 +102,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SPART <channel> <uid> :<reason>` | leave |
 | `SKICK <channel> <source> <target> :<reason>` | kick, attributed |
 | `STOPIC <channel> <source> <setby> <setat> :<text>` | topic with provenance |
-| `SMODE <channel> <source> <ts> <flags> [args…]` | mode change (o/v args are UIDs); modes from a *younger* view of the channel are ignored |
+| `SMODE <channel> <source> <ts> <flags> [args…]` | mode change (o/v args are UIDs); modes from a *younger* view of the channel are ignored. List entries with an end carry it in the mask: `~t:2027-01-31T18:00:00Z:<mask>`. Of two ends for one mask the later one stays |
 | `SUMODE <uid> <flags>` | user modes: `+o`, `+i`, `+B`, `+R` (private messages from accounts only), and `+S`, which no client can see or set: the user is the bot of a plugin of its server. Unknown letters are ignored |
 | `SKNOCK <source> <channel> :<mask>` | a knock on an invite-only channel, delivered to that channel's ops on every server |
 | `SINVITE <source> <target> <channel>` | cross-server invitation, routed toward the target's server, which records the pending invite and notifies the target |

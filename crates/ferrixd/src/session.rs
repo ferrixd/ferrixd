@@ -2014,8 +2014,8 @@ impl Session {
             "EXCEPTS=e".to_owned(),
             "INVEX=I".to_owned(),
             // `~a:<account>` matches an account (+b/+e/+I), `~m:<mask>` mutes
-            // instead of banning (+b/+e).
-            "EXTBAN=~,am".to_owned(),
+            // instead of banning (+b/+e), `~t:<minutes>:<mask>` ends by itself.
+            "EXTBAN=~,amt".to_owned(),
             // IRCv3 account-extban: `a` is the extban that matches accounts.
             "ACCOUNTEXTBAN=a".to_owned(),
             "MAXLIST=b:100,e:100,I:100".to_owned(),

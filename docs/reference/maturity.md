@@ -107,6 +107,7 @@ behaviour is solid, but the name and details follow upstream.
 | Admin dashboard | Beta | 1.4, rebuilt 1.8 | |
 | File uploads (`soju.im/FILEHOST`), local or S3 | Beta | 1.4 | |
 | Private messages from people with an account only (`+R`) | Beta | 1.17 | — |
+| [Bans, mutes and exceptions with an end](/guide/channels#bans-that-end-t) (`~t:`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |
 | [Uploads for Obby](/guide/uploads#obby) (`obby.world/FILEHOST`) | Beta | 1.17 | follows the client, which differs from its own description |
 | End-to-end encrypted uploads | Beta | 1.7 | [scope](/guide/encryption#encrypted-file-storage) |
 | Web Push (`draft/webpush`) | Beta | 1.7 | follows an unmerged upstream proposal |

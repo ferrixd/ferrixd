@@ -311,7 +311,9 @@ Bounds and shapes:
 - A mode string is one `[+-]` flag word (≤128 bytes) plus at most **8**
   arguments of ≤64 bytes each (`"+bo mask nick"`). `o`/`v` arguments are nicks; the host
   translates them to network UIDs. A nick that resolves to nobody cancels
-  the **whole** change rather than applying half of it.
+  the **whole** change rather than applying half of it. Since 1.17, a ban can have
+  an [end](/guide/channels#bans-that-end-t) (`~t:<minutes>:<mask>`); it does not
+  shorten an entry for the same mask that is there already.
 - A K-Line mask is at most 128 bytes, carries no whitespace and no leading
   `:` (extended `~a:account` masks are fine). It is recorded as set by
   `plugin:<name>`, applies to this node like the `KLINE` command, and — as

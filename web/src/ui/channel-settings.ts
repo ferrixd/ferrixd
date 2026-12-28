@@ -1,9 +1,9 @@
 /** What an operator can set for a channel: its topic, who gets in and who
  * may write, and the bans. */
 
-import { formatDate } from '../dates';
+import { formatDate, formatDateTime } from '../dates';
 import { t } from '../i18n';
-import { type Ban, ban, bans, lift, loadModes } from '../moderation';
+import { type Ban, LENGTHS, ban, bans, canEnd, lift, loadModes } from '../moderation';
 import type { Buffer, Chat } from '../state';
 import { botSection } from './channel-bots';
 import { openSheet } from './dialog';
@@ -85,7 +85,7 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
   const status = h('p', { class: 'muted small', role: 'status' });
   const entry = (b: Ban) => {
     const label = t('channel.liftBan', { who: b.who });
-    const set = [t(b.mute ? 'channel.muted' : 'channel.banned'), b.by ? t('channel.bannedBy', { nick: b.by }) : '', b.at ? formatDate(b.at) : ''].filter(Boolean).join(' · ');
+    const set = [t(b.mute ? 'channel.muted' : 'channel.banned'), b.by ? t('channel.bannedBy', { nick: b.by }) : '', b.at ? formatDate(b.at) : '', b.until ? t('channel.until', { time: formatDateTime(b.until) }) : ''].filter(Boolean).join(' · ');
     return h('li', {}, h('span', { class: 'ban-text' }, h('code', {}, b.who), h('span', { class: 'muted small' }, set)), h('button', { type: 'button', class: 'icon-button danger', title: label, 'aria-label': label, onclick: () => {
       lift(chat, buffer, [b]);
       void refresh();
@@ -93,9 +93,10 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
   };
 
   const who = h('input', { id: 'channel-ban', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', required: true, 'aria-describedby': 'channel-ban-help' });
+  const length = lengthSelect('channel-ban-length');
   const add = async (mute: boolean) => {
     if (!who.reportValidity()) return;
-    await ban(chat, buffer, who.value.trim().replace(/\s.*$/, ''), mute);
+    await ban(chat, buffer, who.value.trim().replace(/\s.*$/, ''), { mute, minutes: Number(length.value) || undefined });
     who.value = '';
     await refresh();
   };
@@ -128,7 +129,7 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
     h('form', { onsubmit: (e: Event) => {
       e.preventDefault();
       void add(false);
-    } }, h('div', { class: 'field' }, h('label', { for: 'channel-ban' }, t('channel.addBan')), h('div', { class: 'row' }, who, h('button', { type: 'submit' }, t('moderation.ban')), h('button', { type: 'button', onclick: () => void add(true) }, t('moderation.mute'))), h('p', { class: 'muted small', id: 'channel-ban-help' }, t('channel.banHelp')))),
+    } }, h('div', { class: 'field' }, h('label', { for: 'channel-ban' }, t('channel.addBan')), h('div', { class: 'row' }, who, canEnd(chat) ? length : null, h('button', { type: 'submit' }, t('moderation.ban')), h('button', { type: 'button', onclick: () => void add(true) }, t('moderation.mute'))), h('p', { class: 'muted small', id: 'channel-ban-help' }, t('channel.banHelp')))),
   );
   const sheet = openSheet(t('channel.heading', { channel: name }), 'channel-settings', ({ scope }) => [form, botSection(chat, buffer, scope), banSection], owner);
   let open = true;
@@ -142,6 +143,37 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
     status.textContent = found.length ? '' : t('channel.noBans');
   }
   void refresh();
+}
+
+/** How long a ban or mute lasts, in minutes; empty: until somebody lifts it. */
+function lengthSelect(id: string): HTMLSelectElement {
+  return h('select', { id, 'aria-label': t('moderation.length') }, h('option', { value: '' }, t('moderation.forever')), ...LENGTHS.map((minutes) => h('option', { value: String(minutes) }, t(`moderation.minutes${minutes}`))));
+}
+
+/** Ask whether to ban or mute somebody, and for how long; `act` gets the
+ * minutes, or undefined for a ban without an end. */
+export function askToBan(question: string, action: string, act: (minutes?: number) => void, owner?: Scope): void {
+  const length = lengthSelect('ban-length');
+  openSheet(
+    action,
+    'ask-ban',
+    ({ close }) => [
+      h('p', {}, question),
+      h(
+        'form',
+        {
+          onsubmit: (e: Event) => {
+            e.preventDefault();
+            close();
+            act(Number(length.value) || undefined);
+          },
+        },
+        h('div', { class: 'field' }, h('label', { for: length.id }, t('moderation.length')), length),
+        h('div', { class: 'row end' }, h('button', { type: 'button', class: 'ghost', onclick: close }, t('chat.cancel')), h('button', { type: 'submit', class: 'danger' }, action)),
+      ),
+    ],
+    owner,
+  );
 }
 
 /** Ask for the key of `channel`; `answer` gets it, or null. */

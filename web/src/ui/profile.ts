@@ -7,9 +7,10 @@ import { mayAutoload } from '../trust';
 import { openEncrypted, parseEncryptedLink } from '../filecrypt';
 import { t } from '../i18n';
 import { PROFILE_KEYS, PROFILE_LIMITS, type Profile, type ProfileKey, type SaveResult, initials, localTime, validateProfile } from '../profiles';
-import { ban, kick, setStatus } from '../moderation';
-import type { Buffer, Chat } from '../state';
+import { ban, canEnd, kick, setStatus } from '../moderation';
+import type { Buffer, Chat, Member } from '../state';
 import { UploadError, type UploadTarget, upload } from '../upload';
+import { askToBan } from './channel-settings';
 import { Scope, h, icon } from './dom';
 import { ignorePerson, nickColour } from './messages';
 
@@ -150,16 +151,35 @@ function moderationButtons(scope: Scope, chat: Chat, nick: string, channel: Buff
   const row = h('div', { class: 'row' });
   const button = (label: string, act: () => void, cls = '') => h('button', { type: 'button', class: `small-button ${cls}`.trim(), onclick: act }, t(`moderation.${label}`));
   const section = h('section', { class: 'moderation', 'aria-label': t('moderation.heading', { channel: name }) }, h('h3', {}, t('moderation.heading', { channel: name })), row);
+  const memberOf = (members: Map<string, Member>) => members.get(chat.client.fold(nick));
+  // Time passes until something is chosen and confirmed, and the nick can be
+  // somebody else's by then: whoever is meant is followed.
+  const { who } = memberOf(channel.members.peek()) ?? {};
+  const find = (members: Map<string, Member>) => [...members.values()].find((m) => who && m.who === who) ?? memberOf(members);
+  /** Do `act` to the person the card is about, by the nick they have now. */
+  const done = (act: (nick: string) => void) => {
+    const member = find(channel.members.peek());
+    if (member && member.who !== who) chat.toast(t('moderation.changed', { nick }), 'error');
+    else act(member?.nick ?? nick);
+  };
   scope.effect(() => {
-    const member = channel.members.value.get(chat.client.fold(nick));
+    const member = find(channel.members.value);
     section.hidden = !chat.operates(channel);
     if (section.hidden) return;
-    const ask = (question: string, act: () => void) => () => {
-      if (!confirm(t(`moderation.${question}`, { nick, channel: name }))) return;
+    const shown = member?.nick ?? nick;
+    const ask = (question: string, act: (nick: string) => void) => () => {
+      if (!confirm(t(`moderation.${question}`, { nick: shown, channel: name }))) return;
       close();
-      act();
+      done(act);
     };
-    const status = (mode: 'o' | 'v', on: boolean) => () => setStatus(chat, channel, [nick], mode, on);
+    const askBan = (question: string, action: string, act: (nick: string, minutes?: number) => void) => {
+      if (!canEnd(chat)) return ask(question, act);
+      return () => {
+        close();
+        askToBan(t(`moderation.${question}`, { nick: shown, channel: name }), t(`moderation.${action}`), (minutes) => done((now) => act(now, minutes)));
+      };
+    };
+    const status = (mode: 'o' | 'v', on: boolean) => () => done((now) => setStatus(chat, channel, [now], mode, on));
     const op = chat.isOperator(member?.prefix ?? '');
     const voice = member?.prefix.includes('+') ?? false;
     row.replaceChildren(
@@ -168,17 +188,18 @@ function moderationButtons(scope: Scope, chat: Chat, nick: string, channel: Buff
             op ? button('deop', status('o', false)) : button('op', status('o', true)),
             voice ? button('devoice', status('v', false)) : button('voice', status('v', true)),
             button('kick', () => {
-              const reason = prompt(t('moderation.kickReason', { nick, channel: name }));
+              const reason = prompt(t('moderation.kickReason', { nick: shown, channel: name }));
               if (reason === null) return;
               close();
-              kick(chat, channel, nick, reason.trim());
+              done((now) => kick(chat, channel, now, reason.trim()));
             }, 'danger'),
           ]
         : []),
-      button('mute', ask('muteConfirm', () => void ban(chat, channel, nick, true)), 'danger'),
+      button('mute', askBan('muteConfirm', 'mute', (now, minutes) => void ban(chat, channel, now, { mute: true, minutes })), 'danger'),
       // (The ban first: whoever is kicked could be back before it.)
-      button('ban', ask('banConfirm', () => void ban(chat, channel, nick).then(() => {
-        if (channel.members.peek().has(chat.client.fold(nick))) kick(chat, channel, nick);
+      button('ban', askBan('banConfirm', 'ban', (now, minutes) => void ban(chat, channel, now, { minutes }).then(() => {
+        const member = find(channel.members.peek());
+        if (member && member.who === who) kick(chat, channel, member.nick);
       })), 'danger'),
     );
   });

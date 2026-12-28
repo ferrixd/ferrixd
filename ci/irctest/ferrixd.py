@@ -150,7 +150,7 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
         "CHANMODES": patma.ANYSTR,
         "CHANTYPES": "#&",
         "EXCEPTS": "e",
-        "EXTBAN": "~,am",
+        "EXTBAN": "~,amt",
         "INVEX": "I",
         "MONITOR": patma.ANYSTR,
         "MSGREFTYPES": "timestamp,msgid",
