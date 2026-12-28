@@ -288,6 +288,7 @@ async fn bot_task(
     {
         let mut d = entry.data.lock();
         d.secure = true;
+        d.of_server = true;
         d.host = format!("bot.{}", server.info.name);
     }
     let peer: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 0));

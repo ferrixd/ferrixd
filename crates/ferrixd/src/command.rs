@@ -837,6 +837,9 @@ fn render_user_modes(d: &state::ClientData) -> String {
     if d.bot {
         s.push(BOT_UMODE);
     }
+    if d.only_accounts {
+        s.push(ONLY_ACCOUNTS_UMODE);
+    }
     s
 }
 
@@ -1205,6 +1208,10 @@ pub(crate) const SETNAME_WINDOW: std::time::Duration = std::time::Duration::from
 /// IRCv3 bot-mode user-mode letter, advertised as `ISUPPORT BOT=B` and enforced
 /// here (`MODE <nick> +B`), so the advertisement cannot drift from behaviour.
 pub(crate) const BOT_UMODE: char = 'B';
+/// Umode `+R`: private messages only from people with an account.
+pub(crate) const ONLY_ACCOUNTS_UMODE: char = 'R';
+/// What a guest is told who writes to a user with `+R`.
+const ONLY_ACCOUNTS: &str = "You need an account to send private messages to this user";
 
 /// Shorten `text` to `max` bytes, between two characters. The `*LEN` limits
 /// count bytes, because that is what a line holds.
@@ -2547,6 +2554,14 @@ impl Session {
             }
             return;
         }
+        if batch_channel.is_none() {
+            let (local, remote) =
+                self.user_or_bound(recipient.as_ref(), &self.server.fold(&batch.target));
+            if self.refused_as_guest(local.as_ref(), remote.as_ref()) {
+                self.numeric(ERR_NONONREG, &[&batch.target], Some(ONLY_ACCOUNTS));
+                return;
+            }
+        }
         let reference = self.server.history.next_msgid();
         let send = crate::session::MultilineSend {
             reference: reference.clone(),
@@ -3128,6 +3143,26 @@ impl Session {
             return None;
         };
         Some((channel.data.lock().name.clone(), reason))
+    }
+
+    /// Whether this user is one whose private messages `+R` refuses: no
+    /// account, and neither an operator nor a service or bot of the server.
+    fn is_guest(&self) -> bool {
+        let d = self.entry.data.lock();
+        d.account.is_none() && !d.oper && !d.service && !d.of_server
+    }
+
+    /// Whether the recipient, here or on another server, refuses what this
+    /// user writes to them (`+R`). One can always write to oneself.
+    fn refused_as_guest(
+        &self,
+        local: Option<&Arc<ClientEntry>>,
+        remote: Option<&crate::state::RemoteUser>,
+    ) -> bool {
+        let strict = local
+            .is_some_and(|dest| dest.id != self.entry.id && dest.data.lock().only_accounts)
+            || remote.is_some_and(|dest| dest.only_accounts);
+        strict && self.is_guest()
     }
 
     /// The identity a message of ours to `dest` is withheld from: the
@@ -4814,6 +4849,11 @@ impl Session {
             };
             let folded = self.server.fold(target);
             let (mut local, mut remote) = self.dm_destination(batch_ref, &folded);
+            // (A batch was asked about as a whole.)
+            if batch_ref.is_none() && self.refused_as_guest(local.as_ref(), remote.as_ref()) {
+                self.numeric(ERR_NONONREG, &[target], Some(ONLY_ACCOUNTS));
+                return;
+            }
             // Encrypted for an account, whatever nick it has at the moment,
             // and also if it has none.
             let kept = sealed.is_some()
@@ -5256,6 +5296,17 @@ impl Session {
             }
             let folded = self.server.fold(target);
             let (local, remote) = self.user_or_bound(bound, &folded);
+            // The frames of a call get through: what a guest may not do is to
+            // call (see `call_offer`). Those that come here belong to a call
+            // that the other server knows, and this one no more.
+            let call = self.server.cap_available(Cap::Calls)
+                && tagstr
+                    .split(';')
+                    .any(|t| t.split('=').next() == Some(crate::calls::CALL_TAG));
+            if !call && self.refused_as_guest(local.as_ref(), remote.as_ref()) {
+                self.numeric(ERR_NONONREG, &[target], Some(ONLY_ACCOUNTS));
+                return false;
+            }
             let Some(dest) = local else {
                 // Not local: route it to the user's server over S2S.
                 if let Some(remote) = remote {
@@ -6133,6 +6184,12 @@ impl Session {
                         if d.bot != adding {
                             d.bot = adding;
                             changed.push(adding, BOT_UMODE);
+                        }
+                    }
+                    ONLY_ACCOUNTS_UMODE => {
+                        if d.only_accounts != adding {
+                            d.only_accounts = adding;
+                            changed.push(adding, ONLY_ACCOUNTS_UMODE);
                         }
                     }
                     // Users may de-op themselves but can only gain `+o` via OPER.
@@ -11107,6 +11164,8 @@ mod batch_recipient_tests {
             oper: false,
             invisible: false,
             bot: false,
+            only_accounts: false,
+            of_server: false,
             epoch: String::new(),
         }
     }

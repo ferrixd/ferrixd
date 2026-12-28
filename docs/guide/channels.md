@@ -69,6 +69,13 @@ who is refused to log in. All servers of a network need 1.17 for it: users of
 an [older one](/reference/server-compatibility#features-that-need-a-newer-server)
 are not held to it.
 
+## Private messages from people with an account only
+
+`MODE <your nick> +R` refuses private messages, notices and calls from people without
+an account, on linked servers too. They are told why. IRC operators, services and
+plugin bots still reach you. In the web client, type `/mode <your nick> +R`. The mode
+lasts until you disconnect.
+
 ## Local and modeless channels
 
 ```text

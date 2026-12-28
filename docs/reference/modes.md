@@ -90,6 +90,7 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 | `s` | operator | receives [server notices](/guide/operators#server-notices); takes topics as a parameter |
 | `w` | user | receives `WALLOPS` |
 | `B` | user | bot (IRCv3 bot-mode): shown in `WHOIS` (`RPL_WHOISBOT`, 335) and `WHO` flags, and tags the bot's messages with a bare `@bot` — advertised as `BOT=B` |
+| `R` | user | private messages, notices and calls only from people with an account; others get `486`. IRC operators, services and plugin bots still reach you, and calls that you make work as before. You can write to a guest, but they cannot answer <Maturity since="1.17" /> |
 | `o` | server | IRC operator — granted only by `OPER`; a user may remove it (`-o`) but never set it |
 
 ## Names <Maturity since="1.17" /> {#names}
@@ -128,6 +129,7 @@ it can still change.
 | `s` | `snomask` |
 | `w` | `wallops` |
 | `B` | `bot` |
+| `R` | `obsidianirc/regonlymsg` |
 
 The client gets both lists after `ISUPPORT`, with the letters (numerics `964` and `965`).
 
@@ -147,13 +149,13 @@ linked servers, get `MODE`. You may leave out `ferrix.chat/` when you type a nam
 
 The Obby project has [names](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/named-modes.md)
 for the modes of its server, such as `obsidianirc/nocolor`. ferrixd uses a name only for
-a mode that does the same: `obsidianirc/regonlyspeak` and `obsidianirc/nocolor`.
-`obsidianirc/noctcp` is `noctcp` here, the name from the proposal. ferrixd does not have
-the others:
+a mode that does the same: `obsidianirc/regonlyspeak`, `obsidianirc/nocolor` and
+`obsidianirc/regonlymsg`. `obsidianirc/noctcp` is `noctcp` here, the name from the
+proposal. ferrixd does not have the others:
 
 | Mode | In ferrixd |
 | --- | --- |
-| `regonlymsg`, `timedban` | planned: [#321](https://github.com/ferrixd/ferrixd/issues/321), [#322](https://github.com/ferrixd/ferrixd/issues/322) |
+| `timedban` | planned: [#322](https://github.com/ferrixd/ferrixd/issues/322) |
 | `isregistered` | no mode; the channel's registration is shown by `CHANNEL` |
 | `history` | set for the whole server, in [`[persistence]`](/reference/config#persistence-optional) |
 | `floodprot`, `floodprot-profile`, `censor`, `stripcolor` | not planned; a [plugin](/guide/plugins) can do this |

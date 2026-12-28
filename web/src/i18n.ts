@@ -804,6 +804,7 @@ const en = {
     e475: "{name} needs a key to join.",
     e478: "The list of {name} is full.",
     e482: "Only operators of {name} may do that.",
+    e486: "{name} takes private messages only from people with an account. Log in or create an account.",
   },
   uploads: {
     notNow: "Files cannot be sent right now.",
@@ -1744,6 +1745,7 @@ const de: typeof en = {
     e475: "Für {name} braucht man einen Schlüssel.",
     e478: "Die Liste von {name} ist voll.",
     e482: "Das dürfen nur Operatoren von {name}.",
+    e486: "{name} nimmt private Nachrichten nur von Leuten mit Konto an. Melde dich an oder erstelle ein Konto.",
   },
   uploads: {
     notNow: "Dateien können gerade nicht gesendet werden.",

@@ -53,6 +53,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `bot_say` takes a `channel_context`. The bot also reports its steps (`bot_workflow`)
   and gets the decisions of those who may decide (`ferrix_on_bot_action`). Older
   plugins run unchanged.
+- **User mode `+R`** (#321): private messages, notices and calls only from people with an
+  account. Others are told so (`486`), also on linked servers. IRC operators, services and
+  plugin bots still get through.
 - **Uploads for Obby** (#308). With `[filehost]`, the server also names its upload
   address as `obby.world/FILEHOST`, gives tokens for it with
   `TOKEN GENERATE FILEHOST` (15 minutes, for uploads only), and takes the form

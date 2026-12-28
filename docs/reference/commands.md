@@ -48,8 +48,8 @@ After the welcome it gets the whole list, later only what changed:
 
 | Command | Who | Description |
 | --- | --- | --- |
-| `PRIVMSG <target> :<text>` | | message a channel or user; single target per command (`TARGMAX=PRIVMSG:1`); recorded in history; may be vetoed by a [plugin](/guide/plugins) (`FAIL PRIVMSG MSG_BLOCKED`) |
-| `NOTICE <target> :<text>` | | as PRIVMSG, but never generates automatic replies |
+| `PRIVMSG <target> :<text>` | | message a channel or user; single target per command (`TARGMAX=PRIVMSG:1`); recorded in history; may be vetoed by a [plugin](/guide/plugins) (`FAIL PRIVMSG MSG_BLOCKED`). `486`: the user takes [private messages only from people with an account](/reference/modes#user-modes) (`+R`) |
+| `NOTICE <target> :<text>` | | as PRIVMSG, but never generates automatic replies (`486` is told here, too) |
 | `TAGMSG <target>` | | client-tags-only message (reactions, typing indicators) — requires `message-tags`; whoever may not speak in a channel (`+m`, `+n`, bans, mutes) may not send these either (404); may be vetoed by a [plugin](/guide/plugins) (`FAIL TAGMSG MSG_BLOCKED`) |
 | `BATCH +<ref> <type>` … `BATCH -<ref>` | | client-initiated batches; `draft/multiline` batches are accepted (≤ 100 lines) |
 | `AWAY [:<reason>]` | ○ | set/clear away state (`away-notify` broadcasts to common channels; propagated over S2S); with `draft/pre-away`, accepted before registration completes |

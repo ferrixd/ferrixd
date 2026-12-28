@@ -55,6 +55,11 @@ const USER: &[NamedMode] = &[
     mode("snomask", 's', Kind::ParamWhenSet),
     mode("wallops", 'w', Kind::Flag),
     mode("bot", crate::command::BOT_UMODE, Kind::Flag),
+    mode(
+        "obsidianirc/regonlymsg",
+        crate::command::ONLY_ACCOUNTS_UMODE,
+        Kind::Flag,
+    ),
 ];
 
 /// Our own names; clients may leave this out.
@@ -239,6 +244,7 @@ mod tests {
         assert!(advertised(true).contains(&"4:obsidianirc/regonlyspeak=M".to_owned()));
         assert!(advertised(true).contains(&"4:obsidianirc/nocolor=c".to_owned()));
         assert!(advertised(false).contains(&"3:snomask=s".to_owned()));
+        assert!(advertised(false).contains(&"4:obsidianirc/regonlymsg=R".to_owned()));
     }
 
     #[test]

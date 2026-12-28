@@ -19,6 +19,7 @@ const KNOWN: Record<string, readonly string[]> = {
   '475': ['name'],
   '478': ['name'],
   '482': ['name'],
+  '486': ['name'],
 };
 
 /** The channel modes that refuse a message (`Cannot send to channel (+c: …)`)
@@ -34,7 +35,7 @@ function refusal(msg: Message): string | undefined {
 
 /** Why a message of ours was refused, for the place where it stands. */
 export function whyRefused(msg: Message): string {
-  return refusal(msg) ?? msg.params.at(-1) ?? '';
+  return refusal(msg) ?? (msg.command === '486' ? plainError(msg) : (msg.params.at(-1) ?? ''));
 }
 
 /** An error numeric in plain words, or in the server's. */

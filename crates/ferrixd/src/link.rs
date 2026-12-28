@@ -603,6 +603,8 @@ where
                     oper: false,
                     invisible: false,
                     bot: false,
+                    only_accounts: false,
+                    of_server: false,
                     epoch: String::new(),
                 }) {
                     Some(kill) => {
@@ -1725,6 +1727,8 @@ where
                     oper: false,
                     invisible: false,
                     bot: false,
+                    only_accounts: false,
+                    of_server: false,
                     epoch: String::new(),
                 }) {
                     Some(kill) => {
@@ -2862,6 +2866,8 @@ mod tests {
                     oper: false,
                     invisible: false,
                     bot: false,
+                    only_accounts: false,
+                    of_server: false,
                     epoch: String::new(),
                 })
                 .is_none()
@@ -3188,6 +3194,8 @@ mod tests {
             oper: false,
             invisible: false,
             bot: false,
+            only_accounts: false,
+            of_server: false,
             epoch: String::new(),
         });
         let _ = server.get_or_create_channel("#g", "#g");
@@ -3347,6 +3355,8 @@ mod tests {
                         oper: false,
                         invisible: false,
                         bot: false,
+                        only_accounts: false,
+                        of_server: false,
                         epoch: String::new(),
                     })
                     .is_none()
@@ -3433,6 +3443,8 @@ mod tests {
                     oper: false,
                     invisible: false,
                     bot: false,
+                    only_accounts: false,
+                    of_server: false,
                     epoch: String::new(),
                 })
                 .is_none()
@@ -3533,6 +3545,8 @@ mod tests {
                         oper: false,
                         invisible: false,
                         bot: false,
+                        only_accounts: false,
+                        of_server: false,
                         epoch: String::new(),
                     })
                     .is_none()

@@ -129,7 +129,7 @@ impl Session {
             )),
         );
         let chanmodes = format!("{}kl", state::bool_mode_letters());
-        let umodes = format!("iow{BOT_UMODE}");
+        let umodes = format!("iow{BOT_UMODE}{ONLY_ACCOUNTS_UMODE}");
         self.numeric(
             RPL_MYINFO,
             &[&srv.name, &srv.version, &umodes, &chanmodes],

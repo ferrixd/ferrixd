@@ -101,6 +101,9 @@ pub const ERR_NOPRIVILEGES: u16 = 481;
 pub const ERR_NOPRIVS: u16 = 723;
 pub const ERR_CANTKILLSERVER: u16 = 483;
 pub const ERR_NOOPERHOST: u16 = 491;
+/// A user with the mode `+R`, and a sender without an account (Bahamut,
+/// charybdis, `UnrealIRCd`).
+pub const ERR_NONONREG: u16 = 486;
 
 // --- STATS ---
 pub const RPL_STATSKLINE: u16 = 216;
