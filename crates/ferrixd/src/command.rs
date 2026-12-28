@@ -1123,7 +1123,7 @@ fn mode_params_needed(modes: &str, mut adding: bool) -> usize {
 }
 
 /// Longest host shown for a user.
-const MAX_HOST_LEN: usize = 63;
+pub(crate) const MAX_HOST_LEN: usize = 63;
 
 /// Whether `host` can stand in a `nick!user@host` prefix: nothing in it ends
 /// a parameter or the prefix, or starts a trailing one.
@@ -6675,7 +6675,13 @@ impl Session {
                             Some(entry) => entry,
                             None => Ok(normalize_ban_mask(raw)),
                         };
+                        let max = state::max_list_mask_len(display);
                         let read = read.and_then(|mask| {
+                            if adding && mask.len() > max {
+                                return Err(format!(
+                                    "Mask too long: at most {max} bytes, with its end"
+                                ));
+                            }
                             let valid = !adding
                                 || state::valid_list_mask(c, timedban::mask(&mask))
                                     && !timedban::is_inside(&mask);
@@ -6686,7 +6692,9 @@ impl Session {
                         let mask = match read {
                             Ok(mask) => mask,
                             Err(why) => {
-                                let shown = if raw.is_empty() { "*" } else { raw };
+                                // (Too long, it would leave no room for why.)
+                                let shown = !raw.is_empty() && raw.len() <= max;
+                                let shown = if shown { raw } else { "*" };
                                 self.numeric(
                                     ERR_INVALIDMODEPARAM,
                                     &[display, &c.to_string(), shown],
@@ -6767,7 +6775,7 @@ impl Session {
         let (nick, user, host) = self.identity();
         // (More than one if the masks are long, or replace others.)
         let lines = |(nick, user, host): (&str, &str, &str), args: &[String]| {
-            state::mode_lines(&accum.flags, args)
+            state::mode_lines(display, &accum.flags, args)
                 .into_iter()
                 .map(|(flags, args)| {
                     let mut line = Line::user(nick, user, host)

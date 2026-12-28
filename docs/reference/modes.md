@@ -87,6 +87,9 @@ querying without a parameter returns the list (`367/368`, `348/349`,
   `~t:2027-01-31T18:00:00Z:<mask>`. You can also set it like that. Anything else gives
   `696`. [Guide](/guide/channels#bans-that-end-t).
 
+An entry can have [278 bytes](/reference/limits#names-content), with its end; a longer
+one gives `696`, too.
+
 ## User modes
 
 | Mode | Set by | Meaning |

@@ -17604,10 +17604,12 @@ async fn bans_can_end_by_themselves() {
         "{changed}"
     );
     // The longest mask that fits a line can be lifted, though its end makes
-    // it longer in the list.
+    // it longer in the list. (No user can set it, but another server.)
     let long = "x".repeat(510 - "MODE #c +b ~t:60:".len() - "!*@*".len());
     for lift in [format!("{long}!*@*"), format!("~t:1:{long}!*@*")] {
-        let set = reply(&mut op, &format!("MODE #c +b ~t:60:{long}!*@*")).await;
+        let entry = ends_in(3600, &format!("{long}!*@*"));
+        ctx.server.remote_mode("#c", "*", 0, "+b", &[entry]);
+        let set = op.sync().await;
         assert!(set.contains(&format!("Z:{long}!*@*\r\n")), "{set}");
         assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 2);
         reply(&mut op, &format!("MODE #c -b {lift}")).await;
@@ -17721,6 +17723,91 @@ async fn long_bans_with_an_end_are_told_whole() {
         lifted.contains(&format!("PROP #c -ban={ban}\r\n")),
         "{lifted}"
     );
+}
+
+/// An entry of a list is refused if a line with it could get too long, for
+/// anybody: the longest nick, host and server name, and any channel name.
+#[tokio::test]
+async fn masks_that_do_not_fit_a_line_are_refused() {
+    let server_name = format!("irc.{}", "s".repeat(59));
+    let nick = |start: &str| format!("{start}{}", "n".repeat(30 - start.len()));
+    let (oper, reader) = (nick("op"), nick("zed"));
+    let long_name = format!("#{}", "\u{1f980}".repeat(49));
+    for channel in ["#c", &format!("#{}", "c".repeat(49)), &long_name] {
+        let mut ctx = test_context();
+        ctx.server = Server::new(ServerInfo {
+            name: server_name.clone(),
+            ..ctx.server.info.clone()
+        });
+        let mut op = client(&ctx, 13840, &oper, "", &[channel]).await;
+        let caps = "batch draft/named-modes";
+        let mut zed = client(&ctx, 13841, &reader, caps, &[channel]).await;
+        let entry = ctx.server.find_client(&oper).unwrap();
+        {
+            let mut d = entry.data.lock();
+            (d.user, d.host) = ("~tenletters".to_owned(), "h".repeat(63));
+        }
+        // What the longest line has room for.
+        let max = 512 - 2 - 182 - channel.len().max(50);
+        let mask = |len: usize| format!("{}!*@*", "x".repeat(len - 4));
+        let sync = |seen: String| {
+            for line in seen.lines() {
+                assert!(line.len() <= 510, "{} bytes: {line}", line.len());
+            }
+            seen
+        };
+        for (list, prefix) in [('b', ""), ('e', "~m:"), ('I', ""), ('b', "~t:9:")] {
+            // (The end is longer in the list than what is typed.)
+            let end = if prefix == "~t:9:" { 24 } else { prefix.len() };
+            let fits = format!("{prefix}{}", mask(max - end));
+            let over = format!("{prefix}{}", mask(max - end + 1));
+            let told = sync(reply(&mut op, &format!("MODE {channel} +{list} {over}")).await);
+            assert!(
+                told.contains(&format!(" 696 {oper} {channel} {list} "))
+                    && told.contains(&format!("at most {max} bytes")),
+                "{told}"
+            );
+            assert!(!sync(zed.sync().await).contains(channel));
+            let told = sync(reply(&mut op, &format!("MODE {channel} +{list} {fits}")).await);
+            assert!(told.contains(&mask(max - end)), "{told}");
+            assert!(sync(zed.sync().await).contains("PROP"));
+        }
+        // Two that fit alone are told in two lines.
+        let two = ["y", "z"].map(|c| format!("{c}{}", &mask(170)[1..]));
+        if channel.len() <= 50 {
+            let told = reply(&mut op, &format!("MODE {channel} +bb {}", two.join(" "))).await;
+            for mask in &two {
+                assert_eq!(
+                    sync(told.clone()).matches(mask.as_str()).count(),
+                    1,
+                    "{told}"
+                );
+            }
+        }
+        for (list, name) in [('b', "ban"), ('e', "banex"), ('I', "invex")] {
+            for (conn, ask) in [
+                (&mut op, format!("MODE {channel} {list}")),
+                (&mut zed, format!("PROP {channel} {name}")),
+            ] {
+                let listed = sync(reply(conn, &ask).await);
+                assert!(listed.contains("xxx!*@*"), "{listed}");
+            }
+        }
+        // A mask that is too long can be lifted, whoever has set it.
+        let entry = mask(max + 60);
+        ctx.server
+            .remote_mode(channel, "*", 0, "+b", std::slice::from_ref(&entry));
+        assert!(op.sync().await.contains(&entry));
+        let lifted = reply(&mut op, &format!("MODE {channel} -b {entry}")).await;
+        assert!(!lifted.contains(" 696 "), "{lifted}");
+        assert!(!list_masks(&mut op, channel, 'b').await.contains(&entry));
+        // A plugin or service is held to it like a user.
+        let before = list_masks(&mut op, channel, 'b').await.len();
+        ctx.server.server_mode(channel, "+b", &[mask(max + 1)]);
+        assert_eq!(list_masks(&mut op, channel, 'b').await.len(), before);
+        ctx.server.server_mode(channel, "+b", &[mask(max - 1)]);
+        assert_eq!(list_masks(&mut op, channel, 'b').await.len(), before + 1);
+    }
 }
 
 /// The end outlives the server in a registered channel, and also comes while
