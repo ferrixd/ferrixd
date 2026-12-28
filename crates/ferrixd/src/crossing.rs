@@ -43,9 +43,65 @@ pub fn changes_of(msg: &LinkMessage) -> Vec<Change> {
             text,
             ..
         } => vec![(Setting::Topic, format!("{set_at} {set_by} {text}"))],
-        LinkMessage::Smode { flags, args, .. } => mode_changes(flags, args),
+        LinkMessage::Smode {
+            source,
+            flags,
+            args,
+            ..
+        } => match without_defaults(flags, args).filter(|_| source == "*") {
+            Some((flags, args)) => mode_changes(&flags, args),
+            None => mode_changes(flags, args),
+        },
         _ => Vec::new(),
     }
+}
+
+/// An argument more than the modes of an `SMODE` with source `*` take: the `+n` and `+t` in it
+/// are what every new channel starts with, and nobody has set them. A server
+/// before 1.17 sees the modes alone.
+pub const DEFAULTS: &str = "*";
+
+/// The modes of an `SMODE` somebody has set, if it says of others that nobody
+/// did (see [`DEFAULTS`]).
+#[must_use]
+pub fn without_defaults<'a>(flags: &str, args: &'a [String]) -> Option<(String, &'a [String])> {
+    let mut sign = '+';
+    let mut taken = 0;
+    for c in flags.chars() {
+        match c {
+            '+' | '-' => sign = c,
+            'o' | 'v' | 'b' | 'e' | 'I' => taken += 1,
+            'k' | 'l' if sign == '+' => taken += 1,
+            _ => {}
+        }
+    }
+    let (set, more) = args.split_at_checked(taken)?;
+    (more == [DEFAULTS]).then(|| (flags.replace(['n', 't'], ""), set))
+}
+
+/// The modes of an `SMODE` without those of members (`o` and `v`).
+#[must_use]
+pub fn without_status(flags: &str, args: &[String]) -> (String, Vec<String>) {
+    let (mut kept, mut kept_args) = (String::new(), Vec::new());
+    let mut args = args.iter();
+    let mut sign = '+';
+    for c in flags.chars() {
+        let takes = match c {
+            '+' | '-' => {
+                sign = c;
+                false
+            }
+            'o' | 'v' | 'b' | 'e' | 'I' => true,
+            'k' | 'l' => sign == '+',
+            _ => false,
+        };
+        let arg = if takes { args.next() } else { None };
+        if !matches!(c, 'o' | 'v') {
+            kept.push(c);
+            kept_args.extend(arg.cloned());
+        }
+    }
+    (kept, kept_args)
 }
 
 /// The changes of a mode string in wire form.
@@ -194,6 +250,59 @@ mod tests {
         );
         // Missing arguments change nothing.
         assert_eq!(modes("+lbk", &[]), vec![]);
+    }
+
+    #[test]
+    fn modes_without_those_of_members() {
+        let args = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        for (flags, given, kept, left) in [
+            ("+nob-kv", &["1", "x!*@*", "2"][..], "+nb-k", &["x!*@*"][..]),
+            ("+olk-l", &["1", "5", "key"], "+lk-l", &["5", "key"]),
+            ("+ov", &["1", "2"], "+", &[]),
+            ("+b", &[], "+b", &[]),
+        ] {
+            let expected = (kept.to_owned(), args(left));
+            assert_eq!(without_status(flags, &args(given)), expected, "{flags}");
+        }
+    }
+
+    #[test]
+    fn defaults_nobody_has_set_change_nothing() {
+        let read = |flags: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let set = without_defaults(flags, &args);
+            set.map(|(flags, args)| (flags, args.join(" ")))
+        };
+        let set = |flags: &str, args: &str| Some((flags.to_owned(), args.to_owned()));
+        assert_eq!(read("+nt", &["*"]), set("+", ""));
+        assert_eq!(read("+mntlk", &["5", "key", "*"]), set("+mlk", "5 key"));
+        assert_eq!(read("+nt-kl", &["*"]), set("+-kl", ""));
+        assert_eq!(read("+b", &["*", "*"]), set("+b", "*"));
+        // Not one more than they take, or something else.
+        for (flags, args) in [
+            ("+nt", &[][..]),
+            ("+ntk", &["*"]),
+            ("+b", &["*"]),
+            ("+nto", &["2BB1"]),
+            ("+nt", &["x"]),
+            ("+nt", &["*", "*"]),
+            ("+lk", &["5"]),
+        ] {
+            assert_eq!(read(flags, args), None, "{flags} {args:?}");
+        }
+        let told = |source: &str, args: &[&str]| {
+            changes_of(&LinkMessage::Smode {
+                channel: "#a".to_owned(),
+                source: source.to_owned(),
+                ts: 1,
+                flags: "+mn".to_owned(),
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+            })
+        };
+        assert_eq!(told("*", &["*"]), modes("+m", &[]));
+        assert_eq!(told("*", &[]), modes("+mn", &[]));
+        // Whoever changes a mode has set it.
+        assert_eq!(told("2BB1", &["*"]), modes("+mn", &[]));
     }
 
     #[test]

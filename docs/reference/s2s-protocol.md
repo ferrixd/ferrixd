@@ -77,7 +77,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `PASS <token>` | handshake secret |
 | `SERVER <name> <sid> :<desc>` | identity announcement (handshake only) |
 | `SSERVER <name> <sid> <uplink> :<desc>` | introduce a server elsewhere in the network (`uplink` = its tree parent's SID); an introduction of an already-known SID or name is a detected cycle → `ERROR`, link drop |
-| `PING <token>` / `PONG <token>` | liveness |
+| `PING <token>` / `PONG <token>` | liveness. The `PING` with the sender's SID ends its burst. Since 1.17 that one has the message tag `topic-ts`, which says that the sender goes by the age of a topic's channel. Older servers ignore the tag |
 | `SQUIT <sid> :<reason>` | a server (subtree) is leaving the network; forwarded so every server splits the same subtree |
 | `ERROR :<reason>` | fatal link error, connection closes |
 
@@ -101,8 +101,8 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SJOIN <channel> <uid> <flags> <ts>` | membership (`flags`: `o`, `v`, `ov`, or `-`); `ts` is the sender's channel-creation time |
 | `SPART <channel> <uid> :<reason>` | leave |
 | `SKICK <channel> <source> <target> :<reason>` | kick, attributed |
-| `STOPIC <channel> <source> <setby> <setat> :<text>` | topic with provenance |
-| `SMODE <channel> <source> <ts> <flags> [args…]` | mode change (o/v args are UIDs); modes from a *younger* view of the channel are ignored. List entries with an end carry it in the mask: `~t:2027-01-31T18:00:00Z:<mask>`. Of two ends for one mask the later one stays |
+| `STOPIC <channel> <source> <setby> <setat> :<text>` | topic with provenance. Since 1.17 it has the message tag `ts` with the creation timestamp of the sender's channel, `@ts=<ts> STOPIC …`: the topic of a *younger* channel is ignored, [as its modes are](#emptied-channels). Older servers ignore the tag |
+| `SMODE <channel> <source> <ts> <flags> [args…]` | mode change (o/v args are UIDs); modes from a *younger* view of the channel are ignored. List entries with an end carry it in the mask: `~t:2027-01-31T18:00:00Z:<mask>`. Of two ends for one mask the later one stays. With the source `*`, one more argument, `*`, says that [nobody has set](#emptied-channels) the `n` and `t` in it |
 | `SUMODE <uid> <flags>` | user modes: `+o`, `+i`, `+B`, `+R` (private messages from accounts only), and `+S`, which no client can see or set: the user is the bot of a plugin of its server. Unknown letters are ignored |
 | `SKNOCK <source> <channel> :<mask>` | a knock on an invite-only channel, delivered to that channel's ops on every server |
 | `SINVITE <source> <target> <channel>` | cross-server invitation, routed toward the target's server, which records the pending invite and notifies the target |
@@ -237,10 +237,16 @@ lists can differ until someone removes entries. And `+n`/`+t` count as set
 only once somebody has set them or a burst has carried them: the `+nt` a
 server has just given a new channel gives way to a peer's `-n`/`-t`.
 
+The two halves may have had channels of different age. The modes and the status
+of members of the younger one are void then, but not its topic: the one set last
+stays. The servers behind the one that gives up its channel see no burst, so it
+restates its topic to them.
+
 When a server settles on a value that is not the one the peer sent,
 it restates it (`STOPIC`/`SMODE` with source `*`) to that peer and to its
 other links, so a peer from before 1.12, which takes whatever it is sent,
-ends up with it too.
+ends up with it too. Since 1.17 it also restates a topic it takes for a channel
+that has other members: the peer may have dropped the channel since its burst.
 
 A burst can also be about a channel that is gone by the time it arrives: all
 its members on that side lost a nick collision, so that side drops it as soon
@@ -269,12 +275,31 @@ server may have joined it just before hearing of that. Since 1.17:
 - A server remembers what a dropped channel was like for two minutes. If an
   `SJOIN` with the timestamp of that channel arrives after the burst, the
   channel was never empty: the server restores it and restates it on every
-  link (`STOPIC`/`SMODE` with source `*`).
+  link (`STOPIC`/`SMODE` with source `*`). A topic or mode change for that
+  channel that arrived in between counts, too, but not the status of a member.
 - A new channel of the same name gets a later timestamp than the dropped one,
   even within the same second. So it is the younger one if the old one lives on.
 - A server that finds its own channel to be the younger one, outside a burst,
-  starts over with `+nt`, as the older channel did, and restates that to the
-  peer, which may have dropped its own by then.
+  by an `SJOIN` or an `SMODE`, gives it up. If it has dropped the older channel,
+  it restores that as above. Otherwise it starts over with `+nt`, as the older
+  channel did, and restates that to the peer, which may have dropped its own by
+  then.
+- A server that gets an `SJOIN` for a younger channel than its own, outside a
+  burst, restates its own to the peer, for the same reason. It passes the
+  `SJOIN` on with the timestamp of the older channel and without status.
+- `+n` and `+t` that nobody has set are restated with one more argument than the
+  modes take, a `*`: `SMODE #channel * <ts> +nt *`. Such an `n` or `t` changes
+  nothing where the channel exists: somebody there may have cleared it. A server
+  before 1.17 does not know the argument and sets them.
+- The topic goes with its channel. A server that gives up a younger channel by an
+  `SJOIN`, `SMODE` or `STOPIC` gives up its topic, and one that gets an `STOPIC`
+  of a younger channel ignores it and restates its own topic to the peer.
+- This rule for topics holds on a link once the peer has said `topic-ts` and has
+  read the burst. A server before 1.17 does not go by it and keeps its topic. On
+  a link to one, the topic set last stays, as after a netsplit, whatever an
+  `STOPIC` from there says of its age. If a topic is given up because of another
+  link, servers that do not go by the rule (TS6 servers, too) are told what the
+  topic is now by an `STOPIC` in the name of the server.
 
 ## Crossing changes
 

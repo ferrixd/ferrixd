@@ -86,7 +86,10 @@ pub enum LinkMessage {
         description: String,
     },
     /// `PING <token>` — keepalive.
-    Ping { token: String },
+    ///
+    /// The message tag `topic-ts` on the one that ends a burst says that the
+    /// sender's `STOPIC`s say how old their channel is (since 1.17).
+    Ping { token: String, topic_ts: bool },
     /// `PONG <token>` — keepalive reply.
     Pong { token: String },
     /// `UID <sid> <uid> <lamport> <nick> <user> <host> <account> :<realname>` —
@@ -223,7 +226,10 @@ pub enum LinkMessage {
     /// `STOPIC <channel> <source> <setby> <setat> :<text>` — a channel topic
     /// changed. `source` is the acting user's uid, or `*` when the topic comes
     /// from the server itself (link-up burst). An empty `text` clears the topic.
+    /// The message tag `ts` is the creation timestamp of the sender's channel,
+    /// as in an `SMODE` (0: an older server, which does not say).
     Stopic {
+        ts: u64,
         channel: String,
         source: String,
         set_by: String,
@@ -506,7 +512,10 @@ impl LinkMessage {
                 .param(uplink)
                 .trailing(description)
                 .build(),
-            LinkMessage::Ping { token } => Line::bare().command("PING").trailing(token).build(),
+            LinkMessage::Ping { token, topic_ts } => Line::bare()
+                .command(if *topic_ts { "@topic-ts PING" } else { "PING" })
+                .trailing(token)
+                .build(),
             LinkMessage::Pong { token } => Line::bare().command("PONG").trailing(token).build(),
             LinkMessage::Uid {
                 sid,
@@ -568,13 +577,17 @@ impl LinkMessage {
                 .param(&ts.to_string())
                 .build(),
             LinkMessage::Stopic {
+                ts,
                 channel,
                 source,
                 set_by,
                 set_at,
                 text,
             } => Line::bare()
-                .command("STOPIC")
+                .command(&match ts {
+                    0 => "STOPIC".to_owned(),
+                    ts => format!("@ts={ts} STOPIC"),
+                })
                 .param(channel)
                 .param(source)
                 .param(set_by)
@@ -1006,7 +1019,10 @@ impl LinkMessage {
                 uplink: s(2)?,
                 description: s(3)?,
             }),
-            "PING" => Some(LinkMessage::Ping { token: s(0)? }),
+            "PING" => Some(LinkMessage::Ping {
+                token: s(0)?,
+                topic_ts: msg.tags.iter().any(|tag| tag.key == "topic-ts"),
+            }),
             "PONG" => Some(LinkMessage::Pong { token: s(0)? }),
             "UID" => Some(LinkMessage::Uid {
                 sid: s(0)?,
@@ -1053,6 +1069,11 @@ impl LinkMessage {
                 })
             }
             "STOPIC" => Some(LinkMessage::Stopic {
+                ts: (msg.tags.iter())
+                    .find(|tag| tag.key == "ts")
+                    .and_then(|tag| tag.value.as_deref())
+                    .and_then(|ts| ts.parse().ok())
+                    .unwrap_or(0),
                 channel: s(0)?,
                 source: s(1)?,
                 set_by: s(2)?,
@@ -1702,6 +1723,7 @@ mod tests {
             ts: 1_720_000_000,
         });
         roundtrip(LinkMessage::Stopic {
+            ts: 0,
             channel: "#global".into(),
             source: "42BAAAAAA".into(),
             set_by: "bob".into(),
@@ -1709,6 +1731,7 @@ mod tests {
             text: "new topic".into(),
         });
         roundtrip(LinkMessage::Stopic {
+            ts: 1_720_000_000,
             channel: "#global".into(),
             source: "*".into(),
             set_by: "bob".into(),
@@ -1939,5 +1962,42 @@ mod tests {
         );
         let result = handshake("a", "1", "A", "tok", "b", |_| {}, peer).await;
         assert_eq!(result, Err(HandshakeError::BadPassword));
+    }
+
+    /// How old a topic's channel is, and whether a server goes by that, is in
+    /// message tags, which older servers ignore.
+    #[test]
+    fn a_topic_s_channel_has_an_age_that_may_be_missing() {
+        let parsed = |line: &str| {
+            LinkMessage::from_message(&Message::parse(line.as_bytes()).unwrap()).unwrap()
+        };
+        for (tag, age) in [
+            ("@ts=1748000001 ", 1_748_000_001),
+            ("@a=b;ts=5;c ", 5),
+            ("", 0),
+            ("@ts ", 0),
+            ("@ts=-5 ", 0),
+            ("@ts=soon ", 0),
+            ("@ts=99999999999999999999 ", 0),
+        ] {
+            let expected = LinkMessage::Stopic {
+                ts: age,
+                channel: "#c".to_owned(),
+                source: "1AA1".to_owned(),
+                set_by: "bob".to_owned(),
+                set_at: 7,
+                text: "a topic".to_owned(),
+            };
+            let line = format!("{tag}STOPIC #c 1AA1 bob 7 :a topic");
+            assert_eq!(parsed(&line), expected, "{line}");
+        }
+        for (line, knows) in [("@topic-ts PING :1AA", true), ("PING :1AA", false)] {
+            let expected = LinkMessage::Ping {
+                token: "1AA".to_owned(),
+                topic_ts: knows,
+            };
+            assert_eq!(parsed(line), expected);
+            assert_eq!(&expected.to_line()[..], format!("{line}\r\n").as_bytes());
+        }
     }
 }

@@ -39,10 +39,20 @@ use crate::wire::Line;
 /// Seconds since the Unix epoch, or 0 if the clock is before it.
 #[must_use]
 pub fn now_unix() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_CLOCK.get() {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`now_unix`] says on this thread, if a test sets the time.
+    pub(crate) static TEST_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Drain phases (`Server::drain_status`).
@@ -874,6 +884,9 @@ pub struct LinkHandle {
     squit: Arc<AtomicBool>,
     /// The peer has sent its whole burst (its end is a `PING`).
     burst_done: Arc<AtomicBool>,
+    /// The peer says of a topic how old its channel is, and gives it up with
+    /// the channel (since 1.17; known once `burst_done`).
+    topic_ts: Arc<AtomicBool>,
     /// Topic and mode changes the peer may not have seen yet.
     unseen: Arc<Mutex<crate::crossing::Unseen>>,
     /// Multi-link reservations in progress on this queue (see
@@ -1005,6 +1018,7 @@ impl LinkHandle {
             overflowed: Arc::new(AtomicBool::new(false)),
             squit: Arc::new(AtomicBool::new(false)),
             burst_done: Arc::new(AtomicBool::new(false)),
+            topic_ts: Arc::default(),
             unseen: Arc::default(),
             tentative: Arc::new(AtomicUsize::new(0)),
             given_back: Arc::new(AtomicU64::new(0)),
@@ -1045,7 +1059,10 @@ impl LinkHandle {
     /// whether it has seen it (a TS6 server settles such changes its own
     /// way).
     fn change_in(&self, line: &Bytes) -> Option<crate::s2s::LinkMessage> {
-        if self.ts6 || !(line.starts_with(b"SMODE ") || line.starts_with(b"STOPIC ")) {
+        let is_change = [&b"SMODE "[..], b"STOPIC ", b"@ts="]
+            .iter()
+            .any(|start| line.starts_with(start));
+        if self.ts6 || !is_change {
             return None;
         }
         crate::link::parse_line(line)
@@ -1076,7 +1093,11 @@ impl LinkHandle {
         let Some(token) = unseen.question() else {
             return;
         };
-        let line = crate::s2s::LinkMessage::Ping { token }.to_line();
+        let line = crate::s2s::LinkMessage::Ping {
+            token,
+            topic_ts: false,
+        }
+        .to_line();
         let mut reserved = self.reserved.lock();
         let sent = match reserved.as_mut() {
             // Behind the lines that wait, some of which it may be about.
@@ -1092,6 +1113,15 @@ impl LinkHandle {
         if sent {
             unseen.asked();
         }
+    }
+
+    /// Whether a topic goes with its channel here if that proves to be the
+    /// younger one, as its modes do. Not with a peer from before 1.17, which
+    /// keeps it (and may have passed on an age another server gave). Nor until
+    /// the peer has read our burst: that brings two channels together which
+    /// were both in use, and the topic set last stays.
+    fn goes_by_topic_ts(&self) -> bool {
+        self.topic_ts.load(Ordering::SeqCst) && self.unseen.lock().has_seen_burst()
     }
 
     /// The peer answered a `PING`.
@@ -4546,6 +4576,7 @@ impl Server {
         );
         if !self.links.is_empty() {
             let msg = crate::s2s::LinkMessage::Stopic {
+                ts: self.channel_ts(&display),
                 channel: display,
                 source: self.info.name.clone(),
                 set_by: self.info.name.clone(),
@@ -4921,9 +4952,11 @@ impl Server {
         }
     }
 
-    /// The peer `sid` has sent its whole burst.
-    pub fn end_burst(&self, sid: &str) {
+    /// The peer `sid` has sent its whole burst, and gives up a topic with its
+    /// channel if `topic_ts`.
+    pub fn end_burst(&self, sid: &str, topic_ts: bool) {
         if let Some(link) = self.links.get(sid) {
+            link.topic_ts.store(topic_ts, Ordering::SeqCst);
             link.burst_done.store(true, Ordering::SeqCst);
         }
         self.end_netjoin(sid);
@@ -5946,6 +5979,7 @@ impl Server {
                     Setting::Topic => {
                         let ours = d.topic.as_ref();
                         topic = Some(LinkMessage::Stopic {
+                            ts: d.created_at,
                             channel: d.name.clone(),
                             source: source.clone(),
                             set_by: ours.map_or_else(|| source.clone(), |t| t.set_by.clone()),
@@ -6301,6 +6335,7 @@ impl Server {
             if let Some(topic) = &d.topic {
                 link.send(
                     LinkMessage::Stopic {
+                        ts,
                         channel: d.name.clone(),
                         source: "*".to_owned(),
                         set_by: topic.set_by.clone(),
@@ -6351,6 +6386,7 @@ impl Server {
         // 4. End of burst: the peer now has our complete state.
         link.send(
             LinkMessage::Ping {
+                topic_ts: true,
                 token: self.info.sid.clone(),
             }
             .to_line(),
@@ -9491,9 +9527,12 @@ impl Server {
         self.reaped.lock().forget_old();
     }
 
-    /// A user of peer `sid` has joined a channel created at `ts`, older than
-    /// what we had (created at `before`, 0 if we had none), and not in a
-    /// burst, which says all there is to say about it. Either everybody left
+    /// A user of peer `sid` has joined a channel created at `ts`, of another
+    /// age than what we had (created at `before`, 0 if we had none), and not in
+    /// a burst, which says all there is to say about it. If ours is older, the
+    /// peer is told so: it may have dropped that one and made its own anew.
+    ///
+    /// If theirs is older, either everybody left
     /// it here while that user's `JOIN` was on its way: then it was never
     /// empty, and we have what it was, which nobody else may know to be
     /// missing here. Or two servers created it at the same time: then it is
@@ -9501,49 +9540,247 @@ impl Server {
     /// for a younger one since. Both ways the peer is told what we have now,
     /// and merges it. Call in the ordered step that added the user.
     pub fn settle_older_channel(&self, sid: &str, channel_name: &str, before: u64, ts: u64) {
-        if ts == 0 || (before != 0 && before <= ts) {
+        if ts == 0 || before == ts {
             return;
         }
         let Some(link) = self.links.get(sid).map(|l| l.clone()) else {
             return;
         };
+        let folded = self.fold(channel_name);
         if link.ts6 || !link.burst_done.load(Ordering::SeqCst) {
+            // Two channels in use become one, and our topic stays unless the
+            // peer has one set later. The servers behind us gave theirs up, as
+            // they see no burst, and so may the peer, if it was set after ours.
+            if ts < before
+                && !link.ts6
+                && let Some(topic) = self.topic_line(&folded)
+            {
+                self.propagate_to_links(&topic);
+            }
             return;
         }
-        let folded = self.fold(channel_name);
+        if before != 0 && before < ts {
+            // The peer may have dropped the older one, which we still have.
+            if let Some(channel) = self.find_channel(&folded) {
+                let state = channel_state(&channel.data.lock());
+                for msg in state {
+                    link.send(msg.to_line());
+                }
+            }
+            return;
+        }
         let reaped = self.reaped.lock().take(&folded, ts);
         let revived = reaped.is_some();
-        for msg in reaped.map(|old| old.state).unwrap_or_default() {
+        // The topic goes with the channel it was in, as its modes do. A peer
+        // from before 1.17 kept it, so the one set last stays then.
+        let gives_up = link.goes_by_topic_ts();
+        let given_up = (self.find_channel(&folded))
+            .filter(|_| gives_up && before != 0)
+            .and_then(|channel| channel.data.lock().topic.clone());
+        let (state, late) = reaped.map(|old| (old.state, old.late)).unwrap_or_default();
+        let has_topic = (state.iter()).any(|msg| matches!(msg, LinkMessage::Stopic { .. }));
+        if given_up.is_some() && !has_topic {
+            self.remote_topic(channel_name, "*", "*", 0, "");
+        }
+        for msg in state {
             match msg {
                 crate::s2s::LinkMessage::Stopic {
                     set_by,
                     set_at,
                     text,
                     ..
-                } => self.remote_topic(channel_name, "*", &set_by, set_at, &text),
+                } if gives_up => self.remote_topic(channel_name, "*", &set_by, set_at, &text),
+                crate::s2s::LinkMessage::Stopic {
+                    set_by,
+                    set_at,
+                    text,
+                    ..
+                } => {
+                    let _ = self.remote_burst_topic(sid, channel_name, &set_by, set_at, &text);
+                }
                 crate::s2s::LinkMessage::Smode { flags, args, .. } => {
                     self.remote_mode(channel_name, "*", ts, &flags, &args);
+                    if crate::crossing::without_defaults(&flags, &args).is_some() {
+                        self.leave_defaults_untouched(channel_name);
+                    }
                 }
                 _ => {}
             }
+        }
+        for change in &late {
+            self.make_late_change(sid, channel_name, change);
         }
         if !revived {
             if before == 0 {
                 return;
             }
-            // Ours was wiped: the other one began with these, too.
+            // Ours was wiped: the other one began with these, too. What
+            // became of them there is on its way, or the peer knows it.
             self.remote_mode(channel_name, "*", ts, "+nt", &[]);
+            self.leave_defaults_untouched(channel_name);
         }
         let Some(channel) = self.find_channel(&folded) else {
             return;
         };
         let state = channel_state(&channel.data.lock());
         for msg in state {
-            if revived {
+            let topic_kept = !gives_up && matches!(msg, LinkMessage::Stopic { .. });
+            if revived || topic_kept {
                 self.propagate_to_links(&msg.to_line());
             } else {
                 link.send(msg.to_line());
             }
+        }
+        if let Some(topic) = given_up {
+            self.tell_of_topic_given_up(&channel, &topic);
+        }
+    }
+
+    /// A peer changed the topic or modes of a channel that was dropped here.
+    /// The peer has it like that, so it is to come back like that, if it
+    /// lives on elsewhere. Not the status of members: they have left.
+    pub fn note_late_change(&self, mut change: LinkMessage) {
+        let (folded, ts) = match &mut change {
+            LinkMessage::Stopic { channel, ts, .. } => (self.fold(channel), *ts),
+            LinkMessage::Smode {
+                channel,
+                ts,
+                source,
+                flags,
+                args,
+            } => {
+                if source == "*"
+                    && let Some((set, rest)) = crate::crossing::without_defaults(flags, args)
+                {
+                    (*flags, *args) = (set, rest.to_vec());
+                }
+                (*flags, *args) = crate::crossing::without_status(flags, args);
+                if !flags.contains(|c| !matches!(c, '+' | '-')) {
+                    return;
+                }
+                (self.fold(channel), *ts)
+            }
+            _ => return,
+        };
+        if self.find_channel(&folded).is_none() {
+            self.reaped.lock().add_late(&folded, ts, change);
+        }
+    }
+
+    /// Make a change to a channel that came back (see
+    /// [`Self::note_late_change`]). What was restated is merged as it would
+    /// have been.
+    fn make_late_change(&self, sid: &str, channel_name: &str, change: &LinkMessage) {
+        match change {
+            LinkMessage::Stopic {
+                source,
+                set_by,
+                set_at,
+                text,
+                ..
+            } => {
+                if source == "*" {
+                    let _ = self.remote_burst_topic(sid, channel_name, set_by, *set_at, text);
+                } else {
+                    self.remote_topic(channel_name, "*", set_by, *set_at, text);
+                }
+            }
+            LinkMessage::Smode {
+                source,
+                ts,
+                flags,
+                args,
+                ..
+            } => {
+                if source == "*" {
+                    let _ = self.remote_burst_mode(sid, channel_name, *ts, flags, args);
+                } else {
+                    self.remote_mode(channel_name, "*", *ts, flags, args);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `channel` was a younger one and gave up its topic `old`. Servers that
+    /// do not do so by themselves (TS6, and those before 1.17) are told what
+    /// the topic is now, as a change by this server: they keep the newer one of
+    /// two they are only restated.
+    fn tell_of_topic_given_up(&self, channel: &ChannelEntry, old: &Topic) {
+        let line = {
+            let d = channel.data.lock();
+            let now = d.topic.as_ref();
+            LinkMessage::Stopic {
+                ts: d.created_at,
+                channel: d.name.clone(),
+                source: self.info.name.clone(),
+                set_by: now.map_or_else(|| self.info.name.clone(), |t| t.set_by.clone()),
+                set_at: (now.map_or(0, |t| t.set_at)).max(old.set_at.saturating_add(1)),
+                text: now.map(|t| t.text.clone()).unwrap_or_default(),
+            }
+            .to_line()
+        };
+        for link in self.links.iter() {
+            if !link.topic_ts.load(Ordering::SeqCst) {
+                link.send(line.clone());
+            }
+        }
+    }
+
+    /// The age of its channel that peer `sid` said a topic has, or 0 if that
+    /// does not count: see [`LinkHandle::goes_by_topic_ts`].
+    pub fn topic_ts(&self, sid: &str, ts: u64) -> u64 {
+        let known = self.links.get(sid).is_some_and(|l| l.goes_by_topic_ts());
+        if known { ts } else { 0 }
+    }
+
+    /// Whether a topic was set in a channel (created at `ts`, 0 if that is not
+    /// known: see [`Self::topic_ts`]) that is younger than ours of that name:
+    /// it went with that channel, as its modes did.
+    pub fn is_of_younger_channel(&self, channel_name: &str, ts: u64) -> bool {
+        let ours = self.channel_ts(channel_name);
+        ours != 0 && ours < ts
+    }
+
+    /// Peer `sid` said something of the topic of a channel created at `ts`. If
+    /// ours is older, whatever its topic is now is the peer's, too, once it has
+    /// heard of ours: it may have none by then.
+    pub fn tell_of_older_topic(&self, sid: &str, channel_name: &str, ts: u64) {
+        let knows = (self.links.get(sid)).is_some_and(|l| l.topic_ts.load(Ordering::SeqCst));
+        if knows
+            && self.is_of_younger_channel(channel_name, ts)
+            && let Some(topic) = self.topic_line(channel_name)
+        {
+            self.send_to_link(sid, topic);
+        }
+    }
+
+    /// The topic of a channel, if it has one, as we restate it.
+    pub fn topic_line(&self, channel_name: &str) -> Option<Bytes> {
+        let channel = self.find_channel(&self.fold(channel_name))?;
+        let state = channel_state(&channel.data.lock());
+        (state.iter())
+            .find(|msg| matches!(msg, LinkMessage::Stopic { .. }))
+            .map(LinkMessage::to_line)
+    }
+
+    /// Peer `sid` says something of a channel created at `ts`, by which ours of
+    /// that name may be a younger one: see [`Self::settle_older_channel`].
+    /// Call in the ordered step that applies it, before that.
+    pub fn give_way_to_older_channel(&self, sid: &str, channel_name: &str, ts: u64) {
+        let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
+            return;
+        };
+        let before = channel.data.lock().created_at;
+        if ts < before {
+            self.settle_older_channel(sid, channel_name, before, ts);
+        }
+    }
+
+    /// Nobody has set the `+nt` a channel has.
+    fn leave_defaults_untouched(&self, channel_name: &str) {
+        if let Some(channel) = self.find_channel(&self.fold(channel_name)) {
+            channel.data.lock().untouched_defaults = true;
         }
     }
 
@@ -10194,6 +10431,7 @@ impl Server {
         let mut lines = Vec::new();
         if let Some(topic) = d.topic.as_ref().filter(|_| restored) {
             let msg = LinkMessage::Stopic {
+                ts: d.created_at,
                 channel: d.name.clone(),
                 source: "*".to_owned(),
                 set_by: topic.set_by.clone(),
@@ -10231,6 +10469,7 @@ impl Server {
             return;
         }
         let msg = crate::s2s::LinkMessage::Stopic {
+            ts: self.channel_ts(channel_display),
             channel: channel_display.to_owned(),
             source: self.local_uid(client_id),
             set_by: set_by.to_owned(),
@@ -11457,8 +11696,9 @@ impl Server {
         let Some(channel) = self.find_channel(&folded) else {
             return BurstOutcome::Taken;
         };
-        let restate = |topic: &Topic, name: &str| {
+        let restate = |topic: &Topic, ts: u64, name: &str| {
             BurstOutcome::Settled(crate::s2s::LinkMessage::Stopic {
+                ts,
                 channel: name.to_owned(),
                 source: "*".to_owned(),
                 set_by: topic.set_by.clone(),
@@ -11474,32 +11714,52 @@ impl Server {
         // Whether the peer compares topics by age alone (TS6): it keeps its
         // own on a tie, so ours has to be newer to win there.
         let by_age = self.links.get(peer_sid).is_some_and(|link| link.ts6);
-        let (conflict, name) = {
+        // The peer may have dropped the channel since it sent its burst, and
+        // come back to it by ours, which has no topic: so it is told of the one
+        // we take, if others are in the channel, too.
+        let bursting = (self.links.get(peer_sid))
+            .is_some_and(|link| !link.ts6 && !link.burst_done.load(Ordering::SeqCst));
+        let confirm = bursting && self.has_members_not_behind(&channel, peer_sid);
+        let (conflict, ts, name) = {
             let mut d = channel.data.lock();
-            let name = d.name.clone();
+            let (ts, name) = (d.created_at, d.name.clone());
             let conflict = match &mut d.topic {
                 Some(ours) if *ours == theirs => return BurstOutcome::Same,
                 Some(ours) if ours.rank() > theirs.rank() => {
                     if by_age && ours.set_at == theirs.set_at {
                         ours.set_at += 1;
                     }
-                    return restate(ours, &name);
+                    return restate(ours, ts, &name);
                 }
                 Some(_) => true,
-                None => false,
+                None => confirm,
             };
             // Set under the same lock: a newer topic set in between would be
             // overwritten by this one.
             d.topic = (!text.is_empty()).then(|| theirs.clone());
-            (conflict, name)
+            (conflict, ts, name)
         };
         self.announce_remote_topic(&channel, &folded, &name, "*", text);
         // The peer took our topic from our burst if it is older than 1.12.
         if conflict {
-            restate(&theirs, &name)
+            restate(&theirs, ts, &name)
         } else {
             BurstOutcome::Taken
         }
+    }
+
+    /// Whether a channel has members that are not behind peer `sid`.
+    fn has_members_not_behind(&self, channel: &ChannelEntry, sid: &str) -> bool {
+        // The routes are looked up without the lock of the channel.
+        let sids: HashSet<String> = {
+            let d = channel.data.lock();
+            if !d.members.is_empty() {
+                return true;
+            }
+            let members = d.remote_members.values();
+            members.map(|m| m.server_sid.clone()).collect()
+        };
+        (sids.iter()).any(|member| self.route_for(member).as_deref() != Some(sid))
     }
 
     /// Apply the modes of a peer's burst. On a channel only that peer brings,
@@ -13368,6 +13628,7 @@ fn channel_state(d: &ChannelData) -> Vec<LinkMessage> {
     let mut messages = Vec::new();
     if let Some(topic) = &d.topic {
         messages.push(LinkMessage::Stopic {
+            ts: d.created_at,
             channel: d.name.clone(),
             source: "*".to_owned(),
             set_by: topic.set_by.clone(),
@@ -13375,8 +13636,11 @@ fn channel_state(d: &ChannelData) -> Vec<LinkMessage> {
             text: topic.text.clone(),
         });
     }
-    let (mut flags, args) = d.modes.render(true);
+    let (mut flags, mut args) = d.modes.render(true);
     flags.push_str(&cleared_default_modes(&d.name, &d.modes));
+    if d.untouched_defaults {
+        args.push(crate::crossing::DEFAULTS.to_owned());
+    }
     messages.push(LinkMessage::Smode {
         channel: d.name.clone(),
         source: "*".to_owned(),
@@ -13395,6 +13659,9 @@ struct Reaped {
     at: Instant,
     created_at: u64,
     state: Vec<LinkMessage>,
+    /// Changes that arrived since, in order: made by somebody who had not
+    /// heard yet that nobody is left here (see [`Server::note_late_change`]).
+    late: Vec<LinkMessage>,
     /// About how many bytes this takes.
     size: usize,
 }
@@ -13409,6 +13676,7 @@ impl Reaped {
             created_at: d.created_at,
             size: lines + folded.len() + size_of::<Self>() + state.len() * size_of::<LinkMessage>(),
             state,
+            late: Vec::new(),
         }
     }
 }
@@ -13423,6 +13691,9 @@ struct ReapedChannels {
 impl ReapedChannels {
     /// Remember one more, and forget the oldest ones if there are too many.
     fn add(&mut self, reaped: Reaped) {
+        // The same channel again, which came back in the meantime: a registered
+        // one keeps its age.
+        self.take(&reaped.folded, reaped.created_at);
         let mut same = self
             .channels
             .iter()
@@ -13436,6 +13707,22 @@ impl ReapedChannels {
         self.size += reaped.size;
         self.channels.push_back(reaped);
         while self.channels.len() > MAX_REAPED || self.size > MAX_REAPED_BYTES {
+            self.drop_first();
+        }
+    }
+
+    /// A change of the one of that name created at `created_at`.
+    fn add_late(&mut self, folded: &str, created_at: u64, change: LinkMessage) {
+        let it = |old: &&mut Reaped| old.created_at == created_at && old.folded == folded;
+        if let Some(old) = self.channels.iter_mut().find(it)
+            && old.late.len() < MAX_LATE_CHANGES
+        {
+            let size = change.to_line().len() + size_of::<LinkMessage>();
+            old.size += size;
+            self.size += size;
+            old.late.push(change);
+        }
+        while self.size > MAX_REAPED_BYTES {
             self.drop_first();
         }
     }
@@ -13481,6 +13768,9 @@ const MAX_REAPED_OF_A_NAME: usize = 4;
 /// may take.
 const MAX_REAPED: usize = 1024;
 const MAX_REAPED_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many changes a dropped channel is remembered with.
+const MAX_LATE_CHANGES: usize = 64;
 
 /// [`list_lines`], not encoded.
 fn list_messages(d: &ChannelData, ts: u64) -> Vec<LinkMessage> {

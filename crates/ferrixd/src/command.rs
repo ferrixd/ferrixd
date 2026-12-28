@@ -10462,7 +10462,8 @@ mod batch_recipient_tests {
         let last_word = |line: &str| line.rsplit([' ', ':']).next().unwrap().to_owned();
         let relayed: Vec<String> = std::iter::from_fn(|| link.try_recv().ok())
             .map(|line| String::from_utf8_lossy(&line).trim().to_owned())
-            .filter(|line| line.starts_with(lines[0]))
+            // (behind the message tag of a topic)
+            .filter(|line| line.contains(lines[0]))
             .map(|line| last_word(&line))
             .collect();
         let shown: Vec<String> = std::iter::from_fn(|| bob_rx.try_recv().ok())
