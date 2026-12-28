@@ -43,7 +43,12 @@ pub fn changes_of(msg: &LinkMessage) -> Vec<Change> {
             text,
             ..
         } => vec![(Setting::Topic, format!("{set_at} {set_by} {text}"))],
-        LinkMessage::Smode { flags, args, .. } => match without_defaults(flags, args) {
+        LinkMessage::Smode {
+            source,
+            flags,
+            args,
+            ..
+        } => match without_defaults(flags, args).filter(|_| source == "*") {
             Some((flags, args)) => mode_changes(&flags, args),
             None => mode_changes(flags, args),
         },
@@ -51,7 +56,7 @@ pub fn changes_of(msg: &LinkMessage) -> Vec<Change> {
     }
 }
 
-/// An argument more than the modes of an `SMODE` take: the `+n` and `+t` in it
+/// An argument more than the modes of an `SMODE` with source `*` take: the `+n` and `+t` in it
 /// are what every new channel starts with, and nobody has set them. A server
 /// before 1.17 sees the modes alone.
 pub const DEFAULTS: &str = "*";
@@ -246,17 +251,19 @@ mod tests {
         ] {
             assert_eq!(read(flags, args), None, "{flags} {args:?}");
         }
-        let told = |args: &[&str]| {
+        let told = |source: &str, args: &[&str]| {
             changes_of(&LinkMessage::Smode {
                 channel: "#a".to_owned(),
-                source: "*".to_owned(),
+                source: source.to_owned(),
                 ts: 1,
                 flags: "+mn".to_owned(),
                 args: args.iter().map(|a| (*a).to_owned()).collect(),
             })
         };
-        assert_eq!(told(&["*"]), modes("+m", &[]));
-        assert_eq!(told(&[]), modes("+mn", &[]));
+        assert_eq!(told("*", &["*"]), modes("+m", &[]));
+        assert_eq!(told("*", &[]), modes("+mn", &[]));
+        // Whoever changes a mode has set it.
+        assert_eq!(told("2BB1", &["*"]), modes("+mn", &[]));
     }
 
     #[test]

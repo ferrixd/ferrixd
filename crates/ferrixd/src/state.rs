@@ -9543,7 +9543,10 @@ impl Server {
                     set_at,
                     text,
                     ..
-                } => self.remote_topic(channel_name, "*", &set_by, set_at, &text),
+                } => {
+                    // The one set last stays, whichever channel that was in.
+                    let _ = self.remote_burst_topic(sid, channel_name, &set_by, set_at, &text);
+                }
                 crate::s2s::LinkMessage::Smode { flags, args, .. } => {
                     self.remote_mode(channel_name, "*", ts, &flags, &args);
                     if crate::crossing::without_defaults(&flags, &args).is_some() {

@@ -2938,6 +2938,53 @@ mod tests {
         assert_eq!(drained(&mut peer), Vec::<String>::new());
     }
 
+    /// Two channels of one name have a topic each. The one set last stays,
+    /// whichever channel is older and whichever line comes first, also if the
+    /// older one was dropped here and comes back.
+    #[tokio::test]
+    async fn a_topic_counts_by_its_own_age_not_by_its_channel_s() {
+        for dropped in [false, true] {
+            for (theirs, stays) in [(5, "ours"), (12, "theirs")] {
+                for topic_first in [true, false] {
+                    let server = test_server();
+                    let mut peer = linked(&server, "2BB").await;
+                    let _far = linked(&server, "3DD").await;
+                    let topic = format!("{theirs} :theirs");
+                    if dropped {
+                        let lines = format!(
+                            "SJOIN #c 2BB1 o 100\nSTOPIC #c 2BB1 bob {topic}\nSPART #c 2BB1 :bye"
+                        );
+                        feed(&server, "2BB", &lines).await;
+                    }
+                    let ours = "SJOIN #c 3DD1 o 105\nSTOPIC #c 3DD1 eve 9 :ours";
+                    feed(&server, "3DD", ours).await;
+                    drained(&mut peer);
+                    let mut lines = [
+                        format!("STOPIC #c * bob {topic}"),
+                        "SMODE #c * 100 +m".to_owned(),
+                    ];
+                    if dropped {
+                        // Only we know that topic.
+                        lines[0] = "PING :x".to_owned();
+                    }
+                    if !topic_first {
+                        lines.reverse();
+                    }
+                    feed(&server, "2BB", &lines.join("\n")).await;
+                    let state = state_of_c(&server);
+                    let case = format!("{dropped} {theirs} {topic_first}: {state}");
+                    assert!(state.starts_with("100 +m"), "{case}");
+                    assert!(state.contains(&format!("Some(\"{stays}\")")), "{case}");
+                    // The peer hears of ours, if that stays.
+                    let told = drained(&mut peer)
+                        .iter()
+                        .any(|l| l == "STOPIC #c * eve 9 :ours");
+                    assert!(told || stays == "theirs", "{case}");
+                }
+            }
+        }
+    }
+
     /// Nobody had set the `+nt` of a dropped channel, so it is still no choice
     /// when the channel comes back.
     #[tokio::test]

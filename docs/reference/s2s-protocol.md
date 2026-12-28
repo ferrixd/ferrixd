@@ -102,7 +102,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SPART <channel> <uid> :<reason>` | leave |
 | `SKICK <channel> <source> <target> :<reason>` | kick, attributed |
 | `STOPIC <channel> <source> <setby> <setat> :<text>` | topic with provenance |
-| `SMODE <channel> <source> <ts> <flags> [args…]` | mode change (o/v args are UIDs); modes from a *younger* view of the channel are ignored. List entries with an end carry it in the mask: `~t:2027-01-31T18:00:00Z:<mask>`. Of two ends for one mask the later one stays. One more argument, `*`, says that [nobody has set](#emptied-channels) the `n` and `t` in it |
+| `SMODE <channel> <source> <ts> <flags> [args…]` | mode change (o/v args are UIDs); modes from a *younger* view of the channel are ignored. List entries with an end carry it in the mask: `~t:2027-01-31T18:00:00Z:<mask>`. Of two ends for one mask the later one stays. With the source `*`, one more argument, `*`, says that [nobody has set](#emptied-channels) the `n` and `t` in it |
 | `SUMODE <uid> <flags>` | user modes: `+o`, `+i`, `+B`, `+R` (private messages from accounts only), and `+S`, which no client can see or set: the user is the bot of a plugin of its server. Unknown letters are ignored |
 | `SKNOCK <source> <channel> :<mask>` | a knock on an invite-only channel, delivered to that channel's ops on every server |
 | `SINVITE <source> <target> <channel>` | cross-server invitation, routed toward the target's server, which records the pending invite and notifies the target |
@@ -284,6 +284,8 @@ server may have joined it just before hearing of that. Since 1.17:
   modes take, a `*`: `SMODE #channel * <ts> +nt *`. Such an `n` or `t` changes
   nothing where the channel exists: somebody there may have cleared it. A server
   before 1.17 does not know the argument and sets them.
+- A restored channel gets its topic back only if none was set later in the
+  channel it replaces.
 
 An `STOPIC` has no timestamp. If a channel is dropped and made anew several times
 within a moment, a topic from an older one can still end up on some of the

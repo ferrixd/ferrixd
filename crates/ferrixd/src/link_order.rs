@@ -165,28 +165,36 @@ impl Net {
                 return;
             }
             match self.order.below(4 + busy.len()) {
-                0 => TEST_CLOCK.set(TEST_CLOCK.get().map(|now| now + 1)),
+                0 => self.tick(),
                 1..=3 => {
                     self.deliver().await;
                 }
-                n => {
-                    let user = &mut self.users[busy[n - 4]];
-                    let line = user.lines.pop().unwrap();
-                    self.log
-                        .push(format!("{}: {line}", user.session.entry.nick()));
-                    if let Some(channel) = line.strip_prefix("REGISTER ") {
-                        // Without the account's password, which takes time.
-                        let account = user.session.entry.data.lock().account.clone();
-                        let server = &user.session.server;
-                        assert!(server.register_channel(channel, &account.unwrap()));
-                        continue;
-                    }
-                    let msg = Message::parse_with(line.as_bytes(), &LINK_LIMITS).unwrap();
-                    crate::command::dispatch(&mut user.session, &msg);
-                    while user.mailbox.try_recv().is_ok() {}
-                }
+                n => self.act(busy[n - 4]),
             }
         }
+    }
+
+    /// The user number `user` sends the next of their lines.
+    fn act(&mut self, user: usize) {
+        let user = &mut self.users[user];
+        let line = user.lines.pop().unwrap();
+        self.log
+            .push(format!("{}: {line}", user.session.entry.nick()));
+        if let Some(channel) = line.strip_prefix("REGISTER ") {
+            // Without the account's password, which takes time.
+            let account = user.session.entry.data.lock().account.clone();
+            let server = &user.session.server;
+            assert!(server.register_channel(channel, &account.unwrap()));
+            return;
+        }
+        let msg = Message::parse_with(line.as_bytes(), &LINK_LIMITS).unwrap();
+        crate::command::dispatch(&mut user.session, &msg);
+        while user.mailbox.try_recv().is_ok() {}
+    }
+
+    /// A second goes by.
+    fn tick(&mut self) {
+        TEST_CLOCK.set(TEST_CLOCK.get().map(|now| now + 1));
     }
 
     /// What a server says `channel` is like.
@@ -298,6 +306,30 @@ async fn a_registered_channel_keeps_what_was_set_while_somebody_joined() {
         assert_eq!(saved.mode_flags, flags, "{}", net.story());
         assert_eq!(saved.lists.bans.len(), 1, "{}", net.story());
         assert_eq!(saved.topic_text.as_deref(), Some("kept"));
+    }
+}
+
+/// Two servers make a channel at the same time, and each gets a topic. The
+/// older channel stays, everywhere with the same topic.
+#[tokio::test]
+async fn two_new_channels_with_a_topic_each_become_one() {
+    for seed in 0..200 {
+        for (set_first, dropped) in [(0, false), (1, false), (0, true), (1, true)] {
+            let mut net = Net::chain(3, seed).await;
+            net.user(0, "alice", None, &["JOIN #c", "TOPIC #c :older"]);
+            net.user(2, "carol", None, &["JOIN #c", "TOPIC #c :younger"]);
+            for user in [0, 1, set_first, 1 - set_first] {
+                net.act(user);
+                net.tick();
+            }
+            if dropped {
+                net.send(0, &["PART #c"]);
+            }
+            net.run().await;
+            let got = net.agreed("#c");
+            assert!(got.contains("ts=1000 "), "{got}\n{}", net.story());
+            assert!(got.contains("topic=Some("), "{got}\n{}", net.story());
+        }
     }
 }
 
