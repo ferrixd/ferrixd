@@ -10,13 +10,13 @@ import { openSheet } from './dialog';
 import { type Scope, h, icon } from './dom';
 
 /** The switches, in this order (`docs/reference/modes.md`). */
-const SWITCHES = ['i', 'm', 'n', 't', 's', 'p', 'C', 'c', 'E', 'W'] as const;
+const SWITCHES = ['i', 'm', 'M', 'n', 't', 's', 'p', 'C', 'c', 'E', 'W'] as const;
 /** Their names, if the server has names: a letter can mean something else there. */
 const NAMES: Record<string, (typeof SWITCHES)[number]> = {
-  inviteonly: 'i', moderated: 'm', noextmsg: 'n', topiclock: 't', secret: 's', private: 'p', noctcp: 'C', 'obsidianirc/nocolor': 'c', 'ferrix.chat/encrypted': 'E', 'ferrix.chat/nolinkpreviews': 'W',
+  inviteonly: 'i', moderated: 'm', 'obsidianirc/regonlyspeak': 'M', noextmsg: 'n', topiclock: 't', secret: 's', private: 'p', noctcp: 'C', 'obsidianirc/nocolor': 'c', 'ferrix.chat/encrypted': 'E', 'ferrix.chat/nolinkpreviews': 'W',
 };
 /** Only offered to servers without names if they say they have them. */
-const RARE = new Set<string>(['c', 'W']);
+const RARE = new Set<string>(['M', 'c', 'W']);
 /** Not for operators of a channel, or not for most channels. */
 const HIDDEN = new Set(['ferrix.chat/quiet', 'ferrix.chat/anonymous']);
 

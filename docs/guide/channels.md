@@ -38,10 +38,11 @@ MODE #forge -o+v alice   # …swap for voice
 | Mode | Type | Meaning |
 | --- | --- | --- |
 | `o` | member | channel operator (`@` prefix) |
-| `v` | member | voice — may speak under `+m` (`+` prefix) |
+| `v` | member | voice — may speak under `+m` and `+M` (`+` prefix) |
 | `i` | flag | invite-only — join requires `INVITE` or a `+I` match |
 | `a` | flag | anonymous — `&` channels only; everyone appears as `anonymous` |
 | `C` | flag | no CTCP, except `/me` |
+| `M` | flag | only people with an account, `+o` or `+v` may speak |
 | `c` | flag | no messages with color codes |
 | `W` | flag | no [link previews](/guide/link-previews) |
 | `m` | flag | moderated — only `+o`/`+v` may speak |
@@ -58,7 +59,15 @@ MODE #forge -o+v alice   # …swap for voice
 
 Up to 6 mode changes are accepted per `MODE` command (`MODES=6`). The
 machine-readable summary clients get is
-`CHANMODES=beI,k,l,CWacimnpqst` — see [Modes & ISUPPORT](/reference/modes).
+`CHANMODES=beI,k,l,CMWacimnpqst` — see [Modes & ISUPPORT](/reference/modes).
+
+### Against spam from guests
+
+`MODE #forge +M` lets everybody join and read, but only people with an account
+speak. Voice lifts it for a guest: `MODE #forge +v guest`. The web client tells
+who is refused to log in. All servers of a network need 1.17 for it: users of
+an [older one](/reference/server-compatibility#features-that-need-a-newer-server)
+are not held to it.
 
 ## Local and modeless channels
 

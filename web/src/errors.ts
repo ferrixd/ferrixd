@@ -23,7 +23,7 @@ const KNOWN: Record<string, readonly string[]> = {
 
 /** The channel modes that refuse a message (`Cannot send to channel (+c: …)`)
  * and have a text of ours that says what to do about it. */
-const REFUSING: Record<string, string> = { c: 'serverErrors.e404c' };
+const REFUSING: Record<string, string> = { M: 'serverErrors.e404M', c: 'serverErrors.e404c' };
 
 /** Why a channel does not take a message, if a mode we can explain says so. */
 function refusal(msg: Message): string | undefined {

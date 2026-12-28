@@ -606,6 +606,45 @@ async fn limits_invites_mutes_and_no_ctcp_hold_across_links() {
     assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
 }
 
+/// `+M` holds on every server: an account or voice from another one counts,
+/// and a server that links later enforces it, too.
+#[tokio::test]
+async fn an_account_needed_to_speak_holds_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    alice
+        .run(&format!("REGISTER zoe * {}", pw("secret-pass-1")))
+        .await;
+    alice.run("MODE #hall +M").await;
+    net.converged_in(&[0, 1]).await;
+    net.link(1, 2).await;
+    net.converged().await;
+    let mut zoe = net.sasl_client(2, "zoe", pw("secret-pass-1")).await;
+    let mut eve = net.client(2, "eve").await;
+    let mut dan = net.client(1, "dan").await;
+    for conn in [&mut zoe, &mut eve, &mut dan] {
+        assert!(conn.run("JOIN #hall").await.contains(" 366 "));
+    }
+    net.converged().await;
+    for conn in [&mut eve, &mut dan] {
+        let refused = conn.run("PRIVMSG #hall :from a guest").await;
+        assert!(refused.contains(" 404 "), "{refused}");
+    }
+    assert!(!zoe.run("PRIVMSG #hall :from zoe").await.contains(" 404 "));
+    let seen = alice.expect("from zoe").await;
+    assert!(!seen.contains("from a guest"), "{seen}");
+
+    alice.run("MODE #hall +v eve").await;
+    net.converged().await;
+    assert!(!eve.run("PRIVMSG #hall :with voice").await.contains(" 404 "));
+    alice.expect("with voice").await;
+    alice.run("MODE #hall -M").await;
+    net.converged().await;
+    assert!(!dan.run("PRIVMSG #hall :all").await.contains(" 404 "));
+}
+
 /// `+c` holds on every server, also on one that links later.
 #[tokio::test]
 async fn no_colors_hold_across_links() {

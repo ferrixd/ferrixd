@@ -17078,6 +17078,122 @@ async fn one_server_of_a_network_makes_the_preview() {
     assert!(!seen.contains("Fake"), "{seen}");
 }
 
+/// `+M`: everybody may join and read, but who has no account speaks only with
+/// voice or as an operator.
+#[tokio::test]
+async fn an_account_can_be_needed_to_speak() {
+    let ctx = test_context_with_account("bob", pw("secret"));
+    ctx.server
+        .accounts
+        .set_password("eve", pw("secret"))
+        .unwrap();
+    let caps = "batch draft/multiline message-tags draft/named-modes";
+    // (An operator needs no account.)
+    let mut op = client(&ctx, 13800, "opal", caps, &["#c"]).await;
+    let changed = reply(&mut op, "PROP #c +obsidianirc/regonlyspeak").await;
+    assert!(
+        changed.contains(" PROP #c +obsidianirc/regonlyspeak\r\n"),
+        "{changed}"
+    );
+    let modes = reply(&mut op, "MODE #c").await;
+    assert!(modes.contains(" 324 opal #c +Mnt"), "{modes}");
+
+    let mut bob = Conn::spawn(ctx.clone(), 13801);
+    sasl_register_caps(&mut bob, "bob", pw("secret"), "message-tags").await;
+    assert!(reply(&mut bob, "JOIN #c").await.contains(" 366 "));
+    let mut eve = client(&ctx, 13802, "eve", &format!("{caps} sasl"), &["#c"]).await;
+    op.sync().await;
+
+    // Reading works, every way of speaking does not.
+    for conn in [&mut op, &mut bob] {
+        assert!(!reply(conn, "PRIVMSG #c :welcome").await.contains(" 404 "));
+    }
+    assert_eq!(eve.sync().await.matches(":welcome").count(), 2);
+    op.sync().await;
+    for line in [
+        "PRIVMSG #c :hi",
+        "PRIVMSG @#c :hi",
+        "PRIVMSG #c :\x01ACTION hi\x01",
+        "@+typing=active TAGMSG #c",
+    ] {
+        let refused = reply(&mut eve, line).await;
+        assert!(
+            refused.contains(" 404 eve #c :Cannot send to channel (+M: you need an account)"),
+            "{line}: {refused}"
+        );
+    }
+    eve.send("BATCH +1 draft/multiline #c").await;
+    eve.send("@batch=1 PRIVMSG #c :hi").await;
+    eve.send("BATCH -1").await;
+    assert_eq!(eve.sync().await.matches(" 404 ").count(), 1);
+    // (Nothing answers a NOTICE.)
+    assert!(!reply(&mut eve, "NOTICE #c :hi").await.contains(" 404 "));
+    let seen = op.sync().await;
+    assert!(!seen.contains("hi"), "{seen}");
+
+    // Voice and op each lift it, as long as they last.
+    for rank in ['v', 'o'] {
+        reply(&mut op, &format!("MODE #c +{rank} eve")).await;
+        assert!(!reply(&mut eve, "PRIVMSG #c :now").await.contains(" 404 "));
+        assert!(op.sync().await.contains("PRIVMSG #c :now"), "{rank}");
+        reply(&mut op, &format!("MODE #c -{rank} eve")).await;
+        assert!(reply(&mut eve, "PRIVMSG #c :now").await.contains(" 404 "));
+    }
+    // It takes nothing away from the other rules.
+    reply(&mut op, "MODE #c +m").await;
+    let refused = reply(&mut bob, "PRIVMSG #c :hi").await;
+    assert!(refused.contains(" 404 bob #c :Cannot send to channel (+m)"));
+    reply(&mut op, "MODE #c -m+b ~a:bob").await;
+    let refused = reply(&mut bob, "PRIVMSG #c :hi").await;
+    assert!(refused.contains(" 404 bob #c :Cannot send to channel (+b)"));
+
+    // From the login on, without joining again.
+    sasl_as(&mut eve, "eve", pw("secret")).await;
+    assert!(!reply(&mut eve, "PRIVMSG #c :hi").await.contains(" 404 "));
+
+    // Outside of a channel without `+n`, too.
+    reply(&mut op, "MODE #c -n").await;
+    let mut dan = client(&ctx, 13803, "dan", "", &[]).await;
+    assert!(reply(&mut dan, "PRIVMSG #c :hi").await.contains(" 404 "));
+    reply(&mut eve, "PART #c").await;
+    assert!(!reply(&mut eve, "PRIVMSG #c :hi").await.contains(" 404 "));
+    reply(&mut op, "MODE #c -M").await;
+    assert!(!reply(&mut dan, "PRIVMSG #c :hi").await.contains(" 404 "));
+}
+
+/// Who may not speak under `+M` starts no call, and only listens in one.
+#[tokio::test]
+async fn who_needs_an_account_to_speak_listens_in_calls() {
+    let ctx = group_calls_context();
+    let mut config = ctx.server.calls.config();
+    config.start_level = ferrixd::config::ChannelLevel::Member;
+    config.require_account = false;
+    ctx.server.calls.set_config(config);
+    let caps = "message-tags standard-replies ferrix.chat/calls";
+    let mut op = client(&ctx, 13804, "opal", caps, &["#room"]).await;
+    reply(&mut op, "MODE #room +M").await;
+    let mut alice = Conn::spawn(ctx.clone(), 13805);
+    tagged_login(&mut alice, "alice").await;
+    reply(&mut alice, "JOIN #room").await;
+    let mut eve = client(&ctx, 13806, "eve", caps, &["#room"]).await;
+    let refused = reply(&mut eve, "CALL START #room").await;
+    assert!(refused.contains("FAIL CALL NOT_PERMITTED"), "{refused}");
+
+    alice.send("CALL START #room").await;
+    let started = eve.expect("CALL STARTED #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    let mut joins = async |conn: &mut Conn, nick: &str| {
+        conn.send(&format!("CALL JOIN {id}")).await;
+        conn.expect("CALL JOINED").await;
+        let event = alice.expect(&format!("{nick} JOIN")).await;
+        event.lines().last().unwrap().to_owned()
+    };
+    let line = joins(&mut eve, "eve").await;
+    assert!(line.contains("muted=yes"), "{line}");
+    let line = joins(&mut op, "opal").await;
+    assert!(line.contains("muted=no"), "{line}");
+}
+
 /// `+c`: a message with a color code is refused, with an answer also to a
 /// `NOTICE`. Other formatting is not affected.
 #[tokio::test]

@@ -76,6 +76,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Modes with names** (#309, `draft/named-modes`). `PROP #chan +moderated` does what
   `MODE #chan +m` does. Clients with the capability get a list of all names, and mode
   changes with them; others and linked servers see `MODE` as before.
+- **Channel mode `+M`** (#319): everybody can join and read, but only people with an
+  account, voice or operator status speak. The web client tells who is refused to log in.
+  Every server of a network needs this version to hold its users to it.
 - **Channel mode `+c`** (#320): messages with color codes are refused with `404`, a
   `NOTICE` and multi-line messages included. Bold and italic are allowed. The web client
   says why. Every server of a network needs this version to hold its users to it.
@@ -186,6 +189,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   accounts are exchanged one by one, and a registered one goes on unless the
   configuration has its name. The log says when stored accounts cannot be read
   (`account.load_failed`).
+- **No error while typing where one may not write.** In a moderated channel, the web client
+  showed one for each typing notice that the server refused. On a phone they could cover
+  the refused message and its "Try again".
 
 ## [1.16.1] — 2026-12-24
 

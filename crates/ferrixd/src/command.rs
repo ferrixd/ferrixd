@@ -1147,6 +1147,18 @@ fn banned_from_speaking(
     !member.is_some_and(|m| m.prefix.op || m.prefix.voice) && data.is_silenced(hostmask, account)
 }
 
+/// Whether `+M` keeps this sender from speaking in a channel: they have no
+/// account, and hold neither op nor voice there.
+fn needs_account_to_speak(
+    data: &state::ChannelData,
+    member: Option<&state::Member>,
+    account: Option<&str>,
+) -> bool {
+    data.modes.account_to_speak
+        && account.is_none()
+        && !member.is_some_and(|m| m.prefix.op || m.prefix.voice)
+}
+
 /// Whether `+C` stops this text: a CTCP query or answer, but not an `ACTION`
 /// (`/me`), which is ordinary conversation.
 fn is_blocked_ctcp(text: &str) -> bool {
@@ -3077,6 +3089,8 @@ impl Session {
             // channel) is silenced until voiced, opped or excepted: a ban
             // must not leave its target talking.
             "Cannot send to channel (+b)"
+        } else if needs_account_to_speak(&data, member, account.as_deref()) {
+            "Cannot send to channel (+M: you need an account)"
         } else if data.modes.no_ctcp && lines.clone().any(is_blocked_ctcp) {
             "Cannot send to channel (+C)"
         } else if data.modes.no_colors && lines.any(has_color_code) {
