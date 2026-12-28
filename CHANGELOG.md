@@ -79,6 +79,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Channel mode `+M`** (#319): everybody can join and read, but only people with an
   account, voice or operator status speak. The web client tells who is refused to log in.
   Every server of a network needs this version to hold its users to it.
+- **Channel mode `+c`** (#320): messages with color codes are refused with `404`, a
+  `NOTICE` and multi-line messages included. Bold and italic are allowed. The web client
+  says why. Every server of a network needs this version to hold its users to it.
 
 ### Changed
 

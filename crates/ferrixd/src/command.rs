@@ -1169,6 +1169,16 @@ fn is_blocked_ctcp(text: &str) -> bool {
     !verb.eq_ignore_ascii_case("ACTION")
 }
 
+/// Whether `+c` stops this text: it has a color code, `\x03` (a number) or
+/// `\x04` (red, green and blue). Bold, italic and the like are no colors.
+fn has_color_code(text: &str) -> bool {
+    text.contains(['\x03', '\x04'])
+}
+
+/// The `404` text for a message `+c` refuses. Also the answer to a `NOTICE`,
+/// which gets none otherwise: who sent it can send it again without colors.
+const NO_COLORS: &str = "Cannot send to channel (+c: no color codes)";
+
 /// Limits advertised in `RPL_ISUPPORT` and enforced here, so what the server
 /// promises and what it accepts cannot drift (see `Session::send_isupport`).
 /// Mode changes applied per `MODE` command (`MODES=6`).
@@ -2520,13 +2530,12 @@ impl Session {
                 .flatten(),
         };
         // Any line: those without the cap get each as a message of its own.
-        let ctcp = batch.lines.iter().any(|(line, _)| is_blocked_ctcp(line));
         if let Some(channel) = &batch_channel
             && let Some((display, reason)) = self
-                .channel_send_refusal(channel, ctcp)
+                .channel_send_refusal(channel, batch.lines.iter().map(|(line, _)| line.as_str()))
                 .or_else(|| self.encryption_refusal(channel, true, false))
         {
-            if !batch.is_notice {
+            if !batch.is_notice || reason == NO_COLORS {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
             }
             return;
@@ -3061,11 +3070,11 @@ impl Session {
     /// recipients that negotiated `draft/multiline` (nobody else may see it).
     /// Why this client may not speak in `channel` right now (its display
     /// name and the `404` text), or `None` if it may.
-    /// `ctcp` says whether the message is a CTCP `+C` stops.
-    fn channel_send_refusal(
+    /// `lines` is the text of the message, for the modes that look at it.
+    fn channel_send_refusal<'a>(
         &self,
         channel: &ChannelEntry,
-        ctcp: bool,
+        mut lines: impl Iterator<Item = &'a str> + Clone,
     ) -> Option<(String, &'static str)> {
         let hostmask = self.entry.hostmask();
         let account = self.account();
@@ -3082,8 +3091,10 @@ impl Session {
             "Cannot send to channel (+b)"
         } else if needs_account_to_speak(&data, member, account.as_deref()) {
             "Cannot send to channel (+M: you need an account)"
-        } else if ctcp && data.modes.no_ctcp {
+        } else if data.modes.no_ctcp && lines.clone().any(is_blocked_ctcp) {
             "Cannot send to channel (+C)"
+        } else if data.modes.no_colors && lines.any(has_color_code) {
+            NO_COLORS
         } else {
             return None;
         };
@@ -4569,10 +4580,10 @@ impl Session {
                 return;
             };
             if let Some((display, reason)) = self
-                .channel_send_refusal(&channel, is_blocked_ctcp(text))
+                .channel_send_refusal(&channel, std::iter::once(text))
                 .or_else(|| self.encryption_refusal(&channel, sealed.is_none(), sealed.is_some()))
             {
-                if !is_notice {
+                if !is_notice || reason == NO_COLORS {
                     self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
                 }
                 return;
@@ -5167,8 +5178,9 @@ impl Session {
             };
             // The same rules as for PRIVMSG: tags are shown to the channel
             // and hold text, so whoever may not speak may not send them.
-            if let Some((display, reason)) =
-                self.channel_send_refusal(&channel, false).or_else(|| {
+            if let Some((display, reason)) = self
+                .channel_send_refusal(&channel, std::iter::empty())
+                .or_else(|| {
                     self.encryption_refusal(
                         &channel,
                         crate::e2ee::tags_are_plaintext(&tagstr),

@@ -13552,6 +13552,8 @@ pub struct ChannelModes {
     pub anonymous: bool,
     /// `+C`: no CTCP, except `ACTION`.
     pub no_ctcp: bool,
+    /// `+c`: no messages with color codes.
+    pub no_colors: bool,
     /// `+E`: only end-to-end encrypted messages (see [`crate::e2ee`]).
     pub encrypted: bool,
     /// `+M`: who has no account needs voice or op to speak.
@@ -13576,6 +13578,7 @@ impl Default for ChannelModes {
             quiet: false,
             anonymous: false,
             no_ctcp: false,
+            no_colors: false,
             encrypted: false,
             account_to_speak: false,
             no_previews: false,
@@ -13653,6 +13656,13 @@ pub(crate) const BOOL_MODES: &[BoolMode] = &[
         persist_bit: chanreg::MODE_ANONYMOUS,
     },
     BoolMode {
+        letter: 'c',
+        name: "obsidianirc/nocolor",
+        get: |m| m.no_colors,
+        set: |m, v| m.no_colors = v,
+        persist_bit: chanreg::MODE_NO_COLORS,
+    },
+    BoolMode {
         letter: 'i',
         name: "inviteonly",
         get: |m| m.invite_only,
@@ -13718,7 +13728,7 @@ pub(crate) fn bool_mode_allowed(name: &str, letter: char) -> bool {
     letter != 'a' || crate::casemap::is_local_channel(name)
 }
 
-/// The boolean channel-mode letters as a string (e.g. `CEMWaimnpqst`), for the
+/// The boolean channel-mode letters as a string (e.g. `CEMWacimnpqst`), for the
 /// `ISUPPORT CHANMODES` type-D group and `RPL_MYINFO`.
 #[must_use]
 pub(crate) fn bool_mode_letters() -> String {
@@ -15863,7 +15873,7 @@ mod tests {
     fn bool_mode_table_drives_letters_and_render() {
         // Single source of truth: the advertised letters and a full render match
         // the table exactly, so ISUPPORT/MYINFO/apply/render cannot drift.
-        assert_eq!(bool_mode_letters(), "CEMWaimnpqst");
+        assert_eq!(bool_mode_letters(), "CEMWacimnpqst");
         // Each is stored in a bit of its own.
         let bits = BOOL_MODES.iter().fold(0, |all, m| all | m.persist_bit);
         assert_eq!(bits.count_ones() as usize, BOOL_MODES.len());
@@ -15878,6 +15888,7 @@ mod tests {
             quiet: false,
             anonymous: false,
             no_ctcp: false,
+            no_colors: false,
             encrypted: false,
             account_to_speak: false,
             no_previews: false,
@@ -15889,7 +15900,7 @@ mod tests {
             assert!((bm.get)(&modes), "get/set mismatch for +{}", bm.letter);
         }
         let (flags, _) = modes.render(false);
-        assert_eq!(flags, "+CEMWaimnpqst");
+        assert_eq!(flags, "+CEMWacimnpqst");
     }
 
     #[test]

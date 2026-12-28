@@ -40,6 +40,8 @@ pub const MODE_NO_PREVIEWS: u32 = 512;
 pub const MODE_ENCRYPTED: u32 = 1024;
 /// `+M` (without an account, only voice and op may speak).
 pub const MODE_ACCOUNT_TO_SPEAK: u32 = 2048;
+/// `+c` (no color codes).
+pub const MODE_NO_COLORS: u32 = 4096;
 
 /// A stored JSON value; the default for a row from before the column, or
 /// one that cannot be read.

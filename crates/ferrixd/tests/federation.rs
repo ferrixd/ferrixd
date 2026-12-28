@@ -645,6 +645,37 @@ async fn an_account_needed_to_speak_holds_across_links() {
     assert!(!dan.run("PRIVMSG #hall :all").await.contains(" 404 "));
 }
 
+/// `+c` holds on every server, also on one that links later.
+#[tokio::test]
+async fn no_colors_hold_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    alice.run("MODE #hall +c").await;
+    net.converged_in(&[0, 1]).await;
+    net.link(1, 2).await;
+    net.converged().await;
+    for (node, nick) in [(1, "bob"), (2, "carol")] {
+        let mut conn = net.client(node, nick).await;
+        conn.run("JOIN #hall").await;
+        net.converged().await;
+        for command in ["PRIVMSG", "NOTICE"] {
+            let refused = conn.run(&format!("{command} #hall :\x0304red")).await;
+            assert!(refused.contains(" 404 "), "{refused}");
+            conn.run(&format!("{command} #hall :\x02bold {nick}")).await;
+            let seen = alice.expect(&format!("\x02bold {nick}")).await;
+            assert!(!seen.contains("red"), "{seen}");
+        }
+    }
+    alice.run("MODE #hall -c").await;
+    net.converged().await;
+    let mut dan = net.client(2, "dan").await;
+    dan.run("JOIN #hall").await;
+    dan.run("PRIVMSG #hall :\x0304red").await;
+    alice.expect("\x0304red").await;
+}
+
 /// A profile changed on one server reaches those who subscribed to its keys
 /// on another, through a shared channel or `MONITOR`.
 #[tokio::test]

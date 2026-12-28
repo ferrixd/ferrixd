@@ -237,6 +237,7 @@ mod tests {
         assert!(advertised(true).contains(&"4:ferrix.chat/nolinkpreviews=W".to_owned()));
         assert!(advertised(true).contains(&"4:ferrix.chat/encrypted=E".to_owned()));
         assert!(advertised(true).contains(&"4:obsidianirc/regonlyspeak=M".to_owned()));
+        assert!(advertised(true).contains(&"4:obsidianirc/nocolor=c".to_owned()));
         assert!(advertised(false).contains(&"3:snomask=s".to_owned()));
     }
 

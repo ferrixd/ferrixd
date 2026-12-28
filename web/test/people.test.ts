@@ -20,7 +20,7 @@ function inChannel(prefix = '@', answer: (msg: Message) => string[] | undefined 
   serve(fake, (msg) => answer(msg) ?? (msg.command === 'USERHOST' ? [`:srv 302 me :${msg.params[0]}=+user@host.example`] : undefined));
   const { client } = fake.chat;
   client.isupport.set('EXTBAN', '~,am');
-  client.isupport.set('CHANMODES', 'beI,k,l,CMWaimnpqst');
+  client.isupport.set('CHANMODES', 'beI,k,l,CMWacimnpqst');
   client.isupport.set('MODES', '6');
   client.isupport.set('SILENCE', '32');
   client.state.value = 'connected';
@@ -162,12 +162,14 @@ describe('moderation', () => {
     expect(document.querySelector('label[for="channel-mode-M"]')?.textContent).toContain('Writing needs an account');
     input('channel-mode-m').checked = true;
     input('channel-mode-M').checked = true;
+    expect(document.querySelector('label[for="channel-mode-c"]')?.textContent).toContain('No messages with colors');
+    input('channel-mode-c').checked = true;
     input('channel-mode-t').checked = false;
     input('channel-key').value = 'new';
     input('channel-limit').value = '50';
     sent.length = 0;
     button('Save')?.click();
-    expect(plain(sent)).toEqual(['TOPIC #c :New topic', 'MODE #c -k old', 'MODE #c +mMlk-t 50 new']);
+    expect(plain(sent)).toEqual(['TOPIC #c :New topic', 'MODE #c -k old', 'MODE #c +mMclk-t 50 new']);
     scope.dispose();
   });
 
@@ -213,6 +215,29 @@ describe('moderation', () => {
     expect(await shown('M')).toBe(true);
     feed(':srv 964 me 4:noextmsg=n 4:obsidianirc/regonlyspeak=R');
     expect(await shown('R')).toBe(true);
+  });
+
+  it('offers the switch for colors only where the server has it', async () => {
+    const { chat, c, feed } = inChannel('@', (msg) => (msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +n'] : undefined));
+    const labels = async (mode: string) => {
+      const scope = new Scope();
+      await openChannelSettings(chat, c, scope);
+      const label = document.querySelector(`label[for="channel-mode-${mode}"]`)?.textContent;
+      scope.dispose();
+      document.querySelector('dialog')?.remove();
+      return label;
+    };
+    expect(await labels('c')).toContain('No messages with colors');
+    chat.client.isupport.set('CHANMODES', 'beI,k,l,imnpst');
+    expect(await labels('c')).toBeUndefined();
+    expect(await labels('m')).toBeDefined();
+    // As a list, or with a parameter, it is no switch.
+    chat.client.isupport.set('CHANMODES', 'beI,k,cl,imnpst');
+    expect(await labels('c')).toBeUndefined();
+    // The name decides, not the letter.
+    feed(':srv 964 me 4:noextmsg=n 4:example.org/calm=c 4:obsidianirc/nocolor=S');
+    expect(await labels('c')).toContain('example.org/calm');
+    expect(await labels('S')).toContain('No messages with colors');
   });
 
   it('shows modes it does not know by their names', async () => {
