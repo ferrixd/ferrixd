@@ -16568,7 +16568,8 @@ async fn alice_on_two_devices(ctx: &ConnContext, caps: &str) -> (Conn, Conn) {
 }
 
 /// `reply` with the references of its batches replaced by `B1`, `B2`, … in
-/// the order they were opened, the times left out.
+/// the order they were opened, the times left out (also how long a
+/// connection was idle: it is no longer 0 if a second begins meanwhile).
 fn named_batches(reply: &str) -> Vec<String> {
     let mut text = reply.to_owned();
     let mut opened = Vec::new();
@@ -16583,7 +16584,14 @@ fn named_batches(reply: &str) -> Vec<String> {
     text.lines()
         .filter(|line| !line.contains("PONG"))
         .map(|line| {
-            let line = line.trim_end().replace(":irc.test ", "");
+            let mut line = line.trim_end().replace(":irc.test ", "");
+            if line.contains(" 317 ") {
+                let mut words: Vec<&str> = line.split(' ').collect();
+                let idle: u64 = words[4].parse().expect("seconds");
+                assert!(idle < 60, "just now: {line}");
+                words[4] = "IDLE";
+                line = words.join(" ");
+            }
             match line.split_once("obby.world/since=") {
                 Some((before, after)) => {
                     let (time, after) = after.split_once([' ', ';']).unwrap();
@@ -16637,13 +16645,13 @@ async fn whois_shows_each_connection_in_its_own_batch() {
         line("@batch=B1 311 alice alice "),
         line("@batch=B1;since ferrix.chat/this-connection BATCH +B2 obby.world/whois-session 1 2"),
         line("@batch=B2 378 alice alice :is connecting from ~alice@192.0.2.10 192.0.2.10"),
-        line("@batch=B2 317 alice alice 0 "),
+        line("@batch=B2 317 alice alice IDLE "),
         line("@batch=B1 BATCH -B2"),
         line("@batch=B1;since BATCH +B3 obby.world/whois-session 2 2"),
         line("@batch=B3 378 alice alice :is connecting from ~alice@192.0.2.20 192.0.2.20"),
         line("@batch=B3 671 alice alice :is using a secure connection (post-quantum"),
         line("@batch=B3 276 alice alice :has client certificate fingerprint a1b2c3"),
-        line("@batch=B3 317 alice alice 0 "),
+        line("@batch=B3 317 alice alice IDLE "),
         line("@batch=B1 BATCH -B3"),
         line("@batch=B1 318 alice alice "),
         line("BATCH -B1"),
