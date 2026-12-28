@@ -2587,14 +2587,31 @@ mod tests {
         }
     }
 
+    /// None of many bots is forgotten: nobody would tell us again.
+    #[tokio::test]
+    async fn modes_that_come_before_many_users_count() {
+        let server = test_server();
+        let _sent = bursting(&server, "2BB");
+        let each = |line: &dyn Fn(usize) -> String| (0..1000).map(line).collect::<Vec<_>>();
+        let modes = each(&|i| format!("SUMODE 4DD{i:06} +S")).join("\n");
+        let users = each(&|i| format!("UID 4DD 4DD{i:06} 0 bot{i} u h * :r")).join("\n");
+        feed(&server, "2BB", &modes).await;
+        feed(&server, "2BB", &users).await;
+        for i in 0..1000 {
+            let bot = server.find_remote_user(&format!("bot{i}")).unwrap();
+            assert!(bot.of_server, "{i}");
+        }
+    }
+
     /// They are kept while the peer bursts, for some users, and not for ever.
     #[tokio::test]
     async fn modes_without_a_user_are_limited() {
         let server = test_server();
         let _sent = bursting(&server, "2BB");
-        for i in 0..300 {
+        let max = crate::state::MAX_EARLY_UMODES;
+        for i in 0..max + 2 {
             let kept = server.keep_early_umodes("2BB", &format!("4DD{i:06}"), "+S");
-            assert_eq!(kept, i < 256, "{i}");
+            assert_eq!(kept, i < max, "{i}");
         }
         // Not for users who are known: ours, or those behind another peer.
         let _other = linked(&server, "3CC").await;

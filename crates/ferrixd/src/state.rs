@@ -1868,8 +1868,10 @@ pub struct Server {
 const OF_SERVER_UMODE: char = 'S';
 
 /// For how many users modes are kept that came before them, and how much for
-/// each: see [`Server::keep_early_umodes`].
-const MAX_EARLY_UMODES: usize = 256;
+/// each: see [`Server::keep_early_umodes`]. Far more than there are bots of
+/// plugins in a network, as nobody tells us again what is left out. (It takes
+/// less than the users themselves, of whom a peer can introduce any number.)
+pub(crate) const MAX_EARLY_UMODES: usize = 65_536;
 const MAX_EARLY_UMODE_BYTES: usize = 64;
 
 /// The umodes other servers know of a user, or `None` when none is set (so a
