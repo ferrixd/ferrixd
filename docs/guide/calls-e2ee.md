@@ -235,8 +235,8 @@ are rung for it.
 | `CALL END <id\|#channel>` | `moderate_level` | `CALL ENDED <#channel> <id> ended` to all members |
 
 Levels are `member`, `voice` (`+v` or `+o`) and `op` (`+o`); IRC operators
-count as `op`. In a moderated (`+m`) channel those who may not speak join
-muted. Participant flags look like
+count as `op`. Those who may not speak in the channel (`+m`, `+M`, a ban or mute)
+join muted. Participant flags look like
 `audio=on,video=off,muted=no,conn=ok,screen=off,sid=alice~1hb42,key=BKx…` —
 `muted=yes` means a moderator withholds the participant's audio (it cannot
 turn its microphone on until unmuted), `conn=lost` that its connection
