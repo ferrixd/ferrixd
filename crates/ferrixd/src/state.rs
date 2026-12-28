@@ -4386,11 +4386,15 @@ impl Server {
                 }
                 'b' | 'e' | 'I' => {
                     let Some(arg) = rest.next() else { return };
-                    wire.push(match timedban::read(arg, adding) {
+                    let mask = match timedban::read(arg, adding) {
                         Some(Ok(entry)) => entry,
                         Some(Err(_)) => return,
                         None => crate::command::normalize_ban_mask(arg),
-                    });
+                    };
+                    if adding && mask.len() > max_list_mask_len(&display) {
+                        return;
+                    }
+                    wire.push(mask);
                 }
                 _ => {}
             }
@@ -11568,7 +11572,7 @@ impl Server {
         );
         let flags: String = changes.iter().map(|(letter, _)| *letter).collect();
         let args: Vec<String> = changes.into_iter().filter_map(|(_, arg)| arg).collect();
-        for (flags, args) in mode_lines(&format!("-{flags}"), &args) {
+        for (flags, args) in mode_lines(&display, &format!("-{flags}"), &args) {
             let mut line = Line::server(&self.info.name)
                 .command("MODE")
                 .param(&display)
@@ -12120,7 +12124,7 @@ impl Server {
         }
         self.bot_lists.modes_changed(&accum.flags);
         let mask = self.remote_source_mask(source);
-        for (flags, args) in mode_lines(&accum.flags, &applied_args) {
+        for (flags, args) in mode_lines(&display, &accum.flags, &applied_args) {
             let mut line = Line::server(&mask)
                 .command("MODE")
                 .param(&display)
@@ -14132,9 +14136,52 @@ type AppliedModes = (String, Vec<String>, Vec<String>);
 /// The modes are no longer the ones a change was worked out for.
 struct ModesChanged;
 
-/// Most bytes of mode letters and arguments in one `MODE` line of a list too
-/// long for one (the frame limit less the prefix and channel name).
-const MODE_LINE_BYTES: usize = 380;
+/// The longest `nick!~user@host` of a user.
+const MAX_IDENTITY_LEN: usize =
+    crate::casemap::MAX_NICK_LEN + "!~@".len() + 10 + crate::command::MAX_HOST_LEN;
+
+/// The longest name of a server (as for a host).
+const MAX_SERVER_NAME_LEN: usize = 63;
+
+/// Bytes for the name of a channel in a line that has to fit. At least as many
+/// as an ordinary name can have, so that a channel can get a longer one; other
+/// scripts take more bytes for a character.
+fn channel_name_bytes(channel: &str) -> usize {
+    channel.len().max(crate::casemap::MAX_CHANNEL_LEN)
+}
+
+/// Most bytes of mode letters and arguments in one `MODE` line for `channel`:
+/// what a line has left after `:<who> MODE <channel>`.
+fn mode_line_bytes(channel: &str) -> usize {
+    let before = ": MODE ".len() + MAX_IDENTITY_LEN + channel_name_bytes(channel);
+    (crate::cap::MAX_LINE - "\r\n".len()).saturating_sub(before)
+}
+
+/// The longest entry for a list (`+b`/`+e`/`+I`) of `channel`, with its end if
+/// it has one ([`timedban`]). Everybody can read the list then, whoever set it
+/// and whatever server they are on. The longest line is that of a list with
+/// names: `:<server> 963 <nick> <channel> banex <mask> <set by> <set at>`.
+///
+/// It is only for what is set here. What another server has in its list has to
+/// be in ours, too, and a longer one can always be taken away.
+pub(crate) fn max_list_mask_len(channel: &str) -> usize {
+    let around = ": 963   banex   0000000000".len()
+        + 2 * MAX_SERVER_NAME_LEN
+        + crate::casemap::MAX_NICK_LEN
+        + channel_name_bytes(channel);
+    (crate::cap::MAX_LINE - "\r\n".len()).saturating_sub(around)
+}
+
+/// Whether an entry in a list of the channel `d` would get too long (see
+/// [`max_list_mask_len`]) if its name were `new_name`. One that is too long
+/// already does not count.
+pub(crate) fn name_leaves_no_room(d: &ChannelData, new_name: &str) -> bool {
+    let (now, then) = (max_list_mask_len(&d.name), max_list_mask_len(new_name));
+    [&d.bans, &d.exceptions, &d.invex]
+        .into_iter()
+        .flatten()
+        .any(|entry| (then + 1..=now).contains(&entry.mask.len()))
+}
 
 /// Most changes in one `MODE` line: a message has 15 parameters, and the
 /// channel and the mode letters take two.
@@ -14142,7 +14189,12 @@ const MODE_LINE_CHANGES: usize = 13;
 
 /// Split a mode change for clients into lines that fit a message. A peer can
 /// send whole ban lists at once.
-pub(crate) fn mode_lines<'a>(flags: &str, args: &'a [String]) -> Vec<(String, Vec<&'a String>)> {
+pub(crate) fn mode_lines<'a>(
+    channel: &str,
+    flags: &str,
+    args: &'a [String],
+) -> Vec<(String, Vec<&'a String>)> {
+    let max = mode_line_bytes(channel);
     let mut lines = Vec::new();
     let (mut line, mut line_args) = (String::new(), Vec::new());
     let (mut bytes, mut changes, mut sign, mut written) = (0, 0, '+', None);
@@ -14158,7 +14210,7 @@ pub(crate) fn mode_lines<'a>(flags: &str, args: &'a [String]) -> Vec<(String, Ve
         // With names (`draft/named-modes`) it is longer: ` +ban=<mask>`.
         let name = crate::namedmodes::by_letter(true, letter).map_or(1, |m| m.name.len());
         let size = 3 + name + arg.map_or(0, String::len);
-        if !line.is_empty() && (bytes + size > MODE_LINE_BYTES || changes == MODE_LINE_CHANGES) {
+        if !line.is_empty() && (bytes + size > max || changes == MODE_LINE_CHANGES) {
             lines.push((std::mem::take(&mut line), std::mem::take(&mut line_args)));
             (bytes, changes, written) = (0, 0, None);
         }
@@ -15027,7 +15079,7 @@ mod tests {
     #[test]
     fn mode_lines_have_room_for_names() {
         let masks: Vec<String> = (0..40).map(|i| format!("*!*@{i}.example")).collect();
-        let lines = mode_lines(&format!("-Caimnpqst{}", "b".repeat(40)), &masks);
+        let lines = mode_lines("#c", &format!("-Caimnpqst{}", "b".repeat(40)), &masks);
         assert!(lines.len() > 3);
         let mut seen = 0;
         for (flags, args) in &lines {
@@ -15046,7 +15098,7 @@ mod tests {
     #[test]
     fn mode_lines_keep_signs_and_arguments_together() {
         let args: Vec<String> = ["key", "7", "bob"].map(str::to_owned).to_vec();
-        let lines = mode_lines("+nkl-tl+o", &args);
+        let lines = mode_lines("#c", "+nkl-tl+o", &args);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].0, "+nkl-tl+o");
         assert_eq!(lines[0].1, args.iter().collect::<Vec<_>>());

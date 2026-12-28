@@ -94,6 +94,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`[e2ee] fetches_per_minute`** is 120 by default instead of 30, and also counts
   handshakes sent.
+- A ban, exception or invite entry can have 278 bytes, with its `~t:` end; a longer one
+  gives `696`. Lines with such an entry could get longer than the 512 bytes a client has
+  to read. Long entries that are there already stay, and can be removed.
 - With `draft/event-playback`, a reaction whose message is in the same answer moves
   to that message. Other reactions keep their place.
 - A client with `draft/event-playback` but without `message-tags` no longer gets

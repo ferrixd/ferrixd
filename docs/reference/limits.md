@@ -55,6 +55,7 @@ collected in [Known Limitations](/guide/known-limitations).
 | Channels per NAMES | 10 | fixed | `TARGMAX=NAMES:10` — further ones are ignored |
 | Mode changes per MODE | 6 | fixed | `MODES=6` |
 | Ban/exception/invite entries | 100 per list | fixed | `MAXLIST`; `478` beyond |
+| Length of a ban, exception or invite entry | 278 B, with its `~t:` end | fixed | `696` beyond, so that a line with it always fits. Less in a channel whose name takes more than 50 bytes; `RENAME` to one that leaves no room for an entry fails with `CANNOT_RENAME`. Entries from other servers are kept, and a longer one can be removed |
 | Access list of a registered channel | 100 accounts | fixed | `FAIL CHANNEL ACCESS_FULL` |
 | Channels per client | 50 | `max_channels` | `CHANLIMIT`; opers exempt |
 | MONITOR entries | 100 | fixed | `ERR_MONLISTFULL` beyond |
