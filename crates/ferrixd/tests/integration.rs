@@ -17772,8 +17772,12 @@ async fn masks_that_do_not_fit_a_line_are_refused() {
             assert!(told.contains(&mask(max - end)), "{told}");
             assert!(sync(zed.sync().await).contains("PROP"));
         }
+        // Also for the longest that can be sent, the reason is not cut off.
+        let longest = mask(510 - format!("MODE {channel} +b ").len());
+        let told = sync(reply(&mut op, &format!("MODE {channel} +b {longest}")).await);
+        assert!(told.contains(&format!("at most {max} bytes")), "{told}");
         // Two that fit alone are told in two lines.
-        let two = ["y", "z"].map(|c| format!("{c}{}", &mask(170)[1..]));
+        let two = ["y", "z"].map(|c| format!("{c}{}", &mask(180)[1..]));
         if channel.len() <= 50 {
             let told = reply(&mut op, &format!("MODE {channel} +bb {}", two.join(" "))).await;
             for mask in &two {
