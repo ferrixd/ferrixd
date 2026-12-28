@@ -2596,6 +2596,14 @@ mod tests {
             let kept = server.keep_early_umodes("2BB", &format!("4DD{i:06}"), "+S");
             assert_eq!(kept, i < 256, "{i}");
         }
+        // Not for users who are known: ours, or those behind another peer.
+        let _other = linked(&server, "3CC").await;
+        let _new = bursting(&server, "5EE");
+        let (ann, _rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        assert!(server.claim_nick("ann", &ann));
+        for known in ["3CC1".to_owned(), server.local_uid(1)] {
+            assert!(!server.keep_early_umodes("5EE", &known, "+S"), "{known}");
+        }
         // More for the same one, up to a length.
         assert!(server.keep_early_umodes("2BB", "4DD000000", "-S"));
         assert!(!server.keep_early_umodes("2BB", "4DD000000", &"+".repeat(61)));
