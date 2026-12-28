@@ -179,7 +179,7 @@ The server refuses a frame with `FAIL TAGMSG <code> <target> [<call-id>]`:
 | `CALL_ENDED` | the call has already ended |
 | `NO_SUCH_CALL` | a non-offer frame for an unknown call |
 | `CALL_LIMIT` | `max_concurrent_calls` reached |
-| `ACCOUNT_REQUIRED` | `require_account` is on and the sender is not logged in |
+| `ACCOUNT_REQUIRED` | the sender is not logged in, and `require_account` is on or the callee has the [user mode `+R`](/reference/modes#user-modes) |
 | `RATE_LIMITED` | more than `offers_per_minute` offers |
 
 The server itself ends a call by sending
@@ -210,6 +210,10 @@ as an offline callee (`CALL_UNAVAILABLE`), so it does not reveal your
 setting. The setting lasts for your session; the web client stores it and
 sends it again after connecting.
 
+The [user mode `+R`](/reference/modes#user-modes) refuses calls from people
+without an account as well, along with their messages. Here the caller is told
+(`ACCOUNT_REQUIRED`), as they are for a message.
+
 ### Channel calls
 
 Each channel has at most one call. Only channel members see it, can join or
@@ -231,8 +235,8 @@ are rung for it.
 | `CALL END <id\|#channel>` | `moderate_level` | `CALL ENDED <#channel> <id> ended` to all members |
 
 Levels are `member`, `voice` (`+v` or `+o`) and `op` (`+o`); IRC operators
-count as `op`. In a moderated (`+m`) channel those who may not speak join
-muted. Participant flags look like
+count as `op`. Those who may not speak in the channel (`+m`, `+M`, a ban or mute)
+join muted. Participant flags look like
 `audio=on,video=off,muted=no,conn=ok,screen=off,sid=alice~1hb42,key=BKx…` —
 `muted=yes` means a moderator withholds the participant's audio (it cannot
 turn its microphone on until unmuted), `conn=lost` that its connection

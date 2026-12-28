@@ -838,6 +838,9 @@ fn render_user_modes(d: &state::ClientData) -> String {
     if d.bot {
         s.push(BOT_UMODE);
     }
+    if d.only_accounts {
+        s.push(ONLY_ACCOUNTS_UMODE);
+    }
     s
 }
 
@@ -1148,6 +1151,18 @@ fn banned_from_speaking(
     !member.is_some_and(|m| m.prefix.op || m.prefix.voice) && data.is_silenced(hostmask, account)
 }
 
+/// Whether `+M` keeps this sender from speaking in a channel: they have no
+/// account, and hold neither op nor voice there.
+fn needs_account_to_speak(
+    data: &state::ChannelData,
+    member: Option<&state::Member>,
+    account: Option<&str>,
+) -> bool {
+    data.modes.account_to_speak
+        && account.is_none()
+        && !member.is_some_and(|m| m.prefix.op || m.prefix.voice)
+}
+
 /// Whether `+C` stops this text: a CTCP query or answer, but not an `ACTION`
 /// (`/me`), which is ordinary conversation.
 fn is_blocked_ctcp(text: &str) -> bool {
@@ -1157,6 +1172,16 @@ fn is_blocked_ctcp(text: &str) -> bool {
     let verb = ctcp.split([' ', '\x01']).next().unwrap_or_default();
     !verb.eq_ignore_ascii_case("ACTION")
 }
+
+/// Whether `+c` stops this text: it has a color code, `\x03` (a number) or
+/// `\x04` (red, green and blue). Bold, italic and the like are no colors.
+fn has_color_code(text: &str) -> bool {
+    text.contains(['\x03', '\x04'])
+}
+
+/// The `404` text for a message `+c` refuses. Also the answer to a `NOTICE`,
+/// which gets none otherwise: who sent it can send it again without colors.
+const NO_COLORS: &str = "Cannot send to channel (+c: no color codes)";
 
 /// Limits advertised in `RPL_ISUPPORT` and enforced here, so what the server
 /// promises and what it accepts cannot drift (see `Session::send_isupport`).
@@ -1184,6 +1209,10 @@ pub(crate) const SETNAME_WINDOW: std::time::Duration = std::time::Duration::from
 /// IRCv3 bot-mode user-mode letter, advertised as `ISUPPORT BOT=B` and enforced
 /// here (`MODE <nick> +B`), so the advertisement cannot drift from behaviour.
 pub(crate) const BOT_UMODE: char = 'B';
+/// Umode `+R`: private messages only from people with an account.
+pub(crate) const ONLY_ACCOUNTS_UMODE: char = 'R';
+/// What a guest is told who writes to a user with `+R`.
+const ONLY_ACCOUNTS: &str = "You need an account to send private messages to this user";
 
 /// Shorten `text` to `max` bytes, between two characters. The `*LEN` limits
 /// count bytes, because that is what a line holds.
@@ -2509,13 +2538,12 @@ impl Session {
                 .flatten(),
         };
         // Any line: those without the cap get each as a message of its own.
-        let ctcp = batch.lines.iter().any(|(line, _)| is_blocked_ctcp(line));
         if let Some(channel) = &batch_channel
             && let Some((display, reason)) = self
-                .channel_send_refusal(channel, ctcp)
+                .channel_send_refusal(channel, batch.lines.iter().map(|(line, _)| line.as_str()))
                 .or_else(|| self.encryption_refusal(channel, true, false))
         {
-            if !batch.is_notice {
+            if !batch.is_notice || reason == NO_COLORS {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
             }
             return;
@@ -2526,6 +2554,14 @@ impl Session {
                 self.encryption_required("PRIVMSG", &batch.target);
             }
             return;
+        }
+        if batch_channel.is_none() {
+            let (local, remote) =
+                self.user_or_bound(recipient.as_ref(), &self.server.fold(&batch.target));
+            if self.refused_as_guest(local.as_ref(), remote.as_ref()) {
+                self.numeric(ERR_NONONREG, &[&batch.target], Some(ONLY_ACCOUNTS));
+                return;
+            }
         }
         let reference = self.server.history.next_msgid();
         let send = crate::session::MultilineSend {
@@ -3050,11 +3086,11 @@ impl Session {
     /// recipients that negotiated `draft/multiline` (nobody else may see it).
     /// Why this client may not speak in `channel` right now (its display
     /// name and the `404` text), or `None` if it may.
-    /// `ctcp` says whether the message is a CTCP `+C` stops.
-    fn channel_send_refusal(
+    /// `lines` is the text of the message, for the modes that look at it.
+    fn channel_send_refusal<'a>(
         &self,
         channel: &ChannelEntry,
-        ctcp: bool,
+        mut lines: impl Iterator<Item = &'a str> + Clone,
     ) -> Option<(String, &'static str)> {
         let hostmask = self.entry.hostmask();
         let account = self.account();
@@ -3069,8 +3105,12 @@ impl Session {
             // channel) is silenced until voiced, opped or excepted: a ban
             // must not leave its target talking.
             "Cannot send to channel (+b)"
-        } else if ctcp && data.modes.no_ctcp {
+        } else if needs_account_to_speak(&data, member, account.as_deref()) {
+            "Cannot send to channel (+M: you need an account)"
+        } else if data.modes.no_ctcp && lines.clone().any(is_blocked_ctcp) {
             "Cannot send to channel (+C)"
+        } else if data.modes.no_colors && lines.any(has_color_code) {
+            NO_COLORS
         } else {
             return None;
         };
@@ -3104,6 +3144,26 @@ impl Session {
             return None;
         };
         Some((channel.data.lock().name.clone(), reason))
+    }
+
+    /// Whether this user is one whose private messages `+R` refuses: no
+    /// account, and neither an operator nor a service or bot of the server.
+    fn is_guest(&self) -> bool {
+        let d = self.entry.data.lock();
+        d.account.is_none() && !d.oper && !d.service && !d.of_server
+    }
+
+    /// Whether the recipient, here or on another server, refuses what this
+    /// user writes to them (`+R`). One can always write to oneself.
+    fn refused_as_guest(
+        &self,
+        local: Option<&Arc<ClientEntry>>,
+        remote: Option<&crate::state::RemoteUser>,
+    ) -> bool {
+        let strict = local
+            .is_some_and(|dest| dest.id != self.entry.id && dest.data.lock().only_accounts)
+            || remote.is_some_and(|dest| dest.only_accounts);
+        strict && self.is_guest()
     }
 
     /// The identity a message of ours to `dest` is withheld from: the
@@ -4556,10 +4616,10 @@ impl Session {
                 return;
             };
             if let Some((display, reason)) = self
-                .channel_send_refusal(&channel, is_blocked_ctcp(text))
+                .channel_send_refusal(&channel, std::iter::once(text))
                 .or_else(|| self.encryption_refusal(&channel, sealed.is_none(), sealed.is_some()))
             {
-                if !is_notice {
+                if !is_notice || reason == NO_COLORS {
                     self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
                 }
                 return;
@@ -4790,6 +4850,11 @@ impl Session {
             };
             let folded = self.server.fold(target);
             let (mut local, mut remote) = self.dm_destination(batch_ref, &folded);
+            // (A batch was asked about as a whole.)
+            if batch_ref.is_none() && self.refused_as_guest(local.as_ref(), remote.as_ref()) {
+                self.numeric(ERR_NONONREG, &[target], Some(ONLY_ACCOUNTS));
+                return;
+            }
             // Encrypted for an account, whatever nick it has at the moment,
             // and also if it has none.
             let kept = sealed.is_some()
@@ -5154,8 +5219,9 @@ impl Session {
             };
             // The same rules as for PRIVMSG: tags are shown to the channel
             // and hold text, so whoever may not speak may not send them.
-            if let Some((display, reason)) =
-                self.channel_send_refusal(&channel, false).or_else(|| {
+            if let Some((display, reason)) = self
+                .channel_send_refusal(&channel, std::iter::empty())
+                .or_else(|| {
                     self.encryption_refusal(
                         &channel,
                         crate::e2ee::tags_are_plaintext(&tagstr),
@@ -5231,6 +5297,17 @@ impl Session {
             }
             let folded = self.server.fold(target);
             let (local, remote) = self.user_or_bound(bound, &folded);
+            // The frames of a call get through: what a guest may not do is to
+            // call (see `call_offer`). Those that come here belong to a call
+            // that the other server knows, and this one no more.
+            let call = self.server.cap_available(Cap::Calls)
+                && tagstr
+                    .split(';')
+                    .any(|t| t.split('=').next() == Some(crate::calls::CALL_TAG));
+            if !call && self.refused_as_guest(local.as_ref(), remote.as_ref()) {
+                self.numeric(ERR_NONONREG, &[target], Some(ONLY_ACCOUNTS));
+                return false;
+            }
             let Some(dest) = local else {
                 // Not local: route it to the user's server over S2S.
                 if let Some(remote) = remote {
@@ -6108,6 +6185,12 @@ impl Session {
                         if d.bot != adding {
                             d.bot = adding;
                             changed.push(adding, BOT_UMODE);
+                        }
+                    }
+                    ONLY_ACCOUNTS_UMODE => {
+                        if d.only_accounts != adding {
+                            d.only_accounts = adding;
+                            changed.push(adding, ONLY_ACCOUNTS_UMODE);
                         }
                     }
                     // Users may de-op themselves but can only gain `+o` via OPER.
@@ -11102,6 +11185,8 @@ mod batch_recipient_tests {
             oper: false,
             invisible: false,
             bot: false,
+            only_accounts: false,
+            of_server: false,
             epoch: String::new(),
         }
     }

@@ -6,7 +6,7 @@ keywords: [channel modes, user modes, ISUPPORT, 005]
 
 ## Channel modes
 
-Advertised as `CHANMODES=beI,k,l,CWaimnpqst` (list, param-when-set-and-unset,
+Advertised as `CHANMODES=beI,k,l,CMWacimnpqst` (list, param-when-set-and-unset,
 param-when-set, flags). Up to **6** mode changes per `MODE` command
 (`MODES=6`).
 
@@ -15,7 +15,7 @@ param-when-set, flags). Up to **6** mode changes per `MODE` command
 | Mode | Prefix | Meaning |
 | --- | --- | --- |
 | `o` | `@` | channel operator — topic under `+t`, modes, `KICK`, `INVITE` under `+i`, channel `METADATA` |
-| `v` | `+` | voice — may speak under `+m` |
+| `v` | `+` | voice — may speak under `+m` and `+M` |
 
 ### Flag modes
 
@@ -24,7 +24,9 @@ param-when-set, flags). Up to **6** mode changes per `MODE` command
 | `i` | off | invite-only; join requires `INVITE` or matching `+I` |
 | `a` | off | anonymous (RFC 2811) — **`&` channels only**; other members see every message, typing notice, reaction, redaction, join, part, kick, topic and mode change as from `anonymous!anonymous@anonymous.` (nicks in `+o`/`+v` are masked too, and no invite-notify is sent), and `NAMES`/`WHO` show only yourself. The nick `anonymous` is reserved |
 | `C` | off | no CTCP: a `PRIVMSG` to the channel that starts with `\x01` is refused with `404`, except `ACTION` (`/me`); a CTCP `NOTICE` is dropped silently, as nothing answers a `NOTICE`. Applies to everyone, to `@#channel` messages, and to a multi-line message if any of its lines is a CTCP |
+| `c` | off | no colors: a `PRIVMSG` or `NOTICE` with a color code (`\x03` or `\x04`) is refused with `404`, whole multi-line messages and `@#channel` messages included. Applies to everyone; bold, italic and other formatting is allowed. The server cannot see colors inside an [encrypted message](/guide/encryption#end-to-end-encryption-of-messages) <Maturity since="1.17" /> |
 | `E` | off | only end-to-end encrypted messages: anything else is refused with `404`. Set it only where [`[e2ee]`](/reference/config#e2ee-optional) is enabled: elsewhere clients cannot encrypt, so nobody can write. Since 1.17 |
+| `M` | off | only `+o`/`+v` and people with an account may speak; everyone else can join and read, and gets `404`. Counts for `PRIVMSG`, `NOTICE` (dropped silently), `TAGMSG` and [channel calls](/guide/calls-e2ee), and from the login on <Maturity since="1.17" /> |
 | `W` | off | no [link previews](/guide/link-previews) in this channel <Maturity since="1.17" /> |
 | `m` | off | moderated; only `+o`/`+v` may speak |
 | `n` | **on** | no external messages (must be a member to send) |
@@ -93,6 +95,7 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 | `s` | operator | receives [server notices](/guide/operators#server-notices); takes topics as a parameter |
 | `w` | user | receives `WALLOPS` |
 | `B` | user | bot (IRCv3 bot-mode): shown in `WHOIS` (`RPL_WHOISBOT`, 335) and `WHO` flags, and tags the bot's messages with a bare `@bot` — advertised as `BOT=B` |
+| `R` | user | private messages, notices and calls only from people with an account; others get `486`. IRC operators, services and plugin bots still reach you, and calls that you make work as before. You can write to a guest, but they cannot answer <Maturity since="1.17" /> |
 | `o` | server | IRC operator — granted only by `OPER`; a user may remove it (`-o`) but never set it |
 
 ## Names <Maturity since="1.17" /> {#names}
@@ -111,7 +114,9 @@ it can still change.
 | `k` | `key` |
 | `l` | `limit` |
 | `C` | `noctcp` |
+| `c` | `obsidianirc/nocolor` |
 | `E` | `ferrix.chat/encrypted` |
+| `M` | `obsidianirc/regonlyspeak` |
 | `W` | `ferrix.chat/nolinkpreviews` |
 | `a` | `ferrix.chat/anonymous` |
 | `i` | `inviteonly` |
@@ -129,6 +134,7 @@ it can still change.
 | `s` | `snomask` |
 | `w` | `wallops` |
 | `B` | `bot` |
+| `R` | `obsidianirc/regonlymsg` |
 
 The client gets both lists after `ISUPPORT`, with the letters (numerics `964` and `965`).
 
@@ -148,13 +154,13 @@ linked servers, get `MODE`. You may leave out `ferrix.chat/` when you type a nam
 
 The Obby project has [names](https://github.com/obbyworld/extensions/blob/3881001943935b961d40026ee5304b1edf1e443b/named-modes.md)
 for the modes of its server, such as `obsidianirc/nocolor`. ferrixd uses a name only for
-a mode that does the same. `obsidianirc/noctcp` is `noctcp` here, the name from the
+a mode that does the same: `obsidianirc/regonlyspeak`, `obsidianirc/nocolor` and
+`obsidianirc/regonlymsg`. `obsidianirc/noctcp` is `noctcp` here, the name from the
 proposal. `+obsidianirc/timedban=60:<mask>` is a short way to write
 `+ban=~t:60:<mask>`; it is shown and listed as `ban`. ferrixd does not have the others:
 
 | Mode | In ferrixd |
 | --- | --- |
-| `regonlyspeak`, `nocolor`, `regonlymsg` | planned: [#319](https://github.com/ferrixd/ferrixd/issues/319), [#320](https://github.com/ferrixd/ferrixd/issues/320), [#321](https://github.com/ferrixd/ferrixd/issues/321) |
 | `isregistered` | no mode; the channel's registration is shown by `CHANNEL` |
 | `history` | set for the whole server, in [`[persistence]`](/reference/config#persistence-optional) |
 | `floodprot`, `floodprot-profile`, `censor`, `stripcolor` | not planned; a [plugin](/guide/plugins) can do this |
@@ -169,7 +175,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `NETWORK` | from config | network name |
 | `CASEMAPPING` | `ascii` \| `rfc1459` | how nicks/channels case-fold |
 | `CHANTYPES` | `server.chantypes` (default `#&`) | accepted channel prefixes — see [Channel types](#channel-types-chantypes) |
-| `CHANMODES` | `beI,k,l,CWaimnpqst` | mode classes as above |
+| `CHANMODES` | `beI,k,l,CMWacimnpqst` | mode classes as above |
 | `PREFIX` | `(ov)@+` | member modes and their prefixes |
 | `MODES` | `6` | max mode changes per `MODE` |
 | `MAXMODES` | `6` | the same for `PROP` ([names](#names)) |

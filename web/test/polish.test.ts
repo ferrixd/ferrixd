@@ -74,6 +74,53 @@ describe('messages on their way', () => {
     expect(document.querySelector('.line.outgoing')).toBeNull();
   });
 
+  it('says who may write where only people with an account do', () => {
+    const { sent, feed, type, key, chat } = open();
+    type('hello');
+    key('Enter');
+    const text = 'Only people with an account can write in #rust. Log in or create an account.';
+    feed(`@label=${label(sent.find((l) => l.includes('PRIVMSG #rust')))} :srv 404 me #rust :Cannot send to channel (+M: you need an account)`);
+    expect(failed()?.textContent).toContain(text);
+    // Without a label it is a toast, as other errors.
+    feed(':srv 404 me #rust :Cannot send to channel (+M: you need an account)');
+    expect(chat.toasts.peek().at(-1)?.text).toBe(text);
+    // Another mode, or a word that only looks like it, is something else.
+    for (const other of ['Cannot send to channel (+m)', 'Cannot send to channel (+Mx)', '+M']) {
+      feed(`:srv 404 me #rust :${other}`);
+      expect(chat.toasts.peek().at(-1)?.text).toBe('You cannot write to #rust.');
+    }
+  });
+
+  it('says that a channel takes no colors', () => {
+    const { sent, feed, type, key, chat } = open();
+    type('\x0304red');
+    key('Enter');
+    const text = '#rust takes no messages with colors. Send it without them.';
+    feed(`@label=${label(sent.find((l) => l.includes('PRIVMSG #rust')))} :srv 404 me #rust :Cannot send to channel (+c: no color codes)`);
+    expect(failed()?.textContent).toContain(text);
+    // Without a label it is a toast, as other errors.
+    feed(':srv 404 me #rust :Cannot send to channel (+c: no color codes)');
+    expect(chat.toasts.peek().at(-1)?.text).toBe(text);
+    // `+C` is another mode, and without a reason the letter can mean anything.
+    for (const other of ['+C: no CTCP', '+c']) {
+      feed(`:srv 404 me #rust :Cannot send to channel (${other})`);
+      expect(chat.toasts.peek().at(-1)?.text).toBe('You cannot write to #rust.');
+    }
+  });
+
+  it('says who may write to somebody who wants accounts only', () => {
+    const { sent, feed, type, key, chat } = open();
+    chat.openQuery('bob');
+    type('hello');
+    key('Enter');
+    const text = 'bob takes private messages only from people with an account. Log in or create an account.';
+    const line = ':srv 486 me bob :You need an account to send private messages to this user';
+    feed(`@label=${label(sent.find((l) => l.includes('PRIVMSG bob')))} ${line}`);
+    expect(failed()?.textContent).toContain(text);
+    feed(line);
+    expect(chat.toasts.peek().at(-1)?.text).toBe(text);
+  });
+
   it('marks a message unconfirmed when the connection closes, and drops it when the history has it', () => {
     const { chat, feed, type, key, buffer } = open();
     type('did it go out?');

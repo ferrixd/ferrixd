@@ -56,6 +56,11 @@ const USER: &[NamedMode] = &[
     mode("snomask", 's', Kind::ParamWhenSet),
     mode("wallops", 'w', Kind::Flag),
     mode("bot", crate::command::BOT_UMODE, Kind::Flag),
+    mode(
+        "obsidianirc/regonlymsg",
+        crate::command::ONLY_ACCOUNTS_UMODE,
+        Kind::Flag,
+    ),
 ];
 
 /// The name of a ban with an end. It is no mode of its own, but a way to write
@@ -236,7 +241,7 @@ mod tests {
             for mode in &all {
                 assert_eq!(by_letter(channel, mode.letter), Some(*mode));
                 assert_eq!(by_name(channel, mode.name), Some(*mode));
-                let word = mode.name.strip_prefix(VENDOR).unwrap_or(mode.name);
+                let word = mode.name.rsplit('/').next().unwrap();
                 assert!(
                     word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
                     "{word}"
@@ -249,7 +254,10 @@ mod tests {
         assert!(advertised(true).contains(&"4:noctcp=C".to_owned()));
         assert!(advertised(true).contains(&"4:ferrix.chat/nolinkpreviews=W".to_owned()));
         assert!(advertised(true).contains(&"4:ferrix.chat/encrypted=E".to_owned()));
+        assert!(advertised(true).contains(&"4:obsidianirc/regonlyspeak=M".to_owned()));
+        assert!(advertised(true).contains(&"4:obsidianirc/nocolor=c".to_owned()));
         assert!(advertised(false).contains(&"3:snomask=s".to_owned()));
+        assert!(advertised(false).contains(&"4:obsidianirc/regonlymsg=R".to_owned()));
         assert!(advertised(true).contains(&"1:obsidianirc/timedban".to_owned()));
         assert!(!advertised(false).iter().any(|m| m.contains("timedban")));
     }

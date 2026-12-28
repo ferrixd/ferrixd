@@ -12653,6 +12653,8 @@ async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
         oper: false,
         invisible: false,
         bot: false,
+        only_accounts: false,
+        of_server: false,
         epoch: String::new(),
     });
     ctx.server
@@ -14506,8 +14508,8 @@ async fn modes_have_names_for_clients_that_ask_for_them() {
         ("PROP", " 461 "),
         ("PROP #none", " 403 "),
         (
-            "PROP #m +obsidianirc/nocolor",
-            " 472 alice obsidianirc/nocolor ",
+            "PROP #m +obsidianirc/stripcolor",
+            " 472 alice obsidianirc/stripcolor ",
         ),
         ("PROP #m +key", " 696 alice #m key "),
         ("PROP #m secret", " 696 alice #m secret "),
@@ -16568,7 +16570,8 @@ async fn alice_on_two_devices(ctx: &ConnContext, caps: &str) -> (Conn, Conn) {
 }
 
 /// `reply` with the references of its batches replaced by `B1`, `B2`, … in
-/// the order they were opened, the times left out.
+/// the order they were opened, the times left out (also how long a
+/// connection was idle: it is no longer 0 if a second begins meanwhile).
 fn named_batches(reply: &str) -> Vec<String> {
     let mut text = reply.to_owned();
     let mut opened = Vec::new();
@@ -16583,7 +16586,14 @@ fn named_batches(reply: &str) -> Vec<String> {
     text.lines()
         .filter(|line| !line.contains("PONG"))
         .map(|line| {
-            let line = line.trim_end().replace(":irc.test ", "");
+            let mut line = line.trim_end().replace(":irc.test ", "");
+            if line.contains(" 317 ") {
+                let mut words: Vec<&str> = line.split(' ').collect();
+                let idle: u64 = words[4].parse().expect("seconds");
+                assert!(idle < 60, "just now: {line}");
+                words[4] = "IDLE";
+                line = words.join(" ");
+            }
             match line.split_once("obby.world/since=") {
                 Some((before, after)) => {
                     let (time, after) = after.split_once([' ', ';']).unwrap();
@@ -16637,13 +16647,13 @@ async fn whois_shows_each_connection_in_its_own_batch() {
         line("@batch=B1 311 alice alice "),
         line("@batch=B1;since ferrix.chat/this-connection BATCH +B2 obby.world/whois-session 1 2"),
         line("@batch=B2 378 alice alice :is connecting from ~alice@192.0.2.10 192.0.2.10"),
-        line("@batch=B2 317 alice alice 0 "),
+        line("@batch=B2 317 alice alice IDLE "),
         line("@batch=B1 BATCH -B2"),
         line("@batch=B1;since BATCH +B3 obby.world/whois-session 2 2"),
         line("@batch=B3 378 alice alice :is connecting from ~alice@192.0.2.20 192.0.2.20"),
         line("@batch=B3 671 alice alice :is using a secure connection (post-quantum"),
         line("@batch=B3 276 alice alice :has client certificate fingerprint a1b2c3"),
-        line("@batch=B3 317 alice alice 0 "),
+        line("@batch=B3 317 alice alice IDLE "),
         line("@batch=B1 BATCH -B3"),
         line("@batch=B1 318 alice alice "),
         line("BATCH -B1"),
@@ -17076,6 +17086,459 @@ async fn one_server_of_a_network_makes_the_preview() {
     let seen = dora.expect("forged").await;
     assert!(seen.contains("+reply=x"), "{seen}");
     assert!(!seen.contains("Fake"), "{seen}");
+}
+
+/// `+M`: everybody may join and read, but who has no account speaks only with
+/// voice or as an operator.
+#[tokio::test]
+async fn an_account_can_be_needed_to_speak() {
+    let ctx = test_context_with_account("bob", pw("secret"));
+    ctx.server
+        .accounts
+        .set_password("eve", pw("secret"))
+        .unwrap();
+    let caps = "batch draft/multiline message-tags draft/named-modes";
+    // (An operator needs no account.)
+    let mut op = client(&ctx, 13800, "opal", caps, &["#c"]).await;
+    let changed = reply(&mut op, "PROP #c +obsidianirc/regonlyspeak").await;
+    assert!(
+        changed.contains(" PROP #c +obsidianirc/regonlyspeak\r\n"),
+        "{changed}"
+    );
+    let modes = reply(&mut op, "MODE #c").await;
+    assert!(modes.contains(" 324 opal #c +Mnt"), "{modes}");
+
+    let mut bob = Conn::spawn(ctx.clone(), 13801);
+    sasl_register_caps(&mut bob, "bob", pw("secret"), "message-tags").await;
+    assert!(reply(&mut bob, "JOIN #c").await.contains(" 366 "));
+    let mut eve = client(&ctx, 13802, "eve", &format!("{caps} sasl"), &["#c"]).await;
+    op.sync().await;
+
+    // Reading works, every way of speaking does not.
+    for conn in [&mut op, &mut bob] {
+        assert!(!reply(conn, "PRIVMSG #c :welcome").await.contains(" 404 "));
+    }
+    assert_eq!(eve.sync().await.matches(":welcome").count(), 2);
+    op.sync().await;
+    for line in [
+        "PRIVMSG #c :hi",
+        "PRIVMSG @#c :hi",
+        "PRIVMSG #c :\x01ACTION hi\x01",
+        "@+typing=active TAGMSG #c",
+    ] {
+        let refused = reply(&mut eve, line).await;
+        assert!(
+            refused.contains(" 404 eve #c :Cannot send to channel (+M: you need an account)"),
+            "{line}: {refused}"
+        );
+    }
+    eve.send("BATCH +1 draft/multiline #c").await;
+    eve.send("@batch=1 PRIVMSG #c :hi").await;
+    eve.send("BATCH -1").await;
+    assert_eq!(eve.sync().await.matches(" 404 ").count(), 1);
+    // (Nothing answers a NOTICE.)
+    assert!(!reply(&mut eve, "NOTICE #c :hi").await.contains(" 404 "));
+    let seen = op.sync().await;
+    assert!(!seen.contains("hi"), "{seen}");
+
+    // Voice and op each lift it, as long as they last.
+    for rank in ['v', 'o'] {
+        reply(&mut op, &format!("MODE #c +{rank} eve")).await;
+        assert!(!reply(&mut eve, "PRIVMSG #c :now").await.contains(" 404 "));
+        assert!(op.sync().await.contains("PRIVMSG #c :now"), "{rank}");
+        reply(&mut op, &format!("MODE #c -{rank} eve")).await;
+        assert!(reply(&mut eve, "PRIVMSG #c :now").await.contains(" 404 "));
+    }
+    // It takes nothing away from the other rules.
+    reply(&mut op, "MODE #c +m").await;
+    let refused = reply(&mut bob, "PRIVMSG #c :hi").await;
+    assert!(refused.contains(" 404 bob #c :Cannot send to channel (+m)"));
+    reply(&mut op, "MODE #c -m+b ~a:bob").await;
+    let refused = reply(&mut bob, "PRIVMSG #c :hi").await;
+    assert!(refused.contains(" 404 bob #c :Cannot send to channel (+b)"));
+
+    // From the login on, without joining again.
+    sasl_as(&mut eve, "eve", pw("secret")).await;
+    assert!(!reply(&mut eve, "PRIVMSG #c :hi").await.contains(" 404 "));
+
+    // Outside of a channel without `+n`, too.
+    reply(&mut op, "MODE #c -n").await;
+    let mut dan = client(&ctx, 13803, "dan", "", &[]).await;
+    assert!(reply(&mut dan, "PRIVMSG #c :hi").await.contains(" 404 "));
+    reply(&mut eve, "PART #c").await;
+    assert!(!reply(&mut eve, "PRIVMSG #c :hi").await.contains(" 404 "));
+    reply(&mut op, "MODE #c -M").await;
+    assert!(!reply(&mut dan, "PRIVMSG #c :hi").await.contains(" 404 "));
+}
+
+/// Who may not speak under `+M` starts no call, and only listens in one.
+#[tokio::test]
+async fn who_needs_an_account_to_speak_listens_in_calls() {
+    let ctx = group_calls_context();
+    let mut config = ctx.server.calls.config();
+    config.start_level = ferrixd::config::ChannelLevel::Member;
+    config.require_account = false;
+    ctx.server.calls.set_config(config);
+    let caps = "message-tags standard-replies ferrix.chat/calls";
+    let mut op = client(&ctx, 13804, "opal", caps, &["#room"]).await;
+    reply(&mut op, "MODE #room +M").await;
+    let mut alice = Conn::spawn(ctx.clone(), 13805);
+    tagged_login(&mut alice, "alice").await;
+    reply(&mut alice, "JOIN #room").await;
+    let mut eve = client(&ctx, 13806, "eve", caps, &["#room"]).await;
+    let refused = reply(&mut eve, "CALL START #room").await;
+    assert!(refused.contains("FAIL CALL NOT_PERMITTED"), "{refused}");
+
+    alice.send("CALL START #room").await;
+    let started = eve.expect("CALL STARTED #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    let mut joins = async |conn: &mut Conn, nick: &str| {
+        conn.send(&format!("CALL JOIN {id}")).await;
+        conn.expect("CALL JOINED").await;
+        let event = alice.expect(&format!("{nick} JOIN")).await;
+        event.lines().last().unwrap().to_owned()
+    };
+    let line = joins(&mut eve, "eve").await;
+    assert!(line.contains("muted=yes"), "{line}");
+    let line = joins(&mut op, "opal").await;
+    assert!(line.contains("muted=no"), "{line}");
+}
+
+/// `+c`: a message with a color code is refused, with an answer also to a
+/// `NOTICE`. Other formatting is not affected.
+#[tokio::test]
+async fn a_channel_can_refuse_colors() {
+    let ctx = test_context();
+    let caps = "batch draft/multiline message-tags draft/named-modes";
+    let mut op = client(&ctx, 13810, "opal", caps, &["#c"]).await;
+    let mut bob = client(&ctx, 13811, "bob", caps, &["#c", "#other"]).await;
+    let changed = reply(&mut op, "PROP #c +obsidianirc/nocolor").await;
+    assert!(
+        changed.contains(" PROP #c +obsidianirc/nocolor\r\n"),
+        "{changed}"
+    );
+    bob.sync().await;
+
+    let refusal =
+        |nick: &str| format!(" 404 {nick} #c :Cannot send to channel (+c: no color codes)");
+    for command in ["PRIVMSG #c", "NOTICE #c", "PRIVMSG @#c", "NOTICE @#c"] {
+        for text in [
+            "\x0304red",
+            "red at the \x034,12end",
+            "\x04ff0000exactly red",
+            "\x03",
+            "\x02bold\x02 and \x0304red",
+            "\x01ACTION is \x0304red\x01",
+        ] {
+            let refused = reply(&mut bob, &format!("{command} :{text}")).await;
+            assert_eq!(refused.matches(&refusal("bob")).count(), 1, "{refused}");
+        }
+        // Behind the first line of a batch. The whole batch is refused, once.
+        let (verb, target) = command.split_once(' ').unwrap();
+        bob.send(&format!("BATCH +1 draft/multiline {target}"))
+            .await;
+        bob.send(&format!("@batch=1 {verb} {target} :plain")).await;
+        bob.send(&format!("@batch=1 {verb} {target} :\x0304red"))
+            .await;
+        bob.send("BATCH -1").await;
+        let refused = bob.sync().await;
+        assert_eq!(refused.matches(&refusal("bob")).count(), 1, "{refused}");
+    }
+    let seen = op.sync().await;
+    assert!(!seen.contains("bob"), "{seen}");
+    // An operator is held to it, too.
+    let refused = reply(&mut op, "PRIVMSG #c :\x0304red").await;
+    assert!(refused.contains(&refusal("opal")), "{refused}");
+
+    // Bold, italic, underline, strikethrough, fixed width, reverse, reset;
+    // and a color that is only named.
+    for text in [
+        "plain",
+        "\x02b\x02 \x1di\x1d \x1fu\x1f \x1es\x1e \x11m\x11 \x16r\x16 \x0f.",
+        "^C04 \\x0304 #ff0000",
+    ] {
+        for command in ["PRIVMSG", "NOTICE"] {
+            let answer = reply(&mut bob, &format!("{command} #c :{text}")).await;
+            assert!(!answer.contains(" 404 "), "{answer}");
+            let seen = op.sync().await;
+            assert!(
+                seen.contains(&format!("{command} #c :{text}\r\n")),
+                "{seen}"
+            );
+        }
+    }
+    // Only in this channel, and only as long as it is set.
+    for line in ["PRIVMSG #other :\x0304red", "PRIVMSG opal :\x0304red"] {
+        assert!(!reply(&mut bob, line).await.contains(" 404 "), "{line}");
+    }
+    // Another reason still answers no NOTICE.
+    reply(&mut op, "MODE #c +m").await;
+    let answer = reply(&mut bob, "NOTICE #c :\x0304red").await;
+    assert!(!answer.contains(" 404 "), "{answer}");
+    reply(&mut op, "MODE #c -mc").await;
+    let answer = reply(&mut bob, "PRIVMSG #c :\x0304red").await;
+    assert!(!answer.contains(" 404 "), "{answer}");
+    op.expect("PRIVMSG #c :\x0304red").await;
+}
+
+/// What the server cannot read it does not judge, whatever stands in the text
+/// next to it, which nobody gets.
+#[tokio::test]
+async fn no_colors_lets_encrypted_messages_through() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 13812, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 13813, "bob", "phone").await;
+    reply(&mut a, "JOIN #room").await;
+    reply(&mut b, "JOIN #room").await;
+    reply(&mut a, "MODE #room +c").await;
+    let sealed = ciphertext("room");
+    b.send(&format!(
+        "@+ferrix.chat/e2ee={sealed} PRIVMSG #room :\x0304red"
+    ))
+    .await;
+    let got = a.expect("PRIVMSG #room").await;
+    assert!(got.contains(&sealed) && !got.contains('\x03'), "{got}");
+}
+
+/// `+R`: private messages only from people with an account, and from
+/// operators. Whoever is refused is told so, also after a `NOTICE`.
+#[tokio::test]
+async fn private_messages_can_need_an_account() {
+    let ctx = test_context_with_oper("root", pw("pw"));
+    for account in ["bob", "eve"] {
+        ctx.server.accounts.set_password(account, pw("pw")).unwrap();
+    }
+    let caps = "batch draft/multiline message-tags echo-message draft/chathistory";
+    let named = format!("{caps} draft/named-modes");
+    let mut zed = client(&ctx, 13820, "zed", &named, &["#c"]).await;
+    let changed = reply(&mut zed, "PROP zed +obsidianirc/regonlymsg").await;
+    assert!(
+        changed.contains(" PROP zed +obsidianirc/regonlymsg\r\n"),
+        "{changed}"
+    );
+    assert!(
+        reply(&mut zed, "MODE zed")
+            .await
+            .contains(" 221 zed +R\r\n")
+    );
+    // Setting it again changes nothing.
+    assert!(!reply(&mut zed, "MODE zed +R").await.contains("zed +"));
+
+    let mut eve = client(&ctx, 13821, "eve", &format!("{caps} sasl"), &["#c"]).await;
+    zed.sync().await;
+    let refusal = " 486 eve zed :You need an account to send private messages to this user\r\n";
+    for line in [
+        "PRIVMSG zed :psst",
+        "NOTICE zed :psst",
+        "PRIVMSG ZED :\x01VERSION\x01",
+        "@+typing=active TAGMSG zed",
+        "@+draft/react=x;+draft/reply=m1 TAGMSG zed",
+    ] {
+        let refused = reply(&mut eve, line).await;
+        let refusal = refusal.replace("zed", if line.contains("ZED") { "ZED" } else { "zed" });
+        assert_eq!(refused.matches(&refusal).count(), 1, "{line}: {refused}");
+        assert!(!refused.contains(":eve!"), "{line}: {refused}");
+    }
+    for verb in ["PRIVMSG", "NOTICE"] {
+        eve.send("BATCH +1 draft/multiline zed").await;
+        eve.send(&format!("@batch=1 {verb} zed :psst")).await;
+        eve.send(&format!("@batch=1 {verb} zed :hey")).await;
+        eve.send("BATCH -1").await;
+        let refused = eve.sync().await;
+        assert_eq!(refused.matches(refusal).count(), 1, "{refused}");
+        assert!(!refused.contains(":eve!"), "{refused}");
+    }
+    let seen = zed.sync().await;
+    assert!(!seen.contains(":eve!"), "{seen}");
+    // Nor is it in what either of them reads later.
+    for (conn, other) in [(&mut zed, "eve"), (&mut eve, "zed")] {
+        let old = reply(conn, &format!("CHATHISTORY LATEST {other} * 10")).await;
+        assert!(!old.contains("psst") && !old.contains("hey"), "{old}");
+    }
+
+    // Channels are not private messages, and an invitation is none either.
+    assert!(!reply(&mut eve, "PRIVMSG #c :hello").await.contains(" 486 "));
+    zed.expect("PRIVMSG #c :hello").await;
+    // Zed can write to a guest, who still cannot answer.
+    reply(&mut zed, "PRIVMSG eve :hello").await;
+    eve.expect("PRIVMSG eve :hello").await;
+    assert!(reply(&mut eve, "PRIVMSG zed :hi").await.contains(refusal));
+    // To oneself, without an account.
+    reply(&mut eve, "MODE eve +R").await;
+    let note = reply(&mut eve, "PRIVMSG eve :a note").await;
+    assert!(
+        note.contains("PRIVMSG eve :a note") && !note.contains(" 486 "),
+        "{note}"
+    );
+
+    // With an account; as an operator, for as long as one is it.
+    let mut bob = Conn::spawn(ctx.clone(), 13822);
+    sasl_register_caps(&mut bob, "bob", pw("pw"), caps).await;
+    let mut root = client(&ctx, 13823, "rooty", caps, &[]).await;
+    reply(&mut root, &format!("OPER root {}", pw("pw"))).await;
+    for (conn, nick) in [(&mut bob, "bob"), (&mut root, "rooty")] {
+        for line in ["PRIVMSG zed :hi", "@+typing=active TAGMSG zed"] {
+            assert!(!reply(conn, line).await.contains(" 486 "), "{nick}");
+            let command = line.rsplit_once(" zed").unwrap().0;
+            let command = command.rsplit(' ').next().unwrap();
+            zed.expect(&format!(":{nick}!~{nick}@127.0.0.1 {command} zed"))
+                .await;
+        }
+    }
+    reply(&mut root, "MODE rooty -o").await;
+    assert!(reply(&mut root, "PRIVMSG zed :hi").await.contains(" 486 "));
+    // From the login on.
+    sasl_as(&mut eve, "eve", pw("pw")).await;
+    assert!(!reply(&mut eve, "PRIVMSG zed :hi").await.contains(" 486 "));
+    zed.expect("PRIVMSG zed :hi").await;
+    // And everybody without the mode.
+    reply(&mut zed, "MODE zed -R").await;
+    assert!(reply(&mut zed, "MODE zed").await.contains(" 221 zed +\r\n"));
+    assert!(!reply(&mut root, "PRIVMSG zed :hi").await.contains(" 486 "));
+}
+
+/// A service and the bot of a plugin have no account, but belong to the
+/// server: `+R` does not hold them back.
+#[tokio::test]
+async fn services_and_plugin_bots_reach_who_wants_accounts_only() {
+    // Answers a private message to its bot.
+    let wat = r#"(module
+      (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "{\22target\22:\22zed\22,\22text\22:\22beep\22}")
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_bot_message") (param i32 i32) (result i32)
+        (call $say (i32.const 0) (i32.const 30))))"#;
+    let ctx = context_with_service();
+    ctx.server.attach_plugins(plugin_host("guard", wat));
+    let world: std::sync::Arc<dyn ferrixd::plugin::WorldView> = ctx.server.clone();
+    ctx.server
+        .plugins()
+        .unwrap()
+        .set_world(std::sync::Arc::downgrade(&world));
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "guard",
+        &ferrixd::config::BotConfig {
+            nick: "warden".to_owned(),
+            realname: "Guard".to_owned(),
+            channels: Vec::new(),
+            reconnect: false,
+            offered_in: Vec::new(),
+        },
+    );
+    wait_for("the bot", || {
+        ctx.server.bots.is_up("guard") && ctx.server.find_client("warden").is_some()
+    })
+    .await;
+    let mut zed = client(&ctx, 13824, "zed", "", &[]).await;
+    reply(&mut zed, "MODE zed +R").await;
+    zed.send("PRIVMSG warden :hello").await;
+    let answer = zed.expect("beep").await;
+    assert!(answer.contains(":warden!"), "{answer}");
+    let mut stats = Conn::spawn(ctx.clone(), 13825);
+    stats.send("PASS svcpw").await;
+    stats.send("SERVICE stats * * 0 0 :Statistics").await;
+    stats.expect(" 383 ").await;
+    stats.send("NOTICE zed :up 3 days").await;
+    zed.expect("up 3 days").await;
+}
+
+/// `+R` holds back calls as well, also where guests may call. Who has the
+/// mode can still call a guest.
+#[tokio::test]
+async fn guests_do_not_ring_who_wants_accounts_only() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("regonly").await;
+    for node in [&hub, &leaf] {
+        let mut config = node.server.calls.config();
+        config.require_account = false;
+        config.start_level = ferrixd::config::ChannelLevel::Member;
+        node.server.calls.set_config(config);
+    }
+    let caps = "message-tags standard-replies ferrix.chat/calls";
+    let mut zed = client(&hub_ctx, 13826, "zed", caps, &["#room"]).await;
+    reply(&mut zed, "MODE zed +R").await;
+    let mut near = client(&hub_ctx, 13827, "near", caps, &["#room"]).await;
+    let mut far = client(&leaf_ctx, 13828, "far", caps, &["#room"]).await;
+    wait_for("the leaf to know the mode", || {
+        leaf.server
+            .find_remote_user("zed")
+            .is_some_and(|u| u.only_accounts)
+            && hub.server.find_remote_user("far").is_some()
+    })
+    .await;
+    let frame = |kind: &str, id: &str, to: &str| {
+        format!(
+            "@+ferrix.chat/call={kind};+ferrix.chat/call-id={id};+ferrix.chat/call-data=eA TAGMSG {to}"
+        )
+    };
+    for (conn, id) in [(&mut near, "n1"), (&mut far, "f1")] {
+        let refused = reply(conn, &frame("offer", id, "zed")).await;
+        assert!(
+            refused.contains(&format!("FAIL TAGMSG ACCOUNT_REQUIRED zed {id} ")),
+            "{refused}"
+        );
+    }
+    // Into a call of the channel.
+    let started = reply(&mut near, "CALL START #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    let refused = reply(&mut near, &format!("CALL INVITE {id} zed")).await;
+    assert!(
+        refused.contains("FAIL CALL ACCOUNT_REQUIRED INVITE"),
+        "{refused}"
+    );
+    wait_for("the leaf to know the call", || {
+        leaf.server.calls.group(&id).is_some()
+    })
+    .await;
+    far.send(&format!("CALL JOIN {id}")).await;
+    far.expect("CALL JOINED").await;
+    let refused = reply(&mut far, &format!("CALL INVITE {id} zed")).await;
+    assert!(
+        refused.contains("FAIL CALL ACCOUNT_REQUIRED INVITE"),
+        "{refused}"
+    );
+    let seen = zed.sync().await;
+    assert!(
+        !seen.contains("call=offer") && !seen.contains("CALL INVITE"),
+        "{seen}"
+    );
+
+    // The answer of a guest is part of a call that zed made.
+    for (conn, nick, id) in [(&mut near, "near", "z1"), (&mut far, "far", "z2")] {
+        zed.send(&frame("offer", id, nick)).await;
+        conn.expect(&format!("call-id={id}")).await;
+        conn.send(&frame("answer", id, "zed")).await;
+        let answer = zed.expect("+ferrix.chat/call=answer").await;
+        assert!(answer.contains(&format!("call-id={id}")), "{answer}");
+        zed.send(&frame("hangup", id, nick)).await;
+        conn.expect("+ferrix.chat/call=hangup").await;
+    }
+
+    // A call that rang before the mode goes on: it can be hung up.
+    let leaf = &leaf;
+    let far_knows = |only_accounts: bool| {
+        wait_for("the leaf to know the mode", move || {
+            let zed = leaf.server.find_remote_user("zed");
+            zed.is_some_and(|u| u.only_accounts == only_accounts)
+        })
+    };
+    reply(&mut zed, "MODE zed -R").await;
+    far_knows(false).await;
+    for (conn, id) in [(&mut near, "n2"), (&mut far, "f2")] {
+        conn.send(&frame("offer", id, "zed")).await;
+        zed.expect(&format!("call-id={id}")).await;
+    }
+    reply(&mut zed, "MODE zed +R").await;
+    far_knows(true).await;
+    for (conn, id) in [(&mut near, "n2"), (&mut far, "f2")] {
+        conn.send(&frame("hangup", id, "zed")).await;
+        let end = zed.expect("+ferrix.chat/call=hangup").await;
+        assert!(end.contains(&format!("call-id={id}")), "{end}");
+    }
+    // A call that only the other server knows, as after a restart of this one.
+    let sent = reply(&mut far, &frame("candidate", "old1", "zed")).await;
+    assert!(!sent.contains(" 486 ") && !sent.contains("FAIL"), "{sent}");
 }
 
 /// How the list of a channel shows `mask` with an end in `secs` seconds. A

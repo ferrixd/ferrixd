@@ -70,6 +70,9 @@ them** knows it. A server in between that does not know a frame drops it.
 | Multi-line messages as one message | 1.9.1 | every line arrives as a message of its own |
 | Agreement after a netsplit in all cases | 1.12 | see below |
 | Mutes (`+b ~m:`) and no CTCP (`+C`) | 1.15 | users of an older server are not held to them. It passes both on, but does not remember `+C`: a server that links to it later is not told |
+| Speaking with an account only (`+M`) | 1.17 | users of an older server are not held to it. It passes the mode on, but does not remember it: a server that links to it later is not told |
+| No color codes (`+c`) | 1.17 | users of an older server are not held to it. It passes the mode on, but does not remember it: a server that links to it later is not told |
+| Private messages from people with an account only (`+R`) | 1.17 on the server of whoever sets it | its guests get a notice instead of `486`, and calls from them count as unavailable. If it stands between two newer servers, a plugin bot can count as a guest for the one that linked last |
 | Bans, mutes and exceptions with an end (`~t:`) | 1.17 | users of an older server are not held to them. It passes them on and keeps them until a newer server lifts them at their end |
 | Member limit over the whole network, invitations that lift it | 1.15 | an older server counts its own users only, and an invitation does not lift the limit for its users |
 | The end of a G-Line | 1.16 | the ban stays until the server it was set on lifts it over the link |
@@ -119,14 +122,14 @@ solanum publishes no releases, so a commit is pinned
 | Feature | ferrixd → TS6 | TS6 → ferrixd | Notes |
 | --- | --- | --- | --- |
 | Users: nick, user, host, realname | ✅ | ✅ | user names are cut to 10 characters and hosts to 63; characters TS6 refuses are replaced |
-| User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side. solanum treats an operator of another server as one without a privilege set |
+| User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side. Our `+R` holds for TS6 users, too: they get a notice. solanum treats an operator of another server as one without a privilege set |
 | Accounts (login and logout) | ✅ | ✅ | |
 | Away, nick changes, host changes, quits, kills | ✅ | ✅ | solanum tells who is away at link-up only with `burst_away = yes` |
 | Channels, `@`/`+` status, creation time | ✅ | ✅ | `#` channels only |
 | Channel modes `+imnpst`, `+k`, `+l` | ✅ | ✅ | keys of up to 23 characters |
 | No CTCP (`+C`) | ✅ | ✅ | solanum applies it only with its `extensions/chm_noctcp` module loaded |
 | Mutes | ✅ | ✅ | `+b ~m:mask` here is `+q mask` there; `+e ~m:mask` does not cross, as solanum has no exception from quiets alone |
-| Other channel modes | ❌ | ❌ | not enforced on the other side (solanum's `+r`, `+z`, `+f`, `+j`, …) |
+| Other channel modes | ❌ | ❌ | not enforced on the other side (our `+M` and `+c`, solanum's `+r`, `+z`, `+f`, `+j`, …) |
 | Ban, exception and invite lists | ✅ | ✅ | the account ban `~a:name` is `$a:name` there, which solanum applies only with its `extensions/extb_account` module loaded; other extended bans do not cross. An entry with an end (`~t:`) is an ordinary one there, and we lift it at its end. If the servers are not linked at that time, it stays on the TS6 server and comes back from there without an end |
 | Topics with setter and time | ✅ | ✅ | solanum cuts them to 390 bytes |
 | `PRIVMSG`, `NOTICE`, `@#channel` | ✅ | ✅ | the far side gives them its own `msgid` and time |
