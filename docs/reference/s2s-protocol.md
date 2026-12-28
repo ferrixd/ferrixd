@@ -102,7 +102,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SPART <channel> <uid> :<reason>` | leave |
 | `SKICK <channel> <source> <target> :<reason>` | kick, attributed |
 | `STOPIC <channel> <source> <setby> <setat> :<text>` | topic with provenance |
-| `SMODE <channel> <source> <ts> <flags> [args…]` | mode change (o/v args are UIDs); modes from a *younger* view of the channel are ignored. List entries with an end carry it in the mask: `~t:2027-01-31T18:00:00Z:<mask>`. Of two ends for one mask the later one stays |
+| `SMODE <channel> <source> <ts> <flags> [args…]` | mode change (o/v args are UIDs); modes from a *younger* view of the channel are ignored. List entries with an end carry it in the mask: `~t:2027-01-31T18:00:00Z:<mask>`. Of two ends for one mask the later one stays. One more argument, `*`, says that [nobody has set](#emptied-channels) the `n` and `t` in it |
 | `SUMODE <uid> <flags>` | user modes: `+o`, `+i`, `+B`, `+R` (private messages from accounts only), and `+S`, which no client can see or set: the user is the bot of a plugin of its server. Unknown letters are ignored |
 | `SKNOCK <source> <channel> :<mask>` | a knock on an invite-only channel, delivered to that channel's ops on every server |
 | `SINVITE <source> <target> <channel>` | cross-server invitation, routed toward the target's server, which records the pending invite and notifies the target |
@@ -273,8 +273,21 @@ server may have joined it just before hearing of that. Since 1.17:
 - A new channel of the same name gets a later timestamp than the dropped one,
   even within the same second. So it is the younger one if the old one lives on.
 - A server that finds its own channel to be the younger one, outside a burst,
-  starts over with `+nt`, as the older channel did, and restates that to the
-  peer, which may have dropped its own by then.
+  by an `SJOIN` or an `SMODE`, gives it up. If it has dropped the older channel,
+  it restores that as above. Otherwise it starts over with `+nt`, as the older
+  channel did, and restates that to the peer, which may have dropped its own by
+  then.
+- A server that gets an `SJOIN` for a younger channel than its own, outside a
+  burst, restates its own to the peer, for the same reason. It passes the
+  `SJOIN` on with the timestamp of the older channel and without status.
+- `+n` and `+t` that nobody has set are restated with one more argument than the
+  modes take, a `*`: `SMODE #channel * <ts> +nt *`. Such an `n` or `t` changes
+  nothing where the channel exists: somebody there may have cleared it. A server
+  before 1.17 does not know the argument and sets them.
+
+An `STOPIC` has no timestamp. If a channel is dropped and made anew several times
+within a moment, a topic from an older one can still end up on some of the
+servers only, until somebody sets the next.
 
 ## Crossing changes
 

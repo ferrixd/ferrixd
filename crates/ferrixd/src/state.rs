@@ -39,10 +39,20 @@ use crate::wire::Line;
 /// Seconds since the Unix epoch, or 0 if the clock is before it.
 #[must_use]
 pub fn now_unix() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_CLOCK.get() {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`now_unix`] says on this thread, if a test sets the time.
+    pub(crate) static TEST_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Drain phases (`Server::drain_status`).
@@ -9491,9 +9501,12 @@ impl Server {
         self.reaped.lock().forget_old();
     }
 
-    /// A user of peer `sid` has joined a channel created at `ts`, older than
-    /// what we had (created at `before`, 0 if we had none), and not in a
-    /// burst, which says all there is to say about it. Either everybody left
+    /// A user of peer `sid` has joined a channel created at `ts`, of another
+    /// age than what we had (created at `before`, 0 if we had none), and not in
+    /// a burst, which says all there is to say about it. If ours is older, the
+    /// peer is told so: it may have dropped that one and made its own anew.
+    ///
+    /// If theirs is older, either everybody left
     /// it here while that user's `JOIN` was on its way: then it was never
     /// empty, and we have what it was, which nobody else may know to be
     /// missing here. Or two servers created it at the same time: then it is
@@ -9501,7 +9514,7 @@ impl Server {
     /// for a younger one since. Both ways the peer is told what we have now,
     /// and merges it. Call in the ordered step that added the user.
     pub fn settle_older_channel(&self, sid: &str, channel_name: &str, before: u64, ts: u64) {
-        if ts == 0 || (before != 0 && before <= ts) {
+        if ts == 0 || before == ts {
             return;
         }
         let Some(link) = self.links.get(sid).map(|l| l.clone()) else {
@@ -9511,6 +9524,16 @@ impl Server {
             return;
         }
         let folded = self.fold(channel_name);
+        if before != 0 && before < ts {
+            // The peer may have dropped the older one, which we still have.
+            if let Some(channel) = self.find_channel(&folded) {
+                let state = channel_state(&channel.data.lock());
+                for msg in state {
+                    link.send(msg.to_line());
+                }
+            }
+            return;
+        }
         let reaped = self.reaped.lock().take(&folded, ts);
         let revived = reaped.is_some();
         for msg in reaped.map(|old| old.state).unwrap_or_default() {
@@ -9523,6 +9546,9 @@ impl Server {
                 } => self.remote_topic(channel_name, "*", &set_by, set_at, &text),
                 crate::s2s::LinkMessage::Smode { flags, args, .. } => {
                     self.remote_mode(channel_name, "*", ts, &flags, &args);
+                    if crate::crossing::without_defaults(&flags, &args).is_some() {
+                        self.leave_defaults_untouched(channel_name);
+                    }
                 }
                 _ => {}
             }
@@ -9531,8 +9557,10 @@ impl Server {
             if before == 0 {
                 return;
             }
-            // Ours was wiped: the other one began with these, too.
+            // Ours was wiped: the other one began with these, too. What
+            // became of them there is on its way, or the peer knows it.
             self.remote_mode(channel_name, "*", ts, "+nt", &[]);
+            self.leave_defaults_untouched(channel_name);
         }
         let Some(channel) = self.find_channel(&folded) else {
             return;
@@ -9544,6 +9572,26 @@ impl Server {
             } else {
                 link.send(msg.to_line());
             }
+        }
+    }
+
+    /// Peer `sid` says something of a channel created at `ts`, by which ours of
+    /// that name may be a younger one: see [`Self::settle_older_channel`].
+    /// Call in the ordered step that applies it, before that.
+    pub fn give_way_to_older_channel(&self, sid: &str, channel_name: &str, ts: u64) {
+        let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
+            return;
+        };
+        let before = channel.data.lock().created_at;
+        if ts < before {
+            self.settle_older_channel(sid, channel_name, before, ts);
+        }
+    }
+
+    /// Nobody has set the `+nt` a channel has.
+    fn leave_defaults_untouched(&self, channel_name: &str) {
+        if let Some(channel) = self.find_channel(&self.fold(channel_name)) {
+            channel.data.lock().untouched_defaults = true;
         }
     }
 
@@ -13375,8 +13423,11 @@ fn channel_state(d: &ChannelData) -> Vec<LinkMessage> {
             text: topic.text.clone(),
         });
     }
-    let (mut flags, args) = d.modes.render(true);
+    let (mut flags, mut args) = d.modes.render(true);
     flags.push_str(&cleared_default_modes(&d.name, &d.modes));
+    if d.untouched_defaults {
+        args.push(crate::crossing::DEFAULTS.to_owned());
+    }
     messages.push(LinkMessage::Smode {
         channel: d.name.clone(),
         source: "*".to_owned(),
@@ -13423,6 +13474,9 @@ struct ReapedChannels {
 impl ReapedChannels {
     /// Remember one more, and forget the oldest ones if there are too many.
     fn add(&mut self, reaped: Reaped) {
+        // The same channel again, which came back in the meantime: a registered
+        // one keeps its age.
+        self.take(&reaped.folded, reaped.created_at);
         let mut same = self
             .channels
             .iter()

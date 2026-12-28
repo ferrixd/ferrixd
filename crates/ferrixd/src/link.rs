@@ -34,6 +34,10 @@ use crate::state::{
 use crate::ts6::{self, Ts6In, UidMapper};
 use crate::wire::Line;
 
+#[cfg(test)]
+#[path = "link_order.rs"]
+mod link_order;
+
 const LINK_MAX_LINE: usize = crate::state::LINK_LINE_LIMIT;
 
 /// Parse budgets for link lines. A relayed line carries a client's whole
@@ -880,7 +884,19 @@ where
                         let before = server.channel_ts(&channel);
                         let created =
                             server.remote_join(&channel, &uid, MemberPrefix { op, voice }, ts);
-                        server.forward_to_links(peer_sid, &raw);
+                        if before != 0 && before < ts {
+                            // They are in the older channel now, without status.
+                            let join = LinkMessage::Sjoin {
+                                channel: channel.clone(),
+                                uid: uid.clone(),
+                                op: false,
+                                voice: false,
+                                ts: before,
+                            };
+                            server.forward_to_links(peer_sid, &join.to_line());
+                        } else {
+                            server.forward_to_links(peer_sid, &raw);
+                        }
                         server.settle_older_channel(peer_sid, &channel, before, ts);
                         if let Some(channel) = &created {
                             server.propagate_created_channel(channel, Some(peer_sid));
@@ -976,13 +992,19 @@ where
                         continue;
                     }
                     server.relay_ordered(|| {
-                        let outcome =
-                            server.remote_burst_mode(peer_sid, &channel, ts, &flags, &args);
+                        server.give_way_to_older_channel(peer_sid, &channel, ts);
+                        let set = crate::crossing::without_defaults(&flags, &args);
+                        let (flags, args) = match &set {
+                            Some((flags, args)) => (flags.as_str(), *args),
+                            None => (flags.as_str(), args.as_slice()),
+                        };
+                        let outcome = server.remote_burst_mode(peer_sid, &channel, ts, flags, args);
                         relay_burst(server, peer_sid, outcome, &raw);
                         server.settle_crossed(peer_sid, &channel, changes, true);
                     });
                 } else if link_source_authorized(server, peer_sid, &source) {
                     server.relay_ordered(|| {
+                        server.give_way_to_older_channel(peer_sid, &channel, ts);
                         match server.without_ended(&channel, &flags, &args) {
                             None => {
                                 server.remote_mode(&channel, &source, ts, &flags, &args);
@@ -2713,7 +2735,7 @@ mod tests {
             let told = drained(&mut peer);
             let restated = told
                 .iter()
-                .any(|l| l.starts_with("SMODE #c * 90 +") && l.ends_with("k key"));
+                .any(|l| l.starts_with("SMODE #c * 90 +") && l.ends_with("k key *"));
             assert_eq!(restated, !seen, "{lost}: {told:?}");
             // Nobody is left in this one but the user who goes.
             assert!(!told.iter().any(|l| l.contains("#alone")), "{told:?}");
@@ -2820,7 +2842,142 @@ mod tests {
             state_of_c(&server),
             "100 +nt [] [] None [\"3DD1\", \"@2BB1\"]"
         );
-        assert_eq!(drained(&mut peer)[0], "SMODE #c * 100 +nt");
+        // Nobody has set these.
+        assert_eq!(drained(&mut peer)[0], "SMODE #c * 100 +nt *");
+    }
+
+    /// `#c`, registered here, was dropped while somebody joined a new one of
+    /// that name elsewhere, which comes back from the registration. Then a
+    /// peer says that the first one lives on there. It is what it was, and so
+    /// is its registration.
+    #[tokio::test]
+    async fn a_registered_channel_gives_way_to_what_it_was() {
+        for older in [
+            "SMODE #c * 100 +nt *",
+            "SMODE #c * 100 +",
+            "SMODE #c 3DD2 100 +v 3DD2",
+            "SJOIN #c 3DD1 - 100",
+        ] {
+            let server = test_server();
+            let _near = linked(&server, "2BB").await;
+            let mut far = linked(&server, "3DD").await;
+            feed(&server, "2BB", "SJOIN #c 2BB1 o 100").await;
+            assert!(server.register_channel("#c", "alice"));
+            feed(
+                &server,
+                "2BB",
+                "SMODE #c 2BB1 100 +ms-nt\nSMODE #c 2BB1 100 +b *!*@x\nSPART #c 2BB1 :bye",
+            )
+            .await;
+            assert_eq!(state_of_c(&server), "none");
+            feed(&server, "3DD", "SJOIN #c 3DD2 o 105").await;
+            assert_eq!(
+                state_of_c(&server),
+                "105 +ms [] [\"*!*@x\"] None [\"3DD2\"]"
+            );
+            drained(&mut far);
+            feed(&server, "3DD", older).await;
+            let state = state_of_c(&server);
+            assert!(
+                state.starts_with("100 +ms [] [\"*!*@x\"] None "),
+                "{older}: {state}"
+            );
+            let saved = server.channel_registration("#c").unwrap();
+            assert_eq!((saved.created_at, saved.lists.bans.len()), (100, 1));
+            // Who dropped it, too, gets it back from us.
+            let told = drained(&mut far);
+            for line in ["SMODE #c * 100 +ms-nt", "SMODE #c * 100 +b *!*@x"] {
+                assert!(told.iter().any(|l| l == line), "{older}: {told:?}");
+            }
+        }
+    }
+
+    /// A channel that came back and was dropped again is remembered as it was
+    /// the last time.
+    #[tokio::test]
+    async fn a_channel_dropped_twice_comes_back_as_it_was_last() {
+        let server = test_server();
+        let _peer = linked(&server, "2BB").await;
+        let _far = linked(&server, "3DD").await;
+        feed(&server, "2BB", "SJOIN #c 2BB1 o 100").await;
+        assert!(server.register_channel("#c", "alice"));
+        feed(&server, "2BB", "SPART #c 2BB1 :bye").await;
+        {
+            // Somebody here is back for a moment.
+            let (_channel, created, _guard) = server.begin_join("#c", "#c");
+            assert!(created);
+            feed(&server, "2BB", "SMODE #c irc.2bb 100 +m-nt").await;
+        }
+        assert_eq!(state_of_c(&server), "none");
+        feed(&server, "3DD", "SJOIN #c 3DD1 - 100").await;
+        assert_eq!(state_of_c(&server), "100 +m [] [] None [\"3DD1\"]");
+    }
+
+    /// Somebody joins a channel the peer has just made, which is older here.
+    /// The next servers hear of the older one alone, and the peer, which may
+    /// have dropped it by now, that it lives on.
+    #[tokio::test]
+    async fn a_younger_channel_is_told_of_the_older() {
+        let server = test_server();
+        let mut peer = linked(&server, "2BB").await;
+        let mut far = linked(&server, "3DD").await;
+        feed(
+            &server,
+            "3DD",
+            "SJOIN #c 3DD1 o 100\nSMODE #c 3DD1 100 +m-n",
+        )
+        .await;
+        drained(&mut peer);
+        drained(&mut far);
+        feed(&server, "2BB", "SJOIN #c 2BB1 o 101").await;
+        assert_eq!(drained(&mut far)[0], "SJOIN #c 2BB1 - 100");
+        assert_eq!(drained(&mut peer)[0], "SMODE #c * 100 +mt-n");
+        // Of the same age: nothing to say.
+        feed(&server, "2BB", "SJOIN #c 2BB2 o 100").await;
+        assert_eq!(drained(&mut far)[0], "SJOIN #c 2BB2 o 100");
+        assert_eq!(drained(&mut peer), Vec::<String>::new());
+    }
+
+    /// Nobody had set the `+nt` of a dropped channel, so it is still no choice
+    /// when the channel comes back.
+    #[tokio::test]
+    async fn defaults_of_a_channel_that_comes_back_give_way() {
+        for (set, left) in [("", "+m"), ("SMODE #c 2BB1 100 +nt", "+mnt")] {
+            let server = test_server();
+            let _peer = linked(&server, "2BB").await;
+            let _far = linked(&server, "3DD").await;
+            let lines = format!("SJOIN #c 2BB1 o 100\n{set}\nSPART #c 2BB1 :bye");
+            feed(&server, "2BB", &lines).await;
+            assert_eq!(state_of_c(&server), "none");
+            feed(&server, "2BB", "SJOIN #c 2BB1 - 100").await;
+            feed(&server, "3DD", "SJOIN #c 3DD1 - 100\nSMODE #c * 100 +m-nt").await;
+            let state = state_of_c(&server);
+            assert!(state.starts_with(&format!("100 {left} ")), "{set}: {state}");
+        }
+    }
+
+    /// The `+nt` nobody has set gives way to what somebody has.
+    #[tokio::test]
+    async fn defaults_of_an_older_channel_undo_no_setting() {
+        for (told, left) in [("+nt *", "+m"), ("+ntl 5 *", "+ml"), ("+nt", "+mnt")] {
+            let server = test_server();
+            let _peer = linked(&server, "2BB").await;
+            let mut far = linked(&server, "3DD").await;
+            feed(
+                &server,
+                "3DD",
+                "SJOIN #c 3DD1 o 100\nSMODE #c 3DD1 100 +m-nt",
+            )
+            .await;
+            feed(&server, "2BB", "SJOIN #c 2BB1 - 100").await;
+            drained(&mut far);
+            feed(&server, "2BB", &format!("SMODE #c * 100 {told}")).await;
+            let state = state_of_c(&server);
+            assert!(
+                state.starts_with(&format!("100 {left} ")),
+                "{told}: {state}"
+            );
+        }
     }
 
     /// bob lost a nick collision here, and the peer has not heard of it yet.
