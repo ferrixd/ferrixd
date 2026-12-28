@@ -17772,6 +17772,14 @@ async fn masks_that_do_not_fit_a_line_are_refused() {
             assert!(told.contains(&mask(max - end)), "{told}");
             assert!(sync(zed.sync().await).contains("PROP"));
         }
+        // Of an entry that is not too long, but wrong, the reason fits, too.
+        let wrong = format!("~t:x:{}", mask(max - 5));
+        let told = sync(reply(&mut op, &format!("MODE {channel} +b {wrong}")).await);
+        assert!(
+            told.contains(&format!(" b {wrong} :Invalid end: "))
+                && told.contains(" 5270400 minutes\r\n"),
+            "{told}"
+        );
         // Also for the longest that can be sent, the reason is not cut off.
         let longest = mask(510 - format!("MODE {channel} +b ").len());
         let told = sync(reply(&mut op, &format!("MODE {channel} +b {longest}")).await);
@@ -17812,6 +17820,40 @@ async fn masks_that_do_not_fit_a_line_are_refused() {
         ctx.server.server_mode(channel, "+b", &[mask(max - 1)]);
         assert_eq!(list_masks(&mut op, channel, 'b').await.len(), before + 1);
     }
+}
+
+/// A channel does not get a name that takes so many bytes that a line with an
+/// entry of its lists would be too long.
+#[tokio::test]
+async fn a_new_name_has_to_leave_room_for_the_lists() {
+    let ctx = test_context();
+    let mut op = client(&ctx, 13842, "opal", "standard-replies", &["#c"]).await;
+    let mask = |len: usize| format!("{}!*@*", "x".repeat(len - 4));
+    let long_name = |bytes: usize| format!("#{}{}", "\u{1f980}".repeat(12), "c".repeat(bytes - 49));
+    // One that was too long before does not count.
+    ctx.server.remote_mode("#c", "*", 0, "+b", &[mask(300)]);
+    for list in ['b', 'e', 'I'] {
+        reply(&mut op, &format!("MODE #c +{list} {}", mask(258))).await;
+        assert!(list_masks(&mut op, "#c", list).await.contains(&mask(258)));
+        // 70 bytes leave room for 258, and 71 do not.
+        let name = long_name(71);
+        let told = reply(&mut op, &format!("RENAME #c {name}")).await;
+        assert!(
+            told.contains(&format!("FAIL RENAME CANNOT_RENAME #c {name} :A ban")),
+            "{list}: {told}"
+        );
+        assert!(ctx.server.find_channel(&name).is_none());
+        let name = long_name(70);
+        for (from, to) in [("#c", name.as_str()), (name.as_str(), "#c")] {
+            let told = reply(&mut op, &format!("RENAME {from} {to}")).await;
+            assert!(!told.contains("FAIL"), "{told}");
+            assert!(ctx.server.find_channel(to).is_some());
+        }
+        reply(&mut op, &format!("MODE #c -{list} {}", mask(258))).await;
+    }
+    let name = long_name(71);
+    let told = reply(&mut op, &format!("RENAME #c {name}")).await;
+    assert!(!told.contains("FAIL"), "{told}");
 }
 
 /// The end outlives the server in a registered channel, and also comes while

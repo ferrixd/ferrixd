@@ -14111,6 +14111,17 @@ pub(crate) fn max_list_mask_len(channel: &str) -> usize {
     (crate::cap::MAX_LINE - "\r\n".len()).saturating_sub(around)
 }
 
+/// Whether an entry in a list of the channel `d` would get too long (see
+/// [`max_list_mask_len`]) if its name were `new_name`. One that is too long
+/// already does not count.
+pub(crate) fn name_leaves_no_room(d: &ChannelData, new_name: &str) -> bool {
+    let (now, then) = (max_list_mask_len(&d.name), max_list_mask_len(new_name));
+    [&d.bans, &d.exceptions, &d.invex]
+        .into_iter()
+        .flatten()
+        .any(|entry| (then + 1..=now).contains(&entry.mask.len()))
+}
+
 /// Most changes in one `MODE` line: a message has 15 parameters, and the
 /// channel and the mode letters take two.
 const MODE_LINE_CHANGES: usize = 13;

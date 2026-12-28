@@ -9594,6 +9594,15 @@ impl Session {
             );
             return;
         }
+        if state::name_leaves_no_room(&channel.data.lock(), new_name) {
+            self.fail(
+                "RENAME",
+                "CANNOT_RENAME",
+                &[old, new_name],
+                "A ban, exception or invite entry is too long for that name",
+            );
+            return;
+        }
         // A registered name belongs to its founder even while nobody is in
         // it: taking it over would hand the renamer that channel's
         // registration (topic, modes, key) and its stored history.
