@@ -102,7 +102,7 @@ toml = "1"
 # --- command-line interface ---
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-rpassword = "7"
+rpassword = "8"
 getrandom = "0.4"
 
 # --- observability ---
