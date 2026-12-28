@@ -714,6 +714,39 @@ async fn private_messages_need_an_account_across_links() {
     assert!(eve.run("PRIVMSG zed :hi").await.contains(" 486 "));
 }
 
+/// A server from before 1.17 in the middle does not remember which users are
+/// bots of plugins. One that links to it later is told by the bot's own.
+#[tokio::test]
+async fn a_plugin_bot_is_one_also_behind_a_server_that_does_not_know() {
+    let mut net = Net::new(3).await;
+    let _warden = net.client(0, "warden").await;
+    let mut ann = net.client(0, "ann").await;
+    let home = net.nodes[0].server.clone();
+    let entry = home.find_client("warden").unwrap();
+    entry.data.lock().of_server = true;
+    net.link(0, 1).await;
+    net.converged_in(&[0, 1]).await;
+    let middle = net.nodes[1].server.clone();
+    let there = middle.find_remote_user("warden").unwrap();
+    assert!(there.of_server);
+    middle.remote_umode(&there.uid, "-S");
+
+    net.link(1, 2).await;
+    let far = net.nodes[2].server.clone();
+    wait_for("the far server to know what the bot is", || {
+        far.find_remote_user("warden").is_some_and(|w| w.of_server)
+    })
+    .await;
+    net.converged().await;
+    // Nobody else becomes one by that.
+    ann.run("PING :x").await;
+    assert!(!far.find_remote_user("ann").unwrap().of_server);
+    let mut zed = net.client(2, "zed").await;
+    zed.run("MODE zed +R").await;
+    net.converged().await;
+    assert!(ann.run("PRIVMSG zed :hi").await.contains(" 486 "));
+}
+
 /// A ban has the same end on every server, also on one that links later, and
 /// each member is told once that it ended.
 #[tokio::test]

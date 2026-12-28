@@ -72,7 +72,7 @@ them** knows it. A server in between that does not know a frame drops it.
 | Mutes (`+b ~m:`) and no CTCP (`+C`) | 1.15 | users of an older server are not held to them. It passes both on, but does not remember `+C`: a server that links to it later is not told |
 | Speaking with an account only (`+M`) | 1.17 | users of an older server are not held to it. It passes the mode on, but does not remember it: a server that links to it later is not told |
 | No color codes (`+c`) | 1.17 | users of an older server are not held to it. It passes the mode on, but does not remember it: a server that links to it later is not told |
-| Private messages from people with an account only (`+R`) | 1.17 on the server of whoever sets it | its guests get a notice instead of `486`, and calls from them count as unavailable. If it stands between two newer servers, a plugin bot can count as a guest for the one that linked last |
+| Private messages from people with an account only (`+R`) | 1.17 on the server of whoever sets it | its guests get a notice instead of `486`, and calls from them count as unavailable. |
 | Bans, mutes and exceptions with an end (`~t:`) | 1.17 | users of an older server are not held to them. It passes them on and keeps them until a newer server lifts them at their end |
 | Member limit over the whole network, invitations that lift it | 1.15 | an older server counts its own users only, and an invitation does not lift the limit for its users |
 | The end of a G-Line | 1.16 | the ban stays until the server it was set on lifts it over the link |
