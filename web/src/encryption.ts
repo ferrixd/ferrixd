@@ -58,6 +58,8 @@ const LEAVE_MS = 10_000;
  * and at most. */
 const REREAD_MS = 5000;
 const REREAD_MAX_MS = 5 * 60_000;
+/** How long the modes of a channel one is not in count as known. */
+const OUTSIDE_MS = 10_000;
 /** Renewed handshakes are not asked for messages older than this. */
 const FRESH_MS = 10 * 60_000;
 
@@ -113,7 +115,7 @@ export class Encryption {
   private readonly looked = new Map<string, string | undefined>();
   /** Channels whose modes are known on this connection. A JOIN does not tell
    * them, and one says that the server takes nothing but encrypted messages. */
-  private modesKnown = new WeakSet<Buffer>();
+  private modesKnown = new WeakMap<Buffer, number>();
   private modesAsked = new WeakMap<Buffer, Promise<void>>();
   /** Direct conversations with encrypted messages, before it is known whom
    * they are with. */
@@ -140,7 +142,7 @@ export class Encryption {
     client.onClose(() => {
       this.lookups.clear();
       this.looked.clear();
-      this.modesKnown = new WeakSet();
+      this.modesKnown = new WeakMap();
       this.modesAsked = new WeakMap();
     });
     effect(() => {
@@ -367,6 +369,14 @@ export class Encryption {
     return this.encrypts(buffer) || (!!place && places[placeKey(place)] !== undefined);
   }
 
+  /** The same, once that is known. If it cannot be found out, there may be. */
+  async maybeSecrets(buffer?: Buffer): Promise<boolean> {
+    if (this.secrets(buffer)) return true;
+    const asked = buffer ? [buffer] : this.host.buffers.peek().filter((b) => b.kind === 'channel' && b.joined.peek());
+    const answers = await Promise.allSettled(asked.filter((b) => this.decide(b) === 'ask').map((b) => this.decided(b)));
+    return answers.some((a) => a.status === 'rejected') || this.secrets(buffer);
+  }
+
   /** Note that encrypted messages of `buffer` are being read until `task`,
    * which says what they make of the conversation (`noticed`), is done. */
   async whileReading<T>(buffer: Buffer, task: Promise<T>): Promise<T> {
@@ -392,8 +402,8 @@ export class Encryption {
     else if (this.decide(buffer) === 'ask' && !this.undecided(buffer)) await this.settle(buffer);
   }
 
-  /** I joined this channel: its modes may be others than before. */
-  entered(buffer: Buffer): void {
+  /** I joined this channel, or left it: its modes may be others than before. */
+  moved(buffer: Buffer): void {
     this.modesKnown.delete(buffer);
     this.modesAsked.delete(buffer);
   }
@@ -405,7 +415,11 @@ export class Encryption {
   }
 
   private modesMissing(buffer: Buffer): boolean {
-    return buffer.kind === 'channel' && this.policy.peek() !== 'off' && this.client.has('labeled-response') && !this.modesKnown.has(buffer) && this.host.buffers.peek().includes(buffer);
+    if (buffer.kind !== 'channel' || this.policy.peek() === 'off' || !this.client.has('labeled-response')) return false;
+    const known = this.modesKnown.get(buffer);
+    // (Of a channel one is not in, the server does not say when they change.)
+    if (known !== undefined && (buffer.joined.peek() || Date.now() - known < OUTSIDE_MS)) return false;
+    return this.host.buffers.peek().includes(buffer);
   }
 
   private learnModes(buffer: Buffer): Promise<void> {
@@ -416,7 +430,7 @@ export class Encryption {
       if (this.modesAsked.get(buffer) !== asked) return this.modesMissing(buffer) ? this.learnModes(buffer) : undefined;
       this.modesAsked.delete(buffer);
       if (!told) throw new Unsendable(t('crypt.undecided'));
-      this.modesKnown.add(buffer);
+      this.modesKnown.set(buffer, Date.now());
       this.version.value++;
       return undefined;
     });

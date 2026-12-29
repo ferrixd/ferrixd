@@ -42,6 +42,16 @@ function plainFinds(chat: Chat, answer: readonly Message[]): { name: string; lin
   });
 }
 
+/** What the server finds, or why there is no answer. */
+async function searchServer(client: Chat['client'], query: ReturnType<typeof parseSearch>): Promise<{ answer: Message[]; failure: string }> {
+  if (!searchAvailable(client)) return { answer: [], failure: '' };
+  let lost = false;
+  const answer = await client.request('SEARCH', [searchAttributes(query)], {}, { quiet: true, lost: () => (lost = true) });
+  const refusal = answer.find((m) => m.command === 'FAIL');
+  // (No answer is not the same as no match.)
+  return { answer, failure: refusal?.params.at(-1) ?? (refusal || lost ? t('search.failed') : '') };
+}
+
 function foundText(count: number): string {
   if (!count) return t('search.none');
   if (count >= SEARCH_LIMIT) return t('search.many', { count });
@@ -140,15 +150,13 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       if (!query.in && here.peek()) query.in = active.name.peek();
       const where = query.in ? chat.conversation(query.in) : undefined;
       // What one looks for tells what encrypted messages are about.
-      const spared = !remote && !!query.text && searchAvailable(client) && chat.encryption.secrets(where);
-      let lost = false;
-      const answer: Message[] = searchAvailable(client) && !spared ? await client.request('SEARCH', [searchAttributes(query)], {}, { quiet: true, lost: () => (lost = true) }) : [];
+      const spared = !remote && !!query.text && searchAvailable(client) && (await chat.encryption.maybeSecrets(where));
       if (mine !== run || !scope.alive) return;
-      const refusal = answer.find((m) => m.command === 'FAIL');
-      // (No answer is not the same as no match.)
-      if (refusal || lost) {
+      const { answer, failure } = spared ? { answer: [], failure: '' } : await searchServer(client, query);
+      if (mine !== run || !scope.alive) return;
+      if (failure) {
         results.replaceChildren();
-        status.textContent = refusal?.params.at(-1) ?? t('search.failed');
+        status.textContent = failure;
         return;
       }
       const words = query.text.split(/\s+/);

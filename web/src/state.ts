@@ -449,6 +449,8 @@ export class Chat {
   /** The toggles sent and not yet echoed, per reaction, oldest first: an
    * echo answers the oldest (echoes come in the order the sends went). */
   private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
+  /** Reactions that wait until it is known whether they are encrypted. */
+  private readonly waitingReacts = new Set<string>();
   private nextReactId = 0;
   private nextBatchRef = 0;
   private nextOutgoing = 0;
@@ -1214,7 +1216,7 @@ export class Chat {
       buffer.joined.value = true;
       buffer.name.value = channel;
       this.presence.forget(channel);
-      this.encryption.entered(buffer);
+      this.encryption.moved(buffer);
       // Whoever has a nick now need not be who had it before.
       buffer.setMembers((m) => {
         for (const [key, { account: _, ...member }] of m) m.set(key, { ...member, who: {} });
@@ -1362,6 +1364,7 @@ export class Chat {
     buffer.setMembers((m) => away.forEach((nick) => m.delete(nick)));
     if (mine) {
       buffer.joined.value = false;
+      this.encryption.moved(buffer);
       this.saveChannels();
       if (kicked) this.toast(t('chat.kickedYou', { nick: by, channel, reason: reason ? `: ${reason}` : '' }), 'error');
     }
@@ -2146,16 +2149,13 @@ export class Chat {
 
   /** React with `emoji`, or take my reaction back when I already gave it. */
   react(buffer: Buffer, msgid: string, emoji: string): void {
+    const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;
     if (this.encryption.decide(buffer) === 'ask') {
-      void this.encryption.decided(buffer).then(
-        () => this.react(buffer, msgid, emoji),
-        (err: Error) => this.toast(this.client.state.peek() === 'connected' ? err.message : t('chat.notSent'), 'error'),
-      );
+      this.reactOnceDecided(buffer, msgid, emoji, key);
       return;
     }
     const me = this.client.nick.peek();
     const line = buffer.lines.peek().find((l) => l.msgid === msgid);
-    const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;
     const shown = !!line && this.reactedByMe(line, emoji, key);
     // A toggle whose result shows already was answered.
     if (this.pendingReacts.get(key)?.want === shown) this.clearPendingReact(key);
@@ -2218,6 +2218,23 @@ export class Chat {
     }
     // Not sent (no connection): leave the line as it is.
     if (this.client.send('TAGMSG', params, tags)) apply();
+  }
+
+  /** Nothing shows yet that a click was heard: another one does not take the
+   * reaction back. */
+  private reactOnceDecided(buffer: Buffer, msgid: string, emoji: string, key: string): void {
+    if (this.waitingReacts.has(key)) return;
+    this.waitingReacts.add(key);
+    void this.encryption.decided(buffer).then(
+      () => {
+        this.waitingReacts.delete(key);
+        this.react(buffer, msgid, emoji);
+      },
+      (err: Error) => {
+        this.waitingReacts.delete(key);
+        this.toast(this.client.state.peek() === 'connected' ? err.message : t('chat.notSent'), 'error');
+      },
+    );
   }
 
   redact(buffer: Buffer, msgid: string): void {

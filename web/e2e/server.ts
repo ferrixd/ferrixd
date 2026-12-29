@@ -134,7 +134,9 @@ export class Ferrixd {
     // The child has its own copy.
     closeSync(log);
     this.process = child;
-    for (let i = 0; i < 100; i++) {
+    // (A new database has taken 7 s on a CI machine with a slow disk.)
+    const deadline = Date.now() + 25_000;
+    while (Date.now() < deadline) {
       if (child.exitCode !== null) throw new Error(`ferrixd exited:\n${this.log()}`);
       if ((await listening(this.port)) && (await listening(this.ircPort))) return;
       await new Promise((r) => setTimeout(r, 100));

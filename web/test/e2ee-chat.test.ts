@@ -404,6 +404,41 @@ describe('what is encrypted stays so', () => {
     expect(chat.toasts.value).toEqual([]);
   });
 
+  test('in a channel that wanted it only after one had left', async () => {
+    const network = new Network();
+    const { chat, feed, out, server } = await setup(network, { modes: { '#room': '+t' } });
+    feed(':me!u@h JOIN #room', ':srv 353 me = #room :@me', ':srv 366 me #room :End');
+    const room = chat.find('#room')!;
+    await chat.encryption.decided(room);
+    feed(':op!u@h KICK #room me');
+    server.modes['#room'] = '+Et';
+    chat.say(room, 'top secret');
+    await vi.waitFor(() => expect(chat.encryption.encrypts(room)).toBe(true));
+    await chat.encryption.idle();
+    expect(out().join()).not.toContain('top secret');
+    // What one learns from outside does not hold for long either.
+    feed(':me!u@h JOIN #hall', ':me!u@h PART #hall');
+    const hall = chat.find('#hall')!;
+    await chat.encryption.decided(hall);
+    expect(chat.encryption.decide(hall)).toBe('plain');
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    expect(chat.encryption.decide(hall)).toBe('ask');
+    vi.restoreAllMocks();
+  });
+
+  test('a second click while that is found out does not take the reaction back', async () => {
+    const network = new Network();
+    const { chat, feed, out } = await setup(network, {});
+    feed(':me!u@h JOIN #open', '@msgid=x :bob!u@h PRIVMSG #open :hello');
+    const open = chat.find('#open')!;
+    expect(chat.encryption.decide(open)).toBe('ask');
+    chat.react(open, 'x', '👍');
+    chat.react(open, 'x', '👍');
+    await vi.waitFor(() => expect(out()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(out()).toEqual([expect.stringContaining('+draft/react=👍')]);
+  });
+
   test('when the server does not say who somebody is', async () => {
     const network = new Network();
     await device(network, 'alice2');
@@ -575,6 +610,28 @@ test('nor for what was encrypted before it was turned off', async () => {
   // One that never was is searched on the server.
   feed(':me!u@h JOIN #open');
   openSearch(chat, chat.find('#open')!, scope, 'treasure in:#open');
+  await vi.waitFor(() => expect(sent.filter((l) => l.includes('SEARCH '))).toHaveLength(1));
+  scope.dispose();
+  document.body.replaceChildren();
+});
+
+test('nor before it is known whether a channel demands encryption', async () => {
+  const network = new Network();
+  const { chat, feed, sent, server } = await setup(network, { modes: { '#secret': '+Ent', '#mute': null } });
+  (chat.client as unknown as { caps: Set<string> }).caps.add('soju.im/search');
+  feed(':me!u@h JOIN #secret', ':me!u@h JOIN #mute');
+  const scope = new Scope();
+  const spared = () => [...document.querySelectorAll('.search p')].some((p) => !(p as HTMLElement).hidden && p.textContent!.includes('Searched in this browser only'));
+  // One of them is, or the server does not say.
+  for (const words of ['salary in:#secret', 'salary in:#mute', 'salary']) {
+    openSearch(chat, chat.server, scope, words);
+    await vi.waitFor(() => expect(spared()).toBe(true));
+    document.querySelector<HTMLDialogElement>('dialog')!.remove();
+  }
+  expect(sent.filter((l) => l.includes('SEARCH '))).toEqual([]);
+  server.modes = { '#secret': '+nt', '#mute': '+nt' };
+  feed(':op!u@h MODE #secret -E');
+  openSearch(chat, chat.server, scope, 'salary');
   await vi.waitFor(() => expect(sent.filter((l) => l.includes('SEARCH '))).toHaveLength(1));
   scope.dispose();
   document.body.replaceChildren();

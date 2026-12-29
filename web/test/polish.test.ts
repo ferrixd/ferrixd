@@ -421,6 +421,7 @@ describe('search', () => {
     const field = document.querySelector<HTMLInputElement>('#search-text')!;
     field.value = 'borrow';
     document.querySelector<HTMLFormElement>('.search form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    await new Promise((r) => setTimeout(r));
     const line = sent.findLast((l) => l.includes('SEARCH'));
     expect(line).toContain('in=#rust;text=borrow;limit=50');
     feed(`@label=${label(line)} :srv BATCH +s soju.im/search`, '@batch=s;msgid=m1;time=2026-01-01T10:00:00.000Z :alice!u@h PRIVMSG #rust :the borrow checker', ':srv BATCH -s');
