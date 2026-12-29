@@ -426,6 +426,40 @@ describe('what is encrypted stays so', () => {
     vi.restoreAllMocks();
   });
 
+  test('what is written right before one leaves goes out first', async () => {
+    const network = new Network();
+    const { chat, feed, sent } = await setup(network, { modes: { '#open': '+nt', '#secret': '+Ent', '#mute': null } });
+    feed(...['#open', '#secret', '#mute'].map((name) => `:me!u@h JOIN ${name}`));
+    chat.toasts.value = [];
+    for (const name of ['#open', '#secret', '#mute']) {
+      const buffer = chat.find(name)!;
+      chat.say(buffer, 'sorry, wrong channel');
+      chat.part(buffer);
+      chat.part(buffer);
+      await vi.waitFor(() => expect(chat.find(name)).toBeUndefined());
+      const lines = sent.filter((l) => l.includes(name) && /PART|PRIVMSG/.test(l)).map((l) => /PART|PRIVMSG/.exec(l)![0]);
+      expect(lines, name).toEqual(name === '#mute' ? ['PART'] : ['PRIVMSG', 'PART']);
+    }
+    expect(chat.toasts.value.map((toast) => toast.text)).toEqual([expect.stringContaining('did not say')]);
+    expect(sent.filter((l) => l.includes('PRIVMSG #secret')).join()).not.toContain('sorry');
+  });
+
+  test('a server without encryption is not asked for keys', async () => {
+    const network = new Network();
+    await device(network, 'alice');
+    const { chat, feed, out } = await setup(network);
+    await chat.encryption.turn(query(chat, 'alice'), true).catch(() => undefined);
+    const memory = chat.encryption as unknown as { memory(): { places: Record<string, true> }; remember(m: unknown): void; loaded: { directory: { devices: unknown } } | null };
+    memory.remember({ ...memory.memory(), places: { [placeKey(dmPlace('me', 'alice'))]: true } });
+    const devices = vi.fn(() => Promise.reject(new Error('TIMEOUT')));
+    memory.loaded!.directory.devices = devices;
+    feed(':srv 005 me ferrix.chat/E2EE=off :are supported');
+    expect(chat.encryption.policy.value).toBe('off');
+    chat.say(query(chat, 'carol'), 'hello');
+    await vi.waitFor(() => expect(out()).toEqual([expect.stringMatching(/PRIVMSG carol :?hello$/)]));
+    expect(devices).not.toHaveBeenCalled();
+  });
+
   test('a second click while that is found out does not take the reaction back', async () => {
     const network = new Network();
     const { chat, feed, out } = await setup(network, {});

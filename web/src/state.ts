@@ -449,6 +449,10 @@ export class Chat {
   /** The toggles sent and not yet echoed, per reaction, oldest first: an
    * echo answers the oldest (echoes come in the order the sends went). */
   private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
+  /** Until the last message said there is no longer undecided. */
+  private readonly deciding = new WeakMap<Buffer, Promise<void>>();
+  /** Channels to leave once what was written there has gone out. */
+  private readonly leaving = new WeakSet<Buffer>();
   /** Reactions that wait until it is known whether they are encrypted. */
   private readonly waitingReacts = new Set<string>();
   private nextReactId = 0;
@@ -1947,7 +1951,26 @@ export class Chat {
     if (['connecting', 'registering'].includes(this.client.state.peek()) || !this.client.send('JOIN', key ? [channel, key] : [channel])) this.waitingJoins.set(channel, key);
   }
 
+  /** Leave a channel, or close a conversation. What was written there goes
+   * out before: it may still wait to be encrypted, or for whether it is. */
   part(buffer: Buffer, reason = ''): void {
+    if (this.leaving.has(buffer)) return;
+    const waiting = this.deciding.get(buffer) ?? (buffer.outgoing.peek().some((o) => o.sealed && o.state === 'sending') ? Promise.resolve() : undefined);
+    if (!waiting || buffer.kind !== 'channel' || !buffer.joined.peek()) {
+      this.leave(buffer, reason);
+      return;
+    }
+    this.leaving.add(buffer);
+    void waiting.then(() => this.encryption.idle()).then(() => {
+      this.leaving.delete(buffer);
+      // Nobody sees there any more what could not be sent.
+      const failed = buffer.outgoing.peek().find((o) => o.state === 'failed');
+      if (failed) this.toast(failed.reason, 'error');
+      this.leave(buffer, reason);
+    });
+  }
+
+  private leave(buffer: Buffer, reason: string): void {
     if (buffer.kind === 'channel' && buffer.joined.peek()) {
       this.client.send('PART', reason ? [buffer.name.peek(), reason] : [buffer.name.peek()]);
     }
@@ -1990,9 +2013,13 @@ export class Chat {
         this.discard(buffer, id);
         this.say(buffer, text, replyTo, extraTags, unsent, action);
       };
-      void this.encryption.decided(buffer).then(goOn, (err: Error) => {
+      const done = this.encryption.decided(buffer).then(goOn, (err: Error) => {
         if (this.client.state.peek() === 'connected') this.outgoingFailed(buffer, id, err.message);
         else if (buffer.outgoing.peek().some((o) => o.id === id)) this.notSent(buffer, message, unsent);
+      });
+      this.deciding.set(buffer, done);
+      void done.then(() => {
+        if (this.deciding.get(buffer) === done) this.deciding.delete(buffer);
       });
       return;
     }

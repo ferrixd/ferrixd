@@ -467,7 +467,7 @@ export class Encryption {
         if (!answer.some((m) => ['311', '318', '401'].includes(m.command))) throw new Unsendable(t('crypt.undecided'));
         // Nobody is there, but there is an account of that name with keys:
         // the server keeps the message for it.
-        if (!answer.some((m) => m.command === '311') && (await this.isAccount(nick))) account = nick;
+        if (!answer.some((m) => m.command === '311') && (await this.isAccount(buffer, nick))) account = nick;
         if (this.lookups.get(nick) !== lookup) return this.settle(buffer);
         this.looked.set(nick, account && this.client.fold(account));
         this.version.value++;
@@ -483,9 +483,10 @@ export class Encryption {
   }
 
   /** Whether encrypted messages can be for an account called `nick`. */
-  private async isAccount(nick: string): Promise<boolean> {
+  private async isAccount(buffer: Buffer, nick: string): Promise<boolean> {
     if (this.memory().places[placeKey(dmPlace(this.owner(), nick))] !== undefined) return true;
-    if (!(await this.running())) return false;
+    // (Turned off since, the server does not know the question.)
+    if (!this.available(buffer) || !(await this.running())) return false;
     return !!(await this.loaded?.directory.devices([nick]))?.get(nick)?.length;
   }
 
