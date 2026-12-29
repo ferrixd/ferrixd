@@ -217,6 +217,13 @@ impl DeviceRecord {
         self.prekeys.iter().any(|k| k.len() > MAX_SYNCED_PREKEY)
     }
 
+    /// Note a change that other servers are told about. One they are not told
+    /// about must leave the clock alone: a removal on another server, which
+    /// does not know the new clock, would be refused here as too old.
+    fn touch(&mut self) {
+        self.updated_ms = crate::state::now_millis().max(self.updated_ms + 1);
+    }
+
     fn len(&self) -> usize {
         self.identity_key.len()
             + self.signed_prekey.len()
@@ -393,7 +400,9 @@ impl KeyDirectory {
             return Err(PublishError::TooManyPrekeys);
         }
         entry.prekeys.extend(keys.iter().map(|k| (*k).to_owned()));
-        entry.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
+        if !entry.has_local_keys() {
+            entry.touch();
+        }
         Ok(entry.clone())
     }
 
@@ -566,7 +575,9 @@ impl KeyDirectory {
             return Some((entry.clone(), None));
         }
         let one_time = entry.prekeys.remove(0);
-        entry.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
+        if one_time.len() <= MAX_SYNCED_PREKEY {
+            entry.touch();
+        }
         let updated = entry.clone();
         let handed = DeviceRecord {
             prekeys: vec![one_time],
@@ -602,8 +613,12 @@ impl KeyDirectory {
                 let old = self.devices.get(&key).map(|r| r.value().clone());
                 let same = old.as_ref().is_some_and(|old| old.same_device(&record));
                 // A peer does not send one-time keys that are too long for a
-                // link: those published here are still good.
-                if let Some(old) = old.filter(|_| same && record.prekeys.is_empty()) {
+                // link: those published here are still good. Not after the
+                // device published anew, with another last-resort key: it
+                // forgets the older ones then.
+                if let Some(old) = old.filter(|old| {
+                    same && old.signed_prekey == record.signed_prekey && record.prekeys.is_empty()
+                }) {
                     record.prekeys = old.prekeys;
                     record.prekeys.retain(|k| k.len() > MAX_SYNCED_PREKEY);
                 }
@@ -745,12 +760,31 @@ mod tests {
         let later = crate::state::now_millis() + 1000;
         assert!(dir.apply("a", "d", Some(bundle(&[])), later));
         assert_eq!(dir.prekeys_left("a", "d"), 1);
+        let mut anew = bundle(&[]);
+        anew.signed_prekey = "bmV3".into();
+        assert!(dir.apply("a", "d", Some(anew), later + 1));
+        assert_eq!(dir.prekeys_left("a", "d"), 0);
         let mut other = bundle(&[]);
         other.signature = "b3RoZXI".into();
         let _ = dir.take_changed();
-        assert!(dir.apply("a", "d", Some(other), later + 1));
+        assert!(dir.apply("a", "d", Some(other), later + 2));
         assert_eq!(dir.prekeys_left("a", "d"), 0);
         assert_eq!(dir.take_changed(), ["a"]);
+    }
+
+    #[test]
+    fn what_no_peer_is_told_does_not_hold_up_a_removal() {
+        let long = "k".repeat(4000);
+        let dir = KeyDirectory::default();
+        // Published on a server whose clock is a little behind.
+        let mut record = bundle(&[&long, &long]);
+        record.updated_ms = 5;
+        dir.devices.insert(("a".into(), "d".into()), record);
+        assert!(dir.fetch("a", "d").unwrap().1.is_some());
+        dir.add_prekeys("a", "d", &[&long]).unwrap();
+        assert_eq!(dir.record("a", "d").unwrap().updated_ms, 5);
+        assert!(dir.apply("a", "d", None, 6));
+        assert!(dir.devices("a").is_empty());
     }
 
     #[test]

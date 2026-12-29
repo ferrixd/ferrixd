@@ -79,6 +79,8 @@ interface Entry {
   timer: ReturnType<typeof setTimeout> | undefined;
   /** Its bot is out of sight: whoever has the nick now is somebody else. */
   lost: boolean;
+  /** It is told to me alone, but shown in the channel I called it in. */
+  aside: boolean;
 }
 
 export class Workflows {
@@ -98,8 +100,8 @@ export class Workflows {
 
   /** The workflow `wid` of the bot that is `nick` now, in `place`: another bot,
    * or the same in another conversation, can use the same ID. */
-  private find(nick: string, place: string, wid: string): Entry | undefined {
-    return this.by(nick).find(({ flow }) => flow.peek().place === place && flow.peek().id === wid);
+  private find(nick: string, place: string, wid: string, aside: boolean): Entry | undefined {
+    return this.by(nick).find(({ flow, aside: told }) => told === aside && flow.peek().place === place && flow.peek().id === wid);
   }
 
   private by(nick: string): Entry[] {
@@ -107,17 +109,26 @@ export class Workflows {
     return [...this.all.values()].filter(({ flow, lost }) => !lost && this.client.fold(flow.peek().nick) === key);
   }
 
+  /** Where what this message tells me alone belongs: the message that started
+   * the workflow, or the place where it is shown already. */
+  asideOf(msg: Message): { trigger: string; place: string | undefined } {
+    const raw = decode(msg.tags[TAG]);
+    const wid = id(raw?.msg === 'step' ? raw.wid : raw?.id);
+    const known = this.by(msg.source?.name ?? '').find(({ flow, aside }) => aside && flow.peek().id === wid);
+    return { trigger: id(raw?.trigger), place: known?.flow.peek().place };
+  }
+
   /** Take what a message says about a workflow in `place`. A new one for which
    * `stand` finds no message to stand under stands under the ID it returns.
    * Says whether the message had anything of the kind. */
-  heard(msg: Message, place: string, stand: (trigger: string) => string): boolean {
+  heard(msg: Message, place: string, stand: (trigger: string) => string, aside = false): boolean {
     if (!(TAG in msg.tags)) return false;
     const nick = msg.source?.name;
     const raw = decode(msg.tags[TAG]);
     if (!nick || !raw) return true;
     if (raw.msg === 'workflow' && id(raw.id)) {
       const state = oneOf(STATES, raw.state);
-      const known = this.find(nick, place, id(raw.id));
+      const known = this.find(nick, place, id(raw.id), aside);
       if (!state) return true;
       if (known) this.change(known, (w) => ({ ...w, state, name: plain(raw.name) || w.name, by: plain(raw['cancelled-by']) || w.by }));
       // (The end of one that was never seen is no news.)
@@ -135,7 +146,7 @@ export class Workflows {
           steps: [],
           by: '',
         };
-        const entry: Entry = { flow: signal(flow), timer: undefined, lost: false };
+        const entry: Entry = { flow: signal(flow), timer: undefined, lost: false, aside };
         entry.timer = this.silence(entry);
         this.all.set(flow.key, entry);
         const [oldest] = this.all.keys();
@@ -143,7 +154,7 @@ export class Workflows {
         this.count.value++;
       }
     } else if (raw.msg === 'step' && id(raw.wid) && id(raw.sid)) {
-      const known = this.find(nick, place, id(raw.wid));
+      const known = this.find(nick, place, id(raw.wid), aside);
       if (known) this.change(known, (w) => withStep(w, raw));
     }
     return true;

@@ -186,6 +186,15 @@ describe('commands of bots', () => {
       { text: '/purge', whisper: true },
       { text: 'Done', whisper: true },
     ]);
+    // The conversation with the bot is not opened for it, nor for its steps.
+    const tools = (value: unknown) => feed(`@bot;+draft/bot-tools=${b64(value)} :helper!b@h TAGMSG me`);
+    const lines = channel.lines.peek().length;
+    tools({ msg: 'workflow', id: 'w1', state: 'start', name: 'Purge', trigger: 'm1' });
+    tools({ msg: 'step', wid: 'w1', sid: 's1', type: 'text', state: 'running', content: 'one' });
+    tools({ msg: 'workflow', id: 'w1', state: 'complete' });
+    expect(chat.work.of(chat.key('#c'), ['m1']).map((f) => [f.peek().state, f.peek().steps.length])).toEqual([['complete', 1]]);
+    expect(channel.lines.peek()).toHaveLength(lines);
+    expect(chat.find('helper')).toBeUndefined();
     // Somebody else cannot put a private message into the channel.
     feed('@+reply=m9;+draft/channel-context=#c :other!b@h NOTICE me :Click here');
     expect(channel.lines.peek().at(-1)!.text).toBe('Done');

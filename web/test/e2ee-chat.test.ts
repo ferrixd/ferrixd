@@ -629,6 +629,20 @@ describe('what is encrypted stays so', () => {
     expect(chat.find('#open')!.lines.value.map((l) => l.text)).toContain('again?');
   });
 
+  test('/msg to an encrypted channel, or to a part of it, is not readable', async () => {
+    const network = new Network();
+    const { chat, feed, out } = await setup(network, { modes: { '#secret': '+Ent', '#open': '+nt' } });
+    feed(':srv 005 me STATUSMSG=@+ :are supported', ':me!u@h JOIN #secret', ':me!u@h JOIN #open');
+    chat.say(chat.buffer('@#open', 'query'), 'for the ops');
+    await vi.waitFor(() => expect(out()).toEqual([expect.stringMatching(/PRIVMSG @#open :?for the ops$/)]));
+    const ops = chat.buffer('@#secret', 'query');
+    chat.say(ops, 'the password is x');
+    await vi.waitFor(() => expect(ops.outgoing.value[0]?.state).toBe('failed'));
+    expect(ops.outgoing.value[0]!.reason).toContain('#secret');
+    expect(chat.buffer('#other', 'query').kind).toBe('channel');
+    expect(out().join()).not.toContain('password');
+  });
+
   test('leaving does not wait for ever', async () => {
     const network = new Network();
     const { chat, feed, out } = await setup(network);

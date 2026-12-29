@@ -627,6 +627,8 @@ export class Chat {
   buffer(name: string, kind: BufferKind): Buffer {
     const key = this.key(name);
     let buf = this.byKey.get(key);
+    // (`/msg #channel` is no direct conversation, and may be encrypted.)
+    if (kind === 'query' && this.client.isChannel(name)) kind = 'channel';
     if (!buf) {
       buf = new Buffer(name, kind);
       this.byKey.set(key, buf);
@@ -746,10 +748,16 @@ export class Chat {
     if (place === undefined || line.self) return null;
     const error = msg.tags[CALL_ERROR];
     if (error) line.text = callError(error, line.text);
-    const buffer = this.find(place);
-    if (!buffer || buffer.kind !== 'channel' || !this.me(msg.params[0]) || !buffer.members.peek().has(this.client.fold(line.nick))) return null;
-    line.whisper = true;
+    const buffer = this.besides(msg, place);
+    if (buffer) line.whisper = true;
     return buffer;
+  }
+
+  /** The channel `place`, if `msg` tells me alone something from there. */
+  private besides(msg: Message, place: string | undefined): Buffer | null {
+    const buffer = place === undefined ? undefined : this.find(place);
+    const here = buffer?.kind === 'channel' && this.me(msg.params[0]) && buffer.members.peek().has(this.client.fold(msg.source?.name ?? ''));
+    return here ? buffer : null;
   }
 
   private lineOf(msg: Message): Line | null {
@@ -1145,7 +1153,9 @@ export class Chat {
   private worked(msg: Message): void {
     // (My own signals to a bot come back, too.)
     if (!('+draft/bot-tools' in msg.tags) || this.me(msg.source?.name)) return;
-    const buffer = this.targetBuffer(msg);
+    const { trigger: started, place } = this.work.asideOf(msg);
+    const aside = this.besides(msg, place ?? this.bots.placeOf(started));
+    const buffer = aside ?? this.targetBuffer(msg);
     this.work.heard(msg, this.key(buffer.name.peek()), (trigger) => {
       const lines = [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])];
       if (trigger && lines.some((l) => l.msgid === trigger || l.call === trigger)) return trigger;
@@ -1155,7 +1165,7 @@ export class Chat {
       line.work = line.key;
       this.deliver(buffer, line);
       return line.key;
-    });
+    }, !!aside);
   }
 
   /** Somebody, maybe me, called a command of a bot: it reads like a message,
@@ -1167,11 +1177,10 @@ export class Chat {
     delete line.msgid;
     line.highlight = false;
     if (msg.tags.msgid) line.call = msg.tags.msgid;
-    let buffer = this.targetBuffer(msg);
-    if (line.self && buffer.kind === 'query' && call.channel) {
-      buffer = this.find(call.channel) ?? buffer;
-      line.whisper = buffer.kind === 'channel';
-    }
+    // (Called privately: the conversation with the bot is not opened for it.)
+    const aside = line.self && call.channel && !this.client.isChannel(this.wholeChannel(msg.params[0] ?? '')) ? this.find(call.channel) : undefined;
+    if (aside?.kind === 'channel') line.whisper = true;
+    const buffer = aside?.kind === 'channel' ? aside : this.targetBuffer(msg);
     if (line.self) this.bots.called(line.call, buffer.name.peek());
     this.deliver(buffer, line);
     return true;

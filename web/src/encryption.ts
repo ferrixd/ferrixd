@@ -88,6 +88,10 @@ export class Unsendable extends Error {}
 export interface Host {
   readonly buffers: { peek(): Buffer[] };
   accountOf(nick: string): string | undefined;
+  /** The channel in `@#channel`, its operators; or `target` itself. */
+  wholeChannel(target: string): string;
+  /** The conversation `name`, also when it is not open. */
+  conversation(name: string): Buffer;
   toast(text: string, kind?: 'info' | 'error', action?: { label: string; run: () => void }): void;
   /** Read again what could not be read, in these groups or (null) all. */
   unlock(groups: readonly string[] | null): void;
@@ -428,10 +432,26 @@ export class Encryption {
     // (While one thing is found out, there may be something new to read.)
     for (let round = 0; this.decide(buffer) === 'ask'; round++) {
       if (round === MAX_ROUNDS) throw new Unsendable(t('crypt.undecided'));
-      if (this.undecided(buffer)) await this.reading.get(buffer);
+      const channel = this.partOf(buffer);
+      if (channel) await this.readableIn(channel);
+      else if (this.undecided(buffer)) await this.reading.get(buffer);
       else if (this.modesMissing(buffer)) await this.learnModes(buffer);
       else await this.settle(buffer);
     }
+  }
+
+  /** The channel of which `buffer` (`@#channel`) is only the operators. */
+  private partOf(buffer: Buffer): Buffer | null {
+    const name = buffer.name.peek();
+    const whole = buffer.kind === 'query' ? this.host.wholeChannel(name) : name;
+    return whole === name ? null : this.host.conversation(whole);
+  }
+
+  /** Fails if `channel` is encrypted: a message for a part of its members
+   * cannot be. */
+  private async readableIn(channel: Buffer): Promise<void> {
+    await this.decided(channel);
+    if (this.decide(channel) === 'seal') throw new Unsendable(t('crypt.raw', { target: channel.name.peek() }));
   }
 
   /** I joined this channel, or left it: its modes may be others than before. */
@@ -475,6 +495,8 @@ export class Encryption {
    * (`decided`). */
   decide(buffer: Buffer): 'plain' | 'seal' | 'ask' {
     if (this.encrypts(buffer)) return 'seal';
+    const channel = this.partOf(buffer);
+    if (channel) return this.decide(channel) === 'plain' ? 'plain' : 'ask';
     if (this.undecided(buffer) || this.modesMissing(buffer)) return 'ask';
     const unknown = buffer.kind === 'query' && this.mayBeSecret(buffer) && !this.peerOf(buffer) && !this.lookedUp(buffer);
     return unknown ? 'ask' : 'plain';
