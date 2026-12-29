@@ -570,6 +570,8 @@ export class Encryption {
     const [before, after] = [this.client.fold(from), this.client.fold(to)];
     if (before === after) return;
     if (buffer.kind === 'channel') {
+      // (An answer about the old name says nothing.)
+      this.moved(buffer);
       const on = memory.places[before];
       if (on === undefined) return;
       memory.places[after] = on;

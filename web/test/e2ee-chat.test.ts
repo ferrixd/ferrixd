@@ -574,6 +574,18 @@ describe('what is encrypted stays so', () => {
     expect(sent.filter((l) => l.includes('MODE #ops'))).toHaveLength(1);
   });
 
+  test('an answer about the old name of a channel does not count', async () => {
+    const network = new Network();
+    const { chat, feed, out } = await setup(network, { modes: { '#old': 'hidden', '#new': '+Ent' } });
+    feed(':me!u@h JOIN #old');
+    const room = chat.find('#old')!;
+    chat.say(room, 'top secret');
+    feed(':op!u@h RENAME #old #new :better');
+    await vi.waitFor(() => expect(chat.encryption.encrypts(room)).toBe(true));
+    await chat.encryption.idle();
+    expect(out().join()).not.toContain('top secret');
+  });
+
   test('leaving does not wait for ever', async () => {
     const network = new Network();
     const { chat, feed, out } = await setup(network);
