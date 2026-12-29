@@ -2346,7 +2346,7 @@ pub fn on_link_invite(
 }
 
 /// Whether a user of another server may ring local user `dest`: its
-/// `CALL PRIVACY` and `SILENCE` list.
+/// `CALL PRIVACY`, its `SILENCE` list and its mode `+R`.
 #[must_use]
 pub fn remote_may_call(
     server: &Server,
@@ -2357,6 +2357,9 @@ pub fn remote_may_call(
         &format!("{}!{}@{}", from.nick, from.user, from.host),
         server.info.casemapping,
     ) {
+        return false;
+    }
+    if from.is_guest() && dest.data.lock().only_accounts {
         return false;
     }
     match server.calls.privacy(dest.id) {

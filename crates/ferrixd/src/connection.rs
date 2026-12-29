@@ -140,7 +140,9 @@ impl Waiting {
 /// honours those must not be slowed down as a flooder.
 fn line_cost(session: &Session, line: &[u8], limits: &Limits) -> f64 {
     match Message::parse_with(line, limits) {
-        Ok(message) if session.is_multiline_line(&message) => MULTILINE_LINE_COST,
+        Ok(message) if session.is_multiline_line(&message) || session.is_upload_piece(&message) => {
+            MULTILINE_LINE_COST
+        }
         _ => 1.0,
     }
 }
@@ -314,6 +316,7 @@ pub async fn serve<S>(
         let mut d = entry.data.lock();
         d.secure = secure;
         d.tls_kx = kx;
+        d.cert_fingerprint.clone_from(&cert_fp);
         d.dnsbl_mark = dnsbl_mark;
         if let Some(name) = &host_name {
             d.host.clone_from(name);
@@ -381,15 +384,20 @@ pub async fn serve<S>(
 
             // Slot guard: a connection that never registers is closed.
             () = &mut reg_deadline, if !session.registered => {
+                // (A delivery has a time limit of its own.)
+                if session.awaits_last_delivery() {
+                    reg_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                    continue;
+                }
                 break "Registration timeout".to_owned();
             }
 
             // A server-forced nick change (nick reservation), applied here so
             // it runs through this session's ordinary NICK path.
             () = user.nudge.notified() => {
-                if user.take_forced_logout() {
-                    session.apply_forced_logout();
-                }
+                session.apply_forced_logout();
                 if let Some(forced) = user.take_forced_nick() {
                     session.apply_forced_nick(forced);
                 }
@@ -451,7 +459,14 @@ pub async fn serve<S>(
         match parsed {
             Ok(message) => {
                 Metrics::incr(&ctx.server.metrics.commands_total);
-                session.entry.data.lock().last_active = crate::state::now_unix();
+                if !is_keepalive(&message) {
+                    let now = crate::state::now_unix();
+                    session.entry.data.lock().last_active = now;
+                    session
+                        .conn
+                        .last_command
+                        .store(now, std::sync::atomic::Ordering::Relaxed);
+                }
                 command::settle(&ctx.server, &message).await;
                 // A multiline batch ends: room for it on its links,
                 // kept until it is relayed (see `LinkRoom`).
@@ -471,8 +486,12 @@ pub async fn serve<S>(
                 };
                 // A logout forced while the command waited (its
                 // account was dropped, say) applies before it runs.
-                if session.entry.take_forced_logout() {
-                    session.apply_forced_logout();
+                #[cfg(test)]
+                ctx.server.race_hook.call_outer("command");
+                session.apply_forced_logout();
+                // It may have to leave, and does so without.
+                if let Some(reason) = session.quit.take() {
+                    break reason;
                 }
                 session.begin_label(&message);
                 let label = command::metric_label(&message);
@@ -481,7 +500,8 @@ pub async fn serve<S>(
                 drop(room);
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 ctx.server.metrics.commands.observe(label, micros);
-                session.end_label();
+                session.finish_label();
+                session.sync_commands();
                 // A reply larger than the SendQ goes out as the
                 // client reads it; one that cannot drain in time
                 // ends the connection like any SendQ overflow.
@@ -709,6 +729,13 @@ async fn writer_loop<W>(
 /// The (upper-cased) command of a raw line that failed to parse, or `*`:
 /// skips the tag section and the source, then takes the first word if it is
 /// a plausible command name.
+/// Whether a client sends `message` by itself, with nobody there.
+fn is_keepalive(message: &Message<'_>) -> bool {
+    use ferrix_protocol::Command;
+    matches!(message.command, Command::Named(name)
+        if name.eq_ignore_ascii_case("PING") || name.eq_ignore_ascii_case("PONG"))
+}
+
 fn command_of(line: &[u8]) -> String {
     let mut words = line
         .split(|b| *b == b' ')
@@ -810,5 +837,623 @@ mod token_bucket_tests {
             assert!(bucket.try_consume_cost(now, MULTILINE_LINE_COST));
         }
         assert!(bucket.try_consume(now));
+    }
+}
+
+/// What comes in between the steps of a connection.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod race_tests {
+    use super::*;
+    use crate::test_secret::pw;
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    /// The hash of their password, made once: it takes long.
+    fn hash() -> &'static str {
+        static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        HASH.get_or_init(|| crate::account::AccountStore::hash_password_random(pw("bob")).unwrap())
+    }
+
+    /// A server with the configured accounts `names` (password: `pw("bob")`).
+    fn server(names: &[&str], more: &str) -> Arc<Server> {
+        let server = Server::new(crate::state::ServerInfo {
+            name: "irc.a".to_owned(),
+            sid: "1AA".to_owned(),
+            network: "n".to_owned(),
+            description: "test server".into(),
+            icon: None,
+            version: "v".to_owned(),
+            created: "c".to_owned(),
+            casemapping: crate::casemap::CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
+            motd: Vec::new(),
+            history_len: 10,
+            history_max_targets: 1000,
+            max_channels: 50,
+            cloak_key: None,
+            sts: None,
+        });
+        configure(&server, names, more);
+        server
+    }
+
+    fn configure(server: &Server, names: &[&str], more: &str) {
+        let accounts: String = names
+            .iter()
+            .map(|n| {
+                format!(
+                    "[[accounts]]\nname = \"{n}\"\npassword_hash = \"{}\"\n",
+                    hash()
+                )
+            })
+            .collect();
+        let config = crate::config::Config::from_toml(&format!(
+            "[server]\nname = \"irc.a\"\nnetwork = \"n\"\ntls_bind = \"127.0.0.1:0\"\n\
+             [tls]\nself_signed_dev = true\n{accounts}{more}"
+        ));
+        server.apply_config(&config.unwrap()).unwrap();
+    }
+
+    fn required(on: bool) -> String {
+        format!("[account_registration]\nmin_password_length = 1\nrequired = {on}\n")
+    }
+
+    /// `does` it when the server gets to `point`, once. What is returned says
+    /// whether that was so.
+    fn at(
+        server: &Arc<Server>,
+        point: &'static str,
+        does: impl Fn(&Arc<Server>) + Send + 'static,
+    ) -> Arc<AtomicBool> {
+        let (weak, done) = (Arc::downgrade(server), Arc::new(AtomicBool::new(false)));
+        let came = done.clone();
+        *server.race_hook.0.lock() = Some(Box::new(move |here| {
+            if here == point && !done.swap(true, Ordering::SeqCst) {
+                does(&weak.upgrade().unwrap());
+            }
+        }));
+        came
+    }
+
+    struct Client(DuplexStream);
+
+    impl Client {
+        fn new(server: &Arc<Server>) -> Self {
+            let (client, stream) = tokio::io::duplex(64 * 1024);
+            let ctx = ConnContext {
+                server: server.clone(),
+                limits: Limits::default(),
+                max_line: 16 * 1024,
+                registration_timeout: Duration::from_secs(60),
+                max_clients_per_ip: 100,
+                sendq_lines: 1024,
+                recv_burst: 100,
+                recv_rate: 100,
+                recv_queue: 100,
+                ping_interval: Duration::from_secs(60),
+            };
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+            tokio::spawn(serve(stream, peer, ctx, None, false, None));
+            Self(client)
+        }
+
+        async fn send(&mut self, lines: &[&str]) {
+            for line in lines {
+                let line = format!("{line}\r\n");
+                self.0.write_all(line.as_bytes()).await.unwrap();
+            }
+        }
+
+        /// All up to the line with `needle` in it, or until it is closed.
+        async fn until(&mut self, needle: &str) -> String {
+            let mut got = Vec::new();
+            let read = async {
+                while let Ok(byte) = self.0.read_u8().await {
+                    got.push(byte);
+                    if byte == b'\n' && String::from_utf8_lossy(&got).contains(needle) {
+                        break;
+                    }
+                }
+            };
+            let done = tokio::time::timeout(Duration::from_secs(20), read).await;
+            let got = String::from_utf8(got).unwrap();
+            assert!(done.is_ok(), "no {needle}: {got}");
+            got
+        }
+
+        /// Log in to `account`, before the nick is known or after.
+        async fn login(server: &Arc<Server>, account: &str, caps: &str, nick_first: bool) -> Self {
+            let mut client = Self::new(server);
+            let plain = base64::engine::general_purpose::STANDARD
+                .encode(format!("{account}\0{account}\0{}", pw("bob")));
+            client.send(&[&format!("CAP REQ :sasl {caps}")]).await;
+            client.until(" ACK ").await;
+            let nick = [&*format!("NICK {account}"), "USER u 0 * :r"];
+            if nick_first {
+                client.send(&nick).await;
+            }
+            client.send(&["AUTHENTICATE PLAIN"]).await;
+            client.until("AUTHENTICATE +").await;
+            client.send(&[&format!("AUTHENTICATE {plain}")]).await;
+            client.until(" 903 ").await;
+            if !nick_first {
+                client.send(&nick).await;
+            }
+            client
+        }
+
+        async fn connected(server: &Arc<Server>, account: &str, caps: &str) -> Self {
+            let mut client = Self::login(server, account, caps, false).await;
+            client.send(&["CAP END", "PING :there"]).await;
+            let got = client.until("PONG").await;
+            assert!(got.contains(" 001 "), "{got}");
+            client
+        }
+    }
+
+    /// An account that goes while a connection registers with it lets nobody
+    /// in, and nobody is logged in to it.
+    #[tokio::test]
+    async fn an_account_that_ends_while_registering_does_not_count() {
+        for on in [true, false] {
+            for registered in [true, false] {
+                for nick_first in [true, false] {
+                    let config = required(on);
+                    let server = server(if registered { &[] } else { &["bob"] }, &config);
+                    if registered {
+                        let accounts = &server.accounts;
+                        accounts.register("bob", pw("bob"), None, None).unwrap();
+                    }
+                    let mut bob = Client::login(&server, "bob", "", nick_first).await;
+                    let came = at(&server, "register", move |server| {
+                        if registered {
+                            assert!(server.drop_account("bob", None, true));
+                        } else {
+                            configure(server, &[], &config);
+                        }
+                    });
+                    bob.send(&["CAP END"]).await;
+                    let case = format!("{on} {registered} {nick_first}");
+                    if on {
+                        let got = bob.until("ERROR ").await;
+                        assert!(got.contains(" 901 "), "{case}: {got}");
+                        assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{case}: {got}");
+                        assert!(!got.contains(" 001 "), "{case}: {got}");
+                    } else {
+                        // A guest from the start.
+                        let got = bob.until(" 001 ").await;
+                        assert!(got.contains(" 901 "), "{case}: {got}");
+                        bob.send(&["PING :there"]).await;
+                        let got = bob.until("PONG").await;
+                        assert!(!got.contains(" 901 "), "{case}: {got}");
+                        let user = server.find_client("bob").unwrap();
+                        assert_eq!(user.data.lock().account, None, "{case}");
+                    }
+                    assert!(came.load(Ordering::SeqCst), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The last device leaves just when the account goes: nobody is left to
+    /// notice, so the always-on user must not stay.
+    #[tokio::test]
+    async fn an_always_on_user_does_not_outlive_the_account_while_detaching() {
+        for kill in [false, true] {
+            let config = format!(
+                "{}[multiclient]\nenabled = true\nalways_on = true\n",
+                required(true)
+            );
+            let server = server(&["bob"], &config);
+            let mut bob = Client::connected(&server, "bob", "").await;
+            let came = at(&server, "detach", move |server| {
+                if kill {
+                    server.find_client("bob").unwrap().request_kill("Killed");
+                } else {
+                    configure(server, &[], &config);
+                }
+            });
+            bob.send(&["QUIT"]).await;
+            bob.until("ERROR ").await;
+            assert!(came.load(Ordering::SeqCst));
+            assert_eq!(server.client_count(), 0, "{kill}");
+        }
+    }
+
+    /// A user that has to leave does so before another device is one of
+    /// theirs: that one is told nothing any more, and must not stay.
+    #[tokio::test]
+    async fn no_device_joins_a_user_that_is_leaving() {
+        for logged_out in [true, false] {
+            joining_a_user_that_is_leaving(logged_out).await;
+        }
+    }
+
+    async fn joining_a_user_that_is_leaving(logged_out: bool) {
+        let config = format!("{}[multiclient]\nenabled = true\n", required(true));
+        let server = server(&["bob"], &config);
+        let mut phone = Client::connected(&server, "bob", "").await;
+        let mut laptop = Client::login(&server, "bob", "", false).await;
+        let came = at(&server, "attach", move |server| {
+            // What `Session::leave_without_account` does, or a `KILL`.
+            let bob = server.find_client("bob").unwrap();
+            if logged_out {
+                bob.data.lock().account = None;
+            }
+            bob.request_kill("Account required");
+        });
+        laptop.send(&["CAP END", "PING :there"]).await;
+        phone.until("ERROR ").await;
+        let got = laptop.until("PONG").await;
+        assert!(!got.contains(" 001 "), "{got}");
+        assert!(came.load(Ordering::SeqCst));
+        // The account is still there: the laptop gets in on its own.
+        laptop.send(&["NICK bob"]).await;
+        laptop.until(" 001 ").await;
+        let bob = server.find_client("bob").unwrap();
+        assert!(!bob.was_killed());
+        assert_eq!(bob.live_connections(), 1);
+        assert_eq!(bob.data.lock().account.as_deref(), Some("bob"));
+        assert_eq!(server.client_count(), 1);
+    }
+
+    /// The account is deleted and somebody else registers it. A device that
+    /// logged in to the old one is none of its new owner's, nor is a new one
+    /// of the old owner's, whenever that happens.
+    #[tokio::test]
+    async fn a_device_joins_only_a_user_of_the_very_same_account() {
+        let config = format!("{}[multiclient]\nenabled = true\n", required(false));
+        let register = |server: &Arc<Server>| {
+            let accounts = &server.accounts;
+            accounts.register("bob", pw("bob"), None, None).unwrap();
+        };
+        // The old owner's device comes while the new owner is there: they
+        // are by the time it chooses, or once it has.
+        for point in ["register", "attach"] {
+            let server = server(&[], &config);
+            register(&server);
+            let _online = Client::connected(&server, "bob", "").await;
+            let mut old = Client::login(&server, "bob", "", false).await;
+            let bob = server.find_client("bob").unwrap();
+            let came = at(&server, point, move |server| {
+                assert!(server.drop_account("bob", None, true));
+                std::thread::sleep(Duration::from_millis(5));
+                register(server);
+                // The user is the new owner's by now.
+                let user = server.find_client("bob").unwrap();
+                user.log_in(
+                    crate::state::Login {
+                        account: "bob".to_owned(),
+                        key: server.accounts.info("bob").map(|i| i.key),
+                        began: server.config_removals(),
+                    },
+                    |_| true,
+                );
+            });
+            old.send(&["CAP END", "PING :there"]).await;
+            let got = old.until("PONG").await;
+            assert!(came.load(Ordering::SeqCst), "{point}");
+            assert!(!got.contains(" 001 "), "{point}: {got}");
+            assert_eq!(bob.live_connections(), 1, "{point}");
+        }
+        // The new owner's device comes while the old owner is still there.
+        let server = server(&[], &config);
+        register(&server);
+        let _online = Client::connected(&server, "bob", "").await;
+        let bob = server.find_client("bob").unwrap();
+        bob.data.lock().account_key = Some(1.into());
+        let mut new = Client::login(&server, "bob", "", false).await;
+        new.send(&["CAP END", "PING :there"]).await;
+        let got = new.until("PONG").await;
+        assert!(!got.contains(" 001 "), "{got}");
+        assert_eq!(bob.live_connections(), 1);
+        // One of the same account still joins.
+        let key = server.accounts.info("bob").map(|i| i.key);
+        bob.data.lock().account_key = key;
+        let _second = Client::connected(&server, "bob", "").await;
+        assert_eq!(bob.live_connections(), 2);
+    }
+
+    /// The logout is for the login that ended. Who has just logged in to
+    /// another account is not logged out of that one.
+    #[tokio::test]
+    async fn a_logout_does_not_hit_a_login_made_since() {
+        for from_config in [true, false] {
+            let config = required(true);
+            let server = server(
+                if from_config {
+                    &["bob", "eve"]
+                } else {
+                    &["eve"]
+                },
+                &config,
+            );
+            if !from_config {
+                let accounts = &server.accounts;
+                accounts.register("bob", pw("bob"), None, None).unwrap();
+            }
+            let mut bob = Client::connected(&server, "bob", "").await;
+            let user = server.find_client("bob").unwrap();
+            // The new login is checked; now the old account goes.
+            let came = at(&server, "login", move |server| {
+                if from_config {
+                    configure(server, &["eve"], &config);
+                } else {
+                    assert!(server.drop_account("bob", None, true));
+                }
+                assert!(server.find_client("bob").unwrap().logout_pending());
+            });
+            bob.send(&["AUTHENTICATE PLAIN"]).await;
+            bob.until("AUTHENTICATE +").await;
+            let plain = base64::engine::general_purpose::STANDARD
+                .encode(format!("eve\0eve\0{}", pw("bob")));
+            bob.send(&[&format!("AUTHENTICATE {plain}"), "PING :there"])
+                .await;
+            let got = bob.until("PONG").await;
+            assert!(came.load(Ordering::SeqCst));
+            assert!(got.contains(" 903 ") && !got.contains(" 901 "), "{got}");
+            assert_eq!(user.data.lock().account.as_deref(), Some("eve"));
+            assert!(!user.logout_pending());
+        }
+    }
+
+    /// Nobody is logged in to an account they did not register or verify,
+    /// only because it has the name by then.
+    #[tokio::test]
+    async fn a_registration_does_not_log_in_to_another_account_of_the_name() {
+        let pending = |code: &str| crate::account::PendingVerification {
+            code_hash: crate::verify::hash_code(code),
+            expires_ms: crate::state::now_millis() + 60_000,
+            new_email: None,
+        };
+        let register = move |server: &Arc<Server>, code: Option<&str>| {
+            let mail = Some("bob@example.org".to_owned());
+            let accounts = &server.accounts;
+            accounts
+                .register("bob", pw("bob"), mail, code.map(pending))
+                .unwrap();
+        };
+        for (point, verify) in [("login", false), ("login", true), ("code", true)] {
+            for then in ["stays", "gone", "another", "configured"] {
+                let case = format!("{point} {verify} {then}");
+                let server = server(&[], &required(false));
+                if verify {
+                    register(&server, Some("111111"));
+                }
+                let mut guest = Client::new(&server);
+                guest
+                    .send(&[
+                        "CAP REQ :standard-replies",
+                        "NICK guest",
+                        "USER guest 0 * :x",
+                        "CAP END",
+                        "PING :there",
+                    ])
+                    .await;
+                guest.until("PONG").await;
+                let came = at(&server, point, move |server| match then {
+                    "stays" => {}
+                    "configured" => configure(server, &["bob"], &required(false)),
+                    _ => {
+                        assert!(server.drop_account("bob", None, true));
+                        std::thread::sleep(Duration::from_millis(5));
+                        if then == "another" {
+                            register(server, Some("222222"));
+                        }
+                    }
+                });
+                let ask = if verify {
+                    "VERIFY bob 111111"
+                } else {
+                    "REGISTER bob * secret"
+                };
+                guest.send(&[ask, "PING :there"]).await;
+                let got = guest.until("PONG").await;
+                assert!(came.load(Ordering::SeqCst), "{case}");
+                let user = server.find_client("guest").unwrap();
+                let account = user.data.lock().account.clone();
+                if then == "stays" {
+                    assert!(got.contains(" SUCCESS bob "), "{case}: {got}");
+                    assert_eq!(account.as_deref(), Some("bob"), "{case}");
+                    assert!(server.accounts.info("bob").unwrap().verified, "{case}");
+                    continue;
+                }
+                assert!(!got.contains(" SUCCESS "), "{case}: {got}");
+                let command = ask.split(' ').next().unwrap();
+                assert!(got.contains(&format!("FAIL {command} ")), "{case}: {got}");
+                assert_eq!(account, None, "{case}");
+                if then == "another" {
+                    let now = server.accounts.info("bob").unwrap();
+                    assert!(!now.verified, "{case}: not by the code of the one before");
+                }
+            }
+        }
+    }
+
+    /// Whose account goes while they log in is not told that they are logged
+    /// in, and stays logged in to the one before, if there was one.
+    #[tokio::test]
+    async fn a_login_fails_if_its_account_goes_meanwhile() {
+        for before in [false, true] {
+            for then in ["gone", "another", "configured"] {
+                let case = format!("{before} {then}");
+                let server = server(&["eve"], &required(false));
+                let register = |server: &Arc<Server>| {
+                    let accounts = &server.accounts;
+                    accounts.register("bob", pw("bob"), None, None).unwrap();
+                };
+                register(&server);
+                let mut client = if before {
+                    Client::connected(&server, "eve", "").await
+                } else {
+                    let mut guest = Client::new(&server);
+                    guest
+                        .send(&["CAP REQ :sasl", "NICK eve", "USER eve 0 * :x", "CAP END"])
+                        .await;
+                    guest.until(" 001 ").await;
+                    guest
+                };
+                let came = at(&server, "login", move |server| {
+                    if then == "configured" {
+                        return configure(server, &["eve", "bob"], &required(false));
+                    }
+                    assert!(server.drop_account("bob", None, true));
+                    if then == "another" {
+                        std::thread::sleep(Duration::from_millis(5));
+                        register(server);
+                    }
+                });
+                client.send(&["AUTHENTICATE PLAIN"]).await;
+                client.until("AUTHENTICATE +").await;
+                let plain = base64::engine::general_purpose::STANDARD
+                    .encode(format!("bob\0bob\0{}", pw("bob")));
+                client
+                    .send(&[&format!("AUTHENTICATE {plain}"), "PING :there"])
+                    .await;
+                let got = client.until("PONG").await;
+                assert!(came.load(Ordering::SeqCst), "{case}");
+                assert!(got.contains(" 904 "), "{case}: {got}");
+                for not in [" 900 ", " 901 ", " 903 "] {
+                    assert!(!got.contains(not), "{case}: {got}");
+                }
+                let user = server.find_client("eve").unwrap();
+                let account = user.data.lock().account.clone();
+                assert_eq!(account.as_deref(), before.then_some("eve"), "{case}");
+            }
+        }
+    }
+
+    /// Registrations whose time is up are deleted one after the other. Whoever
+    /// has one of the names by its turn keeps it.
+    #[test]
+    fn the_end_of_a_registration_spares_its_successor() {
+        let server = server(&[], &required(false));
+        for name in ["bob", "eve"] {
+            let pending = crate::account::PendingVerification {
+                code_hash: crate::verify::hash_code("111111"),
+                expires_ms: 1,
+                new_email: None,
+            };
+            let mail = Some("x@example.org".to_owned());
+            let accounts = &server.accounts;
+            accounts.register(name, pw("bob"), mail, None).unwrap();
+            accounts.update_managed(name, |r| {
+                r.verified = false;
+                r.pending = Some(pending.clone());
+            });
+        }
+        let came = at(&server, "dropped", |server| {
+            // (Either may be the first.)
+            for name in ["bob", "eve"] {
+                if server.accounts.exists(name) {
+                    assert!(server.drop_account(name, None, true));
+                    std::thread::sleep(Duration::from_millis(5));
+                    let accounts = &server.accounts;
+                    accounts.register(name, "new", None, None).unwrap();
+                }
+            }
+        });
+        assert_eq!(server.expire_unverified_accounts(), 1);
+        assert!(came.load(Ordering::SeqCst));
+        assert_eq!(server.accounts.names().len(), 1);
+    }
+
+    /// Nor does deleting an account log out who has registered its name
+    /// again by the time that the logins are looked at.
+    #[tokio::test]
+    async fn deleting_an_account_spares_its_successor() {
+        let server = server(&[], &required(true));
+        let register = |server: &Arc<Server>, name: &str| {
+            let accounts = &server.accounts;
+            accounts.register(name, pw("bob"), None, None).unwrap();
+        };
+        register(&server, "bob");
+        let mut old = Client::connected(&server, "bob", "").await;
+        register(&server, "eve");
+        let mut new = Client::connected(&server, "eve", "").await;
+        let came = at(&server, "dropped", move |server| {
+            std::thread::sleep(Duration::from_millis(5));
+            register(server, "bob");
+            // Eve's connection is the new owner's.
+            let user = server.find_client("eve").unwrap();
+            user.log_in(
+                crate::state::Login {
+                    account: "bob".to_owned(),
+                    key: server.accounts.info("bob").map(|i| i.key),
+                    began: server.config_removals(),
+                },
+                |_| true,
+            );
+        });
+        assert!(server.drop_account("bob", None, true));
+        assert!(came.load(Ordering::SeqCst));
+        let got = old.until("ERROR ").await;
+        assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{got}");
+        new.send(&["PING :there"]).await;
+        let got = new.until("PONG").await;
+        assert!(!got.contains(" 901 "), "{got}");
+    }
+
+    /// Who has to leave because the account is gone does not get to run the
+    /// command that was waiting.
+    #[tokio::test]
+    async fn a_waiting_command_does_not_run_after_the_refusal() {
+        for on in [true, false] {
+            let config = required(on);
+            let server = server(&["bob"], &config);
+            let mut bob = Client::connected(&server, "bob", "").await;
+            let came = at(&server, "command", move |server| {
+                configure(server, &[], &config);
+            });
+            bob.send(&["REGISTER bob * secret", "PING :there"]).await;
+            let got = bob.until(if on { "ERROR " } else { "PONG" }).await;
+            assert!(got.contains(" 901 "), "{got}");
+            assert_eq!(got.contains("FAIL * ACCOUNT_REQUIRED"), on, "{got}");
+            // (Where guests may stay, it is an ordinary command of one.)
+            assert_eq!(got.contains("REGISTER SUCCESS"), !on, "{got}");
+            assert_eq!(server.accounts.info("bob").is_some(), !on);
+            assert!(came.load(Ordering::SeqCst));
+        }
+    }
+
+    /// The replies to a labeled command are held back until it is done. What
+    /// is announced meanwhile overtakes them, but the client ends up with
+    /// what is true.
+    #[tokio::test]
+    async fn a_labeled_isupport_list_is_not_the_last_word_if_it_is_out_of_date() {
+        for caps in ["", " draft/extended-isupport"] {
+            for on in [true, false] {
+                for changes in [1, 2] {
+                    for early in [true, false] {
+                        let case = format!("{caps} {on} {changes} {early}");
+                        let caps = format!("labeled-response batch{caps}");
+                        let server = server(&["bob"], &required(on));
+                        let mut bob = if early {
+                            Client::login(&server, "bob", &caps, false).await
+                        } else {
+                            Client::connected(&server, "bob", &caps).await
+                        };
+                        let came = at(&server, "list", move |server| {
+                            for change in 0..changes {
+                                configure(server, &["bob"], &required(on ^ (change == 0)));
+                            }
+                        });
+                        let ask = if early { "CAP END" } else { "VERSION" };
+                        bob.send(&[&format!("@label=x {ask}"), "PING :there"]).await;
+                        let got = bob.until("PONG").await;
+                        assert!(got.contains(" CHANTYPES="), "{case}: {got}");
+                        let last = got
+                            .rfind("draft/ACCOUNTREQUIRED")
+                            .is_some_and(|at| !got[..at].ends_with('-'));
+                        let now = server.registration.account_required();
+                        assert_eq!(now, on ^ (changes == 1));
+                        assert_eq!(last, now, "{case}: {got}");
+                        assert!(came.load(Ordering::SeqCst), "{case}");
+                    }
+                }
+            }
+        }
     }
 }

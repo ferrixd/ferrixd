@@ -848,6 +848,8 @@ fn modes_to_ts6(flags: &str, args: &[String], mapper: &mut UidMapper) -> Vec<Mod
                 'o' | 'v' => Some(mapper.to_ts6(&arg?)?),
                 'b' | 'e' | 'I' => {
                     let arg = arg?;
+                    // It knows no ends: it is told when the end has come.
+                    let arg = crate::timedban::mask(&arg);
                     match arg.strip_prefix(MUTE_PREFIX) {
                         // A mute is an entry of the quiet list there. An
                         // exception from quiets alone does not exist.
@@ -855,7 +857,7 @@ fn modes_to_ts6(flags: &str, args: &[String], mapper: &mut UidMapper) -> Vec<Mod
                             return Some((adding, 'q', Some(mask_to_ts6(inner)?)));
                         }
                         Some(_) => return None,
-                        None => Some(mask_to_ts6(&arg)?),
+                        None => Some(mask_to_ts6(arg)?),
                     }
                 }
                 'k' | 'l' if adding => Some(arg?),
@@ -1161,6 +1163,7 @@ pub fn encode_outbound(
             set_by,
             set_at,
             text,
+            ..
         } => {
             let from_server = source == "*" || server.sid_of_server_name(source).is_some();
             let Some(src) = actor(mapper, source) else {
@@ -1373,7 +1376,7 @@ pub fn encode_outbound(
                 .trailing(reason)
                 .build(),
         ],
-        LinkMessage::Ping { token } => vec![
+        LinkMessage::Ping { token, .. } => vec![
             Line::server(our_sid)
                 .command("PING")
                 .trailing(token)
@@ -1399,6 +1402,10 @@ pub fn encode_outbound(
         | LinkMessage::AccountSync { .. }
         | LinkMessage::AccountDrop { .. }
         | LinkMessage::KeySync { .. }
+        | LinkMessage::KeyMail { .. }
+        | LinkMessage::KeyMailData { .. }
+        | LinkMessage::KeyMailAck { .. }
+        | LinkMessage::KeptMessage { .. }
         | LinkMessage::CallSync { .. }
         | LinkMessage::CallEnd { .. }
         | LinkMessage::CallParticipant { .. }

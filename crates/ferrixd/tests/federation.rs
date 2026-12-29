@@ -335,6 +335,20 @@ fn view(server: &Arc<Server>) -> View {
             ),
         );
     }
+    for account in server.accounts.managed_records() {
+        out.insert(
+            format!("account {}", account.display),
+            format!(
+                "id={:?} created={} updated={} verified={} email={:?} profile={:?}",
+                account.id,
+                account.created_ms,
+                account.updated_ms,
+                account.verified,
+                account.email,
+                account.profile
+            ),
+        );
+    }
     for channel in server.channels_snapshot() {
         let d = channel.data.lock();
         if d.name.starts_with('&') {
@@ -456,6 +470,36 @@ impl Conn {
         self.send("PING :sync-barrier").await;
         self.expect("sync-barrier").await
     }
+
+    /// Send `line`, unless the server has closed the connection.
+    async fn send_if_open(&mut self, line: &str) {
+        let _ = self
+            .writer
+            .write_all(format!("{line}\r\n").as_bytes())
+            .await;
+    }
+
+    /// Wait until the server has processed what was sent, or has closed the
+    /// connection over a nick collision (and for no other reason).
+    async fn settle_or_collide(&mut self) {
+        self.send_if_open("PING :sync-barrier").await;
+        let mut last = String::new();
+        loop {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
+                .await
+                .expect("neither an answer nor the end")
+                .expect("read error");
+            if n == 0 {
+                assert!(last.contains("Nick collision"), "closed after {last:?}");
+                return;
+            }
+            if line.contains("sync-barrier") {
+                return;
+            }
+            last = line;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +606,225 @@ async fn limits_invites_mutes_and_no_ctcp_hold_across_links() {
     assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
 }
 
+/// `+M` holds on every server: an account or voice from another one counts,
+/// and a server that links later enforces it, too.
+#[tokio::test]
+async fn an_account_needed_to_speak_holds_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    alice
+        .run(&format!("REGISTER zoe * {}", pw("secret-pass-1")))
+        .await;
+    alice.run("MODE #hall +M").await;
+    net.converged_in(&[0, 1]).await;
+    net.link(1, 2).await;
+    net.converged().await;
+    let mut zoe = net.sasl_client(2, "zoe", pw("secret-pass-1")).await;
+    let mut eve = net.client(2, "eve").await;
+    let mut dan = net.client(1, "dan").await;
+    for conn in [&mut zoe, &mut eve, &mut dan] {
+        assert!(conn.run("JOIN #hall").await.contains(" 366 "));
+    }
+    net.converged().await;
+    for conn in [&mut eve, &mut dan] {
+        let refused = conn.run("PRIVMSG #hall :from a guest").await;
+        assert!(refused.contains(" 404 "), "{refused}");
+    }
+    assert!(!zoe.run("PRIVMSG #hall :from zoe").await.contains(" 404 "));
+    let seen = alice.expect("from zoe").await;
+    assert!(!seen.contains("from a guest"), "{seen}");
+
+    alice.run("MODE #hall +v eve").await;
+    net.converged().await;
+    assert!(!eve.run("PRIVMSG #hall :with voice").await.contains(" 404 "));
+    alice.expect("with voice").await;
+    alice.run("MODE #hall -M").await;
+    net.converged().await;
+    assert!(!dan.run("PRIVMSG #hall :all").await.contains(" 404 "));
+}
+
+/// `+c` holds on every server, also on one that links later.
+#[tokio::test]
+async fn no_colors_hold_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    alice.run("MODE #hall +c").await;
+    net.converged_in(&[0, 1]).await;
+    net.link(1, 2).await;
+    net.converged().await;
+    for (node, nick) in [(1, "bob"), (2, "carol")] {
+        let mut conn = net.client(node, nick).await;
+        conn.run("JOIN #hall").await;
+        net.converged().await;
+        for command in ["PRIVMSG", "NOTICE"] {
+            let refused = conn.run(&format!("{command} #hall :\x0304red")).await;
+            assert!(refused.contains(" 404 "), "{refused}");
+            conn.run(&format!("{command} #hall :\x02bold {nick}")).await;
+            let seen = alice.expect(&format!("\x02bold {nick}")).await;
+            assert!(!seen.contains("red"), "{seen}");
+        }
+    }
+    alice.run("MODE #hall -c").await;
+    net.converged().await;
+    let mut dan = net.client(2, "dan").await;
+    dan.run("JOIN #hall").await;
+    dan.run("PRIVMSG #hall :\x0304red").await;
+    alice.expect("\x0304red").await;
+}
+
+/// `+R` holds for senders on other servers, also on one that links later and
+/// one that is not linked directly, and lets the same people through.
+#[tokio::test]
+async fn private_messages_need_an_account_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let mut zed = net.client(0, "zed").await;
+    zed.run(&format!("REGISTER zoe * {}", pw("secret-pass-1")))
+        .await;
+    zed.run("MODE zed +R").await;
+    net.converged_in(&[0, 1]).await;
+    net.link(1, 2).await;
+    net.converged().await;
+    let mut zoe = net.sasl_client(2, "zoe", pw("secret-pass-1")).await;
+    let mut eve = net.client(2, "eve").await;
+    let mut dan = net.client(1, "dan").await;
+    net.converged().await;
+    for conn in [&mut eve, &mut dan] {
+        for command in ["PRIVMSG", "NOTICE"] {
+            let refused = conn.run(&format!("{command} zed :from a guest")).await;
+            assert!(refused.contains(" 486 "), "{refused}");
+        }
+    }
+    let sent = zoe.run("PRIVMSG zed :from zoe").await;
+    assert!(!sent.contains(" 486 "), "{sent}");
+    let seen = zed.expect("from zoe").await;
+    assert!(!seen.contains("from a guest"), "{seen}");
+
+    // Introduced with the mode, and rid of it later.
+    zed.run("MODE zed -R").await;
+    net.converged().await;
+    eve.run("PRIVMSG zed :now").await;
+    zed.expect("now").await;
+    zed.run("MODE zed +R").await;
+    net.converged().await;
+    assert!(eve.run("PRIVMSG zed :hi").await.contains(" 486 "));
+}
+
+/// A server from before 1.17 in the middle does not remember which users are
+/// bots of plugins. One that links to it later is told by the bot's own.
+#[tokio::test]
+async fn a_plugin_bot_is_one_also_behind_a_server_that_does_not_know() {
+    let mut net = Net::new(3).await;
+    let _warden = net.client(0, "warden").await;
+    let mut ann = net.client(0, "ann").await;
+    let home = net.nodes[0].server.clone();
+    let entry = home.find_client("warden").unwrap();
+    entry.data.lock().of_server = true;
+    net.link(0, 1).await;
+    net.converged_in(&[0, 1]).await;
+    let middle = net.nodes[1].server.clone();
+    let there = middle.find_remote_user("warden").unwrap();
+    assert!(there.of_server);
+    middle.remote_umode(&there.uid, "-S");
+
+    net.link(1, 2).await;
+    let far = net.nodes[2].server.clone();
+    wait_for("the far server to know what the bot is", || {
+        far.find_remote_user("warden").is_some_and(|w| w.of_server)
+    })
+    .await;
+    net.converged().await;
+    // Nobody else becomes one by that.
+    ann.run("PING :x").await;
+    assert!(!far.find_remote_user("ann").unwrap().of_server);
+    let mut zed = net.client(2, "zed").await;
+    zed.run("MODE zed +R").await;
+    net.converged().await;
+    assert!(ann.run("PRIVMSG zed :hi").await.contains(" 486 "));
+}
+
+/// A ban has the same end on every server, also on one that links later, and
+/// each member is told once that it ended.
+#[tokio::test]
+async fn bans_end_across_links() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    alice.run("JOIN #hall").await;
+    net.converged_in(&[0, 1]).await;
+    let end = |secs| ferrixd::state::now_unix() + secs;
+    let mute = ferrixd::timedban::with_end(end(4), "~m:carol!*@*");
+    let long = ferrixd::timedban::with_end(end(600), "dan!*@*");
+    alice.run(&format!("MODE #hall +bb {mute} {long}")).await;
+    net.converged_in(&[0, 1]).await;
+    net.link(1, 2).await;
+    net.converged().await;
+    let mut bob = net.client(1, "bob").await;
+    let mut carol = net.client(2, "carol").await;
+    bob.run("JOIN #hall").await;
+    carol.run("JOIN #hall").await;
+    let state = net.converged().await;
+    assert!(state["#hall lists"].contains(&mute), "{state:?}");
+    assert!(carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
+
+    // Another end replaces the first everywhere.
+    let longer = ferrixd::timedban::with_end(end(900), "dan!*@*");
+    alice.run(&format!("MODE #hall +b {longer}")).await;
+    carol
+        .expect(&format!("MODE #hall -b+b {long} {longer}"))
+        .await;
+    net.converged().await;
+
+    for node in &net.nodes {
+        ferrixd::state::spawn_ban_timer(&node.server);
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let state = net.converged().await;
+    let lists = format!(r#"b=["{longer}"] e=[] I=[]"#);
+    assert_eq!(state["#hall lists"], lists, "{state:?}");
+    for conn in [&mut alice, &mut bob, &mut carol] {
+        let seen = conn.run("PING x").await;
+        let ended = format!("MODE #hall -b {mute}\r\n");
+        assert_eq!(seen.matches(&ended).count(), 1, "{seen}");
+    }
+    assert!(!carol.run("PRIVMSG #hall :hi").await.contains(" 404 "));
+}
+
+/// While two servers are apart, a mask gets another end, or none, on one of
+/// them. Both keep the later one when they are linked again.
+#[tokio::test]
+async fn of_two_ends_the_later_one_wins_after_a_split() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let mut alice = net.client(0, "alice").await;
+    let mut bob = net.client(1, "bob").await;
+    alice.run("JOIN #hall").await;
+    net.converged().await;
+    bob.run("JOIN #hall").await;
+    net.converged().await;
+    alice.run("MODE #hall +o bob").await;
+    net.converged().await;
+    net.cut(0, 1).await;
+    let at =
+        |secs, mask: &str| ferrixd::timedban::with_end(ferrixd::state::now_unix() + secs, mask);
+    let (soon, late) = (at(600, "a!*@*"), at(900, "a!*@*"));
+    let timed = at(600, "b!*@*");
+    alice.run(&format!("MODE #hall +bb {soon} b")).await;
+    bob.run(&format!("MODE #hall +bb {late} {timed}")).await;
+    net.link(0, 1).await;
+    let state = net.converged().await;
+    let lists = &state["#hall lists"];
+    assert!(
+        lists.contains(&late) && lists.contains("\"b!*@*\""),
+        "{lists}"
+    );
+    assert!(!lists.contains(&soon) && !lists.contains(&timed), "{lists}");
+}
+
 /// A profile changed on one server reaches those who subscribed to its keys
 /// on another, through a shared channel or `MONITOR`.
 #[tokio::test]
@@ -589,6 +852,302 @@ async fn profile_changes_are_announced_across_links() {
     eve.expect(" 761 eve zoe display-name * :Zoe Z.").await;
     zoe.run("METADATA * SET display-name").await;
     bob.expect(" 766 bob zoe display-name :").await;
+}
+
+/// Encrypted messages, keys and handshakes work between users of different
+/// servers, and a handshake sent while the servers were apart arrives after.
+#[tokio::test]
+async fn end_to_end_encryption_spans_the_network() {
+    let mut net = Net::new(3).await;
+    for node in &net.nodes {
+        node.server.keys.set_config(ferrixd::config::E2eeConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let mut setup = net.client(0, "setup").await;
+    for name in ["alice", "bob"] {
+        let mut c = net.client(0, &format!("{name}-new")).await;
+        c.run(&format!("NICK {name}")).await;
+        c.run(&format!("REGISTER * * {}", pw("secret-pass-1")))
+            .await;
+        c.send("QUIT").await;
+        c.expect("ERROR").await;
+    }
+    net.converged().await;
+    let mut alice = net.sasl_client(0, "alice", pw("secret-pass-1")).await;
+    let mut bob = net.sasl_client(2, "bob", pw("secret-pass-1")).await;
+    for c in [&mut alice, &mut bob] {
+        c.run("CAP REQ :message-tags ferrix.chat/e2ee").await;
+    }
+    net.converged().await;
+
+    // Keys too long for a link line: elsewhere there are no one-time ones,
+    // and what was published here is still there after that.
+    let long = |c: char| c.to_string().repeat(4000);
+    let (last, once) = (long('L'), long('O'));
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let bundle = b64.encode(format!(
+        r#"{{"identity_key":"SWQ","signed_prekey":"{last}","signature":"U2ln","prekeys":["{once}"]}}"#
+    ));
+    alice.run("KEYS DEVICES bob").await;
+    for piece in bundle.as_bytes().chunks(4000) {
+        let piece = std::str::from_utf8(piece).unwrap();
+        bob.send(&format!("@+ferrix.chat/data={piece} KEYS DATA"))
+            .await;
+    }
+    bob.send("KEYS PUBLISH phone @").await;
+    bob.expect("KEYS PUBLISHED phone 1").await;
+    alice.expect("KEYS CHANGED bob").await;
+    alice.send("KEYS FETCH bob phone").await;
+    alice.expect("KEYS BUNDLE bob phone 2/2").await;
+    assert_eq!(net.nodes[2].server.keys.prekeys_left("bob", "phone"), 1);
+
+    // A handshake in several link lines, and its acknowledgement.
+    bob.run("KEYS MAIL phone").await;
+    let welcome = "W".repeat(30_000);
+    let send = async |c: &mut Conn| {
+        c.send("KEYS TO bob/phone").await;
+        for piece in welcome.as_bytes().chunks(4000) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            c.send(&format!("@+ferrix.chat/data={piece} KEYS DATA"))
+                .await;
+        }
+        c.send("KEYS SEND").await;
+        c.expect("KEYS SENT").await;
+    };
+    send(&mut alice).await;
+    bob.expect("KEYS WAITING phone").await;
+    let waiting = |net: &Net, i: usize| {
+        let device = ("bob".to_owned(), "phone".to_owned());
+        net.nodes[i].server.mailbox.waiting(&device, usize::MAX).0
+    };
+    let letter = waiting(&net, 2).remove(0);
+    assert_eq!(&*letter.content, welcome);
+    assert_eq!(letter.sender, "alice");
+    bob.run(&format!("KEYS ACK phone {}", letter.id)).await;
+    wait_for("the acknowledgement to reach every server", || {
+        (0..3).all(|i| waiting(&net, i).is_empty())
+    })
+    .await;
+
+    // More recipients than fit a link line.
+    let many: Vec<_> = (0..200)
+        .map(|i| (format!("{i:020}"), "d".repeat(64)))
+        .collect();
+    let (id, count) = net.nodes[0]
+        .server
+        .send_key_mail("alice", "AAAA", many.clone());
+    assert_eq!(count, 200);
+    wait_for("the handshake to reach the last server", || {
+        net.nodes[2].server.mailbox.get(&id).is_some()
+    })
+    .await;
+    assert_eq!(net.nodes[2].server.mailbox.get(&id).unwrap().1, many);
+
+    // Sent while bob's server is away, it comes with the burst; and what bob
+    // acknowledged meanwhile does not come back.
+    net.cut(1, 2).await;
+    send(&mut alice).await;
+    net.link(1, 2).await;
+    bob.expect("KEYS WAITING phone").await;
+    assert_eq!(waiting(&net, 2).len(), 1);
+    net.cut(1, 2).await;
+    let id = waiting(&net, 2)[0].id.clone();
+    bob.run(&format!("KEYS ACK phone {id}")).await;
+    assert_eq!(waiting(&net, 0).len(), 1);
+    net.link(1, 2).await;
+    wait_for("the late acknowledgement", || {
+        (0..3).all(|i| waiting(&net, i).is_empty())
+    })
+    .await;
+
+    // Messages: the ciphertext arrives, the text next to it does not, and a
+    // channel that requires encryption does so everywhere.
+    alice.run("JOIN #hall").await;
+    net.converged().await;
+    bob.run("JOIN #hall").await;
+    setup.run("JOIN #hall").await;
+    alice.run("MODE #hall +E").await;
+    let state = net.converged().await;
+    assert!(state["#hall modes"].contains('E'), "{state:?}");
+    let sealed = format!("1:AAEAAh{}", "A".repeat(60));
+    for target in ["#hall", "bob"] {
+        alice
+            .run(&format!(
+                "@+ferrix.chat/e2ee={sealed} PRIVMSG {target} :the text"
+            ))
+            .await;
+        let got = bob.expect(&format!("PRIVMSG {target}")).await;
+        assert!(got.contains(&sealed) && !got.contains("the text"), "{got}");
+        assert!(got.contains(ferrixd::e2ee::FALLBACK_TEXT), "{got}");
+    }
+    assert!(bob.run("PRIVMSG #hall :plain").await.contains(" 404 "));
+    // An older server would let it through: it is not shown here.
+    net.nodes[0]
+        .server
+        .find_channel("#hall")
+        .unwrap()
+        .data
+        .lock()
+        .modes
+        .encrypted = false;
+    alice.run("PRIVMSG #hall :let through").await;
+    alice
+        .run(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG bob :x"))
+        .await;
+    let got = bob.expect("PRIVMSG bob").await;
+    assert!(!got.contains("let through"), "{got}");
+    for node in &net.nodes[1..] {
+        let kept = format!(
+            "{:?}",
+            node.server
+                .history
+                .latest("#hall", &ferrixd::history::Selector::Latest, 50, true)
+        );
+        assert!(kept.contains(&sealed) || node.server.info.name == "s1.test");
+        assert!(!kept.contains("let through") && !kept.contains("the text"));
+    }
+}
+
+/// An encrypted message for an account that is away waits on every server:
+/// nobody knows where the account logs in. So does its deletion.
+#[tokio::test]
+async fn an_encrypted_message_waits_wherever_the_account_logs_in() {
+    let mut net = Net::new(3).await;
+    for node in &net.nodes {
+        node.server.keys.set_config(ferrixd::config::E2eeConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    for name in ["alice", "bob"] {
+        let mut c = net.client(0, &format!("{name}-new")).await;
+        c.run(&format!("NICK {name}")).await;
+        c.run(&format!("REGISTER * * {}", pw("secret-pass-1")))
+            .await;
+        if name == "bob" {
+            c.run("CAP REQ ferrix.chat/e2ee").await;
+            c.run(r#"KEYS PUBLISH phone :{"identity_key":"SWQ","signed_prekey":"U1BL","signature":"U2ln"}"#)
+                .await;
+        }
+        c.send("QUIT").await;
+        c.expect("ERROR").await;
+    }
+    net.converged().await;
+    wait_for("the keys to arrive", || {
+        net.nodes
+            .iter()
+            .all(|n| !n.server.keys.devices("bob").is_empty())
+    })
+    .await;
+    let caps = "CAP REQ :message-tags server-time batch account-tag echo-message \
+                draft/chathistory draft/message-redaction ferrix.chat/e2ee";
+    let mut alice = net.sasl_client(0, "alice", pw("secret-pass-1")).await;
+    alice.run(caps).await;
+    net.converged().await;
+    let sealed = |mark: &str| format!("1:AAEAAh{mark}{}", "A".repeat(60));
+    let mut ids = Vec::new();
+    for (mark, command) in [("one", "PRIVMSG"), ("two", "NOTICE")] {
+        alice
+            .send(&format!(
+                "@+ferrix.chat/e2ee={} {command} bob :hidden",
+                sealed(mark)
+            ))
+            .await;
+        let echo = alice.expect(&format!("{command} bob")).await;
+        let line = echo
+            .lines()
+            .find(|l| l.contains(&sealed(mark)))
+            .unwrap()
+            .to_owned();
+        let id = line.split("msgid=").nth(1).unwrap();
+        ids.push(id.split([';', ' ']).next().unwrap().to_owned());
+    }
+    // Plain text is not kept for anybody.
+    assert!(alice.run("PRIVMSG bob :plain").await.contains(" 401 "));
+    let key = ferrixd::history::pair_key("a:alice", "a:bob");
+    let servers: Vec<_> = net.nodes.iter().map(|n| n.server.clone()).collect();
+    let kept = |node: usize| {
+        servers[node]
+            .history
+            .latest(&key, &ferrixd::history::Selector::Latest, 50, true)
+    };
+    wait_for("the messages to arrive", || {
+        (0..3).all(|n| kept(n).len() == 2)
+    })
+    .await;
+    for node in 1..3 {
+        for (here, there) in kept(node).iter().zip(kept(0).iter()) {
+            assert_eq!(format!("{here:?}"), format!("{there:?}"));
+        }
+    }
+    let mut bob = net.sasl_client(2, "bob", pw("secret-pass-1")).await;
+    bob.run(caps).await;
+    let got = bob.run("CHATHISTORY LATEST alice * 10").await;
+    for (mark, id) in [("one", &ids[0]), ("two", &ids[1])] {
+        assert!(got.contains(&sealed(mark)) && got.contains(id), "{got}");
+    }
+    assert!(got.contains("account=alice"), "{got}");
+    assert!(
+        !got.contains("hidden") && got.contains(ferrixd::e2ee::FALLBACK_TEXT),
+        "{got}"
+    );
+    bob.send("QUIT").await;
+    bob.expect("ERROR").await;
+    net.converged().await;
+
+    // Taken back while nobody is there: gone everywhere.
+    alice.run(&format!("REDACT bob {}", ids[0])).await;
+    wait_for("the deletion to arrive", || {
+        (0..3).all(|n| kept(n).iter().map(|m| &m.msgid).eq([&ids[1]]))
+    })
+    .await;
+
+    // Taken back from one who is there under another nick, two servers away.
+    let mut bob = net.sasl_client(2, "bob", pw("secret-pass-1")).await;
+    bob.run(caps).await;
+    bob.run("NICK robert").await;
+    net.converged().await;
+    alice
+        .send(&format!(
+            "@+ferrix.chat/e2ee={} PRIVMSG bob :hidden",
+            sealed("three")
+        ))
+        .await;
+    alice.expect(&sealed("three")).await;
+    let got = bob.expect(&sealed("three")).await;
+    let id = got.split("msgid=").last().unwrap();
+    let id = id.split([';', ' ']).next().unwrap().to_owned();
+    alice.run(&format!("REDACT bob {id}")).await;
+    bob.expect(&format!("REDACT robert {id}")).await;
+
+    // Also if that server has it no more: other messages took its place. (It
+    // is as long as real ones are, and still one message.)
+    let long = format!("1:AAEAAh{}", "A".repeat(1200));
+    alice
+        .send(&format!("@+ferrix.chat/e2ee={long} PRIVMSG bob :hidden"))
+        .await;
+    let sent = alice.expect(&long).await;
+    let id = sent.split("msgid=").last().unwrap();
+    let id = id.split([';', ' ']).next().unwrap().to_owned();
+    bob.expect(&long).await;
+    let last = servers[2].history.find(&key, &id).unwrap();
+    for n in 0..servers[2].info.history_len {
+        let mut other = (*last).clone();
+        other.msgid = format!("other-{n}");
+        servers[2].history.record(&key, std::sync::Arc::new(other));
+    }
+    assert!(servers[2].history.find(&key, &id).is_none());
+    alice.run(&format!("REDACT bob {id}")).await;
+    net.converged().await;
+    let got = bob.run("PING x").await;
+    assert_eq!(got.matches(" REDACT ").count(), 1, "{got}");
+    assert!(got.contains(&format!("REDACT robert {id}\r\n")), "{got}");
 }
 
 /// Log a registered connection in to `account`.
@@ -626,7 +1185,7 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
         ..Default::default()
     };
     net.nodes[0].server.registration.set_config(config);
-    let created = net.nodes[0].server.accounts.info("zoe").unwrap().created_ms;
+    let created = net.nodes[0].server.accounts.info("zoe").unwrap().key;
     let resets = &net.nodes[0].server.registration.resets;
     assert!(resets.issue("zoe", created, "THECODE1"));
 
@@ -662,6 +1221,134 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
     assert!(there.run("WHOIS zoe").await.contains(" 330 "));
     net.link(0, 1).await;
     there.expect(" 901 ").await;
+}
+
+/// Two servers that are not linked have the same name registered at the very
+/// same time. Once they are linked, one of the two accounts has the name, the
+/// same one everywhere, and the other one is gone.
+#[tokio::test]
+async fn accounts_registered_at_the_same_time_become_one_on_every_server() {
+    let mut net = Net::new(3).await;
+    net.link(1, 2).await;
+    let passwords = [pw("the first one"), pw("the other one")];
+    let mut made = Vec::new();
+    for (node, password) in passwords.into_iter().enumerate() {
+        let server = &net.nodes[node].server;
+        server.set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            rejoin: true,
+            ..Default::default()
+        });
+        let accounts = &server.accounts;
+        accounts.register("zoe", password, None, None).unwrap();
+        let mut record = accounts.record("zoe").unwrap();
+        (record.created_ms, record.updated_ms) = (1_000, 1_000);
+        assert!(server.drop_account("zoe", None, false));
+        accounts.restore_record(record);
+        server.sync_account("zoe");
+        let key = accounts.info("zoe").unwrap().key;
+        server.remember_account_channels("zoe", key, vec![format!("#of-{node}")]);
+        made.push(accounts.record("zoe").unwrap());
+    }
+    net.converged_in(&[1, 2]).await;
+    let (winner, loser) = if made[0].id > made[1].id {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+
+    net.link(0, 1).await;
+    net.converged().await;
+    for node in &net.nodes {
+        let accounts = &node.server.accounts;
+        let record = accounts.record("zoe").unwrap();
+        assert_eq!(record.id, made[winner].id, "{}", node.server.info.name);
+        assert_eq!(record.password_hash, made[winner].password_hash);
+        let login = |i: usize| accounts.verify_password("zoe", passwords[i]).is_ok();
+        assert!(login(winner) && !login(loser), "{}", node.server.info.name);
+    }
+    // What was noted for the other one is gone, and not for this one.
+    let server = &net.nodes[loser].server;
+    let old = server.take_account_channels("zoe", made[loser].key());
+    assert!(old.is_empty(), "{old:?}");
+    let left = |node: usize| {
+        let server = &net.nodes[node].server;
+        let key = server.accounts.info("zoe").unwrap().key;
+        server.take_account_channels("zoe", key)
+    };
+    assert!(left(loser).is_empty());
+    assert_eq!(left(winner), [format!("#of-{winner}")]);
+    // Nor does a later change of it make it one of the other's logins.
+    let mine = made[loser].key();
+    let accounts = &net.nodes[winner].server.accounts;
+    accounts.update_managed("zoe", |r| r.email = Some("z@example.test".to_owned()));
+    net.nodes[winner].server.sync_account("zoe");
+    net.converged().await;
+    for node in &net.nodes {
+        let now = node.server.accounts.record("zoe").unwrap();
+        assert_eq!(now.email.as_deref(), Some("z@example.test"));
+        assert_ne!(now.key(), mine);
+    }
+}
+
+/// The deletion of an account that is still on its way when another account
+/// has the name on the next server is not for that one. (Servers before 1.17
+/// do not say which one it is for.)
+#[tokio::test]
+async fn a_late_deletion_spares_another_account_of_the_name() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    for (case, other_ms, legacy, spared) in [
+        ("another", Some(2_000), false, true),
+        ("another of the same time", Some(1_000), false, true),
+        ("the same", None, false, false),
+        ("from an older server", Some(2_000), true, false),
+    ] {
+        let first = &net.nodes[0].server;
+        let make = |created_ms: u64| {
+            let accounts = &first.accounts;
+            let password = pw("secret-pass-1");
+            accounts.register("zoe", password, None, None).unwrap();
+            let mut record = accounts.record("zoe").unwrap();
+            assert!(first.drop_account("zoe", None, false));
+            (record.created_ms, record.updated_ms) = (created_ms, created_ms);
+            record
+        };
+        let deleted = make(1_000);
+        let there = other_ms.map_or_else(|| deleted.clone(), make);
+        first.accounts.restore_record(deleted);
+        // (Not announced: the first server has not heard of it yet.)
+        for node in &net.nodes[1..] {
+            node.server.accounts.restore_record(there.clone());
+        }
+        if legacy {
+            assert!(first.drop_account("zoe", None, false));
+            let line = format!("SACCTDEL zoe {}\r\n", ferrixd::state::now_millis());
+            first.propagate_to_links(&line.into());
+        } else {
+            assert!(first.drop_account("zoe", None, true));
+        }
+        // Sent after the deletion on the same links: once this account is
+        // everywhere, the deletion was there, too.
+        let mark = format!("mark-{}", case.replace(' ', "-"));
+        let password = pw("secret-pass-1");
+        first
+            .accounts
+            .register(&mark, password, None, None)
+            .unwrap();
+        first.sync_account(&mark);
+        for node in &net.nodes[1..] {
+            wait_for("the deletion", || node.server.accounts.exists(&mark)).await;
+        }
+        for node in &net.nodes[1..] {
+            let accounts = &node.server.accounts;
+            let id = accounts.record("zoe").map(|r| r.id);
+            let name = &node.server.info.name;
+            assert_eq!(id, spared.then_some(there.id), "{case} {name}");
+            node.server.drop_account("zoe", None, false);
+        }
+    }
 }
 
 /// A profile comes and goes with its user on another server: at a join, a
@@ -1033,18 +1720,11 @@ async fn random_partitions(seed: u64) {
                 10 => format!("NICK n{}", rng.next(6)),
                 _ => [format!("AWAY :gone {step}"), "AWAY".to_owned()][rng.next(2)].clone(),
             };
-            clients[who].send(&line).await;
+            clients[who].send_if_open(&line).await;
         }
-        for (i, conn) in clients.iter_mut().enumerate() {
-            // A client killed by an earlier collision is replaced.
-            let alive = net.nodes[i % 4]
-                .server
-                .clients_snapshot()
-                .iter()
-                .any(|c| c.data.lock().realname == format!("Real u{i}"));
-            if alive {
-                conn.run("PING x").await;
-            }
+        // A nick change may collide on this side of the cut as well.
+        for conn in &mut clients {
+            conn.settle_or_collide().await;
         }
         // Heal through a random link between the two parts.
         let mut left = BTreeSet::from([a]);
@@ -1185,4 +1865,35 @@ async fn a_stopping_server_splits_with_its_reason() {
     assert!(quit.contains("bob"), "{quit}");
     let a = net.nodes[0].server.clone();
     wait_for("the link to end", || a.link_count() == 0).await;
+}
+
+/// Users were lost here with 1.16.1.
+#[tokio::test]
+async fn random_partitions_converge_seed_102() {
+    random_partitions(102).await;
+}
+
+/// A user stayed who was gone here with 1.16.1.
+#[tokio::test]
+async fn random_partitions_converge_seed_109() {
+    random_partitions(109).await;
+}
+
+/// Ban lists differed here with 1.16.1.
+#[tokio::test]
+async fn random_partitions_converge_seed_125() {
+    random_partitions(125).await;
+}
+
+/// Creation times differed here with 1.16.1.
+#[tokio::test]
+async fn random_partitions_converge_seed_157() {
+    random_partitions(157).await;
+}
+
+/// Two servers behind a third corrected each other for ever here while
+/// crossing changes were settled by the smaller SID of each link.
+#[tokio::test]
+async fn random_partitions_converge_seed_116() {
+    random_partitions(116).await;
 }

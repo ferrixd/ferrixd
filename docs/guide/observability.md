@@ -122,6 +122,8 @@ instead of on the human-readable `message` (which may be reworded):
 | `web.auth_failed` | warn | `peer` — a wrong password for an upload |
 | `multiclient.attach` / `multiclient.detached` / `multiclient.expired` | info | `peer`, `nick`, `connections` / `nick` / `count` |
 | `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
+| `account.removed` | info | `account` (taken out of `[[accounts]]`, noticed by `REHASH`) |
+| `account.load_failed` | error | `err`, `loaded` (how many stored accounts could be read; the others are missing) |
 | `account.verification_failed` | warn | `account`, `err` |
 | `account.expired` | info | `count` |
 | `account.drop_pending` | warn | `count` — dropped accounts whose rows could not be deleted from the database yet; it is retried |
@@ -134,6 +136,7 @@ instead of on the human-readable `message` (which may be reworded):
 | `oper.up` / `oper.failed` | info / warn | `oper`, `mask` |
 | `oper.kill` / `oper.override` | info / warn | `oper`, `target`, `reason` / `oper`, `channel`, `change` (`SAMODE`, `SAJOIN`) |
 | `ban.added` / `ban.removed` / `ban.expired` | info | `kind` (`kline`, `gline`, `dline`), `mask`; `oper` unless it expired; `reason`, `affected` when added |
+| `channel.bot_added` / `channel.bot_removed` | info | `channel`, `nick`, `by` — a channel operator changed the [bots](/guide/channel-bots) |
 | `channel.oper_change` | info | `oper`, `channel`, `change` — an operator changed a registration |
 | `rehash` | info / warn | `oper`, `ok`, `err` |
 | `server.rehash` / `server.rehash_failed` | info / error | `cause` (`sighup`), `err` |

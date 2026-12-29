@@ -72,80 +72,85 @@ export const READ_TIMEOUT_MS = 15_000;
  * say so instead of waiting for good. */
 export const CHANGE_TIMEOUT_MS = 30_000;
 
-export async function api(method: 'GET' | 'POST', path: string, body?: unknown, options: { timeoutMs?: number } = {}): Promise<Json> {
-  const started = generation;
+/** Send a request and read all of the answer. */
+async function exchange(method: 'GET' | 'POST', path: string, body: unknown, timeoutMs: number | undefined): Promise<{ response: Response; data: Json }> {
   // A deadline covers the body too: a response that stalls half-way must
   // not hold its caller (a single-flight poll) for good.
-  const timeoutMs = options.timeoutMs ?? (method === 'GET' ? READ_TIMEOUT_MS : undefined);
-  const abort = timeoutMs ? new AbortController() : null;
-  const timer = abort ? setTimeout(() => abort.abort(), timeoutMs) : undefined;
-  let response: Response;
-  let data: Json;
+  const abort = new AbortController();
+  const timer = timeoutMs ? setTimeout(() => abort.abort(), timeoutMs) : undefined;
+  const late = () => (method === 'POST' ? timedOutChange() : new ApiError('the server did not answer in time', 0));
+  const session = method === 'POST' && path !== '/api/login' ? sessionId : null;
   try {
-    try {
-      response = await fetch(path, {
-        method,
-        headers: {
-          'X-Ferrixd-Admin': '1',
-          ...(body ? { 'Content-Type': 'application/json' } : {}),
-          ...(method === 'POST' && sessionId && path !== '/api/login' ? { 'X-Ferrixd-Session': sessionId } : {}),
-        },
-        credentials: 'same-origin',
-        cache: 'no-store',
-        ...(body ? { body: JSON.stringify(body) } : {}),
-        ...(abort ? { signal: abort.signal } : {}),
-      });
-    } catch {
-      if (abort?.signal.aborted && method === 'POST') throw timedOutChange();
-      throw new ApiError(abort?.signal.aborted ? 'the server did not answer in time' : 'the server is unreachable', 0);
-    }
-    data = (await response.json().catch(() => ({}))) as Json;
-    if (abort?.signal.aborted) throw method === 'POST' ? timedOutChange() : new ApiError('the server did not answer in time', 0);
+    const response = await fetch(path, {
+      method,
+      headers: {
+        'X-Ferrixd-Admin': '1',
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(session ? { 'X-Ferrixd-Session': session } : {}),
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: abort.signal,
+    }).catch(() => {
+      throw abort.signal.aborted ? late() : new ApiError('the server is unreachable', 0);
+    });
+    const data = (await response.json().catch(() => ({}))) as Json;
+    if (abort.signal.aborted) throw late();
+    return { response, data };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** The error for a refused request. If it says that the session it was made
+ * with (the `current` one) is over, this tab has none any more. */
+function refused(path: string, response: Response, data: Json, current: boolean): ApiError {
+  const { status } = response;
+  const signingIn = path === '/api/login' || path === '/api/session';
+  const end = (then: () => void) => {
+    if (!current) return;
+    generation++;
+    sessionId = null;
+    then();
+  };
+  if (status === 401) {
+    if (!signingIn) end(onUnauthorised);
+    return new ApiError(path === '/api/login' ? String(data.error ?? 'invalid credentials') : 'your session has ended', status);
+  }
+  if (status === 409 && !signingIn && path !== '/api/logout') {
+    // This tab's session was replaced by another tab's login: a session
+    // transition, not a failed command. Nothing is retried and the shared
+    // cookie (the newer session's) is left alone.
+    end(onReplaced);
+    return new ApiError(String(data.error ?? 'the session changed in another tab'), status);
+  }
+  return new ApiError(String(data.error ?? response.statusText), status);
+}
+
+export async function api(method: 'GET' | 'POST', path: string, body?: unknown, options: { timeoutMs?: number } = {}): Promise<Json> {
+  const started = generation;
+  const { response, data } = await exchange(method, path, body, options.timeoutMs ?? (method === 'GET' ? READ_TIMEOUT_MS : undefined));
   // The session that made the request has ended meanwhile (a logout, or an
   // expiry another request noticed): its reply must not reach the next one.
   // A session read from before a newer login must not set this tab's
   // session id or show its outcome either.
   if (started !== generation && path !== '/api/login') throw new StaleReply();
-  if (response.status === 401) {
-    const err = new ApiError(path === '/api/login' ? String(data.error ?? 'invalid credentials') : 'your session has ended', 401);
-    if (path !== '/api/login' && path !== '/api/session' && started === generation) {
-      generation++;
-      sessionId = null;
-      onUnauthorised();
-    }
-    throw err;
-  }
-  if (response.status === 409 && path !== '/api/login' && path !== '/api/session' && path !== '/api/logout') {
-    // This tab's session was replaced by another tab's login: a session
-    // transition, not a failed command. Nothing is retried and the shared
-    // cookie (the newer session's) is left alone.
-    if (started === generation) {
-      generation++;
-      sessionId = null;
-      onReplaced();
-    }
-    throw new ApiError(String(data.error ?? 'the session changed in another tab'), 409);
-  }
-  if (!response.ok) throw new ApiError(String(data.error ?? response.statusText), response.status);
+  if (!response.ok) throw refused(path, response, data, started === generation);
   if (path === '/api/login') {
     generation++;
     // The bootstrap read that follows must return this login's session:
     // another tab may have replaced the shared cookie in between.
     loginSession = typeof data.session === 'string' ? data.session : null;
-  }
-  if (path === '/api/session') {
+  } else if (path === '/api/session') {
     // The expectation stays until a read confirms it (or the login attempt
     // ends): a retry after a failed or mismatched read is checked too.
-    const expected = loginSession;
-    if (expected !== null && data.session !== expected) {
+    if (loginSession !== null && data.session !== loginSession) {
       throw new ApiError('another tab logged in meanwhile; reload the dashboard to use that session', 409);
     }
     loginSession = null;
-  }
-  if ((path === '/api/login' || path === '/api/session') && typeof data.session === 'string') sessionId = data.session;
+  } else return data;
+  if (typeof data.session === 'string') sessionId = data.session;
   return data;
 }
 

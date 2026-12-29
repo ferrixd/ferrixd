@@ -44,8 +44,8 @@ What these are based on, larger networks, and disk for history and uploads:
   checks and conflict resolution between linked servers depend on it.
 - **Network.** A public DNS name that resolves to the host, and the ports
   under [Firewalling](#firewalling). Outbound connections are only made for
-  what you configure: links, ACME, DNSBLs, SMTP, S3, Web Push, plugins, the
-  [update check](/guide/updates).
+  what you configure: links, ACME, DNSBLs, SMTP, S3, Web Push, plugins,
+  [link previews](/guide/link-previews), the [update check](/guide/updates).
 - **Open files.** Every client needs a file descriptor, and systemd starts
   services with a limit of 1,024. ferrixd does not raise it by itself: at
   the limit, new connections fail while existing ones continue. The unit
@@ -217,11 +217,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.16.1, :1.16, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.17.0, :1.17, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/ferrixd/ferrixd:1.16.1`. To build locally instead, the
+`image: ghcr.io/ferrixd/ferrixd:1.17.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
@@ -550,11 +550,11 @@ its first start. That is tested, not assumed:
 
 | Test | From | Runs |
 | --- | --- | --- |
-| `crates/ferrixd/tests/upgrade.rs`: reference databases written by the real binaries, opened by the current code (accounts log in, founders, history order and msgids, search, `verify-backup`, a second open changes nothing; an interrupted migration completes) | 1.0.0, 1.3.1, 1.6.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0, 1.14.0, 1.15.0 | every build |
-| `ci/upgrade/upgrade.py`: a live old server is seeded over IRC (accounts, a registered channel, history, a DM), stopped, and the new binary started on its files, then checked over IRC | 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0, 1.14.0, 1.15.0 | every build (CI `upgrade`) |
+| `crates/ferrixd/tests/upgrade.rs`: reference databases written by the real binaries, opened by the current code (accounts log in, founders, history order and msgids, search, `verify-backup`, a second open changes nothing; an interrupted migration completes) | 1.0.0, 1.3.1, 1.6.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0, 1.14.0, 1.15.0, 1.16.1 | every build |
+| `ci/upgrade/upgrade.py`: a live old server is seeded over IRC (accounts, a registered channel, history, a DM), stopped, and the new binary started on its files, then checked over IRC | 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0, 1.14.0, 1.15.0, 1.16.1 | every build (CI `upgrade`) |
 | the same | every release since 1.0.0 | weekly (`reliability.yml`) |
 
-So skipping releases is fine: 1.2 → 1.16 is one step. Two things change
+So skipping releases is fine: 1.2 → 1.17 is one step. Two things change
 across versions by design:
 
 - **Direct messages from before 1.4.0** were filed by nick. Since 1.4.0
@@ -573,19 +573,21 @@ config with the new one, drain, and restart as shown above.
 ### Rolling back
 
 To roll back, stop the new version and start the old binary again (the
-installer can fetch it: `install --version v1.15.0`; in a container, set the
+installer can fetch it: `install --version v1.16.1`; in a container, set the
 image tag back). Put the web client of the same version back too. Two
 routes work:
 
 - **Back to a release since 1.9.1 on the same database.** This is
-  tested for 1.16 → 1.15.0, 1.14.0, 1.13.0, 1.12.0, 1.11.0, 1.10.0 and 1.9.1: a database
-  1.16 wrote opens in those versions with accounts, channels, history and search intact.
-  They ignore what 1.16 added: stored bans, and the ban and access lists of registered
-  channels, have no effect there. Bans in the configuration do.
+  tested for 1.17 → 1.16.1, 1.15.0, 1.14.0, 1.13.0, 1.12.0, 1.11.0, 1.10.0 and 1.9.1: a database
+  1.17 wrote opens in those versions with accounts, channels, history and search intact.
+  They ignore what they do not know. Before 1.17, that is the modes `+M` and `+c`, the
+  bots that belong to a registered channel, and the end of a ban (`~t:`): such an entry
+  matches nobody there. Before 1.16, stored bans, and the ban and access lists of registered
+  channels, have no effect either. Bans in the configuration do.
   **The configuration has to suit the old version too.** Releases reject
   keys they don't know, so a setting added after the version you go back
   to stops it from starting (`unknown field`). The last ones added are
-  [those of 1.16](/reference/config#keys-by-version), the sections `[updates]` and `[reporting]` (1.13) and
+  [those of 1.17 and 1.16](/reference/config#keys-by-version), the sections `[updates]` and `[reporting]` (1.13) and
   `[persistence] retain_messages` (1.11): remove them before starting an
   older version ([keys by version](/reference/config#keys-by-version)). Run
   `ferrixd -c <config> check` with the old binary first.

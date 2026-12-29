@@ -13,7 +13,8 @@ later 1.x release, without being rebuilt.**
 
 | ABI | Since ferrixd | What it added | Status |
 | --- | --- | --- | --- |
-| **5** | 1.16.0 | hooks for tag messages and for the state of the bot | current |
+| **6** | 1.17.0 | commands and steps of bots, more fields for `bot_say` | current |
+| **5** | 1.16.0 | hooks for tag messages and for the state of the bot | supported |
 | **4** | 1.4.0 | manifests, G-Lines and links, outbound HTTP, bots | supported |
 | **3** | 1.3.0 | messages, kicks, modes, topics, K-Lines, timer, settings, server and channel queries | supported |
 | **2** | 1.2.0 | part, kick, mode, invite, private-message and lifecycle hooks, rewriting, key-value store, notices | supported |
@@ -30,7 +31,7 @@ of each ferrixd release is in the
 To see what a module needs and what a server has:
 
 ```sh
-ferrixd plugin inspect my-plugin.wasm    # uses       plugin ABI 3 (server provides 5)
+ferrixd plugin inspect my-plugin.wasm    # uses       plugin ABI 3 (server provides 6)
 ```
 
 ## The version number
@@ -120,6 +121,12 @@ CI checks this for every change to ferrixd:
 
 Nothing in 1.x requires a migration. These are the steps that are worth
 taking, and the form a required one would have.
+
+### To ABI 6 from ABI 5
+
+Nothing has to change. The hooks `ferrix_on_bot_command` and `ferrix_on_bot_action`
+and the new fields of `bot_say` do nothing on older servers, but a module that imports
+`bot_commands` or `bot_workflow` does not load there. State `abi = 6` and ferrixd 1.17.0 then.
 
 ### To ABI 5 from ABI 4
 

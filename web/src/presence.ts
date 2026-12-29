@@ -47,7 +47,13 @@ export class Presence {
     const size = buffer.members.peek().size;
     if (buffer.kind !== 'channel' || !buffer.joined.peek() || !size || size > WHO_MAX) return;
     if (!client.has('labeled-response') || !client.isupport.has('WHOX') || !this.once(name)) return;
-    void client.request('WHO', [name, WHO_FIELDS], {}, { quiet: true }).then((answer) => this.learn(buffer, answer));
+    void this.ask(buffer);
+  }
+
+  /** Find out who of the members of `buffer` is away, and their accounts. */
+  async ask(buffer: Buffer): Promise<void> {
+    if (!this.client.isupport.has('WHOX')) return;
+    this.learn(buffer, await this.client.request('WHO', [buffer.name.peek(), WHO_FIELDS], {}, { quiet: true }));
   }
 
   /** These members of a large channel are in view. */

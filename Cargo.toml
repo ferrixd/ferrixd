@@ -8,7 +8,7 @@ members = ["crates/ferrix-protocol", "crates/ferrixd"]
 exclude = ["fuzz", "loadtest"]
 
 [workspace.package]
-version = "1.16.1"
+version = "1.17.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -63,6 +63,8 @@ ml-kem = { version = "0.3", default-features = false, features = ["hazmat", "zer
 dns-lookup = "4"
 # gzip for the answers of the dashboard API (in Rust: miniz_oxide).
 flate2 = "1"
+# Pictures of link previews are decoded and encoded anew (pure Rust decoders).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 # Listening sockets that can share a port between IPv4 and IPv6 — already in
 # the tree through tokio.
 socket2 = "0.6"
@@ -102,7 +104,7 @@ toml = "1"
 # --- command-line interface ---
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-rpassword = "7"
+rpassword = "8"
 getrandom = "0.4"
 
 # --- observability ---
@@ -114,7 +116,7 @@ thiserror = "2"
 anyhow = "1"
 
 # --- internal ---
-ferrix-protocol = { path = "crates/ferrix-protocol", version = "1.16.1" }
+ferrix-protocol = { path = "crates/ferrix-protocol", version = "1.17.0" }
 
 [profile.release]
 opt-level = 3

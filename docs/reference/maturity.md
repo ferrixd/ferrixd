@@ -5,7 +5,7 @@ the platform features arrived in December 2026. *Implemented* is not the
 same as *proven in production*. This page gives every major feature a
 maturity status, separately from whether it exists.
 
-**Last reviewed:** 1.16.0 (2026-12-24). The status is reviewed for every
+**Last reviewed:** 1.17.0 (2026-12-29). The status is reviewed for every
 minor release as part of the
 [release checklist](/internals/release-policy#release-checklist).
 
@@ -66,6 +66,12 @@ behaviour is solid, but the name and details follow upstream.
 | [Password reset by e-mail](/guide/accounts#forgotten-password) (`ACCOUNT RESET`) | Beta | 1.16 | ends all sessions only on servers from 1.16 on |
 | Passkeys (SASL `WEBAUTHN`) and login tokens | Beta | 1.6 / 1.8 | |
 | Mutes (`+b ~m:`), no CTCP (`+C`) | Beta | 1.15 | needs 1.15 on [every server](/reference/server-compatibility) of a network |
+| Speaking with an account only (`+M`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |
+| No color codes (`+c`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |
+| Private messages from people with an account only (`+R`) | Beta | 1.17 | — |
+| [Bans, mutes and exceptions with an end](/guide/channels#bans-that-end-t) (`~t:`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |
+| [Accounts required](/guide/accounts) (`[account_registration] required`) | Beta | 1.17 | |
+| Modes with names (`draft/named-modes`), command list (`obsidianirc/cmdslist`), `WHOIS` per connection (`obby.world/whois`) | Beta | 1.17 | follow a draft and other projects' extensions |
 | Account profiles (`draft/metadata-3` keys) | Beta | 1.6 | |
 | Multiclient / always-on sessions, nick protection | Beta | 1.4 | |
 | Channel registration | Stable | 1.0 | |
@@ -104,11 +110,13 @@ behaviour is solid, but the name and details follow upstream.
 | Web client | Beta | 1.4, reworked 1.14 | tested in [three engines](/reference/browser-compatibility), not on physical phones |
 | Admin dashboard | Beta | 1.4, rebuilt 1.8 | |
 | File uploads (`soju.im/FILEHOST`), local or S3 | Beta | 1.4 | |
+| [Link previews](/guide/link-previews) | Beta | 1.17 | off by default |
+| [Uploads for Obby](/guide/uploads#obby) (`obby.world/FILEHOST`) | Beta | 1.17 | follows the client, which differs from its own description |
 | End-to-end encrypted uploads | Beta | 1.7 | [scope](/guide/encryption#encrypted-file-storage) |
 | Web Push (`draft/webpush`) | Beta | 1.7 | follows an unmerged upstream proposal |
 | Voice and video calls — 1:1, channel (mesh or SFU), across links, screen sharing | Beta | 1.4–1.6 | quality [measured](/reference/media-quality) on emulated networks only |
 | End-to-end encrypted call media | Beta | 1.5, post-quantum 1.6 | [limits](/guide/encryption#media-of-calls) |
-| E2EE key directory (`ferrix.chat/e2ee`) | Experimental | 1.4 | no first-party client uses it; wire format may change |
+| End-to-end encrypted messages, key directory (`ferrix.chat/e2ee`) | Experimental | 1.17 / 1.4 | off by default; not reviewed independently; wire format may change |
 
 ### Extensibility and operations
 
@@ -117,6 +125,8 @@ behaviour is solid, but the name and details follow upstream.
 | WASM plugins: veto hooks, rewriting, key-value state, grants for notices/messages/kick/mode/topic/kline (ABI v1–v3) | Stable | 1.0–1.3 | |
 | Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | [compatibility policy](/reference/plugin-compatibility) since 1.15 |
 | Plugin ABI v5: hooks for tag messages and the state of the bot | Beta | 1.16 | |
+| Plugin ABI v6: commands and steps of bots | Beta | 1.17 | |
+| [Commands](/guide/bot-commands) and [steps](/guide/bot-steps) of bots, [bots in channels](/guide/channel-bots) | Beta | 1.17 | follow extensions of the Obby project |
 | [Plugin development guide and template](/guide/plugin-development), [catalog](/reference/plugin-catalog) | Beta | 1.15 | the SDK is a separate project with its own releases |
 | Prometheus metrics, tracing, JSON logs | Stable / Beta | 1.0 / 1.4 | JSON logs: Beta |
 | Control socket (`ferrixd ctl`), runtime switches, drain | Beta | 1.4–1.5 | |
@@ -128,7 +138,7 @@ behaviour is solid, but the name and details follow upstream.
 
 ### Deprecated
 
-None at 1.16.0.
+None at 1.17.0.
 
 ### Planned
 

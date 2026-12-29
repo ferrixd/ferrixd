@@ -140,7 +140,7 @@ export class Reassembler {
 
   /** Forget everything about a call. */
   forget(callId: string): void {
-    for (const key of [...this.pending.keys()]) if (key.endsWith(`\u0000${callId}`)) this.pending.delete(key);
+    for (const key of this.pending.keys()) if (key.endsWith(`\u0000${callId}`)) this.pending.delete(key);
   }
 }
 

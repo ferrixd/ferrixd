@@ -222,6 +222,7 @@ nick_change_window_secs = 20
 
 # --- Self-registration policy (optional) ---
 # [account_registration]
+# required = false                # true: nobody can connect without an account
 # verification = "none"           # none | smtp | command
 # code_ttl_secs = 86400           # unverified accounts are deleted after this
 # min_password_length = 8         # for new passwords
@@ -273,6 +274,7 @@ nick_change_window_secs = 20
 # always_on = false               # stay present (away) without connections
 # always_on_expiry_secs = 604800
 # rejoin = false                  # rejoin the account's channels on login
+# whois_sessions = true           # WHOIS tells others how many connections a user has
 
 # --- Built-in HTTP(S) server: web client, IRC over WebSocket, uploads ---
 # [web]
@@ -304,6 +306,17 @@ nick_change_window_secs = 20
 # # kind = "s3", endpoint = "https://…", region = "…", bucket = "…",
 # # access_key_env = "FERRIXD_S3_ACCESS_KEY", secret_key_env = "FERRIXD_S3_SECRET_KEY"
 # # (S3 also needs [filehost] index = "/var/lib/ferrixd/uploads.db")
+
+# Title, description and picture of links in channels. The sites see this
+# server's address.
+# [link_previews]
+# enabled = true
+# per_minute = 6                  # previews one user may cause
+# blocked_hosts = ["203.0.113.0/24", "*.intern.example.org"]  # never asked
+# cache_minutes = 60
+# image_dir = "/var/lib/ferrixd/previews"  # pictures; needs [web]
+# image_quota_bytes = 268435456
+# image_days = 30
 
 # --- voice/video calls, ferrix.chat/calls (optional) ---
 # [calls]
@@ -338,12 +351,13 @@ nick_change_window_secs = 20
 # api_secret_env = "FERRIXD_SFU_SECRET"
 # token_ttl_secs = 600
 
-# --- E2EE key directory, ferrix.chat/e2ee (optional, experimental) ---
+# --- End-to-end encrypted messages, ferrix.chat/e2ee (optional, experimental) ---
 # [e2ee]
 # enabled = true
+# policy = "optional"            # "required": refuse messages that are not encrypted
 # max_devices = 10
 # max_prekeys = 100
-# fetches_per_minute = 30
+# fetches_per_minute = 120
 
 # --- Web Push for direct messages and mentions, draft/webpush (optional) ---
 # Pushes reach a closed tab while the account stays on the server
@@ -460,6 +474,7 @@ enabled = true
 # nick = "helper"
 # channels = ["#help"]
 # reconnect = true                # come back after a KILL
+# offered_in = ["#team-*"]        # operators of these channels may bring it in
 
 # --- S2S peer links ---
 # Trust is the pinned TLS certificate fingerprint plus the shared password.

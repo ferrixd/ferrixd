@@ -13,6 +13,36 @@ import { type Scope, h } from './dom';
 const RECENT_KEY = 'ferrix.emoji.recent';
 const MAX_RECENT = 24;
 const COLUMNS = 8;
+/** What the arrow keys do in the grid. */
+const MOVES: Readonly<Record<string, { along: boolean; by: 1 | -1 }>> = {
+  ArrowRight: { along: true, by: 1 },
+  ArrowLeft: { along: true, by: -1 },
+  ArrowDown: { along: false, by: 1 },
+  ArrowUp: { along: false, by: -1 },
+};
+
+type Target = HTMLButtonElement | 'before' | undefined;
+
+function besideOf(buttons: readonly HTMLButtonElement[], from: HTMLButtonElement, by: 1 | -1): Target {
+  const next = buttons.indexOf(from) + by;
+  return next < 0 ? 'before' : buttons[Math.min(next, buttons.length - 1)];
+}
+
+/** Up and down keep the visual column, each section being its own grid (a
+ * short section ends its last row early). */
+function verticalOf(grids: readonly (readonly HTMLButtonElement[])[], from: HTMLButtonElement, by: 1 | -1): Target {
+  const at = grids.findIndex((g) => g.includes(from));
+  const grid = grids[at] ?? [];
+  const local = grid.indexOf(from);
+  const col = local % COLUMNS;
+  const row = Math.floor(local / COLUMNS) + by;
+  /** The button in the row that starts at `start`, or the last one of it. */
+  const inRow = (g: readonly HTMLButtonElement[], start: number) => g[Math.min(start + col, g.length - 1)];
+  if (row >= 0 && row * COLUMNS < grid.length) return inRow(grid, row * COLUMNS);
+  const other = grids[at + by];
+  if (other?.length) return inRow(other, by > 0 ? 0 : Math.floor((other.length - 1) / COLUMNS) * COLUMNS);
+  return by < 0 ? 'before' : undefined;
+}
 
 /** Recently picked emoji, newest first. */
 export function recentEmoji(): string[] {
@@ -113,6 +143,30 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, kee
     if (char) pick(char, e.shiftKey);
   });
 
+  const emojis = (within: HTMLElement) => [...within.querySelectorAll<HTMLButtonElement>('button.emoji')];
+  const searchKey = (e: KeyboardEvent) => {
+    const [first] = emojis(list);
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const char = first?.dataset.emoji;
+      if (char && search.value.trim()) pick(char, e.shiftKey);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      first?.focus();
+    }
+  };
+  const gridKey = (e: KeyboardEvent) => {
+    const move = MOVES[e.key];
+    const from = e.target as HTMLButtonElement;
+    const buttons = emojis(list);
+    if (!move || !buttons.includes(from)) return;
+    e.preventDefault();
+    const grids = [...list.querySelectorAll<HTMLElement>('.emoji-grid')].map(emojis);
+    const to = move.along ? besideOf(buttons, from, move.by) : verticalOf(grids, from, move.by);
+    if (to === 'before') search.focus();
+    else to?.focus();
+  };
+
   // Arrow keys move through the grid; Enter in the search picks the first hit.
   picker.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -121,57 +175,8 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, kee
       close();
       return;
     }
-    const buttons = [...list.querySelectorAll<HTMLButtonElement>('button.emoji')];
-    if (e.target === search) {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        const first = buttons[0]?.dataset.emoji;
-        if (first && search.value.trim()) pick(first, e.shiftKey);
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        buttons[0]?.focus();
-      }
-      return;
-    }
-    const index = buttons.indexOf(e.target as HTMLButtonElement);
-    if (index === -1) return;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-      e.preventDefault();
-      const next = index + (e.key === 'ArrowRight' ? 1 : -1);
-      if (next < 0) search.focus();
-      else buttons[Math.min(next, buttons.length - 1)]?.focus();
-      return;
-    }
-    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-    e.preventDefault();
-    // Up and down keep the visual column, each section being its own grid
-    // (a short section ends its last row early).
-    const grids = [...list.querySelectorAll<HTMLElement>('.emoji-grid')].map((g) => [...g.querySelectorAll<HTMLButtonElement>('button.emoji')]);
-    const at = grids.findIndex((g) => g.includes(e.target as HTMLButtonElement));
-    const grid = grids[at];
-    if (!grid) return;
-    const local = grid.indexOf(e.target as HTMLButtonElement);
-    const row = Math.floor(local / COLUMNS);
-    const col = local % COLUMNS;
-    if (e.key === 'ArrowDown') {
-      if ((row + 1) * COLUMNS < grid.length) grid[Math.min((row + 1) * COLUMNS + col, grid.length - 1)]?.focus();
-      else {
-        const below = grids[at + 1];
-        if (below?.length) below[Math.min(col, below.length - 1)]?.focus();
-      }
-      return;
-    }
-    if (row > 0) {
-      grid[(row - 1) * COLUMNS + col]?.focus();
-      return;
-    }
-    const above = grids[at - 1];
-    if (!above?.length) {
-      search.focus();
-      return;
-    }
-    const lastRow = Math.floor((above.length - 1) / COLUMNS) * COLUMNS;
-    above[Math.min(lastRow + col, above.length - 1)]?.focus();
+    if (e.target === search) searchKey(e);
+    else gridKey(e);
   });
 
   const place = () => {

@@ -116,6 +116,12 @@ impl Session {
             }
         };
 
-        self.send_stored_batch("soju.im/search", None, false, &results);
+        self.send_stored_batch(
+            "soju.im/search",
+            None,
+            false,
+            &results,
+            &crate::history::PageContext::new(),
+        );
     }
 }

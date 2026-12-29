@@ -86,7 +86,10 @@ pub enum LinkMessage {
         description: String,
     },
     /// `PING <token>` — keepalive.
-    Ping { token: String },
+    ///
+    /// The message tag `topic-ts` on the one that ends a burst says that the
+    /// sender's `STOPIC`s say how old their channel is (since 1.17).
+    Ping { token: String, topic_ts: bool },
     /// `PONG <token>` — keepalive reply.
     Pong { token: String },
     /// `UID <sid> <uid> <lamport> <nick> <user> <host> <account> :<realname>` —
@@ -178,12 +181,16 @@ pub enum LinkMessage {
     /// `SREDACT <source> <target> <msgid> :<reason>` — a message redaction
     /// (draft/message-redaction). `target` is a channel display name or a nick;
     /// every server deletes the message from its history and tells capable
-    /// local clients.
+    /// local clients. The message tag `sealed` names the account that an
+    /// encrypted direct message was for: a server that has the message no more
+    /// could not tell, and the nick may be somebody else's by now. A server
+    /// that does not know the tag ignores it.
     Sredact {
         source: String,
         target: String,
         msgid: String,
         reason: String,
+        sealed_for: Option<String>,
     },
     /// `SMULTI +<msgid> <source> <target> <P|N> <time_ms> <tags|*>` — a
     /// `draft/multiline` message starts. Its lines follow as ordinary
@@ -219,7 +226,10 @@ pub enum LinkMessage {
     /// `STOPIC <channel> <source> <setby> <setat> :<text>` — a channel topic
     /// changed. `source` is the acting user's uid, or `*` when the topic comes
     /// from the server itself (link-up burst). An empty `text` clears the topic.
+    /// The message tag `ts` is the creation timestamp of the sender's channel,
+    /// as in an `SMODE` (0: an older server, which does not say).
     Stopic {
+        ts: u64,
         channel: String,
         source: String,
         set_by: String,
@@ -323,8 +333,47 @@ pub enum LinkMessage {
         updated_ms: u64,
         record: String,
     },
-    /// `SACCTDEL <account> <updated_ms>` — the account was dropped.
-    AccountDrop { account: String, updated_ms: u64 },
+    /// `SKMAIL <id> <time_ms> <account> :<account/device> …` — an encryption
+    /// handshake for these devices begins; `SKDATA` lines with its content
+    /// follow. Added in 1.17; older peers ignore it.
+    KeyMail {
+        id: String,
+        time_ms: u64,
+        sender: String,
+        recipients: String,
+    },
+    /// `SKDATA <id> <+|.> :<base64url>` — the next piece of the content of
+    /// a `SKMAIL`; `.` marks the last one.
+    KeyMailData {
+        id: String,
+        last: bool,
+        piece: String,
+    },
+    /// `SKACK <account/device> :<id> …` — the device has these handshakes.
+    KeyMailAck { device: String, ids: String },
+    /// `SKEPT <msgid> <time_ms> <source mask> <account> <target account>
+    /// <flags> :<ciphertext>` — an encrypted direct message for an account
+    /// nobody is logged in to: every server keeps it. `flags`: `n` a NOTICE,
+    /// `b` from a bot, `-` neither. Added in 1.17; older peers ignore it.
+    KeptMessage {
+        msgid: String,
+        time_ms: u64,
+        source: String,
+        account: String,
+        target: String,
+        notice: bool,
+        bot: bool,
+        sealed: String,
+    },
+    /// `SACCTDEL <account> <updated_ms> [<created_ms> [<id>]]` — the account
+    /// was dropped. Added in 1.4. `of` says which one of that name: when it
+    /// was registered, and its id (see [`crate::account::AccountRecord::is_of`]).
+    /// Peers before 1.17 ignore these two and do not send them.
+    AccountDrop {
+        account: String,
+        updated_ms: u64,
+        of: Option<(u64, Option<u64>)>,
+    },
     /// `SNICKHOLD <nick> <secs> <account|*>` — RFC 2811 nick delay: a user
     /// left involuntarily (ping timeout), hold the nick network-wide for
     /// `secs` (capped by each receiver). Added in 1.4; older peers ignore it.
@@ -463,7 +512,10 @@ impl LinkMessage {
                 .param(uplink)
                 .trailing(description)
                 .build(),
-            LinkMessage::Ping { token } => Line::bare().command("PING").trailing(token).build(),
+            LinkMessage::Ping { token, topic_ts } => Line::bare()
+                .command(if *topic_ts { "@topic-ts PING" } else { "PING" })
+                .trailing(token)
+                .build(),
             LinkMessage::Pong { token } => Line::bare().command("PONG").trailing(token).build(),
             LinkMessage::Uid {
                 sid,
@@ -525,13 +577,17 @@ impl LinkMessage {
                 .param(&ts.to_string())
                 .build(),
             LinkMessage::Stopic {
+                ts,
                 channel,
                 source,
                 set_by,
                 set_at,
                 text,
             } => Line::bare()
-                .command("STOPIC")
+                .command(&match ts {
+                    0 => "STOPIC".to_owned(),
+                    ts => format!("@ts={ts} STOPIC"),
+                })
                 .param(channel)
                 .param(source)
                 .param(set_by)
@@ -673,8 +729,15 @@ impl LinkMessage {
                 target,
                 msgid,
                 reason,
+                sealed_for,
             } => Line::bare()
-                .command("SREDACT")
+                .command(&match sealed_for {
+                    Some(account) => format!(
+                        "@sealed={} SREDACT",
+                        ferrix_protocol::tags::escape_value(account)
+                    ),
+                    None => "SREDACT".to_owned(),
+                })
                 .param(source)
                 .param(target)
                 .param(msgid)
@@ -741,14 +804,70 @@ impl LinkMessage {
                 .param(&updated_ms.to_string())
                 .trailing(record)
                 .build(),
+            LinkMessage::KeyMail {
+                id,
+                time_ms,
+                sender,
+                recipients,
+            } => Line::bare()
+                .command("SKMAIL")
+                .param(id)
+                .param(&time_ms.to_string())
+                .param(sender)
+                .trailing(recipients)
+                .build(),
+            LinkMessage::KeyMailData { id, last, piece } => Line::bare()
+                .command("SKDATA")
+                .param(id)
+                .param(if *last { "." } else { "+" })
+                .trailing(piece)
+                .build(),
+            LinkMessage::KeyMailAck { device, ids } => Line::bare()
+                .command("SKACK")
+                .param(device)
+                .trailing(ids)
+                .build(),
+            LinkMessage::KeptMessage {
+                msgid,
+                time_ms,
+                source,
+                account,
+                target,
+                notice,
+                bot,
+                sealed,
+            } => Line::bare()
+                .command("SKEPT")
+                .param(msgid)
+                .param(&time_ms.to_string())
+                .param(source)
+                .param(account)
+                .param(target)
+                .param(match (notice, bot) {
+                    (true, true) => "nb",
+                    (true, false) => "n",
+                    (false, true) => "b",
+                    (false, false) => "-",
+                })
+                .trailing(sealed)
+                .build(),
             LinkMessage::AccountDrop {
                 account,
                 updated_ms,
-            } => Line::bare()
-                .command("SACCTDEL")
-                .param(account)
-                .param(&updated_ms.to_string())
-                .build(),
+                of,
+            } => {
+                let mut line = Line::bare()
+                    .command("SACCTDEL")
+                    .param(account)
+                    .param(&updated_ms.to_string());
+                if let Some((created_ms, id)) = of {
+                    line = line.param(&created_ms.to_string());
+                    if let Some(id) = id {
+                        line = line.param(&id.to_string());
+                    }
+                }
+                line.build()
+            }
             LinkMessage::CallSync { id, channel, state } => Line::bare()
                 .command("SCALL")
                 .param(id)
@@ -873,7 +992,7 @@ impl LinkMessage {
             _ => Some((
                 star(p.get(3)?),
                 p.get(4)?.parse().ok(),
-                star(p.get(5)?),
+                star(p.get(5)?).and_then(|tags| message_tags(&tags)),
                 (*p.get(6)?).to_owned(),
             )),
         }
@@ -900,7 +1019,10 @@ impl LinkMessage {
                 uplink: s(2)?,
                 description: s(3)?,
             }),
-            "PING" => Some(LinkMessage::Ping { token: s(0)? }),
+            "PING" => Some(LinkMessage::Ping {
+                token: s(0)?,
+                topic_ts: msg.tags.iter().any(|tag| tag.key == "topic-ts"),
+            }),
             "PONG" => Some(LinkMessage::Pong { token: s(0)? }),
             "UID" => Some(LinkMessage::Uid {
                 sid: s(0)?,
@@ -947,6 +1069,11 @@ impl LinkMessage {
                 })
             }
             "STOPIC" => Some(LinkMessage::Stopic {
+                ts: (msg.tags.iter())
+                    .find(|tag| tag.key == "ts")
+                    .and_then(|tag| tag.value.as_deref())
+                    .and_then(|ts| ts.parse().ok())
+                    .unwrap_or(0),
                 channel: s(0)?,
                 source: s(1)?,
                 set_by: s(2)?,
@@ -1011,9 +1138,45 @@ impl LinkMessage {
                 updated_ms: s(2)?.parse().ok()?,
                 record: s(3)?,
             }),
+            "SKMAIL" => Some(LinkMessage::KeyMail {
+                id: s(0)?,
+                time_ms: s(1)?.parse().ok()?,
+                sender: s(2)?,
+                recipients: s(3)?,
+            }),
+            "SKDATA" => Some(LinkMessage::KeyMailData {
+                id: s(0)?,
+                last: s(1)? == ".",
+                piece: s(2)?,
+            }),
+            "SKACK" => Some(LinkMessage::KeyMailAck {
+                device: s(0)?,
+                ids: s(1)?,
+            }),
+            "SKEPT" => {
+                let flags = s(5)?;
+                Some(LinkMessage::KeptMessage {
+                    msgid: s(0)?,
+                    time_ms: s(1)?.parse().ok()?,
+                    source: s(2)?,
+                    account: s(3)?,
+                    target: s(4)?,
+                    notice: flags.contains('n'),
+                    bot: flags.contains('b'),
+                    sealed: s(6)?,
+                })
+            }
             "SACCTDEL" => Some(LinkMessage::AccountDrop {
                 account: s(0)?,
                 updated_ms: s(1)?.parse().ok()?,
+                of: match s(2) {
+                    // (What cannot be read must not become "any account".)
+                    Some(created_ms) => Some((
+                        created_ms.parse().ok()?,
+                        s(3).map(|id| id.parse()).transpose().ok()?,
+                    )),
+                    None => None,
+                },
             }),
             "SCALL" => Some(LinkMessage::CallSync {
                 id: s(0)?,
@@ -1109,7 +1272,7 @@ impl LinkMessage {
             "STAGMSG" => Some(LinkMessage::TagMessage {
                 source: s(0)?,
                 target: s(1)?,
-                tags: s(2)?,
+                tags: tag_section(p.get(2)?).to_owned(),
                 origin: p.get(3).and_then(|o| {
                     let (msgid, time) = o.split_once(' ')?;
                     let valid = !msgid.is_empty()
@@ -1130,7 +1293,10 @@ impl LinkMessage {
                         target: s(2)?,
                         notice: p.get(3).is_some_and(|f| f.eq_ignore_ascii_case("N")),
                         time_ms: p.get(4)?.parse().ok()?,
-                        tags: p.get(5).filter(|t| **t != "*").map(|t| (*t).to_owned()),
+                        tags: p
+                            .get(5)
+                            .filter(|t| **t != "*")
+                            .and_then(|t| message_tags(t)),
                     })
                 } else {
                     Some(LinkMessage::MultilineEnd {
@@ -1145,6 +1311,11 @@ impl LinkMessage {
                 target: s(1)?,
                 msgid: s(2)?,
                 reason: s(3).unwrap_or_default(),
+                sealed_for: (msg.tags.iter())
+                    .find(|tag| tag.key == "sealed")
+                    .and_then(|tag| tag.value.as_deref())
+                    .filter(|account| !account.is_empty())
+                    .map(str::to_owned),
             }),
             "SRENAME" => Some(LinkMessage::Srename {
                 source: s(0)?,
@@ -1164,6 +1335,21 @@ impl LinkMessage {
             _ => None,
         }
     }
+}
+
+/// A section of tags of a peer. It ends at a space, like the one in front of a
+/// message: what comes after it would be read as something else later.
+fn tag_section(tags: &str) -> &str {
+    tags.split(' ').next().unwrap_or_default()
+}
+
+/// The tags of a relayed message. A link preview is not among them: a user
+/// cannot make one, whatever their server lets through. Nor is a tag with a
+/// leading colon, which is lost on the way and would leave another tag.
+fn message_tags(tags: &str) -> Option<String> {
+    let tags = crate::preview::without_preview(tag_section(tags));
+    let kept: Vec<&str> = tags.split(';').filter(|t| !t.starts_with(':')).collect();
+    Some(kept.join(";")).filter(|tags| !tags.is_empty() && tags != "*")
 }
 
 /// The result of a successful handshake: the peer's identity.
@@ -1284,6 +1470,41 @@ pub trait AsyncNext {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    /// A preview must not come out of tags that did not look like one.
+    #[test]
+    fn a_preview_cannot_hide_in_the_tags_of_a_message() {
+        let read = |line: &str| {
+            LinkMessage::from_message(&Message::parse(line.as_bytes()).unwrap()).unwrap()
+        };
+        let title = "obsidianirc/link-preview-title";
+        for tags in [
+            format!("{title}=x"),
+            format!("{title} ;+a"),
+            format!("+a;{title} =x"),
+            format!(":{title}=x"),
+            format!("{title};:{title}=x"),
+            format!("+a;::{title}=x"),
+            format!("+a {title}=x"),
+        ] {
+            let mut lines = vec![format!("SMULTI +m1 1 #c P 7 :{tags}")];
+            // (No space can be in the tags of this one.)
+            if !tags.contains(' ') {
+                lines.push(format!("SMSG 1 2 P m1 7 +z;{tags} :hi"));
+            }
+            for line in lines {
+                let written = read(&line).to_line();
+                let written = std::str::from_utf8(&written).unwrap();
+                assert!(!written.contains(title), "{line}: {written}");
+                assert_eq!(read(written.trim_end()).to_line(), written.as_bytes());
+            }
+        }
+        let tagmsg = read(&format!("STAGMSG 1 #c :+a;{title} ;+b"));
+        let LinkMessage::TagMessage { tags, .. } = tagmsg else {
+            unreachable!()
+        };
+        assert_eq!(tags, format!("+a;{title}"));
+    }
 
     #[test]
     fn frames_about_local_channels_never_serialise() {
@@ -1502,6 +1723,7 @@ mod tests {
             ts: 1_720_000_000,
         });
         roundtrip(LinkMessage::Stopic {
+            ts: 0,
             channel: "#global".into(),
             source: "42BAAAAAA".into(),
             set_by: "bob".into(),
@@ -1509,6 +1731,7 @@ mod tests {
             text: "new topic".into(),
         });
         roundtrip(LinkMessage::Stopic {
+            ts: 1_720_000_000,
             channel: "#global".into(),
             source: "*".into(),
             set_by: "bob".into(),
@@ -1577,12 +1800,15 @@ mod tests {
             tags: "+draft/react=x;+draft/reply=m1".into(),
             origin: Some(("42F-00000000000000ff".into(), 1_720_000_000_456)),
         });
-        roundtrip(LinkMessage::Sredact {
-            source: "42BAAAAAA".into(),
-            target: "#global".into(),
-            msgid: "42F-00000000000000ff".into(),
-            reason: "oops".into(),
-        });
+        for sealed_for in [None, Some("bob".to_owned()), Some("a;b\\c".to_owned())] {
+            roundtrip(LinkMessage::Sredact {
+                source: "42BAAAAAA".into(),
+                target: "#global".into(),
+                msgid: "42F-00000000000000ff".into(),
+                reason: "oops".into(),
+                sealed_for,
+            });
+        }
         roundtrip(LinkMessage::Srename {
             source: "42BAAAAAA".into(),
             old: "#global".into(),
@@ -1617,16 +1843,36 @@ mod tests {
             updated_ms: 7,
             fields: "ph=$argon2id$v=19$m=19456,t=2,p=1$x$y;v=1".to_owned(),
         });
+        for of in [None, Some((5, None)), Some((5, Some(u64::MAX >> 1)))] {
+            roundtrip(LinkMessage::AccountDrop {
+                account: "Alice".to_owned(),
+                updated_ms: 7,
+                of,
+            });
+        }
+        // One that names no account that can be read is for none.
+        for line in ["SACCTDEL a 7 x", "SACCTDEL a 7 5 x", "SACCTDEL a 7 -5"] {
+            let msg = Message::parse(line.as_bytes()).unwrap();
+            assert_eq!(LinkMessage::from_message(&msg), None, "{line}");
+        }
         roundtrip(LinkMessage::KeySync {
             account: "alice".to_owned(),
             device: "phone".to_owned(),
             updated_ms: 3,
             record: "{\"identity_key\":\"x\"}".to_owned(),
         });
-        roundtrip(LinkMessage::AccountDrop {
-            account: "Alice".to_owned(),
-            updated_ms: 8,
-        });
+        for (notice, bot) in [(false, false), (true, false), (false, true), (true, true)] {
+            roundtrip(LinkMessage::KeptMessage {
+                msgid: "10A-1".to_owned(),
+                time_ms: 4,
+                source: "alice!~a@example.org".to_owned(),
+                account: "alice".to_owned(),
+                target: "bob".to_owned(),
+                notice,
+                bot,
+                sealed: "1:AAEAAh".to_owned(),
+            });
+        }
         roundtrip(LinkMessage::NickHold {
             nick: "alice".to_owned(),
             secs: 60,
@@ -1716,5 +1962,42 @@ mod tests {
         );
         let result = handshake("a", "1", "A", "tok", "b", |_| {}, peer).await;
         assert_eq!(result, Err(HandshakeError::BadPassword));
+    }
+
+    /// How old a topic's channel is, and whether a server goes by that, is in
+    /// message tags, which older servers ignore.
+    #[test]
+    fn a_topic_s_channel_has_an_age_that_may_be_missing() {
+        let parsed = |line: &str| {
+            LinkMessage::from_message(&Message::parse(line.as_bytes()).unwrap()).unwrap()
+        };
+        for (tag, age) in [
+            ("@ts=1748000001 ", 1_748_000_001),
+            ("@a=b;ts=5;c ", 5),
+            ("", 0),
+            ("@ts ", 0),
+            ("@ts=-5 ", 0),
+            ("@ts=soon ", 0),
+            ("@ts=99999999999999999999 ", 0),
+        ] {
+            let expected = LinkMessage::Stopic {
+                ts: age,
+                channel: "#c".to_owned(),
+                source: "1AA1".to_owned(),
+                set_by: "bob".to_owned(),
+                set_at: 7,
+                text: "a topic".to_owned(),
+            };
+            let line = format!("{tag}STOPIC #c 1AA1 bob 7 :a topic");
+            assert_eq!(parsed(&line), expected, "{line}");
+        }
+        for (line, knows) in [("@topic-ts PING :1AA", true), ("PING :1AA", false)] {
+            let expected = LinkMessage::Ping {
+                token: "1AA".to_owned(),
+                topic_ts: knows,
+            };
+            assert_eq!(parsed(line), expected);
+            assert_eq!(&expected.to_line()[..], format!("{line}\r\n").as_bytes());
+        }
     }
 }

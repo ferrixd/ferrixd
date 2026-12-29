@@ -66,7 +66,7 @@ as the server offers them:
 | Path | What it is |
 | --- | --- |
 | `/` | the web client (`client = true`) |
-| `/config.json` | discovery for the client: network and server name, version, WebSocket path, the least length of a password, whether forgotten ones can be reset, upload URL and upload encryption mode (`"filehost_encryption"`), and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
+| `/config.json` | discovery for the client: network and server name, version, WebSocket path, the least length of a password, whether forgotten ones can be reset, upload URL and upload encryption mode (`"filehost_encryption"`), whether connecting takes an account (`"account_required"`), and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
 | `/irc` | IRC over WebSocket (`irc = true`) |
 | `/upload`, `/files/…` | file uploads and downloads (`[filehost]`); a browser tab opening an encrypted upload gets the decrypting viewer `view.html` |
 
@@ -107,17 +107,27 @@ through. Mind two more things:
 - **Conversations**: channels and direct messages, a member list with
   prefixes and away state that can be searched, topics, nick changes, `/join`,
   `/msg`, `/me`, `/topic`, `/away`, `/nick`, `/quote` (`/help` lists them all,
-  and Tab completes commands and names). `Ctrl+K` goes to a conversation by a
+  and Tab completes commands and names; on ferrixd 1.17 and later also what
+  follows `/quote`). `Ctrl+K` goes to a conversation by a
   few letters. Each one keeps its unsent text and its reading position. After
   a reload, the channels and the direct conversations are back, those with a
   channel key too.
+- **Bots of a channel** with `/bots` or in the channel settings: add one, remove it, or
+  ask for it — [bots in channels](/guide/channel-bots).
+- **Commands of bots**: after `/`, the commands of the bots in the conversation
+  are offered, too, with their options. The answer shows the call it belongs to —
+  [bot commands](/guide/bot-commands).
+- **Steps of bots**: what a bot does before it answers, folded under your question,
+  with buttons to stop it or to allow a step — [bot steps](/guide/bot-steps).
 - **Finding channels**: the magnifying glass next to *Channels*, or `/list`,
   shows the public channels with topic and number of members. On a network
   with more than 1,000 channels, the server does the searching.
 - **Moderation**, for channel operators: kick, ban, mute, give operator status
   and voice on a member's profile card, or with `/kick`, `/ban`, `/unban`,
   `/mute`, `/unmute`, `/op`, `/deop`, `/voice`, `/devoice`, `/mode` and
-  `/invite`. A ban names the account if there is one, else the host. The
+  `/invite`. A ban names the account if there is one, else the host, and can end by
+  itself: `/ban nick 2h`, also `30m`, `1d` or `1w`. If
+  somebody else takes the nick before you confirm on the card, nothing happens. The
   button *Channel settings* changes the topic, modes, key and member limit,
   and lifts bans. Messages of others can be deleted.
 - **Ignoring people**, on their profile card or with `/ignore` and
@@ -131,6 +141,8 @@ through. Mind two more things:
   `in:#rust` narrow it down.
 - **Sending** tells you when it failed, and why: the message stays below the
   conversation to be sent again, edited or discarded.
+- **Modes of other servers** that the client does not know: the channel settings show
+  them with the name the server gives them.
 - **Modern IRC**: history with infinite scroll in both directions
   (`draft/chathistory`; at most 1,000 lines are kept loaded), unread counts and read markers synced across devices
   (`draft/read-marker`), multi-line messages (`draft/multiline`; a line
@@ -141,7 +153,7 @@ through. Mind two more things:
   `server-time`, `echo-message`. Broadcasts of operators (`WALLOPS`) are shown
   to those who set `/mode <your nick> +w`.
 - **Your account** (Settings → Security): change password and e-mail address,
-  log out other devices, delete the account. A forgotten password can be
+  see your connected devices and log out the others, delete the account. A forgotten password can be
   [reset](/guide/accounts#forgotten-password) from the login screen when the
   server sends mail. The IRC command behind it cannot carry a *current*
   password that contains a space or begins with a colon: reset such a password
@@ -188,6 +200,9 @@ through. Mind two more things:
   ring on every open device (with a system notification when the tab is in
   the background) and stop ringing when one device answers. Settings let
   you choose who may call you. See [Calls](/guide/calls-e2ee#calls).
+- **Encrypted conversations** <Maturity level="experimental" since="1.17" />: the lock in the
+  header turns [end-to-end encryption](/guide/encryption#end-to-end-encryption-of-messages) on and shows
+  who can read, when the server offers it.
 - **Mobile-first**: single-pane layout with drawers and edge swipes on
   phones, safe-area insets, the composer stays above the on-screen keyboard,
   44 px touch targets.

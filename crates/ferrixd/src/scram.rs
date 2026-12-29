@@ -16,7 +16,7 @@ pub const DEFAULT_ITERATIONS: u32 = 4096;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Stored SCRAM credentials for an account.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScramCreds {
     /// Per-account salt.
     pub salt: Vec<u8>,
@@ -192,7 +192,7 @@ fn fake_secret() -> &'static [u8; LEN] {
 pub struct Exchange {
     /// The canonical account name, once resolved.
     pub account: String,
-    creds: ScramCreds,
+    pub(crate) creds: ScramCreds,
     /// No such account: the exchange runs to the end and then fails, so the
     /// server-first message does not reveal which accounts exist.
     unknown: bool,
@@ -350,12 +350,12 @@ impl Exchange {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_secret::pw;
 
     // A minimal SCRAM client, to drive the server through a full exchange.
-    fn client_final(
+    pub(crate) fn client_final(
         creds: &ScramCreds,
         cf_bare: &str,
         server_first: &str,

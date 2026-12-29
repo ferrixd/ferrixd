@@ -8,8 +8,10 @@
 //! | `GET /config.json` | what the web client needs to know about this server |
 //! | `GET /…` | the web client's files from `[web] root` (`[web] client`) |
 //! | `POST /upload` | upload (HTTP Basic auth with account credentials) → `201` + `Location` |
+//! | `POST /upload/upload`, `GET /upload/upload/info`, `GET /upload/files/…` | the same for Obby, which adds these paths to the upload address (a form upload, answered with JSON) |
 //! | `HEAD`/`OPTIONS /upload` | discovery: `Accept-Post` lists the accepted types |
 //! | `GET`/`HEAD /files/<id>[/<name>]` | download (an encrypted upload opened in a browser tab gets the decrypting viewer) |
+//! | `GET /previews/<id>.jpg` | the picture of a link preview |
 //! | `DELETE /files/<id>` | delete your own upload |
 //!
 //! Downloads are served with `X-Content-Type-Options: nosniff` and a
@@ -74,9 +76,14 @@ impl WebService {
                     .filehost
                     .get()
                     .map(|h| h.config().encryption.as_str()),
-                "registration": self.server.registration_open(),
+                "registration": self.server.registration_open()
+                    && self.server.registration.reachable(),
+                "account_required": self.server.registration.account_required(),
                 "min_password_length": self.server.registration.config().min_password_length,
                 "password_reset": self.server.registration.reset_offered(),
+                // (Codes sent before this was turned off are still good.)
+                "email_verification": self.server.registration.email_required()
+                    || self.server.accounts.awaits_code(crate::state::now_millis()),
                 "calls": self.server.cap_available(crate::cap::Cap::Calls),
                 "e2ee": self.server.cap_available(crate::cap::Cap::E2ee),
                 "passkeys": self.server.passkeys.rp().is_some(),
@@ -125,12 +132,15 @@ impl WebService {
     }
 
     /// Authenticate HTTP Basic credentials or a bearer upload token.
-    /// `Ok((folded account, its creation time))`, or the error response to
+    /// `Ok((folded account, its key))`, or the error response to
     /// send.
     /// Check the request's credentials: the (folded) account, its
-    /// `created_ms`, and a stamp of the credential that was checked (see
+    /// `key`, and a stamp of the credential that was checked (see
     /// [`Self::still_authorized`]).
-    fn authenticate(&self, request: &Request) -> Result<(String, u64, String), Response> {
+    fn authenticate(
+        &self,
+        request: &Request,
+    ) -> Result<(String, crate::account::AccountKey, String), Response> {
         let ip = request.peer.ip();
         let unauthorized = || challenge(cors(Response::text(401, "authentication required")));
         // A bearer upload token (`ACCOUNT TOKEN`), for sessions that logged
@@ -154,23 +164,23 @@ impl WebService {
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
         }) {
-            // The token is good only while its account is: still there,
-            // still verified, and the same account (not a later one
-            // registered under the same name).
-            let live =
-                self.server
-                    .web_tokens
-                    .check(token.trim())
-                    .filter(|(account, created_ms)| {
-                        self.server
-                            .accounts
-                            .info(account)
-                            .is_some_and(|i| i.verified && i.created_ms == *created_ms)
-                    });
+            // A token for uploads opens nothing else. Any token is good only
+            // while its account is: still there, still verified, and the same
+            // account (not a later one registered under the same name).
+            let live = self
+                .server
+                .web_tokens
+                .check_for(token.trim(), token_scope(request))
+                .filter(|(account, key)| {
+                    self.server
+                        .accounts
+                        .info(account)
+                        .is_some_and(|i| i.verified && i.key == *key)
+                });
             return match live {
-                Some((account, created_ms)) => {
+                Some((account, key)) => {
                     attempt.passed();
-                    Ok((self.server.fold(&account), created_ms, String::new()))
+                    Ok((self.server.fold(&account), key, String::new()))
                 }
                 None => Err(unauthorized()),
             };
@@ -198,12 +208,10 @@ impl WebService {
             && let Some(account) = accounts.login_token_holder(user, password)
         {
             attempt.passed();
-            let created_ms = accounts.info(&account).map_or(0, |i| i.created_ms);
-            return Ok((
-                self.server.fold(&account),
-                created_ms,
-                TOKEN_STAMP.to_owned(),
-            ));
+            let key = accounts
+                .info(&account)
+                .map_or_else(Default::default, |i| i.key);
+            return Ok((self.server.fold(&account), key, TOKEN_STAMP.to_owned()));
         }
         // The stamp is of the hash the password was checked against (as the
         // verifier returns it): a change during the check fails it rather
@@ -220,9 +228,11 @@ impl WebService {
                 if accounts.password_hash(&account).as_deref() == Some(checked_hash.as_str()) =>
             {
                 attempt.passed();
-                let created_ms = accounts.info(&account).map_or(0, |i| i.created_ms);
+                let key = accounts
+                    .info(&account)
+                    .map_or_else(Default::default, |i| i.key);
                 let stamp = password_stamp(&checked_hash);
-                Ok((self.server.fold(&account), created_ms, stamp))
+                Ok((self.server.fold(&account), key, stamp))
             }
             Ok(_) => {
                 // The password changed while it was checked.
@@ -238,7 +248,7 @@ impl WebService {
     }
 
     /// Whether credentials checked earlier for `account` (created at
-    /// `created_ms`) still hold: the same account is still there and
+    /// `key`) still hold: the same account is still there and
     /// verified, and the credential that was checked (`stamp`) still stands:
     /// a bearer token not revoked (empty stamp), a login token given as the
     /// Basic password still live ([`TOKEN_STAMP`]), or a Basic password still
@@ -248,11 +258,11 @@ impl WebService {
         &self,
         request: &Request,
         account: &str,
-        created_ms: u64,
+        key: crate::account::AccountKey,
         stamp: &str,
     ) -> bool {
         held_credential(request, stamp)
-            .is_some_and(|held| credential_holds(&self.server, account, created_ms, &held))
+            .is_some_and(|held| credential_holds(&self.server, account, key, &held))
     }
 
     async fn route(self: Arc<Self>, request: Request) -> Response {
@@ -260,9 +270,19 @@ impl WebService {
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (request.method.as_str(), segments.as_slice()) {
             (_, ["upload"]) => self.upload_route(request).await,
+            // Obby appends its own paths to the address of the file host.
+            ("GET" | "HEAD", ["upload", "upload", "info"]) => self.obby_upload_info(),
+            ("OPTIONS", ["upload", "upload", "info"] | ["upload", "files", ..]) => {
+                preflight("GET, HEAD, OPTIONS")
+            }
+            (_, ["upload", "upload"]) => self.upload_route(request).await,
+            ("GET" | "HEAD", ["upload", "files", id] | ["upload", "files", id, _]) => {
+                self.download(&request, id).await
+            }
             ("OPTIONS", ["files", ..]) => preflight("GET, HEAD, DELETE, OPTIONS"),
             ("GET" | "HEAD", ["files", id] | ["files", id, _]) => self.download(&request, id).await,
             ("DELETE", ["files", id]) => self.delete(&request, id).await,
+            ("GET" | "HEAD", ["previews", name]) => self.preview_picture(name).await,
             (_, ["files", ..]) => Response::text(405, "method not allowed"),
             ("GET" | "HEAD", ["config.json"]) => self.client_config(),
             ("GET" | "HEAD", _) if self.config.client => self.client_file(&request, &path).await,
@@ -270,7 +290,43 @@ impl WebService {
         }
     }
 
-    async fn upload_route(&self, request: Request) -> Response {
+    /// A picture of a link preview (see [`crate::preview`]).
+    async fn preview_picture(&self, name: &str) -> Response {
+        let Some(picture) = self.server.previews.picture(name).await else {
+            return Response::text(404, "not found");
+        };
+        cors(Response::new(200, "image/jpeg", picture))
+            .with("X-Content-Type-Options", "nosniff")
+            .with("Content-Security-Policy", "default-src 'none'; sandbox")
+            .with("Cache-Control", "public, max-age=31536000, immutable")
+            .with("Cross-Origin-Resource-Policy", "cross-origin")
+    }
+
+    /// What Obby asks before an upload. Where only encrypted uploads are
+    /// taken, no ordinary file name passes its check, and Obby says so
+    /// instead of uploading for nothing.
+    fn obby_upload_info(&self) -> Response {
+        let Some(host) = self.server.filehost.get() else {
+            return Response::text(404, "not found");
+        };
+        let config = host.config();
+        let extensions: &[&str] = match config.encryption {
+            crate::config::UploadEncryption::Required => &[".fxe"],
+            // Empty means that the server decides when it sees the file.
+            crate::config::UploadEncryption::Optional => &[],
+        };
+        cors(Response::json(
+            200,
+            &json!({
+                "max_size": config.max_bytes,
+                "allowed_extensions": extensions,
+                "scanning_enabled": false,
+            }),
+        ))
+        .with("Cache-Control", "no-cache")
+    }
+
+    async fn upload_route(&self, mut request: Request) -> Response {
         let Some(host) = self.server.filehost.get().cloned() else {
             return Response::text(404, "not found");
         };
@@ -283,23 +339,35 @@ impl WebService {
                     Some(principal) => Ok(principal),
                     None => self.authenticate(&request),
                 };
-                let (account, created_ms, stamp) = match authenticated {
+                let (account, key, stamp) = match authenticated {
                     Ok(principal) => principal,
                     Err(response) => return response,
                 };
                 // The body can arrive long after the credentials were checked:
                 // the token or the account may have ended meanwhile (and its
                 // files been purged), so check again before storing.
-                if !self.still_authorized(&request, &account, created_ms, &stamp) {
+                if !self.still_authorized(&request, &account, key, &stamp) {
                     return challenge(cors(Response::text(401, "authentication required")));
                 }
-                let Some(mime) = request.header("content-type").map(str::to_owned) else {
+                let Some(content_type) = request.header("content-type").map(str::to_owned) else {
                     return cors(Response::text(415, "Content-Type required"));
                 };
-                let filename = request
-                    .header("content-disposition")
-                    .and_then(crate::filehost::disposition_filename)
-                    .unwrap_or_default();
+                let body = std::mem::take(&mut request.body);
+                let form = request.path == OBBY_UPLOAD;
+                let (filename, mime, body) = if form {
+                    match crate::multipart::file(&content_type, body) {
+                        Some(file) => (file.name, file.mime, file.data),
+                        None => {
+                            return cors(Response::text(400, "a form with one file is required"));
+                        }
+                    }
+                } else {
+                    let filename = request
+                        .header("content-disposition")
+                        .and_then(crate::filehost::disposition_filename)
+                        .unwrap_or_default();
+                    (filename, content_type, body)
+                };
                 // Published only while the same registration still exists
                 // (see `FileHost::upload_for`): an account dropped during
                 // the storage write keeps no upload.
@@ -307,18 +375,24 @@ impl WebService {
                 // stand then too (a revoked token or a changed password
                 // publishes nothing; the staged object is removed).
                 let server = self.server.clone();
-                let (owner, registration) = (account.clone(), created_ms);
+                let (owner, registration) = (account.clone(), key);
                 let held = held_credential(&request, &stamp);
                 let owner_live = move || {
                     held.as_ref()
                         .is_some_and(|held| credential_holds(&server, &owner, registration, held))
                 };
                 match host
-                    .upload_for(&account, &filename, &mime, request.body, &owner_live)
+                    .upload_for(&account, &filename, &mime, body, &owner_live)
                     .await
                 {
                     Ok(upload) => {
                         let url = host.file_url(&upload);
+                        if form {
+                            // Obby puts the address of the file host before it.
+                            let path = host.file_path(&upload);
+                            return cors(Response::json(201, &json!({ "saved_url": path })))
+                                .with("Location", &url);
+                        }
                         cors(Response::text(201, &url)).with("Location", &url)
                     }
                     Err(err) => {
@@ -452,21 +526,26 @@ impl Service for WebService {
                 .filehost
                 .get()
                 .map_or(0, |h| h.config().max_bytes),
+            // Obby sends the file twice, under two field names.
+            ("POST", OBBY_UPLOAD) => self.server.filehost.get().map_or(0, |h| {
+                h.config()
+                    .max_bytes
+                    .saturating_mul(2)
+                    .saturating_add(crate::multipart::MAX_FRAMING)
+            }),
             _ => 0,
         }
     }
 
     fn authorize_body(&self, request: &Request) -> Result<Option<String>, Response> {
         // Only uploads carry a body; check the credentials before reading it.
-        if request.method == "POST" && request.path == "/upload" {
+        if request.method == "POST" && matches!(request.path.as_str(), "/upload" | OBBY_UPLOAD) {
             if self.server.filehost.get().is_none() {
                 return Err(Response::text(404, "not found"));
             }
             return self
                 .authenticate(request)
-                .map(|(account, created_ms, stamp)| {
-                    Some(format!("{created_ms}:{stamp}:{account}"))
-                });
+                .map(|(account, key, stamp)| Some(format!("{}:{stamp}:{account}", key.get())));
         }
         Ok(None)
     }
@@ -538,6 +617,18 @@ impl Service for WebService {
     }
 }
 
+/// Where Obby uploads to: it adds `/upload` to the address it is given.
+const OBBY_UPLOAD: &str = "/upload/upload";
+
+/// What a bearer token must be good for to allow `request`.
+fn token_scope(request: &Request) -> crate::passkey::TokenScope {
+    if request.method == "POST" && matches!(request.path.as_str(), "/upload" | OBBY_UPLOAD) {
+        crate::passkey::TokenScope::Upload
+    } else {
+        crate::passkey::TokenScope::Account
+    }
+}
+
 /// Whether a type may be displayed inline (never script-capable types).
 fn inline_type(mime: &str) -> bool {
     (mime.starts_with("image/") && mime != "image/svg+xml")
@@ -590,7 +681,7 @@ fn encrypted_download(response: Response) -> Response {
 }
 
 /// Split the principal [`WebService::authorize_body`] recorded:
-/// `<created_ms>:<credential stamp>:<folded account>`.
+/// `<key>:<credential stamp>:<folded account>`.
 /// The stamp of Basic credentials that were a live login token.
 const TOKEN_STAMP: &str = "t";
 
@@ -631,28 +722,28 @@ fn held_credential(request: &Request, stamp: &str) -> Option<HeldCredential> {
     }
 }
 
-/// Whether a credential checked earlier for `account` (created at
-/// `created_ms`) still holds: the same registration is still there and
-/// verified, and the credential is not revoked (a token) or replaced (a
+/// Whether a credential checked earlier for `account`, the one `key` of that
+/// name, still holds: the same registration is still there and verified, and the credential is not revoked (a token) or replaced (a
 /// password). Nothing here hashes a password.
 fn credential_holds(
     server: &Server,
     account: &str,
-    created_ms: u64,
+    key: crate::account::AccountKey,
     held: &HeldCredential,
 ) -> bool {
     let accounts = &server.accounts;
     if !accounts
         .info(account)
-        .is_some_and(|i| i.verified && i.created_ms == created_ms)
+        .is_some_and(|i| i.verified && i.key == key)
     {
         return false;
     }
     match held {
         HeldCredential::Bearer(token) => server
             .web_tokens
-            .check(token)
-            .is_some_and(|(a, c)| server.fold(&a) == account && c == created_ms),
+            // Only uploads are checked again.
+            .check_for(token, crate::passkey::TokenScope::Upload)
+            .is_some_and(|(a, c)| server.fold(&a) == account && c == key),
         HeldCredential::LoginToken { user, secret } => accounts
             .login_token_holder(user, secret)
             .is_some_and(|holder| server.fold(&holder) == account),
@@ -676,12 +767,12 @@ fn basic_credentials(request: &Request) -> Option<(String, String)> {
     Some((user.to_owned(), secret.to_owned()))
 }
 
-fn parse_principal(principal: &str) -> Option<(String, u64, String)> {
-    let (created_ms, rest) = principal.split_once(':')?;
+fn parse_principal(principal: &str) -> Option<(String, crate::account::AccountKey, String)> {
+    let (key, rest) = principal.split_once(':')?;
     let (stamp, account) = rest.split_once(':')?;
     Some((
         account.to_owned(),
-        created_ms.parse().ok()?,
+        key.parse::<u64>().ok()?.into(),
         stamp.to_owned(),
     ))
 }

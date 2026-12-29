@@ -1,7 +1,8 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 
-import { composer, connect, expect, line, open, test, unique } from './fixtures.ts';
+import { composer, connect, expect, keysPublished, line, open, register, say, test, unique } from './fixtures.ts';
+import { Ferrixd } from './server.ts';
 
 /** WCAG 2.0, 2.1 and 2.2, levels A and AA, as far as a machine can tell. */
 async function audit(page: Page, what: string): Promise<void> {
@@ -146,3 +147,50 @@ test('works at 200 % text size and at a width of 320 pixels', async ({ page, ser
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
 });
+
+for (const scheme of ['light', 'dark'] as const) {
+  test(`encrypted conversations pass the WCAG 2.2 AA rules (${scheme})`, async ({ browser, isMobile }, info) => {
+    test.slow();
+    const server = new Ferrixd(25900 + info.parallelIndex * 20 + (scheme === 'dark' ? 10 : 0), '\n[e2ee]\nenabled = true\n');
+    await server.start();
+    try {
+      const [a, b] = [unique('alice'), unique('bob')];
+      const pages: Page[] = [];
+      let keys = '';
+      for (const account of [a, b]) {
+        const page = await (await browser.newContext({ colorScheme: scheme })).newPage();
+        await register(page, server, account, 'correct horse battery');
+        await expect(page.getByText('Account registered and logged in')).toBeVisible();
+        keys = await keysPublished(server, account);
+        pages.push(page);
+      }
+      const [alice, bob] = pages as [Page, Page];
+      await open(alice, b);
+      await alice.getByRole('button', { name: 'Not encrypted. Details' }).click();
+      await audit(alice, 'encryption, off');
+      await alice.getByRole('switch', { name: 'Encrypt messages here' }).check();
+      await expect(alice.locator('.reader')).toHaveCount(1);
+      await audit(alice, 'encryption, on');
+      await alice.getByRole('button', { name: 'Compare keys' }).click();
+      await expect(alice.locator('.safety-number')).toBeVisible();
+      await audit(alice, 'safety number');
+      await alice.getByRole('button', { name: 'The numbers are the same' }).click();
+      await expect(alice.locator('.safety-number')).toHaveCount(0);
+      await alice.keyboard.press('Escape');
+      await say(alice, b, 'encrypted');
+      await expect(line(alice, 'encrypted').locator('.crypt-mark')).toBeVisible();
+      bob.on('dialog', (d) => void d.accept());
+      if (isMobile) await bob.getByRole('button', { name: 'Menu' }).first().click();
+      await bob.getByRole('button', { name: 'Settings', exact: true }).click();
+      await bob.getByRole('tab', { name: 'Security' }).click();
+      await expect(bob.locator('.crypt-device')).toHaveCount(1);
+      await audit(bob, 'encryption settings');
+      await bob.getByRole('button', { name: 'Start over with a new key' }).click();
+      await keysPublished(server, b, keys);
+      await expect(alice.locator('.crypt-note')).toBeVisible();
+      await audit(alice, 'a changed key');
+    } finally {
+      await server.destroy();
+    }
+  });
+}

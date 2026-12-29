@@ -11,14 +11,17 @@ import { saveDraft, savedDraft } from '../drafts';
 import { t } from '../i18n';
 import type { Buffer, Chat, Line, Outgoing } from '../state';
 import { isMessage } from '../state';
-import { ban, kick, setStatus, unban } from '../moderation';
+import { ban, kick, minutesOf, setStatus, unban } from '../moderation';
+import { type LinkPreview, previewedLink, showPreviews } from '../preview';
 import { externalMedia } from '../trust';
 import type { UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
-import { COMMANDS, attachCompletion } from './complete';
+import { COMMANDS, attachCompletion, isOwnCommand } from './complete';
 import { Scope, h, icon } from './dom';
+import { cryptMark, cryptText, encryptionNote } from './encryption';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
 import { previewText, previews, previewsOf, renderText } from './format';
+import { stepsOf } from './steps';
 import { avatar, openProfileCard } from './profile';
 import { startUpload, uploadList, uploading } from './uploads';
 import { startRecording } from './voice';
@@ -72,7 +75,9 @@ export function place(parent: HTMLElement, wanted: readonly HTMLElement[]): void
 /** Whether `line` goes on with what `prev` said, without a head of its own. */
 function continues(prev: Line | undefined, line: Line): boolean {
   if (!prev || !isMessage(prev.kind) || !isMessage(line.kind)) return false;
-  return prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo;
+  // (The head says how a message was encrypted.)
+  if (prev.crypt?.state !== line.crypt?.state || prev.crypt?.trust !== line.crypt?.trust) return false;
+  return prev.nick === line.nick && !prev.whisper === !line.whisper && line.time - prev.time < GROUP_MS && !line.replyTo;
 }
 
 /** Whether `line`, after `prev`, is the first one not read up to `marker`. */
@@ -86,6 +91,8 @@ interface Look {
   external: unknown;
   /** The user is an operator here. */
   moderating: boolean;
+  /** The conversation is encrypted. */
+  encrypted: boolean;
 }
 
 export interface ComposerState {
@@ -101,9 +108,36 @@ export interface MessageContext {
   markdown: () => boolean;
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
-  /** Open the message search (`/search`) or the list of shortcuts (`/help`). */
+  /** Open the message search (`/search`) or the list of shortcuts (`/help`),
+   * or the bots of the channel (`/bots`). */
   search?: (text: string) => void;
   help?: () => void;
+  bots?: () => void;
+}
+
+/** What the server says about the link in `text`. */
+function previewCard(preview: LinkPreview, text: string, scope: Scope): HTMLElement {
+  const holder = h('div', { class: 'link-preview-holder' });
+  scope.effect(() => {
+    holder.replaceChildren();
+    if (!showPreviews.value) return;
+    const url = previewedLink(text);
+    const words = h(
+      'div',
+      { class: 'link-preview-text' },
+      url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, preview.title) : h('strong', {}, preview.title),
+      preview.snippet ? h('p', {}, preview.snippet) : null,
+    );
+    const card = h('div', { class: 'link-preview' }, words);
+    if (preview.image) {
+      const image = h('img', { src: preview.image, alt: '', loading: 'lazy' });
+      // (It is deleted after some time.)
+      image.addEventListener('error', () => image.remove());
+      card.append(image);
+    }
+    holder.append(card);
+  });
+  return holder;
 }
 
 function eventText(line: Line): string {
@@ -207,7 +241,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     for (const entry of cache.values()) entry.scope.dispose();
     cache.clear();
   });
-  const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid);
+  const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid || l.call === msgid);
   // External previews a reader asked to load, by message (or row) and URL,
   // for the pane's lifetime: a row rebuilt for a reaction keeps them.
   const loadedExternal = new Set<string>();
@@ -223,7 +257,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     if (!parent) return h('button', look, icon('reply'), ' ', h('span', { class: 'quote-text' }, '…'));
     const name = h('strong', { class: `nick c${nickColour(parent.nick)}` });
     rowScope.text(name, () => chat.profiles.displayName(parent.nick));
-    const text = parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : previewText(parent.text, markdown);
+    const text = parent.redacted ? t('chat.deleted') : parent.crypt && parent.crypt.state !== 'open' ? cryptText(parent.crypt) : parent.voice ? t('voice.message') : previewText(parent.text, markdown);
     return h('button', { ...look, onclick: () => goTo(parent.key) }, icon('reply'), name, ' ', h('span', { class: 'quote-text' }, text));
   };
 
@@ -245,7 +279,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       { class: 'head' },
       name,
       handle,
+      line.whisper ? h('span', { class: 'muted small' }, t('bots.whisper')) : null,
       line.account && !line.self ? h('span', { class: 'verified', title: t('profile.loggedInAs', { account: line.account }) }, icon('check')) : null,
+      cryptMark(chat, buffer, line),
       h('time', { datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)),
     );
   };
@@ -286,6 +322,10 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const body = h('div', { class: 'body' });
     if (line.redacted) {
       body.append(h('em', { class: 'muted' }, t('chat.deleted')));
+      return [body];
+    }
+    if (line.crypt && line.crypt.state !== 'open') {
+      body.append(h('em', { class: `muted crypt-locked ${line.crypt.state}` }, icon(line.crypt.state === 'waiting' ? 'clock' : 'lock'), cryptText(line.crypt)));
       return [body];
     }
     if (line.kind === 'action') body.append(h('span', { class: 'muted' }, `* ${line.nick} `));
@@ -387,6 +427,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       gutter.append(h('time', { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: formatDateTime(line.time) }, formatTime(line.time)));
     }
     content.append(...bodyOf(line, markdown, rowScope));
+    // (What the server says does not belong to an encrypted message.)
+    if (line.preview && !line.redacted && !line.crypt) content.append(previewCard(line.preview, line.text, rowScope));
+    if (line.msgid || line.call || line.work) content.append(stepsOf(rowScope, chat, buffer, line));
     const reactions = Object.entries(line.reactions);
     if (reactions.length) content.append(h('div', { class: 'reactions' }, ...reactions.map(([emoji, who]) => reactionButton(line, emoji, who))));
     if (line.msgid && !line.redacted && buffer.kind !== 'server') li.append(actionsOf(line, line.msgid, moderating));
@@ -571,7 +614,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
 
   /** The row of `line`: the one there is, unless it would look different. */
   const rowFor = (line: Line, continuation: boolean, look: Look): HTMLElement => {
-    const sig = `${continuation}|${look.markdown}|${look.external}|${look.moderating}`;
+    // (What it answers may be decrypted only later.)
+    const quoted = line.replyTo ? byMsgid(line.replyTo)?.crypt?.state : '';
+    const sig = `${continuation}|${look.markdown}|${look.external}|${look.moderating}|${look.encrypted}|${quoted}`;
     const cached = cache.get(line);
     if (cached?.sig === sig) return cached.el;
     cached?.scope.dispose();
@@ -665,6 +710,40 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     return true;
   };
 
+  /** What is new in `lines` since the last time. Sending a message brings the
+   * view back to the newest one. Compared by key: a reaction or edit replaces
+   * the line object, not the message. (While the window moves through the
+   * history, its last line is not something new.) */
+  const newsIn = (lines: readonly Line[]) => {
+    const last = lines.at(-1);
+    const detached = buffer.newer.peek() !== null;
+    const moved = detached || wasDetached;
+    wasDetached = detached;
+    const ownNew = !moved && !!last?.self && last.key !== lastKey;
+    const arrived = moved ? 0 : arrivedIn(lines);
+    lastKey = last?.key;
+    return { detached, moved, ownNew, arrived };
+  };
+
+  /** Call the result once the rows have changed: what is being read stays in
+   * place. */
+  const keepPlace = (lines: readonly Line[]): (() => void) => {
+    const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
+    const firstBefore = firstKey();
+    const { scrollHeight, scrollTop } = scroller;
+    const anchor = anchorRow(lines);
+    return () => {
+      const kept = anchor && rowOf(anchor.key);
+      if (kept) {
+        // Lines came or went above.
+        const by = kept.getBoundingClientRect().top - anchor.top;
+        if (by) setTop(scroller.scrollTop + by);
+      } else if (firstBefore && firstKey() !== firstBefore) {
+        setTop(scrollTop + (scroller.scrollHeight - scrollHeight));
+      }
+    };
+  };
+
   scope.effect(() => {
     const lines = buffer.lines.value;
     checkPicker(lines);
@@ -672,45 +751,23 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const markdown = ctx.markdown();
     // Rows are rebuilt when the external-media setting changes, so a switch
     // turned off stops previews that have not been fetched yet.
-    const look: Look = { markdown, external: externalMedia.value, moderating: chat.operates(buffer) };
+    const look: Look = { markdown, external: externalMedia.value, moderating: chat.operates(buffer), encrypted: chat.encryption.encrypts(buffer) };
     moveMarker();
-    const last = lines.at(-1);
-    // Sending a message brings the view back to the newest one. Compared by
-    // key: a reaction or edit replaces the line object, not the message.
-    // (While the window moves through the history, its last line is not
-    // something new.)
-    const detached = buffer.newer.peek() !== null;
-    const moved = detached || wasDetached;
-    wasDetached = detached;
-    const ownNew = !moved && !!last?.self && last.key !== lastKey;
-    const arrived = moved ? 0 : arrivedIn(lines);
-    lastKey = last?.key;
+    const { detached, moved, ownNew, arrived } = newsIn(lines);
     if (detached) pinned = false;
     const jumped = buffer.toEnd && !detached;
     if (jumped) buffer.toEnd = false;
     const stick = pinned || ownNew || jumped || list.childElementCount === 0;
-    const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
-    const firstBefore = firstKey();
-    const prevHeight = scroller.scrollHeight;
-    const prevTop = scroller.scrollTop;
-    const anchor = stick ? null : anchorRow(lines);
+    const stay = stick ? toBottom : keepPlace(lines);
 
     const nodes = rowsFor(lines, showEvents, look);
     dropRows(lines);
     placeRows(nodes);
     announce(lines, moved);
-    const kept = anchor && rowOf(anchor.key);
-    if (restore()) {
-      // Where it was left, not at the newest message.
-    } else if (stick) {
-      pinned = !detached;
-      toBottom();
-    } else if (kept) {
-      // Lines came or went above: keep what is being read in place.
-      const by = kept.getBoundingClientRect().top - anchor.top;
-      if (by) setTop(scroller.scrollTop + by);
-    } else if (firstBefore && firstKey() !== firstBefore) {
-      setTop(prevTop + (scroller.scrollHeight - prevHeight));
+    // Where it was left, not at the newest message.
+    if (!restore()) {
+      if (stick) pinned = !detached;
+      stay();
     }
     if (!pinned && arrived && !ownNew) below.value += arrived;
     requestAnimationFrame(checkUnread);
@@ -809,7 +866,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
 
   const view = h('div', { class: 'view' }, firstUnread, scroller, latest);
   const pane = h('section', { class: 'pane', 'aria-label': buffer.kind === 'server' ? t('nav.server') : buffer.name.peek() }, view, announcer, typing);
-  if (buffer.kind !== 'server') pane.append(composer(scope, ctx, buffer, replyTo, pane));
+  if (buffer.kind !== 'server') pane.append(encryptionNote(scope, chat, buffer), composer(scope, ctx, buffer, replyTo, pane));
   return pane;
 }
 
@@ -827,7 +884,7 @@ function giveBack(buffer: Buffer, text: string): void {
 function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: ReturnType<typeof signal<Line | null>>, pane: HTMLElement): HTMLElement {
   const { chat } = ctx;
   const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
-  scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
+  scope.attr(input, 'placeholder', () => t(chat.encryption.encrypts(buffer) ? 'crypt.placeholder' : 'chat.placeholder', { target: buffer.name.value }));
   const draftKey = () => chat.key(buffer.name.peek());
   input.value = drafts.get(buffer) ?? savedDraft(draftKey());
   // This composer holds it from now on.
@@ -1091,12 +1148,20 @@ export function ignorePerson(chat: Chat, nick: string, known: string | undefined
   chat.toast(t(hide ? 'ignore.done' : 'ignore.undone', { nick }), 'info', hide ? { label: t('ignore.undo'), run: () => ignorePerson(chat, nick, account, false) } : undefined);
 }
 
+/** How long `/ban` and `/mute` are for. A word that is no time is a mistake:
+ * without it, the ban would be there for good. */
+function lengthFrom(verb: string, word: string | undefined): number | undefined {
+  const minutes = word ? minutesOf(word) : undefined;
+  if (word && !minutes) throw needs(verb);
+  return minutes;
+}
+
 /** What an operator does to people: each command takes at least a nick. */
 const MODERATION: Record<string, (chat: Chat, channel: Buffer, who: string[]) => void> = {
   kick: (chat, channel, [nick = '', ...reason]) => kick(chat, channel, nick, reason.join(' ')),
-  ban: (chat, channel, [who = '']) => void ban(chat, channel, who),
+  ban: (chat, channel, [who = '', length]) => void ban(chat, channel, who, { minutes: lengthFrom('ban', length) }),
   unban: (chat, channel, [who = '']) => void unban(chat, channel, who),
-  mute: (chat, channel, [who = '']) => void ban(chat, channel, who, true),
+  mute: (chat, channel, [who = '', length]) => void ban(chat, channel, who, { mute: true, minutes: lengthFrom('mute', length) }),
   unmute: (chat, channel, [who = '']) => void unban(chat, channel, who, true),
   op: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'o', true),
   deop: (chat, channel, nicks) => setStatus(chat, channel, nicks, 'o', false),
@@ -1126,77 +1191,87 @@ function channelCommand(chat: Chat, buffer: Buffer, verb: string, rest: string[]
   return true;
 }
 
-export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help' | 'channels'> = {}): void {
-  const [verb = '', ...rest] = line.split(' ');
-  const arg = rest.join(' ');
-  const keepUnsent = () => {
-    chat.toast(t('chat.notSent'), 'error');
-    return false;
-  };
-  switch (verb.toLowerCase()) {
-    case 'join':
-    case 'j':
-      if (rest[0]) chat.join(rest[0], rest[1]);
-      break;
-    case 'part':
-    case 'leave':
-      chat.part(buffer, arg);
-      break;
-    case 'msg':
-    case 'query':
-      if (rest[0]) {
-        chat.openQuery(rest[0]);
-        const text = rest.slice(1).join(' ');
-        if (text) chat.say(chat.buffer(rest[0], 'query'), text, undefined, {}, keepUnsent);
-      }
-      break;
-    case 'nick':
-      if (rest[0]) chat.client.send('NICK', [rest[0]]);
-      break;
-    case 'away':
-      chat.client.send('AWAY', arg ? [arg] : []);
-      break;
-    case 'back':
-      chat.client.send('AWAY', []);
-      break;
-    case 'topic':
-      chat.client.send('TOPIC', arg ? [buffer.name.peek(), arg] : [buffer.name.peek()]);
-      break;
-    case 'me':
-      chat.say(buffer, `/me ${arg}`, undefined, {}, keepUnsent);
-      break;
-    case 'quote':
-    case 'raw':
-      if (arg) {
-        const [cmd = '', ...params] = arg.split(' ');
-        const trailing = arg.indexOf(' :');
-        if (trailing !== -1) {
-          const head = arg.slice(0, trailing).split(' ').slice(1);
-          chat.client.send(cmd.toUpperCase(), [...head, arg.slice(trailing + 2)]);
-        } else {
-          chat.client.send(cmd.toUpperCase(), params);
-        }
-      }
-      break;
-    case 'list':
-      ctx.channels?.(arg);
-      break;
-    case 'ignore':
-    case 'unignore':
-      if (!rest[0]) throw needs(verb);
-      // (The server is told `nick!*@*`: with `*` it would drop everybody's.)
-      if (verb.toLowerCase() === 'ignore' && /[!@*?,]/.test(rest[0])) throw new Error(t('login.badNick', { nick: rest[0] }));
-      ignorePerson(chat, rest[0], undefined, verb.toLowerCase() === 'ignore');
-      break;
-    case 'search':
-      ctx.search?.(arg);
-      break;
-    case 'help':
-      ctx.help?.();
-      break;
-    default:
-      if (channelCommand(chat, buffer, verb.toLowerCase(), rest)) break;
-      // The text is given back (see the composer).
-      throw new Error(t('chat.unknownCommand', { command: `/${verb}`, known: COMMANDS.map((c) => `/${c.name}`).join(' ') }));
-  }
+type CommandContext = Pick<MessageContext, 'search' | 'help' | 'channels' | 'bots'>;
+/** What a command does with its words. */
+type Run = (chat: Chat, buffer: Buffer, words: string[], ctx: CommandContext, verb: string) => void;
+
+const keepUnsent = (chat: Chat) => () => {
+  chat.toast(t('chat.notSent'), 'error');
+  return false;
+};
+
+function rawLine(chat: Chat, arg: string): void {
+  if (!arg) return;
+  // Not even this way does a plain text get into an encrypted
+  // conversation by mistake: not with tags before the command, to the
+  // operators of a channel only, or to somebody whose conversation is
+  // closed either.
+  const words = arg.split(' ').filter(Boolean);
+  const [verb = '', targets = ''] = words.slice(words.findIndex((w) => !/^[@:]/.test(w)));
+  if (/^(privmsg|notice|tagmsg)$/i.test(verb)) for (const name of targets.split(',').filter(Boolean)) refuseReadable(chat, chat.wholeChannel(name));
+  const [cmd = '', ...params] = arg.split(' ');
+  const trailing = arg.indexOf(' :');
+  if (trailing === -1) chat.client.send(cmd.toUpperCase(), params);
+  else chat.client.send(cmd.toUpperCase(), [...arg.slice(0, trailing).split(' ').slice(1), arg.slice(trailing + 2)]);
+}
+
+/** Fail if the conversation `name` is encrypted, or may be. */
+function refuseReadable(chat: Chat, name: string): void {
+  const buffer = chat.conversation(name);
+  const how = chat.encryption.decide(buffer);
+  if (how === 'plain') return;
+  if (how === 'seal') throw new Error(t('crypt.raw', { target: buffer.name.peek() }));
+  void chat.encryption.decided(buffer).catch(() => undefined);
+  throw new Error(t('bots.notYet'));
+}
+
+const message: Run = (chat, _buffer, [nick, ...words]) => {
+  if (!nick) return;
+  chat.openQuery(nick);
+  const text = words.join(' ');
+  if (text) chat.say(chat.buffer(nick, 'query'), text, undefined, {}, keepUnsent(chat));
+};
+const join: Run = (chat, _buffer, [channel, key]) => {
+  if (channel) chat.join(channel, key);
+};
+const leave: Run = (chat, buffer, words) => chat.part(buffer, words.join(' '));
+const raw: Run = (chat, _buffer, words) => rawLine(chat, words.join(' '));
+const ignore: Run = (chat, _buffer, [nick], _ctx, verb) => {
+  if (!nick) throw needs(verb);
+  // (The server is told `nick!*@*`: with `*` it would drop everybody's.)
+  if (verb === 'ignore' && /[!@*?,]/.test(nick)) throw new Error(t('login.badNick', { nick }));
+  ignorePerson(chat, nick, undefined, verb === 'ignore');
+};
+
+const RUNS: ReadonlyMap<string, Run> = new Map<string, Run>([
+  ['join', join],
+  ['j', join],
+  ['part', leave],
+  ['leave', leave],
+  ['msg', message],
+  ['query', message],
+  ['nick', (chat, _buffer, [nick]) => void (nick && chat.client.send('NICK', [nick]))],
+  ['away', (chat, _buffer, words) => void chat.client.send('AWAY', words.join(' ') ? [words.join(' ')] : [])],
+  ['back', (chat) => void chat.client.send('AWAY', [])],
+  ['topic', (chat, buffer, words) => void chat.client.send('TOPIC', [buffer.name.peek(), ...(words.join(' ') ? [words.join(' ')] : [])])],
+  ['me', (chat, buffer, words) => chat.say(buffer, `/me ${words.join(' ')}`, undefined, {}, keepUnsent(chat))],
+  ['quote', raw],
+  ['raw', raw],
+  ['list', (_chat, _buffer, words, ctx) => ctx.channels?.(words.join(' '))],
+  ['ignore', ignore],
+  ['unignore', ignore],
+  ['search', (_chat, _buffer, words, ctx) => ctx.search?.(words.join(' '))],
+  ['help', (_chat, _buffer, _words, ctx) => ctx.help?.()],
+  ['bots', (_chat, buffer, _words, ctx) => void (buffer.kind === 'channel' && ctx.bots?.())],
+]);
+
+export function command(chat: Chat, buffer: Buffer, line: string, ctx: CommandContext = {}): void {
+  const [typed = '', ...words] = line.split(' ');
+  const verb = typed.toLowerCase();
+  const run = RUNS.get(verb);
+  if (run) return run(chat, buffer, words, ctx, verb);
+  if (channelCommand(chat, buffer, verb, words)) return;
+  if (buffer.kind !== 'server' && chat.bots.call(chat.placeOf(buffer), typed, words.join(' ').trim(), isOwnCommand)) return;
+  // The text is given back (see the composer).
+  throw new Error(t('chat.unknownCommand', { command: `/${typed}`, known: COMMANDS.map((c) => `/${c.name}`).join(' ') }));
 }

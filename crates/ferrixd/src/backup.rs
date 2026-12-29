@@ -573,15 +573,25 @@ fn verify_restored(
 mod tests {
     use super::*;
 
+    /// Move everything committed so far from the `-wal` file into the main
+    /// database file, the only one [`verify`] copies. Closing the connection
+    /// does that only if it is the last one, and the writer thread of
+    /// `persist::open` keeps its own until some time after the sink is gone.
+    fn checkpoint(connection: &Connection) {
+        let busy: i64 = connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy, 0, "the checkpoint could not complete");
+    }
+
     #[test]
     fn a_plain_sqlite_file_verifies_with_a_missing_manifest_warning() {
         let dir = scratch_dir(None).unwrap();
         let db = dir.join("legacy.db");
-        {
-            let (_, _sink) = crate::persist::open(&db.display().to_string(), 10).unwrap();
-        }
-        // `open` returns before its writer thread has necessarily created the
-        // schema; `verify` must cope either way.
+        // Held to the end, so the writer thread never closes (and checkpoints)
+        // the database at a random moment, such as while `verify` copies it.
+        let _held = crate::persist::open(&db.display().to_string(), 10).unwrap();
+        checkpoint(&Connection::open(&db).unwrap());
         let report = verify(&db, Some(&dir), false, Some(&[])).unwrap();
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["manifest"], Value::Null);
@@ -596,9 +606,9 @@ mod tests {
         // messages arrived and retention pruned rows 1-5.
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("backup.db");
-        {
-            let (_, _sink) = crate::persist::open(&db.display().to_string(), 10).unwrap();
-        }
+        // Held to the end: without the checkpoint below, the rows are then
+        // always missing from the main file, not only under load.
+        let _held = crate::persist::open(&db.display().to_string(), 10).unwrap();
         let copy = Connection::open(&db).unwrap();
         copy.execute_batch(
             "INSERT INTO history (id, folded, msgid, time_ms, source, kind, target, body) VALUES
@@ -608,6 +618,7 @@ mod tests {
         .unwrap();
         let mut manifest = json!({});
         stamp_manifest(&copy, &mut manifest, 3).unwrap();
+        checkpoint(&copy);
         drop(copy);
         assert_eq!(manifest["guaranteed_through"]["msgid"], "m6");
         let report = verify(&db, Some(dir.path()), false, Some(&[])).unwrap();

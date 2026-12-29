@@ -139,10 +139,28 @@ impl Conn {
 
     /// Like [`Conn::spawn`], from an arbitrary source address.
     fn spawn_from(ctx: ConnContext, peer: &str, secure: bool) -> Self {
+        Self::spawn_tls(ctx, peer, None, secure, None)
+    }
+
+    /// Like [`Conn::spawn_from`], with what TLS said about the client: the
+    /// fingerprint of its certificate and the key exchange.
+    fn spawn_tls(
+        ctx: ConnContext,
+        peer: &str,
+        certificate: Option<&str>,
+        secure: bool,
+        kx: Option<&str>,
+    ) -> Self {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let peer = peer.parse().unwrap();
+        let (certificate, kx) = (certificate.map(str::to_owned), kx.map(str::to_owned));
         let task = tokio::spawn(ferrixd::connection::serve(
-            server, peer, ctx, None, secure, None,
+            server,
+            peer,
+            ctx,
+            certificate,
+            secure,
+            kx,
         ));
         let (rd, writer) = tokio::io::split(client);
         Self {
@@ -2257,6 +2275,7 @@ async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
         "#private",
         std::sync::Arc::new(ferrixd::history::StoredMessage {
             withheld_from: None,
+            bot: false,
             msgid: "reloaded".to_owned(),
             time_ms: 1,
             source: "alice!a@h".to_owned(),
@@ -3906,11 +3925,7 @@ async fn a_forgotten_password_is_reset_by_e_mail() {
     let mut thief = client(&ctx, 13241, "thief", "sasl", &[]).await;
     sasl_as(&mut thief, "alice", pw("old password")).await;
     let token = accounts
-        .issue_login_token(
-            "alice",
-            accounts.info("alice").unwrap().created_ms,
-            3_600_000,
-        )
+        .issue_login_token("alice", accounts.info("alice").unwrap().key, 3_600_000)
         .unwrap()
         .token;
 
@@ -4264,6 +4279,7 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
             realname: "Help bot".to_owned(),
             channels: vec!["#help".to_owned()],
             reconnect: true,
+            offered_in: vec![],
         },
     );
 
@@ -4292,6 +4308,1530 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
             .map(|v| v.load(std::sync::atomic::Ordering::Relaxed)),
         Some(1)
     );
+}
+
+/// The capabilities a client needs for the commands of bots.
+const BOT_CMDS: &str = "message-tags batch echo-message labeled-response draft/bot-cmds";
+
+fn b64(json: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(json)
+}
+
+/// A server whose bot `helper` in #help knows the command `weather`. The
+/// plugin sends alice what it is called with, and answers "sunny".
+async fn weather_bot() -> ConnContext {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &[]).await;
+    ctx
+}
+
+const WEATHER: &str = r#"{"commands":[{"name":"weather","description":"Look it up","contexts":["public","private"],"options":[{"name":"city","type":"string","required":true}]},{"name":"purge","description":"Clean up","contexts":["private"],"requires":{"min-channel-rank":"op"}}]}"#;
+
+/// As [`weather_bot`], with the commands `list` and for the operators of the
+/// channels `offered_in`.
+async fn weather_bot_on(ctx: &ConnContext, list: &str, offered_in: &[&str]) {
+    use std::collections::HashMap;
+    let say = r##"{"target":"alice","text":"sunny","reply_to":"m1","notice":true,"channel_context":"#help"}"##;
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let wat = format!(
+        r##"(module
+          (import "ferrix" "bot_commands" (func $describe (param i32 i32) (result i32)))
+          (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+          (import "ferrix" "send_notice" (func $tell (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (data (i32.const 1024) "{}")
+          (data (i32.const 2048) "alice")
+          (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+          (func (export "ferrix_on_bot_status") (param i32 i32) (result i32)
+            (drop (call $describe (i32.const 0) (i32.const {})))
+            (i32.const 0))
+          (func (export "ferrix_on_bot_command") (param $p i32) (param $n i32) (result i32)
+            (drop (call $tell (i32.const 2048) (i32.const 5) (local.get $p) (local.get $n)))
+            (drop (call $say (i32.const 1024) (i32.const {})))
+            (i32.const 0)))"##,
+        esc(list),
+        esc(say),
+        list.len(),
+        say.len()
+    );
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&HashMap::from([(
+        "weather".to_owned(),
+        vec!["bot".to_owned(), "send_notice".to_owned()],
+    )]));
+    host.load_bytes("weather", &wat::parse_str(&wat).unwrap())
+        .unwrap();
+    ctx.server.attach_plugins(host);
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "weather",
+        &ferrixd::config::BotConfig {
+            nick: "helper".to_owned(),
+            realname: "Help bot".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: true,
+            offered_in: offered_in.iter().map(|m| (*m).to_owned()).collect(),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// The place to do that is `ferrix_on_load`, before there is a server.
+#[test]
+fn a_plugin_describes_its_bot_s_commands_while_it_is_loaded() {
+    let wat = r#"(module
+      (import "ferrix" "bot_commands" (func $describe (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "{\"commands\":[{\"name\":\"roll\",\"description\":\"Dice\",\"contexts\":[\"pm\"]}]}")
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_load") (param i32 i32) (result i32)
+        (call $describe (i32.const 0) (i32.const 69))))"#;
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&std::collections::HashMap::from([(
+        "dice".to_owned(),
+        vec!["bot".to_owned()],
+    )]));
+    let ctx = test_context();
+    // Also when the bot is away, as it is then.
+    let world: std::sync::Weak<dyn ferrixd::plugin::WorldView> = Arc::downgrade(&ctx.server) as _;
+    host.set_world(world);
+    host.load_bytes("dice", &wat::parse_str(wat).unwrap())
+        .unwrap();
+    ctx.server.attach_plugins(host);
+    assert!(ctx.server.bots.list("dice").is_some_and(|l| l.has("roll")));
+}
+
+#[tokio::test]
+async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
+    let ctx = weather_bot().await;
+    let mut alice = client(&ctx, 9972, "alice", BOT_CMDS, &["#help"]).await;
+    alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
+    let list = alice.expect("+draft/bot-cmds=").await;
+    assert!(list.contains(":helper!"), "{list}");
+    let value = list
+        .rsplit("+draft/bot-cmds=")
+        .next()
+        .and_then(|v| v.split([';', ' ']).next())
+        .unwrap();
+    let json = {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(value);
+        serde_json::from_slice::<serde_json::Value>(&bytes.unwrap()).unwrap()
+    };
+    assert_eq!(json["commands"][0]["name"], "weather");
+
+    // Who asked a moment ago may ask again when there are other commands.
+    let other = r#"{"commands":[{"name":"other","description":"d","contexts":["pm"]}]}"#;
+    let parse = |json: &str| ferrixd::botcmds::List::parse(json).unwrap();
+    ctx.server.bots.describe("weather", parse(other));
+    alice.expect("+draft/bot-cmds-changed").await;
+    alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
+    let list = alice.expect("+draft/bot-cmds=").await;
+    assert!(!list.contains(value), "{list}");
+    ctx.server
+        .bots
+        .describe("weather", parse(&json.to_string()));
+    alice.expect("+draft/bot-cmds-changed").await;
+
+    // A call that fits reaches the plugin, with what the server knows.
+    let call = b64(r#"{"name":"weather","options":{"city":"Berlin"}}"#);
+    alice
+        .send(&format!("@+draft/bot-cmd={call} TAGMSG #help"))
+        .await;
+    let event = alice.expect(r#""command":"weather""#).await;
+    for part in [
+        r#""source":"alice""#,
+        r#""context":"public""#,
+        r##""channel":"#help""##,
+        r#""options":{"city":"Berlin"}"#,
+        r#""msgid":"#,
+    ] {
+        assert!(event.contains(part), "{part}: {event}");
+    }
+    let answer = alice.expect("sunny").await;
+    assert!(
+        answer.contains("+reply=m1") && answer.contains("+draft/channel-context=#help"),
+        "{answer}"
+    );
+
+    // The others get an error and never reach it.
+    for (json, target, code) in [
+        (r#"{"name":"weather"}"#, "#help", "INVALID_OPTIONS"),
+        (r#"{"name":"nope"}"#, "helper", "INVALID_COMMAND"),
+        (
+            r#"{"name":"weather","options":{"city":"x"}}"#,
+            "helper",
+            "BAD_CONTEXT",
+        ),
+        (
+            r##"{"name":"purge","channel":"#help"}"##,
+            "helper",
+            "NOT_PERMITTED",
+        ),
+        (
+            r##"{"name":"purge","channel":"#other"}"##,
+            "helper",
+            "BAD_CONTEXT",
+        ),
+    ] {
+        alice
+            .send(&format!("@+draft/bot-cmd={} TAGMSG {target}", b64(json)))
+            .await;
+        let got = alice.expect(" NOTICE alice ").await;
+        assert!(
+            got.contains(&format!("+draft/bot-cmd-error={code};+reply=")),
+            "{json}: {got}"
+        );
+        assert!(!got.contains(r#""command""#), "{got}");
+    }
+
+    // In a channel, a name the bot does not know may be another bot's.
+    let other = b64(r#"{"name":"nope"}"#);
+    alice
+        .send(&format!("@+draft/bot-cmd={other} TAGMSG #help"))
+        .await;
+    alice.send("PING quiet").await;
+    let got = alice.expect("PONG").await;
+    assert!(!got.contains("bot-cmd-error"), "{got}");
+}
+
+/// Send `pieces` to `target` in a batch of `draft/bot-cmds`.
+async fn send_commands(bot: &mut Conn, target: &str, pieces: &[&str]) {
+    bot.send(&format!("BATCH +l draft/bot-cmds {target}")).await;
+    for piece in pieces {
+        bot.send(&format!("@batch=l;+draft/bot-cmds={piece} TAGMSG {target}"))
+            .await;
+    }
+    bot.send("BATCH -l").await;
+}
+
+/// What a client gets of the pieces "aaaa" and "bbbb": them, in one batch.
+fn assert_in_one_batch(got: &str) {
+    let lines: Vec<&str> = got.lines().filter(|l| l.contains("abot!")).collect();
+    let [start, first, second, end] = lines[..] else {
+        panic!("{got}");
+    };
+    let reference = start.split("BATCH +").nth(1).unwrap();
+    let reference = reference.strip_suffix(" draft/bot-cmds").unwrap();
+    for (line, piece) in [(first, "aaaa"), (second, "bbbb")] {
+        assert!(line.contains(&format!("batch={reference};")), "{got}");
+        assert!(line.contains(&format!("+draft/bot-cmds={piece}")), "{got}");
+        assert!(!line.contains("ferrix.chat/batch"), "{got}");
+    }
+    assert!(end.ends_with(&format!("BATCH -{reference}")), "{got}");
+}
+
+#[tokio::test]
+async fn a_long_list_of_commands_arrives_in_one_batch() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botcmds").await;
+    let mut abot = client(&hub_ctx, 13420, "abot", BOT_CMDS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13421, "here", BOT_CMDS, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13422, "there", BOT_CMDS, &["#t"]).await;
+    // Has the tags, but cannot read a batch: a piece alone is of no use.
+    let mut plain = client(&leaf_ctx, 13423, "plain", "message-tags", &["#t"]).await;
+    abot.expect("plain!").await;
+    for (nick, conn) in [("here", &mut here), ("there", &mut there)] {
+        conn.sync().await;
+        send_commands(&mut abot, nick, &["aaaa", "bbbb"]).await;
+        assert_in_one_batch(&conn.expect("BATCH -").await);
+        // The echo.
+        assert_in_one_batch(&abot.expect("BATCH -").await);
+    }
+    send_commands(&mut abot, "plain", &["aaaa", "bbbb"]).await;
+    abot.send("PRIVMSG plain :done").await;
+    let got = plain.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+}
+
+/// The nick may change hands while the list is on its way.
+#[tokio::test]
+async fn a_list_of_commands_goes_to_the_user_it_was_opened_for() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9976, "abot", BOT_CMDS, &["#t"]).await;
+    let mut bob = client(&ctx, 9977, "bob", BOT_CMDS, &["#t"]).await;
+    let mut eve = client(&ctx, 9978, "eve", BOT_CMDS, &["#t"]).await;
+    abot.expect("eve!").await;
+    let piece = "@batch=l;+draft/bot-cmds=aaaa TAGMSG bob";
+    for step in ["renamed", "gone"] {
+        let open = if step == "gone" { "robert" } else { "bob" };
+        abot.send(&format!("BATCH +l draft/bot-cmds {open}")).await;
+        abot.send(&piece.replace("bob", open)).await;
+        abot.sync().await;
+        if step == "renamed" {
+            bob.send("NICK robert").await;
+            abot.expect("NICK").await;
+            eve.send("NICK bob").await;
+            abot.expect("NICK").await;
+            abot.send("BATCH -l").await;
+            let got = bob.expect("BATCH -").await;
+            assert!(got.contains(" TAGMSG robert\r\n"), "{got}");
+        } else {
+            bob.send("QUIT").await;
+            abot.expect("QUIT").await;
+            eve.send("NICK robert").await;
+            abot.expect("NICK").await;
+            abot.send("BATCH -l").await;
+            abot.expect(" 401 abot robert ").await;
+        }
+    }
+    abot.send("PRIVMSG robert :done").await;
+    let got = eve.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+}
+
+#[tokio::test]
+async fn a_batch_of_commands_is_checked() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9973, "abot", BOT_CMDS, &["#t"]).await;
+    let mut bob = client(&ctx, 9974, "bob", BOT_CMDS, &["#t"]).await;
+    abot.expect("bob!").await;
+    abot.send("BATCH +c draft/bot-cmds #t").await;
+    abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+    abot.send("BATCH -c").await;
+    let long = "a".repeat(3000);
+    let too_much: Vec<&str> = std::iter::repeat_n(long.as_str(), 11).collect();
+    for pieces in [&[][..], &["not*base64"], &too_much] {
+        send_commands(&mut abot, "bob", pieces).await;
+        abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+    }
+    for line in [
+        "@batch=l PRIVMSG bob :x",
+        "@batch=l;+draft/bot-cmds=aaaa TAGMSG abot",
+        "@batch=l;+typing=active TAGMSG bob",
+    ] {
+        abot.send("BATCH +l draft/bot-cmds bob").await;
+        abot.send(line).await;
+        abot.expect("FAIL BATCH BOT_CMDS_INVALID").await;
+        abot.send("BATCH -l").await;
+    }
+    abot.send("PRIVMSG bob :done").await;
+    let got = bob.expect(":done").await;
+    assert!(!got.contains("bot-cmds"), "{got}");
+    // Without the capability, the type is unknown.
+    let mut old = client(&ctx, 9975, "old", "message-tags batch", &[]).await;
+    old.send("BATCH +l draft/bot-cmds bob").await;
+    old.expect("FAIL BATCH UNKNOWN_TYPE l draft/bot-cmds").await;
+}
+
+/// A bot can be behind with its queue. By then the caller has another nick,
+/// and an operator has the one the call came from.
+#[tokio::test]
+async fn a_call_is_of_who_sent_it_not_of_who_has_the_nick() {
+    let ctx = weather_bot().await;
+    let mut caller = client(&ctx, 9977, "caller", BOT_CMDS, &["#help"]).await;
+    let mut op = client(&ctx, 9978, "op", BOT_CMDS, &["#help"]).await;
+    let op_id = ctx.server.find_client("op").unwrap().id;
+    let channel = ctx.server.find_channel("#help").unwrap();
+    let prefix = |id, op| channel.data.lock().members.get_mut(&id).unwrap().prefix.op = op;
+    prefix(op_id, true);
+    let uid = |nick: &str| {
+        ctx.server
+            .local_uid(ctx.server.find_client(nick).unwrap().id)
+    };
+    let call = b64(r##"{"name":"purge","channel":"#help"}"##);
+    let late = |uid: &str, nick: &str| {
+        let line = format!(
+            "@ferrix.chat/sender={uid};msgid=late;+draft/bot-cmd={call} :{nick}!c@h TAGMSG helper\r\n"
+        );
+        ctx.server.find_client("helper").unwrap().send(line.into());
+    };
+    let caller_uid = uid("caller");
+    let op_uid = uid("op");
+    caller.send("NICK before").await;
+    caller.expect("NICK").await;
+    op.send("NICK caller").await;
+    op.expect("NICK :caller").await;
+    late(&caller_uid, "caller");
+    let got = caller.expect(" NOTICE before ").await;
+    assert!(got.contains("+draft/bot-cmd-error=NOT_PERMITTED"), "{got}");
+    assert!(!op.sync().await.contains("bot-cmd-error"));
+
+    // The operator may, whoever has the old nick now. The plugin learns the
+    // nick to answer to.
+    let mut alice = client(&ctx, 9979, "alice", BOT_CMDS, &["#help"]).await;
+    late(&op_uid, "op");
+    let told = alice.expect(r#""command":"purge""#).await;
+    assert!(told.contains(r#""source":"caller""#), "{told}");
+    // Nobody is there any more to have called it.
+    late("1ZZ99", "caller");
+    let quiet = alice.sync().await + &op.sync().await;
+    assert!(
+        !quiet.contains("purge") && !quiet.contains("bot-cmd-error"),
+        "{quiet}"
+    );
+}
+
+/// Clients never see the tag that tells a bot who sent a message.
+#[tokio::test]
+async fn the_id_of_a_sender_is_for_bots_only() {
+    let ctx = weather_bot().await;
+    let mut alice = client(&ctx, 9987, "alice", BOT_CMDS, &["#help"]).await;
+    let mut bob = client(&ctx, 9988, "bob", BOT_CMDS, &["#help"]).await;
+    alice.send("PRIVMSG #help :one").await;
+    alice.send("@+x=1 TAGMSG #help").await;
+    alice.send("@+x=2 TAGMSG bob").await;
+    alice.send("PRIVMSG bob :last").await;
+    let got = bob.expect(":last").await + &alice.sync().await;
+    assert!(
+        got.contains("+x=2") && !got.contains("ferrix.chat/sender"),
+        "{got}"
+    );
+    // Nor can they claim to be somebody.
+    alice.send("CAP REQ :ferrix.chat/sender").await;
+    alice.expect(" NAK ").await;
+    let call = b64(r#"{"name":"weather","options":{"city":"x"}}"#);
+    alice
+        .send(&format!(
+            "@ferrix.chat/sender=1ZZ99;+draft/bot-cmd={call} TAGMSG #help"
+        ))
+        .await;
+    alice.expect(r#""source":"alice""#).await;
+}
+
+/// Questions for commands and their answers are of the moment, even with a
+/// tag that keeps others in the history, here or on a linked server.
+#[tokio::test]
+async fn questions_for_commands_and_calls_are_not_kept() {
+    let (_hub, _leaf, ctx, leaf_ctx) = linked_call_servers("botkeep").await;
+    let caps = "message-tags batch server-time draft/chathistory draft/event-playback";
+    let mut alice = client(&ctx, 13450, "alice", caps, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13451, "there", caps, &["#t"]).await;
+    alice.expect("there!").await;
+    for tag in [
+        "+draft/bot-cmds-query",
+        "+draft/bot-cmds=aaaa",
+        "+draft/bot-cmds-changed",
+        "+draft/bot-cmd=aaaa",
+        "+draft/react=y;+reply=m;+draft/bot-cmd=aaaa",
+    ] {
+        for target in ["#t", "there"] {
+            alice
+                .send(&format!("@+draft/persist;{tag} TAGMSG {target}"))
+                .await;
+        }
+    }
+    for target in ["there", "#t"] {
+        alice
+            .send(&format!("@+draft/persist;+x=kept TAGMSG {target}"))
+            .await;
+    }
+    alice.send("PRIVMSG #t :last").await;
+    alice.sync().await;
+    there.expect(":last").await;
+    for (conn, other) in [(&mut alice, "there"), (&mut there, "alice")] {
+        for target in ["#t", other] {
+            let replay = reply(conn, &format!("CHATHISTORY LATEST {target} * 10")).await;
+            assert!(replay.contains("+x=kept"), "{target}: {replay}");
+            assert!(!replay.contains("draft/bot-cmd"), "{target}: {replay}");
+        }
+    }
+}
+
+/// The capabilities a client needs for the steps of bots.
+const BOT_TOOLS: &str = "message-tags batch echo-message labeled-response draft/event-playback draft/chathistory draft/bot-tools";
+
+const BOT_LISTS: &str =
+    "message-tags batch standard-replies echo-message draft/bot-cmds obby.world/channel-bots";
+
+/// What the bot lists in `got` say: `event nick channels commands`, or
+/// `nick` for a bot whose commands the server does not know.
+fn listed(got: &str) -> Vec<String> {
+    use base64::Engine;
+    got.lines()
+        .filter(|line| line.contains(" TAGMSG *"))
+        .map(|line| {
+            let Some(value) = line.split("obby.world/bot-info=").nth(1) else {
+                let mask = line.split(" :").nth(1).unwrap();
+                return mask.split('!').next().unwrap().to_owned();
+            };
+            let json = base64::engine::general_purpose::STANDARD
+                .decode(value.split([' ', ';']).next().unwrap())
+                .unwrap();
+            let info: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let words = |list: &serde_json::Value, name: Option<&str>| {
+                let list = list.as_array().cloned().unwrap_or_default();
+                let word = |w: &serde_json::Value| name.map_or(w.clone(), |n| w[n].clone());
+                let words: Vec<String> = list
+                    .iter()
+                    .map(|w| word(w).as_str().unwrap().to_owned())
+                    .collect();
+                words.join(",")
+            };
+            format!(
+                "{} {} {} {}",
+                info["event"].as_str().unwrap(),
+                info["nick"].as_str().unwrap(),
+                words(&info["channels"], None),
+                words(&info["commands"], Some("name")),
+            )
+            .trim_end()
+            .to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_client_is_told_which_bots_a_channel_has() {
+    let (_hub, _leaf, ctx, leaf_ctx) = linked_call_servers("botlists").await;
+    let list = WEATHER.replacen("\"private\"]", "\"private\",\"pm\"]", 1);
+    weather_bot_on(&ctx, &list, &[]).await;
+    let mut there = client(&leaf_ctx, 13500, "there", "", &["#c"]).await;
+    there.send("MODE there +B").await;
+    there.sync().await;
+    let mut here = client(&ctx, 13501, "here", "message-tags", &["#c", "#secret"]).await;
+    here.send("MODE #secret +s").await;
+    here.send("MODE here +B").await;
+    here.sync().await;
+
+    // After connecting: the bot anybody can write to, without its channels.
+    let mut alice = Conn::spawn(ctx.clone(), 13502);
+    let welcome = alice.register_caps("alice", BOT_LISTS).await + &alice.sync().await;
+    assert_eq!(listed(&welcome), ["add helper  weather,purge"], "{welcome}");
+    let batch = welcome.split("BATCH +").nth(1).unwrap();
+    let id = batch.split(' ').next().unwrap();
+    assert!(batch.starts_with(&format!("{id} obby.world/bot-list\r\n")));
+    assert!(
+        batch.contains(&format!("@batch={id};draft/bot-cmds=weather,purge;obby")),
+        "{batch}"
+    );
+    assert!(batch.contains(&format!("BATCH -{id}")), "{batch}");
+
+    // After joining: the bots there, also of the other server.
+    let got = reply(&mut alice, "JOIN #c").await;
+    let mut bots = listed(&got);
+    bots.sort();
+    assert_eq!(bots, ["here", "there"], "{got}");
+    assert!(got.find(" JOIN ").unwrap() < got.find("bot-list").unwrap());
+    let got = reply(&mut alice, "JOIN #help").await;
+    assert_eq!(listed(&got), ["add helper #help weather,purge"], "{got}");
+    assert!(!got.contains("secret"));
+
+    // Later changes come by themselves.
+    let mut news = async |what: &str| {
+        let got = alice.expect("BATCH -").await;
+        assert_eq!(listed(&got), [what], "{got}");
+    };
+    here.send("MODE here -B").await;
+    news("remove here").await;
+    here.send("MODE here +B").await;
+    news("here").await;
+    here.send("PART #c").await;
+    news("remove here").await;
+    there.send("PART #c").await;
+    news("remove there").await;
+    there.send("JOIN #c").await;
+    news("there").await;
+    there.send("QUIT").await;
+    news("remove there").await;
+    let list = WEATHER.replace("purge", "clean");
+    ctx.server
+        .bots
+        .describe("weather", ferrixd::botcmds::List::parse(&list).unwrap());
+    news("update helper #help weather,clean").await;
+
+    // Who leaves a channel is told which bots are out of sight.
+    let got = reply(&mut alice, "PART #help").await;
+    assert_eq!(listed(&got), ["remove helper"], "{got}");
+
+    // Others get none of it, and a channel that hides its members says nothing.
+    here.send("PART #help").await;
+    let mut old = client(&ctx, 13503, "old", BOT_CMDS, &["#help"]).await;
+    let got = reply(&mut old, "PRIVMSG #help :x").await;
+    assert!(!got.contains("bot-list") && !got.contains("bot-info"));
+    // Who asks for the lists later gets them then.
+    let got = reply(&mut old, "CAP REQ :obby.world/channel-bots").await;
+    assert_eq!(listed(&got), ["add helper #help weather,clean"], "{got}");
+    reply(&mut here, "JOIN #quiet").await;
+    let oper = ctx.server.find_channel("#quiet").unwrap();
+    oper.data.lock().modes.anonymous = true;
+    let got = reply(&mut alice, "JOIN #quiet").await;
+    assert!(!got.contains("bot-list"), "{got}");
+}
+
+/// More bots than the client's queue has room for: it gets them all, as it
+/// reads.
+#[tokio::test]
+async fn a_long_list_of_bots_comes_in_parts() {
+    let ctx = test_context();
+    let mut bots = Vec::new();
+    for n in 0..60 {
+        let mut bot = client(&ctx, 13520 + n, &format!("bot{n}"), "", &["#c"]).await;
+        bot.send(&format!("MODE bot{n} +B")).await;
+        bot.sync().await;
+        bots.push(bot);
+    }
+    let caps = format!("CAP REQ :{BOT_LISTS}");
+    let (entry, mut queue) = ferrixd::state::ClientEntry::new(99_001, "127.0.0.1".to_owned(), 40);
+    let peer = "127.0.0.1:9".parse().unwrap();
+    let mut session = ferrixd::session::Session::new(ctx.server.clone(), entry.clone(), peer, None);
+    let mut got = String::new();
+    let mut read = |got: &mut String| {
+        while let Ok(ferrixd::state::Outbound::Line(line)) = queue.try_recv() {
+            got.push_str(&String::from_utf8_lossy(&line));
+        }
+    };
+    for line in [
+        "CAP LS 302",
+        &caps,
+        "NICK alice",
+        "USER a 0 * :a",
+        "CAP END",
+        "JOIN #c",
+    ] {
+        let message = ferrix_protocol::Message::parse(line.as_bytes()).unwrap();
+        ferrixd::command::dispatch(&mut session, &message);
+        read(&mut got);
+    }
+    assert!((1..60).contains(&listed(&got).len()), "{got}");
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        read(&mut got);
+    }
+    let mut names = listed(&got);
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 60, "{got}");
+    assert!(entry.take_kill_reason().is_none());
+}
+
+#[tokio::test]
+async fn a_channel_that_is_gone_leaves_no_requests_behind() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub"]).await;
+    let mut op = client(&ctx, 13590, "op", BOT_LISTS, &["#pub"]).await;
+    let mut eve = client(&ctx, 13591, "eve", BOT_LISTS, &[]).await;
+    let got = reply(&mut op, "CHANNEL #pub BOT ASK helper :between us").await;
+    assert!(got.contains("BOT_ASKED"), "{got}");
+    reply(&mut op, "PART #pub").await;
+    reply(&mut eve, "JOIN #pub").await;
+    let got = reply(&mut eve, "CHANNEL #pub BOT").await;
+    assert!(got.contains("BOT #pub helper OFFERED"), "{got}");
+    assert!(!got.contains("between us"), "{got}");
+}
+
+#[tokio::test]
+async fn operators_of_a_channel_bring_in_the_bots_released_for_it() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13510, "op", BOT_LISTS, &["#Public", "#other"]).await;
+    let mut bob = client(&ctx, 13511, "bob", BOT_LISTS, &["#public", "#other"]).await;
+    let mut eve = client(&ctx, 13512, "eve", BOT_LISTS, &[]).await;
+    op.sync().await;
+
+    let got = reply(&mut op, "CHANNEL #other BOT").await;
+    assert!(!got.contains("helper") && got.contains("BOT_END"), "{got}");
+    for (who, line, code) in [
+        (0, "#other BOT ADD helper", "BOT_NOT_OFFERED #other"),
+        (0, "#public BOT ADD nobody", "BOT_NOT_OFFERED"),
+        (0, "#public BOT DEL helper", "BOT_NOT_THERE"),
+        (0, "#public BOT DENY helper", "BOT_NOT_REQUESTED"),
+        (0, "#public BOT EAT helper", "UNKNOWN_SUBCOMMAND"),
+        (1, "#public BOT ADD helper", "OPERATOR_REQUIRED"),
+        (1, "#public BOT DEL helper", "OPERATOR_REQUIRED"),
+        (1, "#public BOT DENY helper", "OPERATOR_REQUIRED"),
+        (2, "#public BOT LIST", "NOT_ON_CHANNEL"),
+        (2, "#public BOT ASK helper", "NOT_ON_CHANNEL"),
+        (2, "#nowhere BOT LIST", "NOT_ON_CHANNEL"),
+    ] {
+        let who = [&mut op, &mut bob, &mut eve].into_iter().nth(who).unwrap();
+        let got = reply(who, &format!("CHANNEL {line}")).await;
+        assert!(
+            got.contains(&format!("FAIL CHANNEL {code}")),
+            "{line}: {got}"
+        );
+    }
+
+    // A member asks, an operator refuses, and that holds for a day.
+    let got = reply(&mut bob, "CHANNEL #public BOT ASK HELPER :for the picnic").await;
+    assert!(
+        got.contains("NOTE CHANNEL BOT_ASKED #Public helper"),
+        "{got}"
+    );
+    let told = op.sync().await;
+    assert!(
+        told.contains("NOTE CHANNEL BOT_REQUESTED #Public helper bob :for the picnic"),
+        "{told}"
+    );
+    let got = reply(&mut bob, "CHANNEL #public BOT ASK helper").await;
+    assert!(got.contains("BOT_ALREADY_REQUESTED"), "{got}");
+    let got = reply(&mut op, "CHANNEL #public BOT").await;
+    assert!(got.contains("BOT #Public helper REQUESTED bob :for the picnic"));
+    let got = reply(&mut bob, "CHANNEL #public BOT").await;
+    assert!(
+        got.contains("BOT #Public helper REQUESTED :Help bot"),
+        "{got}"
+    );
+    reply(&mut op, "CHANNEL #public BOT DENY helper :not here").await;
+    let told = bob.sync().await;
+    assert!(
+        told.contains("NOTE CHANNEL BOT_DENIED #Public helper :not here"),
+        "{told}"
+    );
+    let got = reply(&mut bob, "CHANNEL #public BOT ASK helper").await;
+    assert!(
+        got.contains("BOT_REQUEST_DENIED") && got.contains("24 hour"),
+        "{got}"
+    );
+
+    // What keeps others out does not keep it out once an operator wants it.
+    reply(&mut op, "MODE #public +ik key").await;
+    op.send("CHANNEL #public BOT ADD helper").await;
+    op.expect("NOTE CHANNEL BOT_ADDED #Public helper").await;
+    let joined = bob.expect("BATCH -").await;
+    assert!(joined.contains(":helper!~bot@bot.irc.test JOIN #Public"));
+    assert_eq!(listed(&joined), ["add helper #Public weather,purge"]);
+    let got = reply(&mut op, "CHANNEL #public BOT ADD helper").await;
+    assert!(got.contains("BOT_ALREADY_THERE"), "{got}");
+    assert!(
+        reply(&mut bob, "CHANNEL #public BOT LIST")
+            .await
+            .contains("BOT #Public helper PRESENT")
+    );
+    op.send("CHANNEL #public BOT DEL helper").await;
+    op.expect("NOTE CHANNEL BOT_REMOVED #Public helper").await;
+    bob.expect("PART #Public :Removed by a channel operator")
+        .await;
+
+    // It does not stay behind in a channel nobody is in.
+    op.send("CHANNEL #public BOT ADD helper").await;
+    op.expect("BOT_ADDED").await;
+    assert_eq!(ctx.server.bot_lists.brought_into("weather"), ["#public"]);
+    assert!(ferrixd::botlist::abandoned(&ctx.server, "weather").is_empty());
+    bob.send("PART #public").await;
+    reply(&mut op, "PART #public").await;
+    bob.sync().await;
+    assert_eq!(
+        ferrixd::botlist::abandoned(&ctx.server, "weather"),
+        ["#Public"]
+    );
+}
+
+/// Wait until the bot `helper` is there, or there again.
+async fn helper_is_back(ctx: &ConnContext, before: Option<u64>) {
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let bot = ctx.server.find_client("helper");
+        if bot.is_some_and(|b| Some(b.id) != before && b.data.lock().channels.contains("#help")) {
+            return;
+        }
+    }
+    unreachable!("the bot is away");
+}
+
+#[tokio::test]
+async fn a_bot_kicked_right_before_it_is_killed_stays_out() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13540, "op", BOT_LISTS, &["#pub"]).await;
+    op.send("CHANNEL #pub BOT ADD helper").await;
+    op.expect("BOT_ADDED").await;
+    let bot = ctx.server.find_client("helper").unwrap();
+    // On one thread, the bot sees neither before both have happened.
+    let channel = ctx.server.find_channel("#pub").unwrap();
+    channel.data.lock().members.remove(&bot.id);
+    bot.data.lock().channels.remove("#pub");
+    bot.request_kill("test");
+    helper_is_back(&ctx, Some(bot.id)).await;
+    assert!(ctx.server.bot_lists.brought_into("weather").is_empty());
+    let bot = ctx.server.find_client("helper").unwrap();
+    assert!(!bot.data.lock().channels.contains("#pub"));
+}
+
+/// Killed from outside (a linked server, say), it is torn down before it hears
+/// of that itself: that is no kick.
+#[tokio::test]
+async fn a_bot_killed_from_outside_comes_back_to_all_of_its_channels() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13545, "op", BOT_LISTS, &["#Pub"]).await;
+    op.send("CHANNEL #pub BOT ADD helper").await;
+    op.expect("BOT_ADDED").await;
+    // Also where it is not offered, by the channel's new name.
+    for name in ["#pub", "#lounge"] {
+        if name == "#lounge" {
+            reply(&mut op, "RENAME #pub #lounge").await;
+        }
+        let bot = ctx.server.find_client("helper").unwrap();
+        let uid = ctx.server.local_uid(bot.id);
+        ctx.server.kill_by_uid(&uid, "from far away");
+        assert!(bot.data.lock().channels.is_empty());
+        helper_is_back(&ctx, Some(bot.id)).await;
+        assert_eq!(ctx.server.bot_lists.brought_into("weather"), [name]);
+        let bot = ctx.server.find_client("helper").unwrap();
+        assert!(bot.data.lock().channels.contains(name));
+        op.expect("helper!~bot@bot.irc").await;
+    }
+}
+
+/// It was brought into a channel that ended while it was away. It does not
+/// make a new one of that name, nor go to the one somebody else made.
+#[tokio::test]
+async fn a_killed_bot_does_not_come_back_to_a_channel_that_ended() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13546, "op", BOT_LISTS, &["#pub", "#public"]).await;
+    for name in ["#pub", "#public"] {
+        op.send(&format!("CHANNEL {name} BOT ADD helper")).await;
+        op.expect("BOT_ADDED").await;
+    }
+    let bot = ctx.server.find_client("helper").unwrap();
+    let uid = ctx.server.local_uid(bot.id);
+    ctx.server.kill_by_uid(&uid, "from far away");
+    reply(&mut op, "PART #pub,#public").await;
+    assert!(ctx.server.find_channel("#pub").is_none());
+    reply(&mut op, "JOIN #public").await;
+    helper_is_back(&ctx, Some(bot.id)).await;
+    // (It joins `#help` last.)
+    let bot = ctx.server.find_client("helper").unwrap();
+    assert_eq!(bot.data.lock().channels.len(), 1);
+    assert!(ctx.server.find_channel("#pub").is_none());
+}
+
+#[tokio::test]
+async fn a_bot_is_fetched_only_for_who_still_may() {
+    let ctx = test_context_with_oper("admin", pw("secret"));
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13541, "op", BOT_LISTS, &["#pub"]).await;
+    let mut bob = client(&ctx, 13542, "bob", BOT_LISTS, &["#pub"]).await;
+    let is_in = |name: &str| {
+        let bot = ctx.server.find_client("helper").unwrap();
+        bot.data.lock().channels.contains(name)
+    };
+    let asker = ctx.server.find_client("op").unwrap();
+    let fetch = |channel: &Arc<ferrixd::state::ChannelEntry>, bring: bool| {
+        let command = ferrixd::bot::BotCommand::Fetch {
+            channel: channel.clone(),
+            asker: asker.clone(),
+            bring,
+        };
+        assert!(ctx.server.bots.send("weather", command));
+    };
+    let first = ctx.server.find_channel("#pub").unwrap();
+
+    // The channel goes by another name now, for which the bot is not released.
+    reply(&mut op, "RENAME #pub #new").await;
+    fetch(&first, true);
+    op.expect("FAIL CHANNEL BOT_NOT_OFFERED #new helper").await;
+    reply(&mut op, "RENAME #new #public").await;
+    fetch(&first, true);
+    op.expect("NOTE CHANNEL BOT_ADDED #public helper").await;
+
+    // No longer an operator.
+    reply(&mut op, "MODE #public +o bob").await;
+    reply(&mut bob, "MODE #public -o op").await;
+    fetch(&first, false);
+    op.expect("FAIL CHANNEL OPERATOR_REQUIRED #public helper")
+        .await;
+    assert!(is_in("#public"));
+
+    // Another channel with the same name. (An operator of the server may
+    // bring a bot into any channel, but wanted it in the first one.)
+    reply(&mut op, &format!("OPER admin {}", pw("secret"))).await;
+    reply(&mut bob, "KICK #public helper").await;
+    reply(&mut bob, "PART #public").await;
+    reply(&mut op, "PART #public").await;
+    reply(&mut op, "JOIN #public").await;
+    fetch(&first, true);
+    op.expect("FAIL CHANNEL OPERATOR_REQUIRED").await;
+    assert!(!is_in("#public"));
+}
+
+#[tokio::test]
+async fn a_withdrawn_bot_can_only_be_taken_out() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#x"]).await;
+    let mut op = client(&ctx, 13543, "op", BOT_LISTS, &["#pub"]).await;
+    // It was brought in when it was released for the channel.
+    let brought = r##"{"added":["weather"],"requests":[]}"##;
+    ctx.server.bot_lists.change(&ctx.server, "#pub", |record| {
+        *record = serde_json::from_str(brought).unwrap();
+    });
+    for verb in ["ADD", "ASK"] {
+        let got = reply(&mut op, &format!("CHANNEL #pub BOT {verb} helper")).await;
+        assert!(got.contains("FAIL CHANNEL BOT_NOT_OFFERED"), "{got}");
+    }
+    let got = reply(&mut op, "CHANNEL #pub BOT").await;
+    assert!(!got.contains("helper"), "{got}");
+    // While it is there, it can be sent away.
+    ctx.server
+        .bots
+        .send("weather", ferrixd::bot::BotCommand::Join("#pub".to_owned()));
+    op.expect(" JOIN #pub").await;
+    let got = reply(&mut op, "CHANNEL #pub BOT").await;
+    assert!(got.contains("BOT #pub helper PRESENT"), "{got}");
+    op.send("CHANNEL #pub BOT DEL helper").await;
+    op.expect("NOTE CHANNEL BOT_REMOVED").await;
+    let got = reply(&mut op, "CHANNEL #pub BOT ADD helper").await;
+    assert!(got.contains("FAIL CHANNEL BOT_NOT_OFFERED"), "{got}");
+}
+
+#[tokio::test]
+async fn a_bot_goes_from_the_lists_by_the_id_it_came_with() {
+    use base64::Engine;
+    let ctx = test_context();
+    let mut bot = client(&ctx, 13543, "HelpeR", "", &["#c"]).await;
+    bot.send("MODE HelpeR +B").await;
+    bot.sync().await;
+    let mut alice = client(&ctx, 13544, "alice", BOT_LISTS, &["#c"]).await;
+    alice.sync().await;
+    for (line, was) in [
+        ("NICK HELPER", "helper"),
+        ("NICK Other", "helper"),
+        ("QUIT", "other"),
+    ] {
+        bot.send(line).await;
+        let got = alice.expect("BATCH -").await;
+        let value = got.split("obby.world/bot-info=").nth(1).unwrap();
+        let json = base64::engine::general_purpose::STANDARD
+            .decode(value.split(' ').next().unwrap())
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            (&info["event"], &info["bot_id"]),
+            (&"remove".into(), &was.into()),
+            "{got}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_channel_that_hides_its_members_hides_its_bots() {
+    let ctx = test_context_with_oper("root", pw("pw"));
+    let mut op = client(&ctx, 13546, "op", "", &["#c"]).await;
+    op.send(&format!("OPER root {}", pw("pw"))).await;
+    op.expect(" 381 ").await;
+    let mut bot = client(&ctx, 13547, "robot", "", &["#c"]).await;
+    bot.send("MODE robot +B").await;
+    bot.sync().await;
+    let mut alice = client(&ctx, 13548, "alice", BOT_LISTS, &["#c"]).await;
+    alice.sync().await;
+    op.send("MODE #c +q").await;
+    let got = alice.expect("BATCH -").await;
+    assert!(
+        got.contains(r"bot-info=") && got.contains("MODE #c +q"),
+        "{got}"
+    );
+    assert!(alice.sync().await.find("robot").is_none());
+    op.send("MODE #c -q").await;
+    let got = alice.expect("BATCH -").await;
+    assert!(got.contains("robot"), "{got}");
+    // From another server, and when an older channel of the name takes over.
+    // (Nothing that was on its way before counts.)
+    let settled = Duration::from_secs(3);
+    tokio::time::sleep(settled).await;
+    alice.sync().await;
+    ctx.server.remote_mode("#c", "*", 0, "+q", &[]);
+    alice.expect("BATCH -").await;
+    tokio::time::sleep(settled).await;
+    alice.sync().await;
+    ctx.server.remote_mode("#c", "*", 1, "+n", &[]);
+    let got = alice.expect("BATCH -").await;
+    assert!(got.contains("robot"), "{got}");
+}
+
+/// Who builds the lists has a client locked and looks at the bots; who lists
+/// the bots looks at their clients. Neither waits for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bots_can_be_listed_while_a_client_is_locked() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &[]).await;
+    let bot = ctx.server.find_client("helper").unwrap();
+    let locked = bot.data.lock();
+    let server = ctx.server.clone();
+    let lists = std::thread::spawn(move || server.bots.offers(&server).len());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!lists.is_finished(), "it waits for the client");
+    // Something else changes the bots meanwhile.
+    let (done, changed) = std::sync::mpsc::channel();
+    let (server, runtime) = (ctx.server.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
+        let _in = runtime.enter();
+        let config = serde_json::from_str(r#"{"nick":"helper"}"#).unwrap();
+        ferrixd::bot::spawn(&server, "weather", &config);
+        let _ = done.send(());
+    });
+    let changed = changed.recv_timeout(Duration::from_secs(2));
+    drop(locked);
+    assert!(changed.is_ok(), "the bots stay locked");
+    assert_eq!(lists.join().unwrap(), 1);
+}
+
+/// What does not fit is left out, and the client asks the bot.
+#[tokio::test]
+async fn a_long_description_of_commands_is_not_in_the_lists() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &[]).await;
+    let mut alice = client(&ctx, 13545, "alice", BOT_LISTS, &[]).await;
+    let got = reply(&mut alice, "JOIN #help").await;
+    assert_eq!(listed(&got), ["add helper #help weather,purge"], "{got}");
+    let many: Vec<String> = (0..30)
+        .map(|n| {
+            format!(
+                r#"{{"name":"c{n}","description":"{}","contexts":["public"]}}"#,
+                "x".repeat(150)
+            )
+        })
+        .collect();
+    let long = format!(r#"{{"commands":[{}]}}"#, many.join(","));
+    let long = ferrixd::botcmds::List::parse(&long).unwrap();
+    ctx.server.bots.describe("weather", long);
+    let got = alice.expect("BATCH -").await;
+    assert!(
+        got.contains("draft/bot-cmds=c0,c1,") && !got.contains("bot-info"),
+        "{got}"
+    );
+}
+
+#[tokio::test]
+async fn bots_of_a_registered_channel_come_back_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrixd.db").display().to_string();
+    let start = async |offered: &'static [&'static str]| {
+        let ctx = test_context();
+        let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
+        ctx.server.attach_chanreg(store, records).unwrap();
+        weather_bot_on(&ctx, WEATHER, offered).await;
+        ctx
+    };
+    let is_in = |ctx: &ConnContext, channel: &str| {
+        let bot = ctx.server.find_client("helper").unwrap();
+        bot.data.lock().channels.contains(channel)
+    };
+    let ctx = start(&["#*"]).await;
+    let mut op = account_user(&ctx, 13520, "olga").await;
+    for channel in ["#kept", "#kicked", "#old", "#loose"] {
+        reply(&mut op, &format!("JOIN {channel}")).await;
+        if channel != "#loose" {
+            let got = reply(&mut op, &format!("REGISTER {channel}")).await;
+            assert!(got.contains("SUCCESS"), "{got}");
+        }
+        op.send(&format!("CHANNEL {channel} BOT ADD helper")).await;
+        op.expect("BOT_ADDED").await;
+    }
+    reply(&mut op, "MODE #kept +i").await;
+    reply(&mut op, "KICK #kicked helper").await;
+    let got = reply(&mut op, "RENAME #old #new").await;
+    assert!(!got.contains("FAIL"), "{got}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(op);
+
+    // Withdrawn: it stays away, but is not forgotten.
+    let ctx = start(&["#x"]).await;
+    assert!(!is_in(&ctx, "#kept") && is_in(&ctx, "#help"));
+    let ctx = start(&["#*"]).await;
+    assert!(is_in(&ctx, "#kept") && is_in(&ctx, "#new"));
+    for gone in ["#kicked", "#old", "#loose"] {
+        assert!(!is_in(&ctx, gone), "{gone}");
+    }
+
+    // Disconnected and back: not where it was taken out meanwhile.
+    let mut op = client(&ctx, 13521, "opal", "", &[]).await;
+    let bot = || ctx.server.find_client("helper");
+    ctx.server.bots.send(
+        "weather",
+        ferrixd::bot::BotCommand::Part("#new".into(), "".into()),
+    );
+    op.sync().await;
+    bot().unwrap().request_kill("test");
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if bot().is_some_and(|b| b.data.lock().channels.len() >= 2) {
+            break;
+        }
+    }
+    assert!(is_in(&ctx, "#kept") && !is_in(&ctx, "#new"));
+}
+
+#[tokio::test]
+async fn who_called_a_bot_is_relayed_as_it_is() {
+    let (_hub, _leaf, ctx, leaf_ctx) = linked_call_servers("invokedby").await;
+    let mut bot = client(&ctx, 13530, "abot", "message-tags", &["#c"]).await;
+    let mut there = client(&leaf_ctx, 13531, "there", "message-tags", &["#c"]).await;
+    bot.expect("there!").await;
+    bot.send("@+obby.world/invoked-by=Ac8h2Kd9 PRIVMSG #c :22C")
+        .await;
+    let got = there.expect(":22C").await;
+    assert!(got.contains("+obby.world/invoked-by=Ac8h2Kd9"), "{got}");
+}
+
+/// `+draft/bot-tools` is for those who asked for it, here and on a linked
+/// server; the others get what else a message says, or nothing.
+#[tokio::test]
+async fn steps_of_bots_reach_only_clients_that_want_them() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("bottools").await;
+    let plain_caps = "message-tags batch draft/event-playback draft/chathistory";
+    let mut abot = client(&hub_ctx, 13430, "abot", BOT_TOOLS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13431, "here", BOT_TOOLS, &["#t"]).await;
+    let mut old_here = client(&hub_ctx, 13432, "oldhere", plain_caps, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13433, "there", BOT_TOOLS, &["#t"]).await;
+    let mut old_there = client(&leaf_ctx, 13434, "oldthere", plain_caps, &["#t"]).await;
+    abot.expect("oldthere!").await;
+    abot.send("@+draft/bot-tools=c3RlcA== TAGMSG #t").await;
+    abot.send("@+draft/persist;+draft/bot-tools=a2VlcA== TAGMSG #t")
+        .await;
+    abot.send("@+draft/bot-tools=dHdv;+typing=active TAGMSG #t")
+        .await;
+    abot.send("@+x=1;+draft/bot-tools=ZG9uZQ==;+reply=m PRIVMSG #t :answer")
+        .await;
+    abot.send("@+draft/react=y;+reply=m;+draft/bot-tools=cmVhY3Q= TAGMSG #t")
+        .await;
+    abot.send("PRIVMSG #t :last").await;
+    for conn in [&mut here, &mut there] {
+        let got = conn.expect(":last").await;
+        for value in ["c3RlcA==", "a2VlcA==", "dHdv", "ZG9uZQ==", "cmVhY3Q="] {
+            assert!(got.contains(&format!("+draft/bot-tools={value}")), "{got}");
+        }
+    }
+    for conn in [&mut old_here, &mut old_there] {
+        let got = conn.expect(":last").await;
+        assert!(!got.contains("bot-tools"), "{got}");
+        assert_eq!(got.matches(" TAGMSG #t").count(), 2, "{got}");
+        assert!(got.contains("@+typing=active;"), "{got}");
+        assert!(got.contains("@+x=1;+reply=m;"), "{got}");
+        assert!(got.contains(" PRIVMSG #t :answer"), "{got}");
+    }
+    // The reaction is kept with all its tags, the step is not kept at all.
+    for (new, old) in [(&mut here, &mut old_here), (&mut there, &mut old_there)] {
+        let replay = reply(new, "CHATHISTORY LATEST #t * 10").await;
+        assert!(replay.contains("+draft/bot-tools=cmVhY3Q="), "{replay}");
+        assert!(!replay.contains("a2VlcA=="), "{replay}");
+        let replay = reply(old, "CHATHISTORY LATEST #t * 10").await;
+        assert!(replay.contains("+draft/react=y;+reply=m"), "{replay}");
+        assert!(!replay.contains("bot-tools"), "{replay}");
+        assert_eq!(replay.matches(" TAGMSG #t").count(), 1, "{replay}");
+    }
+    // To a user, too.
+    for (nick, conn) in [("here", &mut here), ("there", &mut there)] {
+        abot.send(&format!("@+draft/bot-tools=cG0= TAGMSG {nick}"))
+            .await;
+        conn.expect("+draft/bot-tools=cG0=").await;
+    }
+    for (nick, conn) in [("oldhere", &mut old_here), ("oldthere", &mut old_there)] {
+        abot.send(&format!("@+draft/bot-tools=cG0= TAGMSG {nick}"))
+            .await;
+        abot.send(&format!("PRIVMSG {nick} :done")).await;
+        let got = conn.expect(":done").await;
+        assert!(!got.contains("TAGMSG"), "{got}");
+    }
+}
+
+/// Send `kind` to a channel with two messages, "aaaa" and "bbbb".
+async fn send_steps(bot: &mut Conn, kind: &str) {
+    bot.send(&format!("BATCH +s {kind}")).await;
+    for value in ["aaaa", "bbbb"] {
+        bot.send(&format!("@batch=s;+draft/bot-tools={value} TAGMSG #t"))
+            .await;
+    }
+    bot.send("BATCH -s").await;
+}
+
+#[tokio::test]
+async fn batches_of_steps_stay_together() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botsteps").await;
+    let mut abot = client(&hub_ctx, 13440, "abot", BOT_TOOLS, &["#t"]).await;
+    let mut here = client(&hub_ctx, 13441, "here", BOT_TOOLS, &["#t"]).await;
+    let mut there = client(&leaf_ctx, 13442, "there", BOT_TOOLS, &["#t"]).await;
+    let single = "message-tags draft/bot-tools";
+    let mut single = client(&leaf_ctx, 13443, "single", single, &["#t"]).await;
+    let old = "message-tags batch";
+    let mut old = client(&leaf_ctx, 13444, "old", old, &["#t"]).await;
+    abot.expect("old!").await;
+    for kind in [
+        "draft/bot-tools-workflow w1",
+        "draft/bot-tools-content-stream w1 s.1",
+    ] {
+        for conn in [&mut here, &mut there] {
+            conn.sync().await;
+        }
+        send_steps(&mut abot, kind).await;
+        for conn in [&mut here, &mut there, &mut abot] {
+            let got = conn.expect("BATCH -").await;
+            let lines: Vec<&str> = got.lines().filter(|l| l.contains("abot!")).collect();
+            let [start, first, second, end] = lines[..] else {
+                panic!("{got}");
+            };
+            let reference = start.split("BATCH +").nth(1).unwrap();
+            let reference = reference.strip_suffix(&format!(" {kind}")).unwrap();
+            for (line, value) in [(first, "aaaa"), (second, "bbbb")] {
+                assert!(line.contains(&format!("batch={reference};")), "{got}");
+                assert!(
+                    line.contains(&format!("+draft/bot-tools={value} ")),
+                    "{got}"
+                );
+                assert!(!line.contains("ferrix.chat/batch"), "{got}");
+            }
+            assert!(end.ends_with(&format!("BATCH -{reference}")), "{got}");
+        }
+        // Without batches the steps come one by one.
+        let got = single.expect("+draft/bot-tools=bbbb").await;
+        assert!(got.contains("+draft/bot-tools=aaaa"), "{got}");
+        assert!(!got.to_lowercase().contains("batch"), "{got}");
+    }
+    abot.send("PRIVMSG #t :done").await;
+    let got = old.expect(":done").await;
+    assert!(!got.contains("TAGMSG") && !got.contains("BATCH"), "{got}");
+}
+
+#[tokio::test]
+async fn a_batch_of_steps_is_checked() {
+    let ctx = test_context();
+    let mut abot = client(&ctx, 9980, "abot", BOT_TOOLS, &["#t", "#u"]).await;
+    let mut bob = client(&ctx, 9981, "bob", BOT_TOOLS, &["#t"]).await;
+    for start in [
+        "draft/bot-tools-workflow",
+        "draft/bot-tools-workflow a,b",
+        "draft/bot-tools-workflow w1 w2",
+        "draft/bot-tools-content-stream w1",
+        "draft/bot-tools-content-stream w1 s1 s2",
+    ] {
+        abot.send(&format!("BATCH +s {start}")).await;
+        abot.expect("FAIL BATCH BOT_TOOLS_INVALID").await;
+        abot.send("BATCH -s").await;
+    }
+    for lines in [
+        &[][..],
+        &["@batch=s PRIVMSG #t :x"],
+        &["@batch=s;+typing=active TAGMSG #t"],
+        &["@batch=s;+draft/bot-tools=a*b TAGMSG #t"],
+        &[
+            "@batch=s;+draft/bot-tools=aaaa TAGMSG #t",
+            "@batch=s;+draft/bot-tools=aaaa TAGMSG #u",
+        ],
+        &["@batch=s;+draft/bot-tools=aaaa TAGMSG #t"; 65],
+    ] {
+        abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+        for line in lines {
+            abot.send(line).await;
+        }
+        abot.send("BATCH -s").await;
+        abot.expect("FAIL BATCH BOT_TOOLS_INVALID").await;
+    }
+    // Not for the channel that took the name of the one it was for.
+    let mut eve = client(&ctx, 9986, "eve", BOT_TOOLS, &[]).await;
+    abot.send("JOIN #old").await;
+    abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+    abot.send("@batch=s;+draft/bot-tools=aaaa TAGMSG #old")
+        .await;
+    abot.send("PART #old").await;
+    abot.expect("PART #old").await;
+    eve.send("JOIN #old").await;
+    eve.expect(" 366 ").await;
+    abot.send("BATCH -s").await;
+    abot.expect(" 401 abot #old ").await;
+    // A call cannot hide in it from the rules for calls.
+    abot.send("BATCH +s draft/bot-tools-workflow w1").await;
+    abot.send("@batch=s;+draft/bot-tools=cccc;+ferrix.chat/call=x TAGMSG bob")
+        .await;
+    abot.send("BATCH -s").await;
+    abot.send("PRIVMSG bob :done").await;
+    let got = bob.expect(":done").await;
+    assert!(got.contains("cccc") && !got.contains("aaaa"), "{got}");
+    assert!(!got.contains("ferrix.chat/call"), "{got}");
+}
+
+/// Give a server a bot `helper` in #help that works in steps. Told anything, it
+/// starts the workflow `w` in `place` for that message, with a step that needs approval.
+/// Its plugin sends alice every signal it gets; it obeys `cancel`, and answers
+/// "sunny" to `input`. If it is `strict`, the server blocks that answer.
+async fn working_bot(ctx: &ConnContext, place: &str, strict: bool) {
+    use std::collections::HashMap;
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let start = &r##"{"workflow":"w","state":"start","target":"#help","features":["interactive","approval"],"trigger":"##.replace("#help", place);
+    let step = r#"{"workflow":"w","step":"s1","type":"tool-call","tool":"shell","state":"pending-approval","content":{"cmd":"ls"}}"#;
+    let stop = r#"{"workflow":"w","state":"cancelled"}"#;
+    let say = &r##"{"target":"#help","text":"sunny\nwarm","reply_to":"m1","workflow":"w"}"##
+        .replace("#help", place);
+    let wat = format!(
+        r##"(module
+          (import "ferrix" "bot_workflow" (func $work (param i32 i32) (result i32)))
+          (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+          (import "ferrix" "send_notice" (func $tell (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (data (i32.const 1024) "{}")
+          (data (i32.const 2048) "{}")
+          (data (i32.const 3072) "{}")
+          (data (i32.const 4096) "alice")
+          (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+          (func (export "ferrix_on_bot_message") (param $p i32) (param $n i32) (result i32)
+            (local $to i32)
+            ;; Find `"msgid":` and copy its value behind the start.
+            (block $found (loop $next
+              (br_if $found (i64.eq (i64.load (local.get $p)) (i64.const 0x3a22646967736d22)))
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (br $next)))
+            (local.set $p (i32.add (local.get $p) (i32.const 8)))
+            (local.set $to (i32.const {}))
+            (loop $copy
+              (i32.store8 (local.get $to) (i32.load8_u (local.get $p)))
+              (local.set $to (i32.add (local.get $to) (i32.const 1)))
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (br_if $copy (i32.ne (i32.load8_u (local.get $p)) (i32.const 34))))
+            (i32.store8 (local.get $to) (i32.const 34))
+            (i32.store8 offset=1 (local.get $to) (i32.const 125))
+            (drop (call $work (i32.const 0) (i32.add (local.get $to) (i32.const 2))))
+            (drop (call $work (i32.const 1024) (i32.const {})))
+            (i32.const 0))
+          (func (export "ferrix_on_bot_action") (param $p i32) (param $n i32) (result i32)
+            (local $verb i32)
+            (drop (call $tell (i32.const 4096) (i32.const 5) (local.get $p) (local.get $n)))
+            ;; {{"account":null,"action":"…
+            (local.set $verb (i32.load8_u offset=26 (local.get $p)))
+            (if (i32.eq (local.get $verb) (i32.const 99))
+              (then (drop (call $work (i32.const 2048) (i32.const {})))))
+            (if (i32.eq (local.get $verb) (i32.const 105))
+              (then (drop (call $say (i32.const 3072) (i32.const {})))))
+            (i32.const 0))
+        )"##,
+        esc(start),
+        esc(step),
+        esc(stop),
+        esc(&say.replace('\\', "\\\\")),
+        start.len(),
+        step.len(),
+        stop.len(),
+        say.len(),
+    );
+    let mut host = ferrixd::plugin::PluginHost::new(5_000_000);
+    host.set_grants(&HashMap::from([(
+        "steps".to_owned(),
+        vec!["bot".to_owned(), "send_notice".to_owned()],
+    )]));
+    host.load_bytes("steps", &wat::parse_str(&wat).unwrap())
+        .unwrap();
+    if strict {
+        // Blocks what begins with "s" or "w".
+        let wat = r#"(module
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "ferrix_on_message") (param $p i32) (param $n i32) (result i32)
+            (i32.or
+              (i32.eq (i32.load8_u (local.get $p)) (i32.const 115))
+              (i32.eq (i32.load8_u (local.get $p)) (i32.const 119)))))"#;
+        host.load_bytes("strict", &wat::parse_str(wat).unwrap())
+            .unwrap();
+    }
+    ctx.server.attach_plugins(host);
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "steps",
+        &ferrixd::config::BotConfig {
+            nick: "helper".to_owned(),
+            realname: "Help bot".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: true,
+            offered_in: vec![],
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// The last value of `+draft/bot-tools` in `got`.
+fn last_step(got: &str) -> serde_json::Value {
+    use base64::Engine;
+    let value = got.rsplit("+draft/bot-tools=").next().unwrap();
+    let value = value.split([';', ' ']).next().unwrap();
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .unwrap();
+    serde_json::from_slice(&json).unwrap()
+}
+
+#[tokio::test]
+async fn a_plugin_s_bot_shows_its_steps_and_obeys_those_who_may() {
+    let ctx = test_context();
+    working_bot(&ctx, "#help", false).await;
+    let mut op = client(&ctx, 9982, "op", BOT_TOOLS, &[]).await;
+    // (The bot was in the channel first and is its operator.)
+    let channel = ctx.server.find_channel("#help").unwrap();
+    op.send("JOIN #help").await;
+    op.expect(" 366 ").await;
+    let id = ctx.server.find_client("op").unwrap().id;
+    channel.data.lock().members.get_mut(&id).unwrap().prefix.op = true;
+    let mut alice = client(&ctx, 9983, "alice", BOT_TOOLS, &["#help"]).await;
+    let mut bob = client(&ctx, 9984, "bob", BOT_TOOLS, &["#help"]).await;
+    let signal = signal_to_helper;
+
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let got = alice.expect(" TAGMSG #help").await;
+    let start = last_step(&got);
+    assert_eq!(start["state"], "start");
+    let asked = got.lines().find(|l| l.contains("do it")).unwrap();
+    let msgid = asked.split("msgid=").nth(1).unwrap();
+    assert_eq!(
+        Some(start["trigger"].as_str().unwrap()),
+        msgid.split([';', ' ']).next()
+    );
+    let step = last_step(&alice.expect(" TAGMSG #help").await);
+    assert_eq!(step["wid"], start["id"]);
+    assert_eq!(step["state"], "pending-approval");
+    assert_eq!(step["content"]["cmd"], "ls");
+
+    // Bob only watches; an operator may stop it, but not talk to it.
+    bob.send(&signal("cancel", &start["id"])).await;
+    bob.send(&signal("approve", &step["sid"])).await;
+    let quiet = bob.sync().await;
+    assert!(!quiet.contains("FAIL"), "{quiet}");
+    op.send(&signal("input", &start["id"])).await;
+    op.sync().await;
+    op.send(&signal("approve", &step["sid"])).await;
+    let told = alice.expect(r#""action""#).await;
+    assert!(told.contains(r#""action":"approve""#), "{told}");
+    for part in [
+        r#""source":"op""#,
+        r#""operator":true"#,
+        r#""workflow":"w""#,
+        r#""step":"s1""#,
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    // Once is enough.
+    alice.send(&signal("approve", &step["sid"])).await;
+    alice.send(&signal("input", &start["id"])).await;
+    let got = alice.expect(" :sunny").await;
+    assert!(!got.contains(r#""action":"approve""#), "{got}");
+    assert!(got.contains(r#""content":"go""#), "{got}");
+    // The answer ends the workflow, with its first line.
+    let end = last_step(&got);
+    assert_eq!(
+        (&end["id"], &end["state"]),
+        (&start["id"], &"complete".into())
+    );
+    let rest = alice.expect(" :warm").await;
+    assert!(!rest.contains("bot-tools"), "{rest}");
+
+    // The next one is another one, although the plugin calls it `w` again.
+    alice.send("PRIVMSG #help :helper: again").await;
+    let next = last_step(&alice.expect(" TAGMSG #help").await);
+    assert_ne!(next["id"], start["id"]);
+    op.send(&signal("cancel", &next["id"])).await;
+    let got = bob.expect(&b64_end(&next["id"])).await;
+    assert_eq!(last_step(&got)["cancelled-by"], "op");
+}
+
+/// What a bot does for a user in private goes with that user, not with the nick.
+#[tokio::test]
+async fn private_steps_go_to_the_same_user_under_another_nick() {
+    let ctx = test_context();
+    working_bot(&ctx, "alice", false).await;
+    let mut alice = client(&ctx, 9989, "alice", BOT_TOOLS, &[]).await;
+    let mut eve = client(&ctx, 9990, "eve", BOT_TOOLS, &[]).await;
+    alice.send("PRIVMSG helper :do it").await;
+    let start = last_step(&alice.expect(" TAGMSG alice").await);
+    alice.expect(" TAGMSG alice").await;
+    alice.send("NICK al").await;
+    alice.expect("NICK").await;
+    eve.send("NICK alice").await;
+    eve.expect("NICK :alice").await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" PRIVMSG al :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    // (The plugin of this test tells whoever is called alice of the signal.)
+    let told = eve.sync().await;
+    assert!(told.contains(r#""source":"al""#), "{told}");
+    assert!(
+        !told.contains("sunny") && !told.contains("bot-tools"),
+        "{told}"
+    );
+
+    // Gone for good: neither the steps nor the answer go to somebody else.
+    let mut eve2 = client(&ctx, 9991, "bob", BOT_TOOLS, &[]).await;
+    eve.send("PRIVMSG helper :do it").await;
+    eve.expect(" TAGMSG alice").await;
+    eve.expect(" TAGMSG alice").await;
+    eve.send("QUIT").await;
+    eve.expect("ERROR").await;
+    eve2.send("NICK alice").await;
+    eve2.expect("NICK :alice").await;
+    let say = ferrixd::bot::BotCommand::Say {
+        target: "alice".to_owned(),
+        text: "secret".to_owned(),
+        reply_to: None,
+        notice: false,
+        context: None,
+        workflow: Some(("w".to_owned(), false)),
+    };
+    ctx.server.bots.send("steps", say);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let got = eve2.sync().await;
+    assert!(
+        !got.contains("secret") && !got.contains("bot-tools"),
+        "{got}"
+    );
+}
+
+/// The steps go with the channel, not to another one that has its name now.
+#[tokio::test]
+async fn steps_follow_a_channel_that_is_renamed() {
+    let ctx = test_context();
+    let caps = format!("{BOT_TOOLS} draft/channel-rename");
+    let mut alice = client(&ctx, 9992, "alice", &caps, &["#help"]).await;
+    working_bot(&ctx, "#help", false).await;
+    alice.expect("helper!").await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    alice.expect(" TAGMSG #help").await;
+    alice.send("RENAME #help #new").await;
+    alice.expect("RENAME #help #new").await;
+    let mut eve = client(&ctx, 9993, "eve", BOT_TOOLS, &["#help"]).await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" PRIVMSG #new :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    let told = eve.sync().await;
+    assert!(!told.contains("sunny") && !told.contains("bot-tools"));
+}
+
+/// A signal to the bot `helper`.
+fn signal_to_helper(action: &str, target: &serde_json::Value) -> String {
+    let json = serde_json::json!({"msg":"action","action":action,"target":target,"content":"go"});
+    format!("@+draft/bot-tools={} TAGMSG helper", b64(&json.to_string()))
+}
+
+#[tokio::test]
+async fn an_answer_that_is_blocked_ends_the_workflow_too() {
+    let ctx = test_context();
+    working_bot(&ctx, "#help", true).await;
+    let mut alice = client(&ctx, 9985, "alice", BOT_TOOLS, &["#help"]).await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    alice.expect(" TAGMSG #help").await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = alice.expect(" TAGMSG #help").await;
+    let end = last_step(&got);
+    assert_eq!(
+        (&end["id"], &end["state"]),
+        (&start["id"], &"failed".into())
+    );
+    assert!(!got.contains("sunny"), "{got}");
+}
+
+#[tokio::test]
+async fn who_asks_a_bot_from_a_linked_server_steers_it() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botsteps").await;
+    working_bot(&hub_ctx, "#help", false).await;
+    let mut alice = client(&leaf_ctx, 13430, "alice", BOT_TOOLS, &["#help"]).await;
+    let mut bob = client(&leaf_ctx, 13431, "bob", BOT_TOOLS, &["#help"]).await;
+    let mut here = client(&hub_ctx, 13432, "here", BOT_TOOLS, &["#help"]).await;
+    alice.expect("here!").await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    let start = last_step(&alice.expect(" TAGMSG #help").await);
+    bob.send(&signal_to_helper("cancel", &start["id"])).await;
+    bob.sync().await;
+    alice.send(&signal_to_helper("input", &start["id"])).await;
+    let got = here.expect(" :sunny").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
+    // What tells the bot who it was is for nobody else.
+    assert!(!got.contains("ferrix.chat/sender"), "{got}");
+}
+
+/// The value of the tag that ends the workflow `id`, cancelled by op.
+fn b64_end(id: &serde_json::Value) -> String {
+    b64(
+        &serde_json::json!({"msg":"workflow","id":id,"state":"cancelled","cancelled-by":"op"})
+            .to_string(),
+    )
 }
 
 #[tokio::test]
@@ -4474,6 +6014,335 @@ async fn rejoin_restores_an_accounts_channels() {
     }
 }
 
+/// The user `nick` has left: a moment after its connection ended, when its
+/// channels are noted for the next login.
+async fn gone(ctx: &ConnContext, nick: &str) {
+    let server = ctx.server.clone();
+    wait_for("the user to be gone", || server.find_client(nick).is_none()).await;
+}
+
+/// The channels the server puts `account` into when it logs in.
+async fn rejoined(ctx: &ConnContext, account: &str) -> Vec<String> {
+    let mut c = Conn::spawn(ctx.clone(), 9988);
+    sasl_register(&mut c, account, pw("pw"), account).await;
+    c.send("PING :in").await;
+    let got = c.expect("PONG").await;
+    // Out of them again, so that nothing is remembered.
+    c.send("JOIN 0").await;
+    c.send("QUIT").await;
+    c.expect("ERROR").await;
+    gone(ctx, account).await;
+    let mut channels: Vec<String> = got
+        .lines()
+        .filter_map(|l| l.trim_end().split_once(" JOIN "))
+        .map(|(_, rest)| rest.split(' ').next().unwrap().to_owned())
+        .collect();
+    channels.sort();
+    channels
+}
+
+/// `account` was in `channel` (a secret one) when it left.
+async fn leave_from(ctx: &ConnContext, account: &str, channel: &str) {
+    let mut c = Conn::spawn(ctx.clone(), 9989);
+    sasl_register(&mut c, account, pw("pw"), account).await;
+    c.send(&format!("JOIN {channel}")).await;
+    c.expect("366").await;
+    c.send(&format!("MODE {channel} +s")).await;
+    c.expect("MODE").await;
+    c.send("QUIT").await;
+    c.expect("ERROR").await;
+    gone(ctx, account).await;
+}
+
+fn rejoin_context(db: &std::path::Path) -> ConnContext {
+    let ctx = persistent_context(db);
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            rejoin: true,
+            ..Default::default()
+        });
+    ctx
+}
+
+fn new_account(ctx: &ConnContext, name: &str) {
+    ctx.server
+        .accounts
+        .register(name, pw("pw"), None, None)
+        .unwrap();
+    assert!(ctx.server.persist_account(name));
+}
+
+/// The channels are those of an account, not of whoever has its name next.
+#[tokio::test]
+async fn rejoin_does_not_hand_the_channels_of_a_deleted_account_to_its_successor() {
+    let dir = empty_dir("rejoin-deleted");
+    let db = dir.path().join("ferrixd.db");
+    let mut ctx = rejoin_context(&db);
+    let none: [&str; 0] = [];
+    for restart in [false, true] {
+        new_account(&ctx, "bob");
+        leave_from(&ctx, "bob", "#secret").await;
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, ["#secret"], "{restart}");
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: only once");
+
+        leave_from(&ctx, "bob", "#secret").await;
+        assert!(ctx.server.drop_account("bob", None, true));
+        new_account(&ctx, "bob");
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: another one");
+
+        // Not dropped, but replaced: another server had one of that name,
+        // registered at the very same time.
+        leave_from(&ctx, "bob", "#secret").await;
+        let mut other = ctx.server.accounts.record("bob").unwrap();
+        other.id = Some(u64::MAX >> 1);
+        let fields = other.encode_fields();
+        let server = &ctx.server;
+        assert!(server.apply_remote_account("bob", other.updated_ms, &fields));
+        if restart {
+            ctx = rejoin_context(&db);
+        }
+        assert_eq!(rejoined(&ctx, "bob").await, none, "{restart}: replaced");
+        assert!(ctx.server.drop_account("bob", None, true));
+    }
+}
+
+/// Who is still connected when the account is deleted leaves with its
+/// channels, but not for the account that has the name by then.
+#[tokio::test]
+async fn a_user_of_a_deleted_account_leaves_no_channels_to_its_successor() {
+    let dir = empty_dir("rejoin-late");
+    let db = dir.path().join("ferrixd.db");
+    let mut ctx = rejoin_context(&db);
+    let none: [&str; 0] = [];
+    new_account(&ctx, "bob");
+    let channels = |name: &str| vec![name.to_owned()];
+    let made = |ctx: &ConnContext| ctx.server.accounts.info("bob").unwrap().key;
+    let old = made(&ctx);
+    // What it left before goes with the account.
+    ctx.server
+        .remember_account_channels("bob", old, channels("#before"));
+    assert!(ctx.server.drop_account("bob", None, true));
+    assert_eq!(ctx.server.take_account_channels("bob", old), none);
+    // It leaves while nobody has the name, ...
+    ctx.server
+        .remember_account_channels("bob", old, channels("#secret"));
+    new_account(&ctx, "bob");
+    assert_eq!(rejoined(&ctx, "bob").await, none);
+    // ... or once somebody else has: that one's channels stay, too.
+    let new = made(&ctx);
+    assert_ne!(old, new);
+    let server = &ctx.server;
+    server.remember_account_channels("bob", new, channels("#mine"));
+    server.remember_account_channels("bob", old, channels("#secret"));
+    server.remember_account_channels("bob", old, Vec::new());
+    assert_eq!(server.take_account_channels("bob", old), none);
+    ctx = rejoin_context(&db);
+    assert_eq!(rejoined(&ctx, "bob").await, ["#mine"]);
+}
+
+/// What an earlier version stored does not say which account it is of. It
+/// still counts, unless there is no account of that name.
+#[tokio::test]
+async fn rejoin_goes_on_with_what_an_earlier_version_stored() {
+    let dir = empty_dir("rejoin-earlier");
+    let db = dir.path().join("ferrixd.db");
+    let ctx = rejoin_context(&db);
+    new_account(&ctx, "bob");
+    drop(ctx);
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    // As version 1.16 made the table, and wrote to it.
+    raw.execute_batch(
+        "DROP TABLE account_channels;
+         CREATE TABLE account_channels (folded TEXT PRIMARY KEY, channels TEXT NOT NULL);",
+    )
+    .unwrap();
+    let write = |account: &str| {
+        raw.execute(
+            "INSERT OR REPLACE INTO account_channels (folded, channels) VALUES (?1, ?2)",
+            [account, "#one,#two"],
+        )
+        .unwrap();
+    };
+    let stored = || -> Vec<String> {
+        let mut rows = raw
+            .prepare("SELECT folded FROM account_channels ORDER BY folded")
+            .unwrap();
+        let names = rows.query_map([], |r| r.get(0)).unwrap();
+        names.map(Result::unwrap).collect()
+    };
+    // Also after that version ran once more, on the table with the new column.
+    for _ in 0..2 {
+        write("bob");
+        write("gone");
+        let ctx = rejoin_context(&db);
+        assert_eq!(stored(), ["bob"], "nobody is called gone");
+        assert_eq!(rejoined(&ctx, "bob").await, ["#one", "#two"]);
+        assert!(stored().is_empty());
+        new_account(&ctx, "gone");
+        assert!(rejoined(&ctx, "gone").await.is_empty());
+        assert!(ctx.server.drop_account("gone", None, true));
+    }
+    // It is of the account there was at the start, not of one that a linked
+    // server puts in its place.
+    write("bob");
+    let ctx = rejoin_context(&db);
+    let mut other = ctx.server.accounts.record("bob").unwrap();
+    other.id = other.id.map(|id| id ^ 1);
+    other.created_ms += 1_000;
+    other.updated_ms += 1_000;
+    let fields = other.encode_fields();
+    assert!(
+        ctx.server
+            .apply_remote_account("bob", other.updated_ms, &fields)
+    );
+    assert!(rejoined(&ctx, "bob").await.is_empty());
+}
+
+/// An account that was taken out of the configuration takes its channels
+/// along, also if one of its name is added later.
+#[tokio::test]
+async fn rejoin_forgets_accounts_taken_out_of_the_configuration() {
+    for persistent in [false, true] {
+        let dir = empty_dir("rejoin-config");
+        let ctx = if persistent {
+            persistent_context(&dir.path().join("ferrixd.db"))
+        } else {
+            test_context()
+        };
+        let set = |names: &[&str]| ctx.server.apply_config(&rejoin_config(names)).unwrap();
+        set(&["bob"]);
+        leave_from(&ctx, "bob", "#secret").await;
+        // Reading the configuration again changes nothing.
+        set(&["bob", "eve"]);
+        assert_eq!(rejoined(&ctx, "bob").await, ["#secret"], "{persistent}");
+        leave_from(&ctx, "bob", "#secret").await;
+        set(&["eve"]);
+        set(&["bob", "eve"]);
+        assert!(rejoined(&ctx, "bob").await.is_empty(), "{persistent}");
+        // Nor if its user leaves only after that. (Nothing tells two
+        // accounts of one name in the configuration apart.)
+        let mut late = Conn::spawn(ctx.clone(), 9990);
+        sasl_register(&mut late, "bob", pw("pw"), "bob").await;
+        late.send("JOIN #secret").await;
+        late.expect("366").await;
+        set(&["eve"]);
+        late.send("QUIT").await;
+        late.expect("ERROR").await;
+        gone(&ctx, "bob").await;
+        set(&["bob", "eve"]);
+        assert!(rejoined(&ctx, "bob").await.is_empty(), "{persistent}: late");
+    }
+}
+
+/// The multiclient policy of [`rejoin_context`] and the accounts `names`.
+fn rejoin_config(names: &[&str]) -> ferrixd::config::Config {
+    let mut text = "[multiclient]\nenabled = true\nrejoin = true\n".to_owned();
+    for name in names {
+        let secret = pw("pw");
+        text += &format!("[[accounts]]\nname = \"{name}\"\npassword = \"{secret}\"\n");
+    }
+    parse_config(&text).unwrap()
+}
+
+/// An account that could not be read from the database is not a deleted one:
+/// the channels noted for it stay until the accounts are known again.
+#[tokio::test]
+async fn rejoin_survives_accounts_that_cannot_be_read() {
+    let dir = empty_dir("rejoin-unread");
+    let db = dir.path().join("ferrixd.db");
+    let ctx = rejoin_context(&db);
+    let names = ["bob", "zoe", "eve"];
+    for name in names {
+        new_account(&ctx, name);
+        let key = ctx.server.accounts.info(name).unwrap().key;
+        let channels = vec![format!("#of-{name}")];
+        ctx.server.remember_account_channels(name, key, channels);
+    }
+    drop(ctx);
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    let noted = || -> Vec<String> {
+        let sql = "SELECT folded FROM account_channels ORDER BY folded";
+        let mut query = raw.prepare(sql).unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    // One row is damaged at the start, and one is really gone.
+    raw.execute_batch(
+        "DELETE FROM accounts WHERE folded = 'eve';
+         UPDATE accounts SET created_ms = 'x' || created_ms WHERE folded = 'zoe';",
+    )
+    .unwrap();
+    let ctx = rejoin_context(&db);
+    let accounts = &ctx.server.accounts;
+    assert!(accounts.exists("bob") && !accounts.exists("zoe"));
+    assert_eq!(noted(), ["bob", "eve", "zoe"]);
+    // None can be read while it runs.
+    raw.execute_batch("ALTER TABLE accounts RENAME TO away;")
+        .unwrap();
+    ctx.server.apply_config(&rejoin_config(&[])).unwrap();
+    assert_eq!(noted(), ["bob", "eve", "zoe"]);
+    assert!(accounts.exists("bob"), "it goes on");
+    // All can.
+    raw.execute_batch(
+        "ALTER TABLE away RENAME TO accounts;
+         UPDATE accounts SET created_ms = CAST(substr(created_ms, 2) AS INTEGER)
+             WHERE folded = 'zoe';",
+    )
+    .unwrap();
+    ctx.server.apply_config(&rejoin_config(&[])).unwrap();
+    assert_eq!(noted(), ["bob", "zoe"]);
+    for name in ["bob", "zoe"] {
+        assert_eq!(rejoined(&ctx, name).await, [format!("#of-{name}")]);
+    }
+}
+
+/// Accounts are there all the time while the configuration is read again: who
+/// leaves in that moment finds its channels later.
+#[test]
+fn accounts_do_not_go_away_while_the_configuration_is_read() {
+    let dir = empty_dir("rejoin-reload");
+    let ctx = rejoin_context(&dir.path().join("ferrixd.db"));
+    let server = &ctx.server;
+    new_account(&ctx, "bob");
+    // (Hashing the passwords takes a while.)
+    let config = rejoin_config(&["eve", "one", "two", "three"]);
+    server.apply_config(&config).unwrap();
+    let key = |name: &str| server.accounts.info(name).map(|i| i.key);
+    let keys = ["bob", "eve"].map(|name| (name, key(name).unwrap()));
+    let mut looks = 0;
+    std::thread::scope(|threads| {
+        let reading = threads.spawn(|| server.apply_config(&config).unwrap());
+        while !reading.is_finished() {
+            for (name, made) in keys {
+                server.remember_account_channels(name, made, vec!["#here".to_owned()]);
+                let left = server.take_account_channels(name, made);
+                assert_eq!(left, ["#here"], "{name} after {looks}");
+            }
+            looks += 1;
+        }
+    });
+    assert!(looks > 1, "{looks}");
+    // A configuration that is not accepted takes none away, either.
+    let mut broken = rejoin_config(&["eve", "one"]);
+    broken.accounts[1].scram = Some("broken".to_owned());
+    assert!(server.apply_config(&broken).is_err());
+    assert_eq!(keys.map(|(name, _)| key(name)), keys.map(|k| Some(k.1)));
+    // One of the configuration goes before a registered one, which is back
+    // once that is gone.
+    server.apply_config(&rejoin_config(&["bob"])).unwrap();
+    assert!(!server.accounts.is_managed("bob") && !server.accounts.exists("eve"));
+    server.apply_config(&rejoin_config(&[])).unwrap();
+    assert!(server.accounts.is_managed("bob"));
+    assert_eq!(key("bob"), Some(keys[0].1));
+}
+
 #[tokio::test]
 async fn a_batch_reaches_the_sender_s_other_devices_as_each_negotiated() {
     // One device of alice sends multiline batches; another reads batches,
@@ -4631,6 +6500,7 @@ fn calls_context(max_duration_secs: u64) -> ConnContext {
     });
     ctx.server.keys.set_config(ferrixd::config::E2eeConfig {
         enabled: true,
+        policy: ferrixd::config::MessageE2ee::Optional,
         max_devices: 2,
         max_prekeys: 3,
         fetches_per_minute: 30,
@@ -5322,6 +7192,723 @@ async fn key_directory_brokers_prekey_bundles() {
     assert!(!listed.contains("KEYS DEVICE "), "{listed}");
 }
 
+/// Log in with what an encrypting client negotiates, and publish `device`.
+async fn sealed_login(ctx: &ConnContext, port: u16, account: &str, device: &str) -> Conn {
+    let mut c = Conn::spawn(ctx.clone(), port);
+    c.send(
+        "CAP REQ :message-tags standard-replies server-time batch echo-message \
+         draft/chathistory draft/event-playback ferrix.chat/e2ee",
+    )
+    .await;
+    c.expect("ACK").await;
+    sasl_register(&mut c, account, pw("pw"), account).await;
+    c.send(&format!(
+        r#"KEYS PUBLISH {device} :{{"identity_key":"SWQ","signed_prekey":"U1BL","signature":"U2ln-{device}"}}"#
+    ))
+    .await;
+    c.expect(&format!("KEYS PUBLISHED {device} 0")).await;
+    c
+}
+
+/// A ciphertext as the server sees one: opaque, with the header of an MLS
+/// `PrivateMessage`.
+fn ciphertext(mark: &str) -> String {
+    format!("1:AAEAAh{mark}{}", "A".repeat(60))
+}
+
+const SEALED_TEXT: &str = ferrixd::e2ee::FALLBACK_TEXT;
+
+#[tokio::test]
+async fn encrypted_messages_show_no_text_to_anyone_who_cannot_read_them() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    let mut old = Conn::spawn(ctx.clone(), 9998);
+    old.register("old").await;
+    for c in [&mut a, &mut b, &mut old] {
+        c.send("JOIN #room").await;
+        c.expect("366").await;
+    }
+    let one = ciphertext("one");
+    // Whatever the client writes next to the ciphertext does not get out.
+    a.send(&format!(
+        "@+ferrix.chat/e2ee={one};+draft/reply=secretid PRIVMSG #room :the secret text"
+    ))
+    .await;
+    let got = b.expect("PRIVMSG #room").await;
+    assert!(got.contains(&format!("+ferrix.chat/e2ee={one}")), "{got}");
+    assert!(got.contains(&format!(":{SEALED_TEXT}")), "{got}");
+    assert!(!got.contains("secret"), "{got}");
+    let got = old.expect("PRIVMSG #room").await;
+    assert!(
+        got.trim_end().ends_with(&format!(":{SEALED_TEXT}")),
+        "{got}"
+    );
+    assert!(!got.contains("AAEAA") && !got.contains("secret"), "{got}");
+
+    // The history has the ciphertext, and replays it to whoever can use it.
+    b.send("CHATHISTORY LATEST #room * 10").await;
+    let got = b.expect("BATCH -").await;
+    assert!(got.contains(&format!("+ferrix.chat/e2ee={one}")), "{got}");
+    assert!(
+        got.contains(SEALED_TEXT) && !got.contains("secret"),
+        "{got}"
+    );
+
+    // A direct message, and what a tag that is no ciphertext does: nothing.
+    let two = ciphertext("two");
+    a.send(&format!("@+ferrix.chat/e2ee={two} PRIVMSG bob :hidden"))
+        .await;
+    let got = b.expect("PRIVMSG bob").await;
+    assert!(got.contains(&two) && !got.contains("hidden"), "{got}");
+    a.send("@+ferrix.chat/e2ee=1:cGxhaW50ZXh0 PRIVMSG bob :shown")
+        .await;
+    b.expect("PRIVMSG bob :shown").await;
+
+    // A reaction is encrypted too, and kept.
+    let three = ciphertext("three");
+    a.send(&format!(
+        "@+ferrix.chat/e2ee={three};+draft/persist TAGMSG #room"
+    ))
+    .await;
+    b.expect(&three).await;
+    b.send("CHATHISTORY LATEST #room * 10").await;
+    b.expect("BATCH +").await;
+    b.expect(&three).await;
+}
+
+/// Text is text, also when it reads like what the history keeps for a
+/// ciphertext.
+#[tokio::test]
+async fn a_text_that_looks_like_a_stored_ciphertext_stays_as_it_is() {
+    for enabled in [true, false] {
+        let ctx = calls_context(60);
+        if !enabled {
+            ctx.server
+                .keys
+                .set_config(ferrixd::config::E2eeConfig::default());
+        }
+        let mut a = Conn::spawn(ctx.clone(), 9996);
+        a.register_caps(
+            "alice",
+            "message-tags server-time batch draft/chathistory draft/multiline",
+        )
+        .await;
+        a.send("JOIN #room").await;
+        a.expect("366").await;
+        let one = format!("ferrix-e2ee:{}", ciphertext("one"));
+        a.send(&format!("PRIVMSG #room :{one}")).await;
+        a.send("BATCH +m draft/multiline #room").await;
+        a.send(&format!("@batch=m PRIVMSG #room :{one}")).await;
+        a.send("@batch=m PRIVMSG #room :and more").await;
+        a.send("BATCH -m").await;
+        a.sync().await;
+        a.send("CHATHISTORY LATEST #room * 10").await;
+        let mut got = a.expect("BATCH +").await;
+        got.push_str(&a.sync().await);
+        assert!(got.matches(&format!(":{one}")).count() >= 2, "{got}");
+        assert!(got.contains(":and more"), "{got}");
+        assert!(
+            !got.contains(SEALED_TEXT) && !got.contains("+ferrix.chat/e2ee"),
+            "{got}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_channel_that_requires_encryption_refuses_plaintext() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    a.send("JOIN #room").await;
+    a.expect("366").await;
+    b.send("JOIN #room").await;
+    b.expect("366").await;
+    a.send("MODE #room +E").await;
+    b.expect("MODE #room +E").await;
+    for line in [
+        "PRIVMSG #room :plain",
+        "@+draft/react=x;+draft/reply=id TAGMSG #room",
+        "@+ferrix.chat/e2ee=1:cGxhaW4 PRIVMSG #room :plain",
+        "@+draft/persist;+ferrix.chat/e2ee=plain TAGMSG #room",
+    ] {
+        b.send(line).await;
+        b.expect("404 bob #room").await;
+    }
+    b.send("CAP REQ :draft/multiline").await;
+    b.expect("ACK").await;
+    b.send("BATCH +1 draft/multiline #room").await;
+    b.send("@batch=1 PRIVMSG #room :plain").await;
+    b.send("BATCH -1").await;
+    b.expect("404 bob #room").await;
+    // Bots cannot read or write encrypted messages: what is meant for them,
+    // and what they say, is no exception.
+    b.send("CAP REQ :batch draft/bot-cmds draft/bot-tools")
+        .await;
+    b.expect("ACK").await;
+    for tag in ["bot-cmd", "bot-cmds", "bot-tools"] {
+        b.send(&format!("@+draft/{tag}=cGxhaW4= TAGMSG #room"))
+            .await;
+        b.expect("404 bob #room").await;
+    }
+    b.send("BATCH +2 draft/bot-tools-workflow w1").await;
+    for _ in 0..2 {
+        b.send("@batch=2;+draft/bot-tools=cGxhaW4= TAGMSG #room")
+            .await;
+    }
+    b.send("BATCH -2").await;
+    b.expect("404 bob #room").await;
+    // That somebody types is no content.
+    b.send("@+typing=active TAGMSG #room").await;
+    let sealed = ciphertext("room");
+    b.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG #room :x"))
+        .await;
+    let got = a.expect("PRIVMSG #room").await;
+    assert!(got.contains(&sealed) && !got.contains("plain"), "{got}");
+    assert!(!got.contains("cGxhaW4") && !got.contains("BATCH"), "{got}");
+    // What an encrypted reaction belongs to is for its readers only.
+    for target in ["#room", "alice"] {
+        b.send(&format!(
+            "@+draft/persist;+draft/reply=m1;+ferrix.chat/e2ee={sealed} TAGMSG {target}"
+        ))
+        .await;
+        let got = a.expect(&format!("TAGMSG {target}")).await;
+        assert!(got.contains(&sealed) && !got.contains("m1"), "{got}");
+    }
+    a.send("CHATHISTORY LATEST #room * 10").await;
+    a.expect(" BATCH +").await;
+    let got = a.expect(" BATCH -").await;
+    assert_eq!(got.matches("TAGMSG #room").count(), 1, "{got}");
+    assert!(got.contains(&sealed) && !got.contains("m1"), "{got}");
+
+    // Encryption required everywhere: private messages too.
+    let mut config = ctx.server.keys.config();
+    config.policy = ferrixd::config::MessageE2ee::Required;
+    ctx.server.keys.set_config(config);
+    b.send("PRIVMSG alice :plain").await;
+    b.expect("FAIL PRIVMSG ENCRYPTION_REQUIRED alice").await;
+    b.send("@+draft/react=x TAGMSG alice").await;
+    b.expect("FAIL TAGMSG ENCRYPTION_REQUIRED alice").await;
+    a.send("MODE #room -E").await;
+    b.expect("MODE #room -E").await;
+    b.send("PRIVMSG #room :plain").await;
+    b.expect("404 bob #room").await;
+    b.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG alice :x"))
+        .await;
+    let got = a.expect("PRIVMSG alice").await;
+    assert!(!got.contains("plain"), "{got}");
+    // An encrypted message would name its author in an anonymous channel.
+    b.send("JOIN &anon").await;
+    b.expect("366").await;
+    b.send("MODE &anon +a").await;
+    b.expect("MODE &anon +a").await;
+    b.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG &anon :x"))
+        .await;
+    b.expect("404 bob &anon").await;
+}
+
+#[tokio::test]
+async fn an_encrypted_message_waits_for_an_account_that_is_away() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    let mut guest = Conn::spawn(ctx.clone(), 9998);
+    guest.send("CAP REQ :message-tags").await;
+    guest.expect("ACK").await;
+    guest.send("CAP END").await;
+    guest.register("guest").await;
+
+    ctx.server
+        .webpush
+        .set_config(ferrixd::config::WebPushConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    ctx.server.ensure_vapid();
+    b.send("CAP REQ :soju.im/webpush").await;
+    b.expect("ACK").await;
+    let point = {
+        use base64::Engine as _;
+        let rng = ring::rand::SystemRandom::new();
+        let key = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+            .unwrap()
+            .compute_public_key()
+            .unwrap();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.as_ref())
+    };
+    b.send(&format!(
+        "WEBPUSH REGISTER https://127.0.0.1:9/b p256dh={point};auth=BQUFBQUFBQUFBQUFBQUFBQ"
+    ))
+    .await;
+    b.expect("WEBPUSH REGISTER https://127.0.0.1:9/b").await;
+
+    // Under another nick: still the same account.
+    b.send("NICK robert").await;
+    b.expect("NICK").await;
+    let one = ciphertext("one");
+    a.send(&format!("@+ferrix.chat/e2ee={one} PRIVMSG bob :x"))
+        .await;
+    b.expect(&one).await;
+    b.send("QUIT").await;
+    b.expect("ERROR").await;
+    a.send("PING :gone").await;
+    a.expect("PONG").await;
+    // (A loopback address is refused, which counts as failed.)
+    let pushes = || ctx.server.metrics.labelled.get("webpush_total", "failed");
+    wait_for("the push", || pushes() == 1).await;
+
+    // This one is by a bot, which is kept with the message.
+    a.send("MODE alice +B").await;
+    a.expect("MODE alice").await;
+    let two = ciphertext("two");
+    a.send(&format!("@+ferrix.chat/e2ee={two} PRIVMSG Bob :x"))
+        .await;
+    let echo = a.expect(&two).await;
+    assert!(!echo.contains(" 401 "), "{echo}");
+    wait_for("the push", || pushes() == 2).await;
+    a.send("MODE alice -B").await;
+    a.expect("MODE alice").await;
+    // Only that: no plaintext, nothing from a guest, nothing for a name
+    // that is no account.
+    a.send("PRIVMSG bob :plain").await;
+    a.expect(" 401 ").await;
+    let three = ciphertext("three");
+    guest
+        .send(&format!("@+ferrix.chat/e2ee={three} PRIVMSG bob :x"))
+        .await;
+    guest.expect(" 401 ").await;
+    a.send(&format!("@+ferrix.chat/e2ee={three} PRIVMSG nobody :x"))
+        .await;
+    a.expect(" 401 ").await;
+
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("CHATHISTORY TARGETS timestamp=2020-01-01T00:00:00.000Z timestamp=2100-01-01T00:00:00.000Z 10")
+        .await;
+    b.expect("CHATHISTORY TARGETS alice").await;
+    b.send("CHATHISTORY LATEST alice * 10").await;
+    b.expect("BATCH +").await;
+    let got = b.expect("BATCH -").await;
+    let by_bot = |mark: &str| {
+        let line = got.lines().find(|l| l.contains(mark)).expect(mark);
+        let tags = line.trim_start_matches('@').split(' ').next().unwrap();
+        tags.split(';').any(|t| t == "bot")
+    };
+    assert!(!by_bot(&one) && by_bot(&two), "{got}");
+    assert!(!got.contains("plain") && !got.contains(&three), "{got}");
+}
+
+/// An encrypted message is for an account, whatever nicks its users have, and
+/// so is its deletion.
+#[tokio::test]
+async fn the_deletion_of_an_encrypted_message_reaches_every_user_of_the_account() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    a.send("CAP REQ :draft/message-redaction").await;
+    a.expect("ACK").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("QUIT").await;
+    b.expect("ERROR").await;
+    let mut users = Vec::new();
+    for (port, nick, caps) in [
+        (9997, "robert", "message-tags draft/message-redaction"),
+        (9998, "rob", "message-tags draft/message-redaction"),
+        (9999, "bert", "message-tags"),
+    ] {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        c.send(&format!("CAP REQ :{caps}")).await;
+        c.expect("ACK").await;
+        sasl_register(&mut c, "bob", pw("pw"), nick).await;
+        users.push((nick, c));
+    }
+    let id_of = |line: &str| {
+        let id = line.split("msgid=").last().unwrap();
+        id.split([';', ' ']).next().unwrap().to_owned()
+    };
+    let redacted = async |c: &mut Conn| {
+        c.send("PING :there").await;
+        let got = c.expect("PONG").await;
+        let lines = got.lines().filter(|l| l.contains(" REDACT "));
+        lines
+            .map(|l| l.split(" REDACT ").nth(1).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // Nobody has the nick "bob"; then somebody of the account has it.
+    for (mark, present) in [("one", false), ("two", true)] {
+        if present {
+            users[1].1.send("NICK bob").await;
+            users[1].1.expect("NICK").await;
+            users[1].0 = "bob";
+        }
+        let sealed = ciphertext(mark);
+        a.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG bob :x"))
+            .await;
+        let id = id_of(&a.expect(&sealed).await);
+        a.send(&format!("REDACT bob {id} :oops")).await;
+        a.expect(&format!("REDACT bob {id}")).await;
+        for (nick, c) in &mut users {
+            let want = match *nick {
+                "bert" => Vec::new(),
+                nick => vec![format!("{nick} {id} :oops")],
+            };
+            assert_eq!(redacted(c).await, want, "{mark} {nick}");
+        }
+    }
+    // What is not encrypted went to the nick only.
+    a.send("PRIVMSG bob :plain").await;
+    let id = id_of(&a.expect("PRIVMSG bob :plain").await);
+    a.send(&format!("REDACT bob {id}")).await;
+    a.expect(&format!("REDACT bob {id}")).await;
+    for (nick, c) in &mut users {
+        let want = match *nick {
+            "bob" => vec![format!("bob {id}")],
+            _ => Vec::new(),
+        };
+        assert_eq!(redacted(c).await, want, "{nick}");
+    }
+    // The same for a reaction.
+    let sealed = ciphertext("four");
+    for (tags, encrypted) in [
+        (format!("+ferrix.chat/e2ee={sealed};+draft/persist"), true),
+        ("+draft/react=x;+draft/reply=some-message".to_owned(), false),
+    ] {
+        a.send(&format!("@{tags} TAGMSG bob")).await;
+        let id = id_of(&a.expect("TAGMSG bob").await);
+        a.send(&format!("REDACT bob {id}")).await;
+        a.expect(&format!("REDACT bob {id}")).await;
+        for (nick, c) in &mut users {
+            let want = match *nick {
+                "bert" => Vec::new(),
+                nick if encrypted || nick == "bob" => vec![format!("{nick} {id}")],
+                _ => Vec::new(),
+            };
+            assert_eq!(redacted(c).await, want, "{encrypted} {nick}");
+        }
+    }
+}
+
+/// A user's devices are told of a deletion one by one: a device that did not
+/// ask for it is not, whichever other device did.
+#[tokio::test]
+async fn a_deletion_reaches_only_the_devices_that_know_it() {
+    let ctx = calls_context(60);
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    a.send("CAP REQ :draft/message-redaction").await;
+    a.expect("ACK").await;
+    sealed_login(&ctx, 9997, "bob", "phone").await;
+    let mut devices = Vec::new();
+    for (port, account, nick, knows) in [
+        (9998, "bob", "bob", true),
+        (9999, "bob", "bob", false),
+        (10000, "bob", "robert", true),
+        (10001, "bob", "robert", false),
+        // The sender's other ones.
+        (10002, "alice", "alice", true),
+        (10003, "alice", "alice", false),
+    ] {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        let redaction = if knows { "draft/message-redaction" } else { "" };
+        c.send(&format!("CAP REQ :message-tags {redaction}")).await;
+        c.expect("ACK").await;
+        sasl_register(&mut c, account, pw("pw"), nick).await;
+        devices.push((nick, knows, c));
+    }
+    for from_a_link in [false, true] {
+        let sealed = ciphertext("one");
+        a.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG bob :x"))
+            .await;
+        let sent = a.expect(&sealed).await;
+        let id = sent.split("msgid=").last().unwrap();
+        let id = id.split([';', ' ']).next().unwrap().to_owned();
+        if from_a_link {
+            ctx.server.remote_redact("alice!a@h", "bob", &id, "", None);
+        } else {
+            a.send(&format!("REDACT bob {id}")).await;
+            a.expect(&format!("REDACT bob {id}")).await;
+        }
+        for (nick, knows, c) in &mut devices {
+            c.send("PING :there").await;
+            let got = c.expect("PONG").await;
+            assert_eq!(
+                got.contains(" REDACT "),
+                // (The sender's are told by the server that she is on.)
+                *knows && (*nick != "alice" || !from_a_link),
+                "{from_a_link} {nick}: {got}"
+            );
+        }
+    }
+    // The device that deletes it need not know deletions itself.
+    a.send("JOIN #room").await;
+    a.expect(" 366 ").await;
+    for (_, _, c) in &mut devices {
+        c.send("JOIN #room").await;
+        c.send("PING :there").await;
+        c.expect("PONG").await;
+    }
+    a.send("CAP REQ :-draft/message-redaction").await;
+    a.expect("ACK").await;
+    for target in ["bob", "#room"] {
+        a.send(&format!("PRIVMSG {target} :plain")).await;
+        let sent = a.expect(&format!("PRIVMSG {target} :plain")).await;
+        let id = sent.split("msgid=").last().unwrap();
+        let id = id.split([';', ' ']).next().unwrap().to_owned();
+        a.send(&format!("REDACT {target} {id}")).await;
+        a.send("PING :there").await;
+        let got = a.expect("PONG").await;
+        assert!(!got.contains("REDACT"), "{target}: {got}");
+        for (nick, knows, c) in &mut devices {
+            c.send("PING :there").await;
+            let got = c.expect("PONG").await;
+            assert_eq!(
+                got.contains(&format!(" REDACT {target} {id}")),
+                *knows,
+                "{target} {nick}: {got}"
+            );
+        }
+    }
+}
+
+/// The deletion of an encrypted message comes from another server when its
+/// recipient has another nick already, and somebody else has the old one.
+#[tokio::test]
+async fn the_deletion_of_an_encrypted_message_does_not_follow_the_nick() {
+    let ctx = calls_context(60);
+    let accounts = &ctx.server.accounts;
+    accounts.set_password("carol", pw("pw")).unwrap();
+    let mut a = sealed_login(&ctx, 10010, "alice", "phone").await;
+    let mut users = Vec::new();
+    for (port, account, nick) in [
+        (10011, "bob", "chat"),
+        (10012, "bob", "rob"),
+        (10013, "carol", "carol"),
+        (10014, "carol", "caro"),
+    ] {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        c.send("CAP REQ :message-tags draft/message-redaction")
+            .await;
+        c.expect("ACK").await;
+        sasl_register(&mut c, account, pw("pw"), nick).await;
+        users.push((account, nick, c));
+    }
+    let bob = sealed_login(&ctx, 10015, "bob", "phone").await;
+    drop(bob);
+    let mut ids = Vec::new();
+    for mark in ["one", "two"] {
+        let sealed = ciphertext(mark);
+        a.send(&format!("@+ferrix.chat/e2ee={sealed} PRIVMSG chat :x"))
+            .await;
+        let sent = a.expect(&sealed).await;
+        let id = sent.split("msgid=").last().unwrap();
+        ids.push(id.split([';', ' ']).next().unwrap().to_owned());
+    }
+    for (at, nick) in [(0, "robert"), (2, "chat")] {
+        users[at].2.send(&format!("NICK {nick}")).await;
+        users[at].2.expect(" NICK ").await;
+        users[at].1 = nick;
+    }
+    let key = ferrixd::history::pair_key("a:alice", "a:bob");
+    for known in [true, false] {
+        let id = &ids[0];
+        if !known {
+            // (As after the first: it is not in the history any more.)
+            assert!(ctx.server.history.find(&key, id).is_none());
+        }
+        ctx.server
+            .remote_redact("alice!a@h", "chat", id, "why", Some("Bob"));
+        assert!(ctx.server.history.find(&key, id).is_none(), "{known}");
+        for (account, nick, c) in &mut users {
+            c.send("PING :there").await;
+            let got = c.expect("PONG").await;
+            assert_eq!(
+                got.contains(&format!(" REDACT {nick} {id} :why")),
+                *account == "bob",
+                "{known} {nick}: {got}"
+            );
+            assert_eq!(got.contains("REDACT"), *account == "bob", "{nick}: {got}");
+        }
+    }
+    // The other one is still there.
+    assert!(ctx.server.history.find(&key, &ids[1]).is_some());
+}
+
+/// The value of the `ferrix.chat/data` tags of the `KEYS <verb>` lines in
+/// `text`, put together.
+fn key_pieces(text: &str, verb: &str) -> String {
+    text.lines()
+        .filter(|l| l.contains(&format!(" KEYS {verb} ")))
+        .filter_map(|l| l.split("ferrix.chat/data=").nth(1))
+        .map(|rest| rest.split([' ', ';']).next().unwrap())
+        .collect()
+}
+
+async fn upload(c: &mut Conn, data: &str) {
+    for piece in data.as_bytes().chunks(ferrixd::e2ee::MAX_PIECE) {
+        let piece = std::str::from_utf8(piece).unwrap();
+        c.send(&format!("@+ferrix.chat/data={piece} KEYS DATA"))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn long_keys_travel_in_pieces_and_device_changes_are_announced() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("KEYS DEVICES alice nobody").await;
+    let listed = b.expect("KEYS ENDDEVICES nobody").await;
+    assert!(listed.contains("KEYS DEVICE alice phone SWQ 0"), "{listed}");
+
+    let (last, once) = ("L".repeat(4000), "O".repeat(4000));
+    let json = format!(
+        r#"{{"identity_key":"SWQ","signed_prekey":"{last}","signature":"other","prekeys":["{once}"]}}"#
+    );
+    upload(&mut a, &B64.encode(json)).await;
+    a.send("KEYS PUBLISH laptop @").await;
+    a.expect("KEYS PUBLISHED laptop 1").await;
+    b.expect("KEYS CHANGED alice").await;
+
+    b.send("KEYS FETCH alice laptop").await;
+    let got = b.expect("KEYS BUNDLE alice laptop 3/3").await;
+    let bundle = String::from_utf8(B64.decode(key_pieces(&got, "BUNDLE")).unwrap()).unwrap();
+    assert!(bundle.contains(&last) && bundle.contains(&once), "{bundle}");
+    b.send("KEYS FETCH alice laptop").await;
+    let got = b.expect("KEYS BUNDLE alice laptop 2/2").await;
+    let bundle = String::from_utf8(B64.decode(key_pieces(&got, "BUNDLE")).unwrap()).unwrap();
+    assert!(!bundle.contains(&once), "a one-time key twice: {bundle}");
+
+    upload(&mut a, &B64.encode(&once)).await;
+    a.send("KEYS PREKEYS laptop @").await;
+    a.expect("KEYS PUBLISHED laptop 1").await;
+    // New one-time keys are no change of the devices; a removal is one.
+    a.send("KEYS REMOVE laptop").await;
+    a.expect("KEYS REMOVED laptop").await;
+    let got = b.expect("KEYS CHANGED alice").await;
+    assert_eq!(got.matches("KEYS CHANGED").count(), 1, "{got}");
+    b.send("@+ferrix.chat/data=no*base64 KEYS DATA").await;
+    b.expect("FAIL KEYS INVALID_DATA").await;
+}
+
+/// A client tells by the label which upload an answer is for: each has
+/// exactly one line with it, also where the same login hears of the change.
+#[tokio::test]
+async fn an_upload_is_answered_under_its_label() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let _b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    a.send("CAP REQ :labeled-response").await;
+    a.expect("ACK").await;
+    a.send("KEYS DEVICES alice").await;
+    a.expect("KEYS ENDDEVICES alice").await;
+
+    let json = r#"{"identity_key":"SWQ","signed_prekey":"U1BL","signature":"U2ln"}"#;
+    upload(&mut a, &B64.encode(json)).await;
+    a.send("@label=p1 KEYS PUBLISH laptop @").await;
+    let got = a.sync().await;
+    let labelled: Vec<_> = got.lines().filter(|l| l.contains("label=")).collect();
+    assert_eq!(labelled.len(), 1, "{got}");
+    assert!(
+        labelled[0].contains("label=p1") && labelled[0].contains("KEYS PUBLISHED laptop"),
+        "{got}"
+    );
+
+    upload(&mut a, "V2VsY29tZQ").await;
+    a.send("KEYS TO bob/phone").await;
+    a.send("@label=s1 KEYS SEND").await;
+    a.send("@label=s2 KEYS SEND").await;
+    let got = a.sync().await;
+    let labelled: Vec<_> = got.lines().filter(|l| l.contains("label=")).collect();
+    assert_eq!(labelled.len(), 2, "{got}");
+    assert!(
+        labelled[0].contains("label=s1") && labelled[0].contains("KEYS SENT"),
+        "{got}"
+    );
+    assert!(
+        labelled[1].contains("label=s2") && labelled[1].contains("NOTHING_TO_SEND"),
+        "{got}"
+    );
+
+    // What is wrong with a piece has no label: it is not the answer.
+    a.send("@+ferrix.chat/data=no*base64 KEYS DATA").await;
+    a.send("@label=s3 KEYS SEND").await;
+    let got = a.sync().await;
+    let bad = got.lines().find(|l| l.contains("INVALID_DATA")).unwrap();
+    assert!(!bad.contains("label="), "{got}");
+    assert_eq!(got.matches("label=s3").count(), 1, "{got}");
+}
+
+#[tokio::test]
+async fn the_mailbox_keeps_handshakes_for_devices_that_are_away() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 9996, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("KEYS MAIL phone").await;
+    b.expect("KEYS ENDMAIL phone . 0").await;
+
+    let welcome = "W".repeat(9000);
+    a.send("KEYS TO bob/phone bob/gone").await;
+    upload(&mut a, &welcome).await;
+    a.send("KEYS SEND").await;
+    a.expect("KEYS SENT").await;
+    b.expect("KEYS WAITING phone").await;
+    b.send("KEYS MAIL phone").await;
+    let got = b.expect("KEYS ENDMAIL phone . 0").await;
+    assert_eq!(key_pieces(&got, "LETTER"), welcome);
+    let letter = got.lines().find(|l| l.contains("KEYS LETTER")).unwrap();
+    let fields: Vec<&str> = letter
+        .split("KEYS LETTER ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .collect();
+    assert_eq!((fields[0], fields[2], fields[3]), ("phone", "alice", "1/3"));
+    // Kept until it is acknowledged, also over a reconnect.
+    b.send("QUIT").await;
+    b.expect("ERROR").await;
+    let mut b = sealed_login(&ctx, 9997, "bob", "phone").await;
+    b.send("KEYS MAIL phone").await;
+    b.expect("KEYS LETTER phone").await;
+    b.expect("KEYS ENDMAIL phone").await;
+    b.send(&format!("KEYS ACK phone {}", fields[1])).await;
+    b.send("KEYS MAIL phone").await;
+    let got = b.expect("KEYS ENDMAIL phone").await;
+    assert!(!got.contains("LETTER"), "{got}");
+
+    // What was uploaded in one login is not sent in the next one's name.
+    a.send("KEYS TO bob/phone").await;
+    upload(&mut a, &welcome).await;
+    let login = |name: &str| {
+        base64::engine::general_purpose::STANDARD.encode(format!("\0{name}\0{}", pw("pw")))
+    };
+    a.send("CAP REQ :sasl").await;
+    a.expect("ACK").await;
+    a.send("AUTHENTICATE PLAIN").await;
+    a.expect("AUTHENTICATE +").await;
+    a.send(&format!("AUTHENTICATE {}", login("bob"))).await;
+    a.expect(" 903 ").await;
+    a.send("KEYS SEND").await;
+    a.expect("FAIL KEYS NOTHING_TO_SEND").await;
+    a.send("AUTHENTICATE PLAIN").await;
+    a.expect("AUTHENTICATE +").await;
+    a.send(&format!("AUTHENTICATE {}", login("alice"))).await;
+    a.expect(" 903 ").await;
+
+    // Nobody reads the mail of another account's device.
+    a.send("KEYS REMOVE phone").await;
+    a.expect("KEYS REMOVED phone").await;
+    a.send("KEYS MAIL phone").await;
+    a.expect("FAIL KEYS NO_SUCH_DEVICE MAIL phone").await;
+    a.send("KEYS SEND").await;
+    a.expect("FAIL KEYS NOTHING_TO_SEND").await;
+}
+
 #[tokio::test]
 async fn filehost_uploads_over_http() {
     use base64::Engine as _;
@@ -5370,6 +7957,12 @@ async fn filehost_uploads_over_http() {
         format!("{welcome}{isupport}").contains(&format!("soju.im/FILEHOST={base}/upload")),
         "{isupport}"
     );
+
+    // Obby looks for its own token, and must not find `draft/FILEHOST`:
+    // there it would upload without a login.
+    let isupport = format!("{welcome}{isupport}");
+    assert!(isupport.contains(&format!("obby.world/FILEHOST={base}/upload")));
+    assert!(!isupport.contains("draft/FILEHOST"));
 
     let auth = format!(
         "Basic {}",
@@ -5426,16 +8019,16 @@ async fn filehost_uploads_over_http() {
 
     // A bearer token is good only for the account it was issued to: one
     // for a missing account, or for an earlier account of the same name
-    // (another creation time), is refused.
+    // (another key), is refused.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    for (account, created_ms, status) in [("alice", 0, 201), ("alice", 5, 401), ("ghost", 0, 401)] {
+    for (account, key, status) in [("alice", 0, 201), ("alice", 5, 401), ("ghost", 0, 401)] {
         let (token, _) = ctx
             .server
             .web_tokens
-            .issue(account, created_ms, now)
+            .issue(account, key.into(), now)
             .unwrap();
         let bearer = format!("Bearer {token}");
         let got = request(
@@ -5529,6 +8122,284 @@ async fn filehost_uploads_over_http() {
         .await
         .unwrap();
     assert_eq!(gone.status, 404);
+}
+
+/// A server with uploads over plain HTTP, and its base address.
+async fn upload_server(
+    ctx: &ConnContext,
+    dir: &std::path::Path,
+    encryption: ferrixd::config::UploadEncryption,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = ferrixd::filehost::FileHost::open(
+        &ferrixd::config::FilehostConfig {
+            enabled: true,
+            max_bytes: 1024,
+            encryption,
+            storage: ferrixd::config::StorageConfig::Local {
+                path: dir.display().to_string(),
+            },
+            ..Default::default()
+        },
+        &base,
+    )
+    .unwrap();
+    ctx.server.filehost.set(host).unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                tls: false,
+                public_url: None,
+                irc: false,
+                client: false,
+                root: String::new(),
+            },
+        ),
+    ));
+    base
+}
+
+#[tokio::test]
+async fn obby_uploads_with_a_token_for_uploads_only() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let mut guest = Conn::spawn(ctx.clone(), 9990);
+    guest.register("guest").await;
+    guest.expect(" 422 ").await;
+    guest.send("TOKEN GENERATE FILEHOST").await;
+    guest.expect("FAIL TOKEN UNKNOWN_SERVICE FILEHOST :").await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let optional = ferrixd::config::UploadEncryption::Optional;
+    let base = upload_server(&ctx, tmp.path(), optional).await;
+
+    // Now clients are told of the command.
+    guest
+        .send("CAP REQ :batch message-tags obsidianirc/cmdslist")
+        .await;
+    guest.expect(" ACK ").await;
+    let all = command_changes(&mut guest).await;
+    assert!(all.iter().any(|c| c == "+token"), "{all:?}");
+
+    // Only for those with a login, and only this one service.
+    guest.send("TOKEN GENERATE FILEHOST").await;
+    guest.expect("FAIL TOKEN ACCOUNT_REQUIRED :").await;
+    guest.send("TOKEN VALIDATE FILEHOST x").await;
+    guest.expect("FAIL TOKEN UNKNOWN_COMMAND VALIDATE :").await;
+    guest.send("TOKEN GENERATE").await;
+    guest.expect(" 461 guest TOKEN ").await;
+
+    let mut alice = Conn::spawn(ctx.clone(), 9991);
+    alice.send("CAP REQ :sasl").await;
+    alice.expect("ACK").await;
+    alice.send("AUTHENTICATE PLAIN").await;
+    alice.expect("AUTHENTICATE +").await;
+    alice
+        .send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("alice", pw("pw"))
+        ))
+        .await;
+    alice.expect("903").await;
+    alice.send("CAP END").await;
+    alice.register("alice").await;
+    alice.expect(" 422 ").await;
+    alice.send("TOKEN GENERATE nothing").await;
+    alice.expect("FAIL TOKEN UNKNOWN_SERVICE nothing :").await;
+    // As Obby asks: in lower case, with the channel the file is for.
+    alice.send("TOKEN GENERATE filehost channel:#c").await;
+    let line = alice.expect("TOKEN GENERATE").await;
+    let (_, token) = line
+        .trim_end()
+        .split_once(&format!("TOKEN GENERATE filehost {base}/upload :"))
+        .unwrap_or_else(|| panic!("{line}"));
+    let bearer = format!("Bearer {token}");
+
+    // The example of the document.
+    let upload = format!("{base}/upload");
+    let sent = request(
+        "POST",
+        &upload,
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "image/jpeg"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"picture.jpeg\"",
+            ),
+        ],
+        Some(b"jpeg"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.status, 201);
+    let location = sent.header("location").unwrap().to_owned();
+    assert!(location.ends_with("/picture.jpeg"), "{location}");
+
+    // The token opens nothing else.
+    let id = location.split('/').nth(4).unwrap();
+    let file = format!("{base}/files/{id}");
+    let refused = request(
+        "DELETE",
+        &file,
+        &[("Authorization", &bearer)],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status, 401);
+
+    // What Obby 0.4.3 really does: it adds its own paths to the address,
+    // sends a form with the file in it twice, and reads the answer as JSON.
+    let info = request(
+        "GET",
+        &format!("{upload}/upload/info"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
+    assert_eq!(info["max_size"], 1024);
+    assert_eq!(info["allowed_extensions"], serde_json::json!([]));
+    let content = "x".repeat(1000);
+    let part = |field: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"cat.png\"\r\n\
+             Content-Type: image/png\r\n\r\n{content}\r\n"
+        )
+    };
+    let form = format!("{}{}--b--\r\n", part("file"), part("image"));
+    let form_type = ("Content-Type", "multipart/form-data; boundary=b");
+    let post = async |auth: &str, body: &str| {
+        request(
+            "POST",
+            &format!("{upload}/upload"),
+            &[("Authorization", auth), form_type],
+            Some(body.as_bytes()),
+            Limits::default(),
+        )
+        .await
+        .unwrap()
+    };
+    let sent = post(&bearer, &form).await;
+    assert_eq!(sent.status, 201);
+    let answer: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    let link = format!("{upload}{}", answer["saved_url"].as_str().unwrap());
+    let got = request("GET", &link, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!((got.status, &got.body[..]), (200, content.as_bytes()));
+    assert_eq!(got.header("content-type"), Some("image/png"));
+    assert_eq!(post("Bearer nonsense", &form).await.status, 401);
+    assert_eq!(post(&bearer, "--b--").await.status, 400);
+    // The limit is for the file, not for the form around it.
+    let big = form.replace(&content, &"x".repeat(1025));
+    assert_eq!(post(&bearer, &big).await.status, 413);
+
+    // Revoked with the other tokens.
+    alice.send("ACCOUNT TOKEN REVOKE").await;
+    alice.expect("TOKEN_REVOKED").await;
+    assert_eq!(post(&bearer, &form).await.status, 401);
+}
+
+/// A token is for the account that asked for it, not for another one of the
+/// name, even if both were registered at the same time.
+#[tokio::test]
+async fn a_web_token_does_not_pass_to_the_next_account_of_the_name() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context();
+    let tmp = tempfile::tempdir().unwrap();
+    let optional = ferrixd::config::UploadEncryption::Optional;
+    let base = upload_server(&ctx, tmp.path(), optional).await;
+    let mut zoe = Conn::spawn(ctx.clone(), 9992);
+    zoe.register_caps("zoe", "standard-replies").await;
+    zoe.send(&format!("REGISTER * * {}", pw("s3cret"))).await;
+    zoe.expect("REGISTER").await;
+    zoe.send("TOKEN GENERATE FILEHOST").await;
+    let line = zoe.expect("TOKEN GENERATE FILEHOST").await;
+    let bearer = format!("Bearer {}", line.trim_end().rsplit_once(':').unwrap().1);
+    zoe.send("ACCOUNT TOKEN").await;
+    let line = zoe.expect(" TOKEN ").await;
+    let (_, rest) = line.split_once(" TOKEN ").unwrap();
+    let whole = format!("Bearer {}", rest.split(' ').nth(1).unwrap());
+    let ask = async |method: &str, url: &str, auth: &str| {
+        let headers = [("Authorization", auth), ("Content-Type", "image/png")];
+        let body = (method == "POST").then_some(&b"png"[..]);
+        request(method, url, &headers, body, Limits::default())
+            .await
+            .unwrap()
+    };
+    let upload = format!("{base}/upload");
+    let mut files = Vec::new();
+    for _ in 0..2 {
+        let sent = ask("POST", &upload, &bearer).await;
+        assert_eq!(sent.status, 201);
+        let location = sent.header("location").unwrap();
+        let id = location.split('/').nth(4).unwrap();
+        files.push(format!("{base}/files/{id}"));
+    }
+    assert_eq!(ask("DELETE", &files[0], &whole).await.status, 204);
+
+    // Only the record: her logout is still on its way to the connection.
+    let mut other = ctx.server.accounts.record("zoe").unwrap();
+    other.id = other.id.map(|id| id ^ 1);
+    other.updated_ms += 1;
+    assert!(ctx.server.accounts.apply_record(other, true));
+    assert_eq!(ask("POST", &upload, &bearer).await.status, 401);
+    assert_eq!(ask("POST", &upload, &whole).await.status, 401);
+    assert_eq!(ask("DELETE", &files[1], &whole).await.status, 401);
+    zoe.send("TOKEN GENERATE FILEHOST").await;
+    zoe.expect("FAIL TOKEN ACCOUNT_REQUIRED :").await;
+}
+
+#[tokio::test]
+async fn obby_is_told_that_only_encrypted_uploads_are_taken() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let tmp = tempfile::tempdir().unwrap();
+    let required = ferrixd::config::UploadEncryption::Required;
+    let base = upload_server(&ctx, tmp.path(), required).await;
+    let info = request(
+        "GET",
+        &format!("{base}/upload/upload/info"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
+    assert_eq!(info["allowed_extensions"], serde_json::json!([".fxe"]));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let key = ctx.server.accounts.info("alice").unwrap().key;
+    let (token, _) = ctx.server.web_tokens.issue("alice", key, now).unwrap();
+    let refused = request(
+        "POST",
+        &format!("{base}/upload"),
+        &[
+            ("Authorization", &format!("Bearer {token}")),
+            ("Content-Type", "image/jpeg"),
+        ],
+        Some(b"jpeg"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status, 415);
+    let text = String::from_utf8(refused.body).unwrap();
+    assert!(text.contains("encrypted"), "{text}");
 }
 
 #[tokio::test]
@@ -6371,6 +9242,13 @@ async fn whois_shows_the_profile_of_a_user_on_another_server() {
         whois.contains("320 alice dora :pronouns: they/them"),
         "{whois}"
     );
+    // In a batch, without the connections: this server does not know them.
+    reply(&mut alice, "CAP REQ :batch obby.world/whois").await;
+    let whois = reply(&mut alice, "WHOIS dora").await;
+    let batched = whois.matches("@batch=").count();
+    assert!(whois.contains(" obby.world/whois dora"), "{whois}");
+    assert_eq!(batched + 3, whois.lines().count(), "{whois}");
+    assert!(!whois.contains("whois-session"), "{whois}");
 }
 
 #[tokio::test]
@@ -7985,17 +10863,15 @@ async fn profile_saves_stay_on_the_registration_the_session_logged_in_to() {
     assert!(a.expect("761").await.contains("mine"));
 
     // A linked server dropped alice and registered her again: a newer
-    // record of another registration replaces ours while we stay logged in.
+    // record of another registration replaces ours while we are logged in.
     let mut other = ctx.server.accounts.record("alice").unwrap();
+    other.id = other.id.map(|id| id ^ 1);
     other.created_ms += 1_000;
     other.updated_ms += 1_000;
     other.profile = [("status".to_owned(), "theirs".to_owned())].into();
     other.verified = true;
-    // Through the SACCT receiver, as a linked server would deliver it.
-    assert!(
-        ctx.server
-            .apply_remote_account("alice", other.updated_ms, &other.encode_fields())
-    );
+    // Only the record: her logout is still on its way to the connection.
+    assert!(ctx.server.accounts.apply_record(other, true));
 
     a.send("METADATA * SET status :changed").await;
     let refused = a.expect("FAIL").await;
@@ -8253,7 +11129,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
             p256dh: ua.as_ref().to_vec(),
             auth: vec![5; 16],
             updated_ms: ferrixd::state::now_millis(),
-            account_created: 12_345,
+            account_created: 12_345.into(),
         },
     );
     bob.send("PRIVMSG alice :stale?").await;
@@ -8266,7 +11142,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         .accounts
         .register("dave", pw("pw"), None, None)
         .unwrap();
-    let created = ctx.server.accounts.info("dave").unwrap().created_ms;
+    let created = ctx.server.accounts.info("dave").unwrap().key;
     ctx.server.webpush.restore(
         "dave",
         ferrixd::webpush::Subscription {
@@ -8274,7 +11150,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
             p256dh: ua.as_ref().to_vec(),
             auth: vec![5; 16],
             updated_ms: ferrixd::state::now_millis(),
-            account_created: created.wrapping_sub(1),
+            account_created: (created.get() - 1).into(),
         },
     );
     let mut dave = Conn::spawn(ctx.clone(), 9934);
@@ -8694,7 +11570,7 @@ async fn isupport_advertises_accountextban_and_namelen() {
     let mut a = Conn::spawn(test_context(), 12001);
     let burst = a.register("alice").await;
     let burst = burst + &a.expect(" 422 ").await;
-    assert!(burst.contains("EXTBAN=~,a"), "{burst}");
+    assert!(burst.contains(" EXTBAN=~,amt "), "{burst}");
     assert!(burst.contains("ACCOUNTEXTBAN=a"), "{burst}");
     assert!(burst.contains("NAMELEN=150"), "{burst}");
 }
@@ -9827,6 +12703,8 @@ async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
         oper: false,
         invisible: false,
         bot: false,
+        only_accounts: false,
+        of_server: false,
         epoch: String::new(),
     });
     ctx.server
@@ -9894,9 +12772,9 @@ async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
 
     // Not remembered (as after a restart): the REDACT names the same lines.
     ctx.server
-        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record));
+        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record), None);
     ctx.server
-        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record));
+        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record), None);
     let mut sredacts = Vec::new();
     while let Ok(frame) = link.try_recv() {
         let line = String::from_utf8_lossy(&frame).trim_end().to_owned();
@@ -10789,6 +13667,189 @@ async fn read_markers_are_bounded_and_deleted_with_the_account() {
     assert_eq!(server.read_marker_get("a\0alice", "#c1000"), None);
 }
 
+/// The msgid of the message with `text` in `lines`.
+fn msgid_in(lines: &str, text: &str) -> String {
+    let line = lines.lines().find(|l| l.contains(text)).unwrap();
+    let tag = line.split("msgid=").nth(1).unwrap();
+    tag.split([';', ' ']).next().unwrap().to_owned()
+}
+
+/// The lines inside the batch of a `CHATHISTORY` answer, shortened: `text`
+/// of a message, `reaction` in brackets, `*` before a context message.
+fn page_of(answer: &str) -> Vec<String> {
+    answer
+        .lines()
+        .filter(|l| l.contains("batch="))
+        .map(|l| {
+            let context = if l.contains("draft/chathistory-context") {
+                "*"
+            } else {
+                ""
+            };
+            let of = |tag: &str| {
+                let value = l.split(&format!("{tag}=")).nth(1)?;
+                value.split([';', ' ']).next()
+            };
+            if let Some(reaction) = of("+draft/react") {
+                format!("{context}[+{reaction}]")
+            } else if let Some(reaction) = of("+draft/unreact") {
+                format!("{context}[-{reaction}]")
+            } else if l.contains(" PRIVMSG ") {
+                format!("{context}{}", l.rsplit(':').next().unwrap_or_default())
+            } else {
+                format!("{context}{l}")
+            }
+        })
+        .collect()
+}
+
+/// What `SEARCH` finds is a message, as it was delivered: without what
+/// `CHATHISTORY` sends along with it.
+#[tokio::test]
+async fn a_search_finds_messages_without_their_reactions() {
+    let dir = empty_dir("search-context");
+    let ctx = persistent_context(&dir.path().join("ferrixd.db"));
+    let caps = "message-tags draft/chathistory batch echo-message soju.im/search";
+    let mut abot = client(&ctx, 13040, "abot", caps, &["#r"]).await;
+    reply(&mut abot, "MODE abot +B").await;
+    let first = msgid_in(&reply(&mut abot, "PRIVMSG #r :needle one").await, "needle");
+    reply(&mut abot, "MODE abot -B").await;
+    reply(&mut abot, "PRIVMSG #r :needle two").await;
+    let react = format!("@+draft/react=needle;+draft/reply={first} TAGMSG #r");
+    reply(&mut abot, &react).await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // The reaction is there, but not for a search.
+    let page = reply(&mut abot, "CHATHISTORY LATEST #r * 10").await;
+    assert_eq!(page_of(&page), ["needle one", "*[+needle]", "needle two"]);
+    for query in ["text=needle", "in=#r", "in=#r;text=needle"] {
+        let found = reply(&mut abot, &format!("SEARCH {query}")).await;
+        assert!(!found.contains("TAGMSG"), "{query}: {found}");
+        assert!(!found.contains("chathistory-context"), "{query}: {found}");
+        for (text, bot) in [("needle one", true), ("needle two", false)] {
+            let line = found.lines().find(|l| l.ends_with(text)).expect(text);
+            let tags = line.trim_start_matches('@').split(' ').next().unwrap();
+            assert_eq!(tags.split(';').any(|t| t == "bot"), bot, "{query}: {line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn reactions_come_with_their_message_in_the_history() {
+    let ctx = test_context();
+    let plain = "message-tags draft/chathistory batch echo-message";
+    let mut bob = client(&ctx, 13030, "bob", plain, &["#r"]).await;
+    let mut first = String::new();
+    for text in ["one", "two", "three"] {
+        let echo = reply(&mut bob, &format!("PRIVMSG #r :{text}")).await;
+        if text == "one" {
+            first = msgid_in(&echo, "one");
+        }
+    }
+    for tags in [
+        "+draft/react=x",
+        "+draft/react=y",
+        "+draft/unreact=y",
+        "+draft/react=z",
+    ] {
+        reply(&mut bob, &format!("@{tags};+draft/reply={first} TAGMSG #r")).await;
+    }
+    reply(&mut bob, "PRIVMSG #r :four").await;
+
+    // After their message although newer than the page, and not counted.
+    let page = reply(
+        &mut bob,
+        "CHATHISTORY AFTER #r timestamp=2000-01-01T00:00:00.000Z 2",
+    )
+    .await;
+    assert_eq!(page_of(&page), ["one", "*[+x]", "*[-y]", "*[+z]", "two"]);
+    assert!(!page.contains("draft/chathistory-end"), "{page}");
+    // Nothing for messages without reactions, nor for reactions elsewhere.
+    let page = reply(&mut bob, "CHATHISTORY LATEST #r * 2").await;
+    assert_eq!(page_of(&page), ["three", "four"]);
+
+    // With draft/event-playback, a reaction keeps its own place where its
+    // message is not on the page, and is never sent twice.
+    let events = "message-tags draft/chathistory batch draft/event-playback";
+    let mut eve = client(&ctx, 13031, "eve", events, &[]).await;
+    reply(&mut eve, "JOIN #r").await;
+    let four = msgid_in(&reply(&mut bob, "CHATHISTORY LATEST #r * 1").await, "four");
+    let page = reply(&mut eve, &format!("CHATHISTORY BEFORE #r msgid={four} 5")).await;
+    assert_eq!(
+        page_of(&page),
+        ["three", "[+x]", "[+y]", "[-y]", "[+z]"],
+        "{page}"
+    );
+    // Room for more messages where the reactions no longer count.
+    let page = reply(&mut eve, &format!("CHATHISTORY BEFORE #r msgid={four} 7")).await;
+    assert!(
+        page_of(&page)
+            .ends_with(&["one", "*[+x]", "*[-y]", "*[+z]", "two", "three"].map(str::to_owned)),
+        "{page}"
+    );
+
+    // A client that cannot read tags gets no TAGMSG at all.
+    let mut old = client(&ctx, 13032, "old", "draft/chathistory batch", &["#r"]).await;
+    let page = reply(&mut old, "CHATHISTORY LATEST #r * 50").await;
+    assert!(!page.contains("TAGMSG"), "{page}");
+    assert!(page.contains("one"), "{page}");
+}
+
+#[tokio::test]
+async fn a_reaction_in_a_direct_message_follows_its_account_and_ends_with_a_redaction() {
+    let ctx = test_context();
+    let caps = "message-tags draft/chathistory batch echo-message draft/message-redaction \
+                draft/account-registration";
+    let mut eve = client(&ctx, 13035, "eve", caps, &[]).await;
+    let mut usr = client(&ctx, 13036, "usr", caps, &[]).await;
+    for conn in [&mut eve, &mut usr] {
+        let made = reply(conn, "REGISTER * * password1").await;
+        assert!(made.contains("REGISTER SUCCESS"), "{made}");
+    }
+    let id = msgid_in(&reply(&mut usr, "PRIVMSG eve :hello").await, "hello");
+    reply(&mut eve, &format!("@+draft/react=x;+reply={id} TAGMSG usr")).await;
+    let y = reply(&mut eve, &format!("@+draft/react=y;+reply={id} TAGMSG usr")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eve * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+x]", "*[+y]"], "{page}");
+
+    // Taken back under another nick: only that is sent.
+    reply(&mut eve, "NICK eva").await;
+    reply(
+        &mut eve,
+        &format!("@+draft/unreact=x;+reply={id} TAGMSG usr"),
+    )
+    .await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+y]", "*[-x]"], "{page}");
+
+    // A deleted reaction is gone, and with a deleted message all of its own.
+    let y = msgid_in(&y, "TAGMSG");
+    reply(&mut eve, &format!("REDACT usr {y}")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[-x]"], "{page}");
+    reply(&mut usr, &format!("REDACT eva {id}")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST eva * 50").await;
+    assert!(page_of(&page).is_empty(), "{page}");
+}
+
+#[tokio::test]
+async fn a_silenced_reaction_does_not_come_with_its_message() {
+    let ctx = test_context();
+    let caps = "message-tags draft/chathistory batch echo-message";
+    let mut bad = client(&ctx, 13033, "bad", caps, &[]).await;
+    let mut usr = client(&ctx, 13034, "usr", caps, &[]).await;
+    let sent = reply(&mut usr, "PRIVMSG bad :hello").await;
+    let id = msgid_in(&sent, "hello");
+    reply(&mut bad, &format!("@+draft/react=x;+reply={id} TAGMSG usr")).await;
+    reply(&mut usr, "SILENCE +bad!*@*").await;
+    reply(&mut bad, &format!("@+draft/react=y;+reply={id} TAGMSG usr")).await;
+    let page = reply(&mut usr, "CHATHISTORY LATEST bad * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+x]"], "{page}");
+    // The sender's own history shows what it sent.
+    let page = reply(&mut bad, "CHATHISTORY LATEST usr * 50").await;
+    assert_eq!(page_of(&page), ["hello", "*[+x]", "*[+y]"], "{page}");
+}
+
 #[tokio::test]
 async fn silence_covers_tagmsg_invite_and_the_history() {
     let ctx = test_context();
@@ -11288,7 +14349,7 @@ async fn a_registered_channel_keeps_its_lists_and_age() {
     let start = || {
         let ctx = test_context();
         let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
-        for record in store.load_accounts() {
+        for record in store.load_accounts().0 {
             ctx.server.accounts.restore_record(record);
         }
         ctx.server.attach_chanreg(store, records).unwrap();
@@ -11433,6 +14494,129 @@ async fn mode_parameters_stay_with_their_mode() {
         let line = reply(&mut a, &format!("MODE #m +{mode}")).await;
         assert!(line.contains(&format!(" 696 alice #m {mode} ")), "{line}");
     }
+}
+
+#[tokio::test]
+async fn modes_have_names_for_clients_that_ask_for_them() {
+    let ctx = test_context_with_oper("root", pw("pw"));
+    let mut a = Conn::spawn(ctx.clone(), 13211);
+    a.register_caps("alice", "draft/named-modes").await;
+    let burst = a.sync().await;
+    let at = |what: &str| burst.find(what).unwrap_or_else(|| unreachable!("{burst}"));
+    assert!(at(" MAXMODES=6 ") < at(" 964 alice * 5:op=o 5:voice=v 1:ban=b "));
+    assert!(burst.contains(" 4:noctcp=C ") && burst.contains(" 4:ferrix.chat/quiet=q "));
+    assert!(burst.contains(" 965 alice 4:invisible=i 4:oper=o 3:snomask=s "));
+    a.send("JOIN #m").await;
+    a.expect(" 366 ").await;
+    let mut b = client(&ctx, 13212, "bob", "", &["#m"]).await;
+    b.sync().await;
+    a.sync().await;
+
+    // Everybody gets the change in the form they know.
+    reply(
+        &mut a,
+        "PROP #m +moderated -topiclock +ban=*!*@x +op=bob :+limit=5",
+    )
+    .await;
+    let seen = b.sync().await;
+    assert!(seen.contains(" MODE #m +m-t+bol *!*@x bob 5\r\n"), "{seen}");
+    let line = reply(&mut b, "MODE #m -mk+v * alice").await;
+    assert!(line.contains(" MODE #m -mk+v * alice\r\n"), "{line}");
+    let seen = a.sync().await;
+    assert!(
+        seen.contains(" PROP #m -moderated -key=* +voice=alice\r\n") && !seen.contains(" MODE "),
+        "{seen}"
+    );
+
+    // A mode that may go without a parameter does not take that of the next.
+    for (command, change) in [
+        ("-key +op=bob", "-k+o * bob"),
+        ("-key=other -voice=bob", "-kv * bob"),
+        ("-limit -key +limit=5 +ban=*!*@y", "-lk+lb * 5 *!*@y"),
+    ] {
+        reply(&mut a, "PROP #m +key=k -op=bob +voice=bob").await;
+        b.sync().await;
+        reply(&mut a, &format!("PROP #m {command}")).await;
+        let seen = b.sync().await;
+        assert!(seen.contains(&format!(" MODE #m {change}\r\n")), "{seen}");
+    }
+
+    // What is set, without the key itself.
+    reply(&mut a, "PROP #m +key=secret").await;
+    let seen = reply(&mut a, "PROP #m").await;
+    assert!(
+        seen.contains(" 961 alice #m noextmsg key limit=5\r\n"),
+        "{seen}"
+    );
+    assert!(seen.contains(" 960 alice #m :"), "{seen}");
+    let seen = reply(&mut a, "PROP #m ban").await;
+    assert!(seen.contains(" 963 alice #m ban *!*@x alice "), "{seen}");
+    assert!(seen.contains(" 962 alice #m ban :"), "{seen}");
+
+    // The errors of MODE.
+    for (command, answer) in [
+        ("PROP", " 461 "),
+        ("PROP #none", " 403 "),
+        (
+            "PROP #m +obsidianirc/stripcolor",
+            " 472 alice obsidianirc/stripcolor ",
+        ),
+        ("PROP #m +key", " 696 alice #m key "),
+        ("PROP #m secret", " 696 alice #m secret "),
+        ("PROP #m +op=nobody", " 401 "),
+        ("PROP #m +quiet", " 482 "),
+        ("PROP #m +anonymous", " 472 alice a "),
+        ("PROP bob +bot", " 502 "),
+        ("PROP alice +nonsense", " 501 alice nonsense "),
+    ] {
+        let line = reply(&mut a, command).await;
+        assert!(line.contains(answer), "{command}: {line}");
+        assert!(!line.contains(" PROP #m "), "{command}: {line}");
+    }
+    reply(&mut b, "PROP #m -op=bob").await;
+    let line = reply(&mut b, "PROP #m +moderated").await;
+    assert!(line.contains(" 482 "), "{line}");
+
+    // User modes.
+    let line = reply(&mut a, "PROP alice +invisible +bot").await;
+    assert!(line.contains(" PROP alice +invisible +bot\r\n"), "{line}");
+    let line = reply(&mut a, &format!("OPER root {}", pw("pw"))).await;
+    assert!(line.contains(" PROP alice +oper\r\n"), "{line}");
+    reply(&mut a, "PROP alice +snomask=+oper").await;
+    let line = reply(&mut a, "PROP alice").await;
+    assert!(
+        line.contains(" 961 alice alice invisible oper snomask=oper bot\r\n"),
+        "{line}"
+    );
+
+    // Asked for later, the names come then.
+    let late = reply(&mut b, "CAP REQ :draft/named-modes").await;
+    assert!(
+        late.contains(" 964 bob ") && late.contains(" 965 bob "),
+        "{late}"
+    );
+}
+
+/// Outsiders learn nothing about a secret channel, and what the history has
+/// comes with names, too.
+#[tokio::test]
+async fn names_of_modes_give_no_more_away_than_mode() {
+    let ctx = test_context();
+    let mut a = client(&ctx, 13213, "alice", "", &["#m"]).await;
+    reply(&mut a, "MODE #m +sb *!*@x").await;
+    let caps = "draft/named-modes batch draft/chathistory draft/event-playback";
+    let mut b = client(&ctx, 13214, "bob", caps, &[]).await;
+    for command in ["PROP #m", "PROP #m ban", "PROP #m -secret"] {
+        let line = reply(&mut b, command).await;
+        assert!(
+            line.contains(" 403 bob #m ") && !line.contains("*!*@x"),
+            "{line}"
+        );
+    }
+    reply(&mut b, "JOIN #m").await;
+    let old = reply(&mut b, "CHATHISTORY LATEST #m * 20").await;
+    assert!(old.contains(" PROP #m +secret +ban=*!*@x\r\n"), "{old}");
+    assert!(!old.contains(" MODE #m "), "{old}");
 }
 
 #[tokio::test]
@@ -11992,6 +15176,7 @@ async fn a_plugin_bot_comes_back_after_a_kill_but_not_past_a_ban() {
             realname: "Guard".to_owned(),
             channels: vec!["#help".to_owned()],
             reconnect: true,
+            offered_in: vec![],
         },
     );
     let mut op = client(&ctx, 13300, "op", "", &["#mine"]).await;
@@ -12082,4 +15267,2682 @@ async fn an_invite_outlasts_a_join_a_plugin_refused() {
     // Once only.
     reply(&mut bob, "PART #c").await;
     assert!(reply(&mut bob, "JOIN #c").await.contains(" 473 "));
+}
+
+/// Everything up to the end of a connection that the server closes.
+async fn until_closed(conn: &mut Conn) -> String {
+    conn.expect("ERROR ").await
+}
+
+const REQUIRED: &str = "[[accounts]]\nname = \"alice\"\npassword = \"alice-secret\"\n\
+    [account_registration]\nmin_password_length = 1\nrequired = ";
+
+#[tokio::test]
+async fn a_required_account_keeps_guests_out() {
+    let ctx = context_with_config(&format!("{REQUIRED}true\n"));
+
+    // Without capability negotiation, and with it, whatever was negotiated.
+    let mut old = Conn::spawn(ctx.clone(), 13500);
+    old.send("NICK old").await;
+    old.send("USER old 0 * :Old").await;
+    let mut guest = Conn::spawn(ctx.clone(), 13501);
+    guest
+        .send("CAP REQ :batch message-tags draft/extended-isupport")
+        .await;
+    guest.expect("ACK").await;
+    guest.send("ISUPPORT").await;
+    let told = guest.expect("BATCH -").await;
+    assert!(told.contains(" draft/ACCOUNTREQUIRED "), "{told}");
+    guest.send("NICK guest").await;
+    guest.send("USER guest 0 * :Guest").await;
+    guest.send("CAP END").await;
+    for conn in [&mut old, &mut guest] {
+        let got = until_closed(conn).await;
+        assert!(got.contains(":irc.test FAIL * ACCOUNT_REQUIRED :"), "{got}");
+        assert!(!got.contains(" 001 "), "{got}");
+        assert!(got.contains("Account required"), "{got}");
+    }
+
+    // With an account one gets in, also a new one.
+    let mut alice = Conn::spawn(ctx.clone(), 13502);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    assert!(alice.sync().await.contains(" draft/ACCOUNTREQUIRED "));
+    let mut carol = Conn::spawn(ctx.clone(), 13503);
+    carol.send("CAP LS 302").await;
+    let offer = carol.expect("draft/account-registration").await;
+    assert!(offer.contains("before-connect"), "{offer}");
+    carol.send("NICK carol").await;
+    carol.send("USER carol 0 * :Carol").await;
+    carol.send("REGISTER carol * carol-secret").await;
+    carol.expect("REGISTER SUCCESS carol").await;
+    carol.send("CAP END").await;
+    carol.expect(" 001 carol ").await;
+
+    // Whose account ends has to leave; the others stay.
+    ctx.server.drop_account("carol", None, true);
+    let got = until_closed(&mut carol).await;
+    assert!(
+        got.contains(" 901 ") && got.contains("FAIL * ACCOUNT_REQUIRED"),
+        "{got}"
+    );
+    assert!(
+        reply(&mut alice, "ISON carol alice")
+            .await
+            .contains(":alice")
+    );
+}
+
+#[tokio::test]
+async fn an_account_verified_before_connecting_is_enough() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("mail.txt");
+    ctx.server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            required: true,
+            ..deliver_to(&out)
+        });
+    let mut dora = Conn::spawn(ctx.clone(), 13510);
+    dora.send("CAP LS 302").await;
+    dora.expect("CAP * LS").await;
+    dora.send("NICK dora").await;
+    dora.send("USER dora 0 * :Dora").await;
+    dora.send("REGISTER dora dora@example.org dora-secret")
+        .await;
+    dora.expect("REGISTER VERIFICATION_REQUIRED dora").await;
+    let mail = delivered(&out).await;
+    let code = mail.rsplit(' ').next().unwrap();
+    // Not verified is not logged in.
+    dora.send("CAP END").await;
+    assert!(
+        until_closed(&mut dora)
+            .await
+            .contains("FAIL * ACCOUNT_REQUIRED")
+    );
+    // The code can be entered on another connection.
+    let mut dora = Conn::spawn(ctx.clone(), 13511);
+    dora.send("CAP LS 302").await;
+    dora.send(&format!("VERIFY dora {code}")).await;
+    dora.expect("VERIFY SUCCESS dora").await;
+    dora.send("NICK dora").await;
+    dora.send("USER dora 0 * :Dora").await;
+    dora.send("CAP END").await;
+    dora.expect(" 001 dora ").await;
+}
+
+/// A delivery that has begun and ends when the file `go` is there: well when
+/// that says `ok`, else as a failure.
+fn deliver_on_command(dir: &std::path::Path) -> ferrixd::config::RegistrationConfig {
+    let dir = dir.display();
+    ferrixd::config::RegistrationConfig {
+        verification: ferrixd::config::VerificationMode::Command,
+        required: true,
+        command: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "echo > {dir}/begun; while [ ! -s {dir}/go ]; do sleep 0.05; done; \
+                 grep -q ok {dir}/go && echo \"$FERRIXD_CODE\" > {dir}/mail"
+            ),
+        ],
+        ..Default::default()
+    }
+}
+
+async fn appears(path: &std::path::Path) {
+    for _ in 0..100 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} never came", path.display());
+}
+
+/// The web client waits 20 seconds for the answer to `REGISTER`, less than a
+/// delivery may take: the answer must not wait for the delivery.
+#[tokio::test]
+async fn a_registration_is_answered_while_its_mail_is_still_on_the_way() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut erin = Conn::spawn(ctx.clone(), 13530);
+    erin.send("CAP LS 302").await;
+    erin.send("REGISTER erin erin@example.org erin-secret")
+        .await;
+    erin.expect("REGISTER VERIFICATION_REQUIRED erin").await;
+    appears(&dir.path().join("begun")).await;
+    // It goes on (nothing has ended it), and the connection is not held up.
+    assert!(!erin.sync().await.contains("Could not send"));
+    assert!(!dir.path().join("mail").exists());
+
+    // Who got the answer hangs up, as the web client does: the mail comes.
+    drop(erin);
+    std::fs::write(dir.path().join("go"), "ok").unwrap();
+    let code = delivered(&dir.path().join("mail")).await;
+    let mut erin = Conn::spawn(ctx.clone(), 13531);
+    erin.send("CAP LS 302").await;
+    erin.send(&format!("VERIFY erin {code}")).await;
+    erin.expect("VERIFY SUCCESS erin").await;
+}
+
+/// A delivery that fails after its client has gone does not keep the name.
+#[tokio::test]
+async fn a_mail_that_fails_later_frees_the_name_also_without_its_client() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut finn = Conn::spawn(ctx.clone(), 13532);
+    finn.send("CAP LS 302").await;
+    finn.send("REGISTER finn finn@example.org finn-secret")
+        .await;
+    finn.expect("REGISTER VERIFICATION_REQUIRED finn").await;
+    appears(&dir.path().join("begun")).await;
+    drop(finn);
+    assert!(ctx.server.accounts.exists("finn"));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    for _ in 0..100 {
+        if !ctx.server.accounts.exists("finn") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(dir.path().join("go"), "ok").unwrap();
+    let mut finn = Conn::spawn(ctx.clone(), 13533);
+    finn.send("CAP LS 302").await;
+    finn.send("REGISTER finn finn@example.org finn-secret")
+        .await;
+    finn.expect("REGISTER VERIFICATION_REQUIRED finn").await;
+}
+
+/// Who waits for the code hears that it does not come, however long that
+/// takes; whoever waits for nothing has to go as before.
+#[tokio::test]
+async fn a_client_is_told_that_its_code_could_not_be_sent() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(3);
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    let mut gina = Conn::spawn(ctx.clone(), 13535);
+    gina.send("CAP LS 302").await;
+    gina.send("CAP REQ :standard-replies").await;
+    gina.expect("ACK").await;
+    gina.send("REGISTER gina gina@example.org gina-secret")
+        .await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED gina").await;
+    let mut hugo = Conn::spawn(ctx.clone(), 13536);
+    hugo.send("CAP LS 302").await;
+    hugo.send("REGISTER hugo hugo@example.org hugo-secret")
+        .await;
+    hugo.expect("REGISTER VERIFICATION_REQUIRED hugo").await;
+    // The last one to come: once its time is up, theirs is, too.
+    let mut idle = Conn::spawn(ctx.clone(), 13534);
+    tokio::time::sleep(ctx.registration_timeout).await;
+    assert!(
+        until_closed(&mut idle)
+            .await
+            .contains("Registration timeout")
+    );
+    for conn in [&mut gina, &mut hugo] {
+        let meanwhile = conn.sync().await;
+        assert!(!meanwhile.contains("Could not send"), "{meanwhile}");
+    }
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    // One line of the kind the client knows. Not a second answer to REGISTER.
+    let told = until_closed(&mut gina).await;
+    assert!(
+        told.contains(":irc.test FAIL VERIFY DELIVERY_FAILED gina :Could not send"),
+        "{told}"
+    );
+    assert!(
+        !told.contains("NOTICE") && !told.contains("REGISTER"),
+        "{told}"
+    );
+    let told = until_closed(&mut hugo).await;
+    assert!(
+        told.contains(" NOTICE ") && told.contains("Could not send"),
+        "{told}"
+    );
+    assert!(!told.contains("FAIL"), "{told}");
+    // Then the time is up for them, too, and the names are free.
+    assert!(told.contains("Registration timeout"), "{told}");
+    assert!(!ctx.server.accounts.exists("gina") && !ctx.server.accounts.exists("hugo"));
+}
+
+/// One that is quickly done does not make up for another that is not.
+#[tokio::test]
+async fn a_client_waits_for_every_code_it_asked_for() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(3);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = deliver_on_command(dir.path());
+    let slow = config.command[2].clone();
+    config.command[2] = format!("[ \"$FERRIXD_ACCOUNT\" = quick ] || {{ {slow}; }}");
+    ctx.server.registration.set_config(config);
+    let mut gina = Conn::spawn(ctx.clone(), 13538);
+    gina.send("CAP LS 302").await;
+    gina.send("CAP REQ :standard-replies").await;
+    gina.expect("ACK").await;
+    for name in ["slow", "quick"] {
+        gina.send(&format!("REGISTER {name} {name}@example.org {name}-secret"))
+            .await;
+        gina.expect(&format!("REGISTER VERIFICATION_REQUIRED {name}"))
+            .await;
+    }
+    let mut idle = Conn::spawn(ctx.clone(), 13539);
+    tokio::time::sleep(ctx.registration_timeout).await;
+    assert!(
+        until_closed(&mut idle)
+            .await
+            .contains("Registration timeout")
+    );
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    let told = until_closed(&mut gina).await;
+    assert!(told.contains("FAIL VERIFY DELIVERY_FAILED slow "), "{told}");
+    assert!(!told.contains("DELIVERY_FAILED quick"), "{told}");
+    assert!(ctx.server.accounts.exists("quick") && !ctx.server.accounts.exists("slow"));
+}
+
+/// It does so for what was on its way when the time was up: one code after
+/// the other is no way to stay without ever connecting.
+#[tokio::test]
+async fn a_client_cannot_stay_by_asking_for_more_and_more_codes() {
+    let mut ctx = test_context();
+    ctx.registration_timeout = Duration::from_secs(2);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = deliver_on_command(dir.path());
+    config.max_per_ip_per_hour = 0;
+    let slow = config.command[2].clone();
+    let second = dir.path().join("second");
+    config.command[2] = format!(
+        "if [ \"$FERRIXD_ACCOUNT\" = second ]; then touch '{}'; exec sleep 20; fi; {slow}",
+        second.display()
+    );
+    ctx.server.registration.set_config(config);
+    let mut gina = Conn::spawn(ctx.clone(), 13543);
+    gina.send("CAP LS 302").await;
+    gina.send("REGISTER first g@example.org first-secret").await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED first").await;
+    tokio::time::sleep(ctx.registration_timeout + Duration::from_millis(500)).await;
+    gina.send("REGISTER second g@example.org second-secret")
+        .await;
+    gina.expect("REGISTER VERIFICATION_REQUIRED second").await;
+    appears(&second).await;
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    // The first is still reported, the second is not waited for.
+    let told = until_closed(&mut gina).await;
+    assert!(
+        told.contains("Could not send the verification code for first"),
+        "{told}"
+    );
+    assert!(told.contains("Registration timeout"), "{told}");
+    // Its code comes nevertheless.
+    assert!(ctx.server.accounts.exists("second"));
+}
+
+/// The registration whose code could not be sent is undone, but no other one
+/// that has the name by then, nor one that was completed all the same.
+#[tokio::test]
+async fn a_failed_mail_undoes_only_its_own_registration() {
+    for (port, then) in [(13550, "stays"), (13551, "another"), (13552, "verified")] {
+        let ctx = test_context();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = deliver_on_command(dir.path());
+        config.command[2] += &format!("; touch {}/done; exit 1", dir.path().display());
+        ctx.server.registration.set_config(config);
+        let mut ida = Conn::spawn(ctx.clone(), port);
+        ida.send("CAP REQ :standard-replies").await;
+        ida.expect("ACK").await;
+        ida.send("REGISTER ida ida@example.org first-secret").await;
+        ida.expect("REGISTER VERIFICATION_REQUIRED ida").await;
+        let accounts = &ctx.server.accounts;
+        let first = accounts.info("ida").unwrap().created_ms;
+        match then {
+            "another" => {
+                assert!(ctx.server.drop_account("ida", None, true));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let mail = Some("new@example.org".to_owned());
+                accounts.register("ida", pw("pw"), mail, None).unwrap();
+                // Not verified either.
+                accounts.update_managed("ida", |r| r.verified = false);
+            }
+            "verified" => {
+                // (The mail got through, and only then was there an error.)
+                accounts.update_managed("ida", |r| {
+                    r.verified = true;
+                    r.pending = None;
+                });
+            }
+            _ => {}
+        }
+        std::fs::write(dir.path().join("go"), "no").unwrap();
+        if then == "verified" {
+            wait_for("the delivery to end", || dir.path().join("done").exists()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let told = ida.sync().await;
+            assert!(!told.contains("DELIVERY_FAILED"), "{told}");
+        } else {
+            ida.expect("FAIL VERIFY DELIVERY_FAILED ida").await;
+        }
+        let now = accounts.info("ida").map(|i| i.created_ms);
+        match then {
+            "stays" => assert_eq!(now, None),
+            "another" => assert!(now.is_some_and(|now| now != first), "{now:?}"),
+            _ => assert_eq!(now, Some(first)),
+        }
+    }
+}
+
+/// A new address that cannot be reached is no reason to lose the account.
+#[tokio::test]
+async fn a_failed_mail_to_a_new_address_leaves_the_account() {
+    let ctx = test_context_with_account("alice", pw("pw"));
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    ctx.server
+        .accounts
+        .register("ida", pw("pw"), None, None)
+        .unwrap();
+    let mut ida = Conn::spawn(ctx.clone(), 13537);
+    sasl_register_caps(&mut ida, "ida", pw("pw"), "standard-replies").await;
+    ida.send("ACCOUNT EMAIL ida@example.org").await;
+    ida.expect("NOTE ACCOUNT VERIFICATION_REQUIRED ida").await;
+    ida.expect("FAIL VERIFY DELIVERY_FAILED ida").await;
+    assert!(ctx.server.accounts.exists("ida"));
+}
+
+/// With several devices, the one that asked is told, in the way it knows.
+#[tokio::test]
+async fn a_failed_mail_is_reported_to_the_device_that_asked() {
+    let ctx = multiclient_context(false, false);
+    let dir = tempfile::tempdir().unwrap();
+    ctx.server
+        .registration
+        .set_config(deliver_on_command(dir.path()));
+    std::fs::write(dir.path().join("go"), "no").unwrap();
+    ctx.server
+        .accounts
+        .register("ida", pw("pw"), None, None)
+        .unwrap();
+    let mut phone = Conn::spawn(ctx.clone(), 13540);
+    sasl_register_caps(&mut phone, "ida", pw("pw"), "standard-replies").await;
+    let mut laptop = Conn::spawn(ctx.clone(), 13541);
+    sasl_register_caps(&mut laptop, "ida", pw("pw"), "message-tags").await;
+
+    laptop.send("ACCOUNT EMAIL laptop@example.org").await;
+    let told = laptop.expect("Could not send").await;
+    assert!(told.contains("NOTICE ida :Could not send"), "{told}");
+    let other = phone.sync().await;
+    assert!(!other.contains("Could not send"), "{other}");
+
+    phone.send("ACCOUNT EMAIL phone@example.org").await;
+    phone.expect("FAIL VERIFY DELIVERY_FAILED ida").await;
+    let other = laptop.sync().await;
+    assert!(!other.contains("Could not send"), "{other}");
+}
+
+#[tokio::test]
+async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() {
+    let ctx = context_with_config(&format!("{REQUIRED}false\n"));
+    let caps = "batch message-tags draft/extended-isupport";
+    let mut guest = client(&ctx, 13520, "guest", caps, &[]).await;
+    let mut plain = client(&ctx, 13521, "plain", "", &[]).await;
+    let mut third = Conn::spawn(ctx.clone(), 13522);
+    let burst = third.register("third").await + &third.sync().await;
+    assert!(!burst.contains("ACCOUNTREQUIRED"), "{burst}");
+    let set = |on: bool| {
+        let config = parse_config(&format!("{REQUIRED}{on}\n")).unwrap();
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(true);
+    let got = guest.expect(" 005 ").await;
+    let line = got.lines().last().unwrap();
+    assert!(
+        line.starts_with("@batch=") && line.contains(" 005 guest draft/ACCOUNTREQUIRED :"),
+        "{got}"
+    );
+    plain.expect(" 005 plain draft/ACCOUNTREQUIRED :").await;
+    // Once more with the same setting is no news.
+    set(true);
+    assert!(!plain.sync().await.contains(" 005 "));
+    set(false);
+    plain.expect(" 005 plain -draft/ACCOUNTREQUIRED :").await;
+    guest.expect(" 005 guest -draft/ACCOUNTREQUIRED :").await;
+    let mut late = Conn::spawn(ctx.clone(), 13523);
+    late.register("late").await;
+}
+
+/// `[[accounts]]` with these names, each with the password `<name>-secret`.
+fn accounts_in_config(required: bool, names: &[&str]) -> ferrixd::config::Config {
+    let mut text = String::new();
+    for name in names {
+        let password = format!("{}-secret", name.to_ascii_lowercase());
+        text.push_str(&format!(
+            "[[accounts]]\nname = \"{name}\"\npassword = \"{password}\"\n"
+        ));
+    }
+    text.push_str(&format!(
+        "[account_registration]\nmin_password_length = 1\nrequired = {required}\n"
+    ));
+    parse_config(&text).unwrap()
+}
+
+/// Who is logged in to an account that is taken out of the configuration
+/// has to leave like with a deleted one; nobody else notices.
+#[tokio::test]
+async fn an_account_taken_out_of_the_configuration_ends_its_logins() {
+    let ctx = test_context();
+    let set = |required: bool, names: &[&str]| {
+        let config = accounts_in_config(required, names);
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(true, &["alice", "bob"]);
+    let mut alice = Conn::spawn(ctx.clone(), 13530);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    let mut bob = Conn::spawn(ctx.clone(), 13531);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    // Logged in, but not connected yet.
+    let mut early = Conn::spawn(ctx.clone(), 13532);
+    early.send("CAP REQ :sasl").await;
+    early.expect("ACK").await;
+    early.send("AUTHENTICATE PLAIN").await;
+    early.expect("AUTHENTICATE +").await;
+    let login = plain_payload("bob", "bob-secret");
+    early.send(&format!("AUTHENTICATE {login}")).await;
+    early.expect(" 903 ").await;
+
+    // The same accounts, also in another spelling: nothing happens.
+    set(true, &["Alice", "BOB"]);
+    assert!(!bob.sync().await.contains(" 901 "));
+    set(true, &["alice"]);
+    let got = until_closed(&mut bob).await;
+    assert!(
+        got.contains(" 901 bob ") && got.contains("FAIL * ACCOUNT_REQUIRED"),
+        "{got}"
+    );
+    early.send("NICK early").await;
+    early.send("USER early 0 * :Early").await;
+    early.send("CAP END").await;
+    let got = until_closed(&mut early).await;
+    assert!(
+        got.contains("FAIL * ACCOUNT_REQUIRED") && !got.contains(" 001 "),
+        "{got}"
+    );
+    assert!(!alice.sync().await.contains(" 901 "));
+
+    // It can come back, and stays then.
+    set(true, &["alice", "bob"]);
+    let mut bob = Conn::spawn(ctx.clone(), 13533);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    set(true, &["alice", "bob"]);
+    assert!(!bob.sync().await.contains(" 901 "));
+
+    // Where guests are welcome, the user becomes one.
+    set(false, &["alice", "bob"]);
+    set(false, &["alice"]);
+    bob.expect(" 901 bob ").await;
+    assert!(!reply(&mut bob, "WHOIS bob").await.contains(" 330 "));
+    assert!(reply(&mut alice, "WHOIS alice").await.contains(" 330 "));
+    // The name is free, and its new owner has nothing to do with the old.
+    bob.send("REGISTER bob * other-secret").await;
+    bob.expect("REGISTER SUCCESS bob").await;
+    assert!(!bob.sync().await.contains(" 901 "));
+    assert!(reply(&mut bob, "WHOIS bob").await.contains(" 330 "));
+}
+
+/// The configuration can take the name of a registered account. That is
+/// another account then, and nobody is logged in to it who was to the first.
+#[tokio::test]
+async fn an_account_of_the_configuration_ends_logins_to_a_registered_one_of_its_name() {
+    for persistent in [true, false] {
+        for required in [true, false] {
+            let dir = empty_dir("config-takes-name");
+            let ctx = if persistent {
+                persistent_context(&dir.path().join("ferrixd.db"))
+            } else {
+                test_context()
+            };
+            let case = format!("persistent {persistent}, required {required}");
+            let set = |names: &[&str]| {
+                let config = accounts_in_config(required, names);
+                ctx.server.apply_config(&config).unwrap();
+            };
+            set(&["carol"]);
+            for name in ["alice", "bob"] {
+                let accounts = &ctx.server.accounts;
+                accounts.register(name, pw("pw"), None, None).unwrap();
+                assert!(ctx.server.persist_account(name));
+            }
+            let mut carol = Conn::spawn(ctx.clone(), 13550);
+            sasl_register_caps(&mut carol, "carol", "carol-secret", "").await;
+            let mut alice = Conn::spawn(ctx.clone(), 13551);
+            sasl_register_caps(&mut alice, "alice", pw("pw"), "").await;
+            let mut bob = Conn::spawn(ctx.clone(), 13552);
+            sasl_register_caps(&mut bob, "bob", pw("pw"), "").await;
+
+            set(&["carol", "BOB"]);
+            let got = if required {
+                until_closed(&mut bob).await
+            } else {
+                bob.sync().await
+            };
+            assert!(got.contains(" 901 bob "), "{case}: {got}");
+            assert_eq!(got.contains("ACCOUNT_REQUIRED"), required, "{case}: {got}");
+            assert!(!carol.sync().await.contains(" 901 "), "{case}");
+            if !persistent {
+                // Nothing kept the registered ones: they are all gone.
+                continue;
+            }
+            assert!(!alice.sync().await.contains(" 901 "), "{case}");
+            drop(bob);
+            let server = ctx.server.clone();
+            wait_for("bob to be gone", || server.find_client("bob").is_none()).await;
+
+            // Without it, the registered one is there again.
+            set(&["carol"]);
+            let mut bob = Conn::spawn(ctx.clone(), 13553);
+            sasl_register_caps(&mut bob, "bob", pw("pw"), "").await;
+            assert!(!alice.sync().await.contains(" 901 "), "{case}");
+        }
+    }
+}
+
+/// Whoever is a guest when an account becomes required may stay, but nobody
+/// becomes one after that, however close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn nobody_becomes_a_guest_once_an_account_is_required() {
+    let ctx = test_context();
+    let require = |required| {
+        let config = ferrixd::config::RegistrationConfig {
+            required,
+            ..Default::default()
+        };
+        ctx.server.registration.set_config(config);
+    };
+    let (mut stayed, mut refused) = (0, 0);
+    let mut wait = Duration::from_micros(200);
+    for round in 0..600u16 {
+        require(false);
+        let nick = format!("g{round}");
+        let mut guest = Conn::spawn(ctx.clone(), 20000 + round);
+        guest.send(&format!("NICK {nick}")).await;
+        guest.sync().await;
+        guest.send(&format!("USER {nick} 0 * :x")).await;
+        let start = std::time::Instant::now();
+        while start.elapsed() < wait {
+            std::hint::spin_loop();
+        }
+        require(true);
+        let guest_by_then = ctx
+            .server
+            .find_client(&nick)
+            .is_some_and(|c| c.data.lock().registered);
+        let got = expect_any(&mut guest, &[" 001 ", "ERROR "]).await;
+        let guest_now = got.contains(" 001 ");
+        assert_eq!(guest_now, guest_by_then, "round {round}: {got}");
+        // Stay close to the moment it happens.
+        if guest_now {
+            stayed += 1;
+            wait = wait.saturating_sub(Duration::from_micros(3));
+        } else {
+            refused += 1;
+            wait += Duration::from_micros(3);
+        }
+    }
+    assert!(stayed > 0 && refused > 0, "{stayed} {refused}");
+}
+
+/// The end of a SCRAM login, computed from the server's first message.
+fn scram_final(bare: &str, server_first: &str, password: &str) -> String {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let part = |key: &str| server_first.split(',').find_map(|p| p.strip_prefix(key));
+    let salt = engine.decode(part("s=").unwrap()).unwrap();
+    let rounds = part("i=").unwrap().parse().unwrap();
+    let mut salted = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        rounds,
+        &salt,
+        password.as_bytes(),
+        &mut salted,
+    );
+    let sign = |key: &[u8], data: &[u8]| {
+        ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data)
+    };
+    let client_key = sign(&salted, b"Client Key");
+    let stored = ring::digest::digest(&ring::digest::SHA256, client_key.as_ref());
+    let without_proof = format!("c=biws,r={}", part("r=").unwrap());
+    let signature = sign(
+        stored.as_ref(),
+        format!("{bare},{server_first},{without_proof}").as_bytes(),
+    );
+    let proof: Vec<u8> = client_key
+        .as_ref()
+        .iter()
+        .zip(signature.as_ref())
+        .map(|(a, b)| a ^ b)
+        .collect();
+    engine.encode(format!("{without_proof},p={}", engine.encode(proof)))
+}
+
+/// An account that comes back is another one: who logged in to the earlier
+/// one, or was about to, does not get in with that.
+#[tokio::test]
+async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is_back() {
+    let ctx = test_context();
+    let set = |names: &[&str], secret: &str| {
+        let mut config = accounts_in_config(true, names);
+        for account in &mut config.accounts {
+            account.password = Some(secret.to_owned());
+        }
+        ctx.server.apply_config(&config).unwrap();
+    };
+    set(&["bob"], "old-secret");
+    let mut conns = Vec::new();
+    for port in 13550..13554 {
+        let mut conn = Conn::spawn(ctx.clone(), port);
+        conn.send("CAP REQ :sasl").await;
+        conn.expect("ACK").await;
+        conns.push(conn);
+    }
+    let mut take = || conns.pop().unwrap();
+    let (mut done, mut late, mut proven, mut fresh) = (take(), take(), take(), take());
+    // Logged in, ...
+    done.send("AUTHENTICATE PLAIN").await;
+    done.expect("AUTHENTICATE +").await;
+    let old = plain_payload("bob", "old-secret");
+    done.send(&format!("AUTHENTICATE {old}")).await;
+    done.expect(" 903 ").await;
+    // ... or only a word away from it, once with the password proven.
+    let engine = base64::engine::general_purpose::STANDARD;
+    let bare = "n=bob,r=nonce";
+    let mut finals = Vec::new();
+    for conn in [&mut late, &mut proven] {
+        conn.send("AUTHENTICATE SCRAM-SHA-256").await;
+        conn.expect("AUTHENTICATE +").await;
+        conn.send(&format!(
+            "AUTHENTICATE {}",
+            engine.encode(format!("n,,{bare}"))
+        ))
+        .await;
+        let first = conn.expect("AUTHENTICATE ").await;
+        let first = first.trim().rsplit(' ').next().unwrap().to_owned();
+        let first = String::from_utf8(engine.decode(first).unwrap()).unwrap();
+        finals.push(scram_final(bare, &first, "old-secret"));
+    }
+    proven.send(&format!("AUTHENTICATE {}", finals[1])).await;
+    proven.expect("AUTHENTICATE ").await;
+    fresh.send("AUTHENTICATE PLAIN").await;
+    fresh.expect("AUTHENTICATE +").await;
+
+    set(&[], "");
+    set(&["bob"], "new-secret");
+    late.send(&format!("AUTHENTICATE {}", finals[0])).await;
+    late.expect("AUTHENTICATE ").await;
+    for conn in [&mut late, &mut proven] {
+        conn.send("AUTHENTICATE +").await;
+        let got = conn.expect(" 90").await;
+        assert!(got.contains(" 904 ") && !got.contains(" 900 "), "{got}");
+    }
+    for (name, mut conn) in [("done", done), ("late", late), ("proven", proven)] {
+        conn.send(&format!("NICK {name}")).await;
+        conn.send(&format!("USER {name} 0 * :x")).await;
+        conn.send("CAP END").await;
+        let got = until_closed(&mut conn).await;
+        assert!(
+            got.contains("FAIL * ACCOUNT_REQUIRED") && !got.contains(" 001 "),
+            "{name}: {got}"
+        );
+    }
+    // With the new password, also if the exchange was opened before.
+    let new = plain_payload("bob", "new-secret");
+    fresh.send(&format!("AUTHENTICATE {new}")).await;
+    fresh.expect(" 903 ").await;
+    fresh.send("NICK fresh").await;
+    fresh.send("USER fresh 0 * :x").await;
+    fresh.send("CAP END").await;
+    fresh.expect(" 001 ").await;
+    assert!(!fresh.sync().await.contains(" 901 "));
+}
+
+/// An account that is deleted between the login and the end of the
+/// registration lets nobody in; nobody knows of the connection yet to tell it.
+#[tokio::test]
+async fn a_login_to_an_account_deleted_before_registering_does_not_count() {
+    let ctx = test_context();
+    let set = |required: bool| {
+        ctx.server
+            .apply_config(&accounts_in_config(required, &[]))
+            .unwrap();
+    };
+    for (i, (required, again)) in [(true, false), (true, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        set(required);
+        let register = || {
+            let accounts = &ctx.server.accounts;
+            accounts.register("bob", "bob-secret", None, None).unwrap();
+        };
+        register();
+        let mut conn = Conn::spawn(ctx.clone(), 13580 + u16::try_from(i).unwrap());
+        conn.send("CAP REQ :sasl").await;
+        conn.expect("ACK").await;
+        conn.send("AUTHENTICATE PLAIN").await;
+        conn.expect("AUTHENTICATE +").await;
+        conn.send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("bob", "bob-secret")
+        ))
+        .await;
+        conn.expect(" 903 ").await;
+        assert!(ctx.server.drop_account("bob", None, true));
+        if again {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            register();
+        }
+        conn.send("NICK bob").await;
+        conn.send("USER bob 0 * :x").await;
+        conn.send("CAP END").await;
+        if required {
+            let got = until_closed(&mut conn).await;
+            assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{got}");
+            assert!(got.contains(" 901 ") && !got.contains(" 001 "), "{got}");
+        } else {
+            let got = conn.expect(" 001 ").await;
+            assert!(got.contains(" 901 "), "{got}");
+        }
+        ctx.server.drop_account("bob", None, true);
+    }
+}
+
+/// A login is one to the account whose password was checked, not to another
+/// one that has its name by the end: a registered account that a configured
+/// one was hiding, or one that was registered again.
+#[tokio::test]
+async fn a_login_does_not_end_up_in_another_account_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = test_context();
+    let (store, records) =
+        ferrixd::chanreg::ChanRegStore::open(&dir.path().join("db").display().to_string()).unwrap();
+    ctx.server.attach_chanreg(store, records).unwrap();
+    let register = |name: &str, secret: &str| {
+        let accounts = &ctx.server.accounts;
+        accounts.register(name, secret, None, None).unwrap();
+        assert!(ctx.server.persist_account(name));
+    };
+    let set = |names: &[&str]| {
+        let config = accounts_in_config(true, names);
+        ctx.server.apply_config(&config).unwrap();
+    };
+    for name in ["bob", "carol", "dave"] {
+        register(name, "registered-secret");
+    }
+    set(&["bob"]);
+    // Each up to the proof (`false`) or past it (`true`).
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut logins = Vec::new();
+    for (i, (name, secret)) in [
+        ("bob", "bob-secret"),
+        ("carol", "registered-secret"),
+        ("dave", "registered-secret"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for proven in [false, true] {
+            let port = 13560 + u16::try_from(i).unwrap() * 2 + u16::from(proven);
+            let mut conn = Conn::spawn(ctx.clone(), port);
+            conn.send("CAP REQ :sasl").await;
+            conn.expect("ACK").await;
+            conn.send("AUTHENTICATE SCRAM-SHA-256").await;
+            conn.expect("AUTHENTICATE +").await;
+            let bare = format!("n={name},r=nonce");
+            let first = engine.encode(format!("n,,{bare}"));
+            conn.send(&format!("AUTHENTICATE {first}")).await;
+            let first = conn.expect("AUTHENTICATE ").await;
+            let first = first.trim().rsplit(' ').next().unwrap().to_owned();
+            let first = String::from_utf8(engine.decode(first).unwrap()).unwrap();
+            let last = scram_final(&bare, &first, secret);
+            if proven {
+                conn.send(&format!("AUTHENTICATE {last}")).await;
+                conn.expect("AUTHENTICATE ").await;
+            }
+            logins.push((name, proven, last, conn));
+        }
+    }
+
+    // The configured `bob` goes, the registered one is back; `carol` is
+    // somebody else now, and `dave` is gone.
+    set(&[]);
+    assert!(ctx.server.accounts.info("bob").unwrap().managed);
+    assert!(ctx.server.drop_account("carol", None, true));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    register("carol", "another-secret");
+    assert!(ctx.server.drop_account("dave", None, true));
+    for (name, proven, last, mut conn) in logins {
+        if !proven {
+            conn.send(&format!("AUTHENTICATE {last}")).await;
+            conn.expect("AUTHENTICATE ").await;
+        }
+        conn.send("AUTHENTICATE +").await;
+        let got = conn.expect(" 90").await;
+        assert!(
+            got.contains(" 904 ") && !got.contains(" 900 "),
+            "{name} {proven}: {got}"
+        );
+        conn.send(&format!("NICK {name}")).await;
+        conn.send(&format!("USER {name} 0 * :x")).await;
+        conn.send("CAP END").await;
+        let got = until_closed(&mut conn).await;
+        assert!(got.contains("FAIL * ACCOUNT_REQUIRED"), "{name}: {got}");
+    }
+    // Their own passwords let them in.
+    for (port, name, secret) in [
+        (13570, "bob", "registered-secret"),
+        (13571, "carol", "another-secret"),
+    ] {
+        let mut conn = Conn::spawn(ctx.clone(), port);
+        sasl_register_caps(&mut conn, name, secret, "").await;
+    }
+}
+
+/// Every device leaves, and so does a user who is only there because of
+/// `always_on`: nobody is connected who could be told.
+#[tokio::test]
+async fn an_account_that_ends_takes_all_devices_and_always_on_users_along() {
+    for (always_on, from_config) in [(false, true), (true, true), (true, false)] {
+        let ctx = test_context();
+        ctx.server
+            .apply_config(&accounts_in_config(true, &["alice", "bob"]))
+            .unwrap();
+        ctx.server
+            .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+                enabled: true,
+                always_on,
+                ..Default::default()
+            });
+        let mut alice = Conn::spawn(ctx.clone(), 13540);
+        sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+        alice.send("JOIN #room").await;
+        alice.expect(" 366 ").await;
+        let name = if from_config { "bob" } else { "carol" };
+        let mut phone = Conn::spawn(ctx.clone(), 13541);
+        if from_config {
+            sasl_register_caps(&mut phone, "bob", "bob-secret", "").await;
+        } else {
+            phone.send("CAP LS 302").await;
+            phone.send("NICK carol").await;
+            phone.send("USER carol 0 * :Carol").await;
+            phone.send("REGISTER carol * carol-secret").await;
+            phone.expect("REGISTER SUCCESS carol").await;
+            phone.send("CAP END").await;
+            phone.expect(" 001 carol ").await;
+        }
+        phone.send("JOIN #room").await;
+        phone.expect(" 366 ").await;
+        let mut laptop = Conn::spawn(ctx.clone(), 13542);
+        sasl_register_caps(&mut laptop, name, &format!("{name}-secret"), "").await;
+        laptop.expect(" 366 ").await;
+        if always_on {
+            for conn in [&mut phone, &mut laptop] {
+                conn.send("QUIT").await;
+                until_closed(conn).await;
+            }
+            assert!(
+                reply(&mut alice, &format!("ISON {name}"))
+                    .await
+                    .contains(&format!(":{name}"))
+            );
+        }
+        if from_config {
+            let mut config = accounts_in_config(true, &["alice"]);
+            config.multiclient = ctx.server.multiclient_policy();
+            ctx.server.apply_config(&config).unwrap();
+        } else {
+            ctx.server.drop_account(name, None, true);
+        }
+        if !always_on {
+            for conn in [&mut phone, &mut laptop] {
+                let got = until_closed(conn).await;
+                assert!(got.contains("Account required"), "{got}");
+            }
+        }
+        alice.expect(&format!(":{name}!")).await;
+        wait_for("the user to be gone", || ctx.server.client_count() == 1).await;
+    }
+}
+
+/// A client that fetched `ISUPPORT` early gets no second list when it is
+/// connected, but what changed in between.
+#[tokio::test]
+async fn requiring_an_account_is_also_news_while_connecting() {
+    let ctx = context_with_config(&format!("{REQUIRED}false\n"));
+    let set = |on: bool| {
+        let config = parse_config(&format!("{REQUIRED}{on}\n")).unwrap();
+        ctx.server.apply_config(&config).unwrap();
+    };
+    for (port, before, token) in [
+        (13524, false, " draft/ACCOUNTREQUIRED "),
+        (13525, true, " -draft/ACCOUNTREQUIRED "),
+    ] {
+        set(before);
+        let mut alice = Conn::spawn(ctx.clone(), port);
+        alice
+            .send("CAP REQ :sasl batch message-tags draft/extended-isupport")
+            .await;
+        alice.expect("ACK").await;
+        alice.send("AUTHENTICATE PLAIN").await;
+        alice.expect("AUTHENTICATE +").await;
+        let login = plain_payload("alice", "alice-secret");
+        alice.send(&format!("AUTHENTICATE {login}")).await;
+        alice.expect(" 903 ").await;
+        alice.send("ISUPPORT").await;
+        let early = alice.expect("BATCH -").await;
+        assert_eq!(early.contains("draft/ACCOUNTREQUIRED"), before, "{early}");
+        set(!before);
+        alice.send("NICK alice").await;
+        alice.send("USER alice 0 * :Alice").await;
+        alice.send("CAP END").await;
+        let burst = alice.expect(" 422 ").await;
+        let told: Vec<&str> = burst.lines().filter(|l| l.contains(" 005 ")).collect();
+        assert!(told.len() == 1 && told[0].contains(token), "{burst}");
+        assert!(told[0].starts_with("@batch="), "{burst}");
+        alice.send("QUIT").await;
+        until_closed(&mut alice).await;
+    }
+}
+
+#[tokio::test]
+async fn services_and_plugin_bots_need_no_account() {
+    let wat = r#"(module (memory (export "memory") 1)
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024)))"#;
+    let ctx = context_with_config(&format!(
+        "{REQUIRED}true\n[[services]]\nname = \"stats\"\npassword = \"svc-secret\"\n"
+    ));
+    ctx.server.attach_plugins(plugin_host("guard", wat));
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "guard",
+        &ferrixd::config::BotConfig {
+            nick: "warden".to_owned(),
+            realname: "Guard".to_owned(),
+            channels: vec!["#help".to_owned()],
+            reconnect: false,
+            offered_in: Vec::new(),
+        },
+    );
+    for _ in 0..100 {
+        if ctx.server.bots.is_up("guard") && ctx.server.find_client("warden").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut alice = Conn::spawn(ctx.clone(), 13530);
+    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    let whois = reply(&mut alice, "WHOIS warden").await;
+    assert!(whois.contains("#help"), "{whois}");
+    let mut stats = Conn::spawn(ctx.clone(), 13531);
+    stats.send("PASS svc-secret").await;
+    stats.send("SERVICE stats * * 0 0 :Statistics").await;
+    stats.expect(" 383 ").await;
+}
+
+#[tokio::test]
+async fn users_of_linked_servers_need_no_account_here() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("required").await;
+    leaf_ctx
+        .server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            required: true,
+            min_password_length: 1,
+            ..Default::default()
+        });
+    leaf_ctx
+        .server
+        .accounts
+        .set_password("bob", "bob-secret")
+        .unwrap();
+    let mut guest = client(&hub_ctx, 13540, "guest", "", &["#t"]).await;
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 13541);
+    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    bob.send("JOIN #t").await;
+    guest.expect("bob!").await;
+    guest.send("PRIVMSG #t :hello").await;
+    bob.expect("guest!~guest@127.0.0.1 PRIVMSG #t :hello").await;
+}
+
+/// The names of the tags on the first line of `text` that has `needle`,
+/// without the `batch` a line of a batch is in.
+fn tag_names(text: &str, needle: &str) -> std::collections::BTreeSet<String> {
+    let line = text
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle:?} in:\n{text}"));
+    let tags = line.strip_prefix('@').unwrap_or_else(|| panic!("{line}"));
+    let (tags, _) = tags.split_once(' ').unwrap();
+    tags.split(';')
+        .map(|tag| tag.split('=').next().unwrap_or(tag).to_owned())
+        .filter(|name| name != "batch")
+        .collect()
+}
+
+/// Send `target` one message of a line and one of two lines.
+async fn single_and_multiline(from: &mut Conn, target: &str) -> String {
+    from.sync().await;
+    from.send(&format!("PRIVMSG {target} :single")).await;
+    from.send(&format!("BATCH +m draft/multiline {target}"))
+        .await;
+    from.send(&format!("@batch=m PRIVMSG {target} :one")).await;
+    from.send(&format!("@batch=m PRIVMSG {target} :two")).await;
+    from.send("BATCH -m").await;
+    from.sync().await
+}
+
+const BOT_CAPS: &str = "batch draft/multiline message-tags server-time account-tag echo-message \
+                        draft/chathistory";
+
+#[tokio::test]
+async fn a_multiline_batch_of_a_bot_is_tagged_like_a_single_message() {
+    let dir = empty_dir("bot-multiline");
+    let db = dir.path().join("ferrixd.db");
+    let start = || {
+        let ctx = persistent_context(&db);
+        for account in ["abot", "bob"] {
+            ctx.server.accounts.set_password(account, pw("pw")).unwrap();
+        }
+        ctx
+    };
+    let ctx = start();
+    let mut abot = Conn::spawn(ctx.clone(), 13400);
+    sasl_register_caps(&mut abot, "abot", pw("pw"), BOT_CAPS).await;
+    let mut bob = Conn::spawn(ctx.clone(), 13401);
+    sasl_register_caps(&mut bob, "bob", pw("pw"), BOT_CAPS).await;
+    abot.send("MODE abot +B").await;
+    for conn in [&mut abot, &mut bob] {
+        conn.send("JOIN #t,&anon").await;
+        conn.expect("&anon :End of /NAMES").await;
+    }
+    let all = ["account", "bot", "msgid", "time"];
+    for target in ["#t", "bob"] {
+        let echo = single_and_multiline(&mut abot, target).await;
+        let live = bob.sync().await;
+        let replay = reply(&mut bob, &format!("CHATHISTORY LATEST {target} * 10")).await;
+        let replay = if target == "bob" {
+            // A conversation is named by the other side.
+            reply(&mut bob, "CHATHISTORY LATEST abot * 10").await
+        } else {
+            replay
+        };
+        for (what, got) in [("echo", &echo), ("live", &live), ("history", &replay)] {
+            let single = tag_names(got, ":single");
+            assert!(single.iter().eq(all), "{what} {target}: {got}");
+            assert_eq!(
+                tag_names(got, "draft/multiline"),
+                single,
+                "{what} {target}: {got}"
+            );
+        }
+    }
+
+    // A channel that hides who speaks does not say that it was a bot.
+    abot.send("MODE &anon +a").await;
+    let echo = single_and_multiline(&mut abot, "&anon").await;
+    let live = bob.sync().await;
+    let replay = reply(&mut bob, "CHATHISTORY LATEST &anon * 10").await;
+    for got in [&echo, &live, &replay] {
+        for needle in [":single", "draft/multiline"] {
+            assert!(tag_names(got, needle).iter().eq(["msgid", "time"]), "{got}");
+        }
+    }
+
+    // What was said before `-B` stays a bot's, also after a restart.
+    abot.send("MODE abot -B").await;
+    let echo = single_and_multiline(&mut abot, "#t").await;
+    assert!(!echo.contains(";bot"), "{echo}");
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    let mut bob = Conn::spawn(start(), 13402);
+    sasl_register_caps(&mut bob, "bob", pw("pw"), BOT_CAPS).await;
+    bob.send("JOIN #t").await;
+    let replay = reply(&mut bob, "CHATHISTORY LATEST abot * 10").await;
+    for needle in [":single", "draft/multiline"] {
+        assert!(tag_names(&replay, needle).iter().eq(all), "{replay}");
+    }
+}
+
+#[tokio::test]
+async fn a_multiline_batch_of_a_bot_is_tagged_on_linked_servers() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("botml").await;
+    let mut abot = client(&hub_ctx, 13410, "abot", BOT_CAPS, &["#t"]).await;
+    abot.send("MODE abot +B").await;
+    let mut bob = client(&leaf_ctx, 13411, "bob", BOT_CAPS, &["#t"]).await;
+    abot.expect("bob!").await;
+    for target in ["#t", "bob"] {
+        single_and_multiline(&mut abot, target).await;
+        let live = bob.expect("BATCH -").await;
+        let other = if target == "bob" { "abot" } else { target };
+        let replay = reply(&mut bob, &format!("CHATHISTORY LATEST {other} * 10")).await;
+        for got in [&live, &replay] {
+            let single = tag_names(got, ":single");
+            assert!(single.iter().eq(["bot", "msgid", "time"]), "{got}");
+            assert_eq!(tag_names(got, "draft/multiline"), single, "{got}");
+        }
+    }
+}
+
+/// Whoever is logged in to an account that another one takes the place of is
+/// logged out, and so has nothing of what goes by the name.
+#[tokio::test]
+async fn a_replaced_account_ends_its_logins_only() {
+    let ctx = test_context();
+    new_account(&ctx, "bob");
+    let mut old = Conn::spawn(ctx.clone(), 9777);
+    sasl_register_caps(&mut old, "bob", pw("pw"), "standard-replies").await;
+    let deliver = |record: &ferrixd::account::AccountRecord| {
+        let fields = record.encode_fields();
+        let server = &ctx.server;
+        assert!(server.apply_remote_account("bob", record.updated_ms, &fields));
+    };
+    // A change of the same account leaves the login alone.
+    let mut other = ctx.server.accounts.record("bob").unwrap();
+    other.updated_ms += 1;
+    deliver(&other);
+    // Another one of the name, registered at the very same time.
+    other.id = Some((u64::MAX >> 1) - 1);
+    deliver(&other);
+    old.expect(" 901 ").await;
+    let key = ctx.server.accounts.info("bob").unwrap().key;
+    let registered = ctx.server.register_channel_for("#other", ("bob", key));
+    assert_eq!(registered, Some(true));
+    let mut carol = Conn::spawn(ctx.clone(), 9778);
+    carol.register("carol").await;
+    carol.send("JOIN #other").await;
+    carol.expect(" 366 ").await;
+    old.send("JOIN #other").await;
+    let joined = old.expect(" 366 ").await;
+    assert!(!joined.contains("@bob"), "{joined}");
+    old.send("NICK guest").await;
+    old.expect("NICK").await;
+
+    // A login to the new one stays, also when its record comes once more.
+    let mut new = Conn::spawn(ctx.clone(), 9779);
+    sasl_register_caps(&mut new, "bob", pw("pw"), "standard-replies").await;
+    new.send("JOIN #other").await;
+    assert!(new.expect(" 366 ").await.contains("@bob"));
+    other.updated_ms += 1;
+    deliver(&other);
+    new.send("WHOIS bob").await;
+    assert!(new.expect(" 318 ").await.contains(" 330 "));
+}
+
+/// The changes in the next `obsidianirc/cmdslist` batch.
+async fn command_changes(conn: &mut Conn) -> Vec<String> {
+    let opened = conn.expect(" obsidianirc/cmdslist").await;
+    let opener = opened.lines().last().unwrap();
+    let (_, reference) = opener.split_once("BATCH +").unwrap();
+    let reference = reference.split(' ').next().unwrap().to_owned();
+    let batch = conn.expect(&format!("BATCH -{reference}")).await;
+    let tagged = format!("@batch={reference} :irc.test CMDSLIST ");
+    batch
+        .lines()
+        .take_while(|line| !line.contains("BATCH -"))
+        .flat_map(|line| {
+            assert!(line.len() <= 510, "{line}");
+            let list = line.strip_prefix(&tagged);
+            list.unwrap_or_else(|| panic!("{line}")).split(' ')
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_client_learns_which_commands_it_can_use() {
+    let ctx = context_with_config(
+        "[[operator_classes]]\nname = \"helper\"\nprivileges = [\"kill\", \"kline\"]\n\
+         [[operators]]\nname = \"root\"\npassword = \"pw\"\nclass = \"helper\"\n",
+    );
+    let mut c = Conn::spawn(ctx.clone(), 13501);
+    c.send("CAP REQ :batch obsidianirc/cmdslist labeled-response")
+        .await;
+    c.send("NICK cmds").await;
+    c.send("USER c 0 * :c").await;
+    c.send("CAP END").await;
+    let burst = c.expect(" 422 ").await;
+    assert!(!burst.contains("CMDSLIST"), "after the welcome: {burst}");
+    let all = command_changes(&mut c).await;
+    for name in ["+join", "+privmsg", "+oper", "+register", "+chathistory"] {
+        assert!(all.iter().any(|c| c == name), "{name} in {all:?}");
+    }
+    for name in [
+        "kill", "kline", "rehash", "call", "webpush", "pass", "users", "search", "token",
+    ] {
+        assert!(!all.contains(&format!("+{name}")), "{name} in {all:?}");
+    }
+
+    // The commands of the class appear and go away with the status. The
+    // answer to a labeled command does not contain them.
+    c.send("@label=up OPER root pw").await;
+    let answer = c.expect(" obsidianirc/cmdslist").await;
+    assert!(answer.contains("label=up"), "{answer}");
+    assert_eq!(
+        c.expect("CMDSLIST")
+            .await
+            .trim_end()
+            .split_once("CMDSLIST ")
+            .unwrap()
+            .1,
+        "+kill +kline +unkline"
+    );
+    c.send("MODE cmds -o").await;
+    assert_eq!(
+        command_changes(&mut c).await,
+        ["-kill", "-kline", "-unkline"]
+    );
+
+    // A runtime switch, and a reload of the configuration.
+    ctx.server.set_setting("calls", "on").unwrap();
+    assert_eq!(command_changes(&mut c).await, ["+call"]);
+    ctx.server.set_setting("registration", "off").unwrap();
+    assert_eq!(command_changes(&mut c).await, ["-register"]);
+    let more = parse_config("[e2ee]\nenabled = true\n").unwrap();
+    ctx.server.apply_config(&more).unwrap();
+    assert_eq!(command_changes(&mut c).await, ["+keys"]);
+    ctx.server.apply_config(&more).unwrap();
+    assert!(!c.sync().await.contains("CMDSLIST"), "nothing changed");
+
+    // Taken again after registration, the list starts anew.
+    reply(&mut c, "CAP REQ :-obsidianirc/cmdslist").await;
+    ctx.server.set_setting("calls", "off").unwrap();
+    assert!(!c.sync().await.contains("CMDSLIST"));
+    c.send("CAP REQ :obsidianirc/cmdslist").await;
+    let again = command_changes(&mut c).await;
+    assert!(again.contains(&"+join".to_owned()), "{again:?}");
+    assert!(!again.contains(&"+call".to_owned()), "{again:?}");
+
+    // Not without `batch`, which frames it.
+    let mut bare = Conn::spawn(ctx.clone(), 13502);
+    bare.register_caps("bare", "obsidianirc/cmdslist").await;
+    bare.expect(" 422 ").await;
+    assert!(!bare.sync().await.contains("CMDSLIST"));
+}
+
+#[tokio::test]
+async fn every_device_learns_about_an_operator_status() {
+    let ctx = context_with_config(
+        "[multiclient]\nenabled = true\n[[accounts]]\nname = \"ann\"\npassword = \"pw\"\n\
+         [[operators]]\nname = \"root\"\npassword = \"pw\"\n",
+    );
+    let caps = "batch obsidianirc/cmdslist";
+    let mut one = Conn::spawn(ctx.clone(), 13503);
+    sasl_register_caps(&mut one, "ann", "pw", caps).await;
+    command_changes(&mut one).await;
+    let mut two = Conn::spawn(ctx.clone(), 13504);
+    sasl_register_caps(&mut two, "ann", "pw", caps).await;
+    let all = command_changes(&mut two).await;
+    assert!(all.contains(&"+join".to_owned()), "{all:?}");
+    one.send("OPER root pw").await;
+    for conn in [&mut one, &mut two] {
+        let changes = command_changes(conn).await;
+        assert!(changes.contains(&"+die".to_owned()), "{changes:?}");
+    }
+}
+
+const TWO_DEVICES: &str =
+    "[multiclient]\nenabled = true\n[[accounts]]\nname = \"alice\"\npassword = \"pw\"\n";
+
+/// `alice` on two connections: one in the clear, one over TLS with a client
+/// certificate.
+async fn alice_on_two_devices(ctx: &ConnContext, caps: &str) -> (Conn, Conn) {
+    let mut one = Conn::spawn_from(ctx.clone(), "192.0.2.10:1", false);
+    sasl_register_caps(&mut one, "alice", "pw", caps).await;
+    let mut two = Conn::spawn_tls(
+        ctx.clone(),
+        "192.0.2.20:1",
+        Some("a1b2c3"),
+        true,
+        Some("X25519MLKEM768"),
+    );
+    sasl_register_caps(&mut two, "alice", "pw", caps).await;
+    one.sync().await;
+    two.sync().await;
+    (one, two)
+}
+
+/// `reply` with the references of its batches replaced by `B1`, `B2`, … in
+/// the order they were opened, the times left out (also how long a
+/// connection was idle: it is no longer 0 if a second begins meanwhile).
+fn named_batches(reply: &str) -> Vec<String> {
+    let mut text = reply.to_owned();
+    let mut opened = Vec::new();
+    for line in reply.lines() {
+        if let Some((_, rest)) = line.split_once(" BATCH +") {
+            opened.push(rest.split(' ').next().unwrap().to_owned());
+        }
+    }
+    for (i, reference) in opened.iter().enumerate() {
+        text = text.replace(reference, &format!("B{}", i + 1));
+    }
+    text.lines()
+        .filter(|line| !line.contains("PONG"))
+        .map(|line| {
+            let mut line = line.trim_end().replace(":irc.test ", "");
+            if line.contains(" 317 ") {
+                let mut words: Vec<&str> = line.split(' ').collect();
+                let idle: u64 = words[4].parse().expect("seconds");
+                assert!(idle < 60, "just now: {line}");
+                words[4] = "IDLE";
+                line = words.join(" ");
+            }
+            match line.split_once("obby.world/since=") {
+                Some((before, after)) => {
+                    let (time, after) = after.split_once([' ', ';']).unwrap();
+                    assert!(time.ends_with(".000Z") && time.len() == 24, "{time}");
+                    format!("{before}since {after}")
+                }
+                None => line,
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn keepalives_do_not_end_the_idle_time() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ctx = context_with_config(TWO_DEVICES);
+    let caps = "batch message-tags labeled-response obby.world/whois";
+    let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
+    let alice = ctx.server.find_client("alice").unwrap();
+    let conns = alice.connections();
+    alice.data.lock().last_active = 1;
+    for conn in &conns {
+        conn.last_command.store(1, Relaxed);
+    }
+    let active = || {
+        let used = conns.iter().filter(|c| c.last_command.load(Relaxed) > 1);
+        (alice.data.lock().last_active > 1, used.count())
+    };
+    one.send("PONG :irc.test").await;
+    one.send("ping :still here").await;
+    one.expect("still here").await;
+    assert_eq!(active(), (false, 0));
+    // Any other command does, on the device it comes from.
+    reply(&mut one, "MODE alice").await;
+    assert_eq!(active(), (true, 1));
+}
+
+#[tokio::test]
+async fn whois_shows_each_connection_in_its_own_batch() {
+    let caps = "batch message-tags labeled-response obby.world/whois";
+    let ctx = context_with_config(TWO_DEVICES);
+    let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
+    let own = named_batches(&reply(&mut one, "WHOIS alice").await);
+    let line = |text: &str| {
+        own.iter()
+            .position(|l| l.starts_with(text))
+            .unwrap_or_else(|| panic!("{text} in {own:#?}"))
+    };
+    assert_eq!(own[0], "BATCH +B1 obby.world/whois alice");
+    let order = [
+        line("@batch=B1 311 alice alice "),
+        line("@batch=B1;since ferrix.chat/this-connection BATCH +B2 obby.world/whois-session 1 2"),
+        line("@batch=B2 378 alice alice :is connecting from ~alice@192.0.2.10 192.0.2.10"),
+        line("@batch=B2 317 alice alice IDLE "),
+        line("@batch=B1 BATCH -B2"),
+        line("@batch=B1;since BATCH +B3 obby.world/whois-session 2 2"),
+        line("@batch=B3 378 alice alice :is connecting from ~alice@192.0.2.20 192.0.2.20"),
+        line("@batch=B3 671 alice alice :is using a secure connection (post-quantum"),
+        line("@batch=B3 276 alice alice :has client certificate fingerprint a1b2c3"),
+        line("@batch=B3 317 alice alice IDLE "),
+        line("@batch=B1 BATCH -B3"),
+        line("@batch=B1 318 alice alice "),
+        line("BATCH -B1"),
+    ];
+    assert!(order.is_sorted(), "{own:#?}");
+    assert_eq!(own.len() - 1, order[12], "nothing after it: {own:#?}");
+    // Once each, and not outside the sessions.
+    let count = |code: &str| own.iter().filter(|l| l.contains(code)).count();
+    assert_eq!(
+        [" 317 ", " 338 ", " 378 ", " 671 ", " 276 ", " 320 "].map(count),
+        [2, 0, 2, 1, 1, 0],
+        "{own:#?}"
+    );
+
+    // With a label: on the batch, which holds everything.
+    let labeled = reply(&mut one, "@label=w1 WHOIS alice").await;
+    let first = labeled.lines().next().unwrap();
+    assert!(
+        first.starts_with("@label=w1 :irc.test BATCH +")
+            && first.trim_end().ends_with(" obby.world/whois alice"),
+        "{labeled}"
+    );
+    assert_eq!(named_batches(&labeled)[1..], own[1..]);
+    // Several targets: a batch for each, unknown nicks included.
+    let both = named_batches(&reply(&mut one, "WHOIS alice,nobody").await);
+    assert!(both.contains(&"BATCH +B4 obby.world/whois nobody".to_owned()));
+    let end: Vec<&str> = both.iter().rev().take(4).map(String::as_str).collect();
+    assert_eq!(end[0], "BATCH -B4");
+    assert!(end[1].starts_with("@batch=B4 318 "), "{both:#?}");
+    assert!(end[2].starts_with("@batch=B4 401 "), "{both:#?}");
+}
+
+#[tokio::test]
+async fn whois_keeps_the_connections_of_others_private() {
+    let caps = "batch message-tags obby.world/whois";
+    let ctx = context_with_config(&format!("{TWO_DEVICES}{ROOT}"));
+    let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
+    let mut bob = client(&ctx, 13601, "bob", caps, &[]).await;
+    let seen = named_batches(&reply(&mut bob, "WHOIS alice").await);
+    let text = seen.join("\n");
+    assert!(
+        seen.contains(&"@batch=B1 320 bob alice :is connected from 2 sessions".to_owned()),
+        "{text}"
+    );
+    for secret in [
+        "whois-session",
+        " 378 ",
+        " 338 ",
+        " 276 ",
+        "a1b2c3",
+        "since",
+        "192.0.2.20",
+    ] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    assert_eq!(text.matches(" 317 ").count(), 1, "{text}");
+    // The number is not shown for one connection, nor when it is switched off.
+    assert!(!reply(&mut bob, "WHOIS bob").await.contains("sessions"));
+    let mut policy = ctx.server.multiclient_policy();
+    policy.whois_sessions = false;
+    ctx.server.set_multiclient_policy(policy);
+    assert!(!reply(&mut bob, "WHOIS alice").await.contains("sessions"));
+
+    // An operator who may see addresses gets the connections.
+    reply(&mut bob, "OPER root pw").await;
+    let seen = reply(&mut bob, "WHOIS alice").await;
+    assert_eq!(seen.matches("+").count(), 3, "{seen}");
+    assert!(seen.contains(" 378 bob alice :is connecting from ~alice@192.0.2.20 192.0.2.20"));
+    assert!(!seen.contains("this-connection"), "{seen}");
+
+    // Without the capability, or without `batch`, nothing changes.
+    for caps in ["batch message-tags", "message-tags obby.world/whois"] {
+        reply(&mut one, "CAP REQ :-batch -obby.world/whois").await;
+        reply(&mut one, &format!("CAP REQ :{caps}")).await;
+        let plain = reply(&mut one, "WHOIS alice").await;
+        assert!(plain.contains(" 338 alice alice ~alice@192.0.2.10 192.0.2.10 "));
+        for new in ["BATCH", " 378 ", " 276 ", "sessions"] {
+            assert!(!plain.contains(new), "{new} in {plain}");
+        }
+    }
+}
+
+/// A site for link previews: its answers by URL, and what was asked of it.
+type Asked = Arc<std::sync::Mutex<Vec<String>>>;
+
+fn serve_site(ctx: &ConnContext, delay_ms: u64) -> Asked {
+    let asked = Asked::default();
+    let seen = asked.clone();
+    let fetcher: ferrixd::preview::Fetcher = Arc::new(move |url: String, _, _| {
+        seen.lock().unwrap().push(url.clone());
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let page = |head: &str| (200, "text/html; charset=utf-8", head.as_bytes().to_vec());
+            let (status, kind, body) = match url.as_str() {
+                "https://site.test/article" => page(
+                    "<title>x</title><meta property=og:title content='An Article; really'>\
+                     <meta name=description content='What it says'>\
+                     <meta property=og:image content=/a.png>",
+                ),
+                "https://site.test/plain" => page("<title>Plain</title>"),
+                "https://site.test/a.png" => (200, "image/png", red_picture()),
+                "https://site.test/moved" => (302, "https://site.test/plain", vec![]),
+                "https://site.test/inward" => (302, "http://127.0.0.1/", vec![]),
+                "https://site.test/loop" => (302, "/loop", vec![]),
+                "https://site.test/file" => (200, "application/pdf", b"<title>x</title>".to_vec()),
+                _ => (404, "text/html", vec![]),
+            };
+            let header = if status == 302 {
+                "location"
+            } else {
+                "content-type"
+            };
+            Ok(ferrixd::netclient::Response {
+                status,
+                headers: vec![(header.to_owned(), kind.to_owned())],
+                body,
+            })
+        })
+    });
+    ctx.server
+        .previews
+        .replace_backends(fetcher, env!("CARGO_BIN_EXE_ferrixd").into());
+    asked
+}
+
+fn red_picture() -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(1000, 500, image::Rgb([255, 0, 0]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn preview_context(more: &str) -> ConnContext {
+    context_with_config(&format!("[link_previews]\nenabled = true\n{more}"))
+}
+
+const TAGGED: &str = "message-tags echo-message batch draft/chathistory draft/multiline";
+
+#[tokio::test]
+async fn a_link_gets_its_preview_after_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let images = dir.path().join("previews");
+    let ctx = preview_context(&format!(
+        "image_dir = \"{}\"\n[web]\nbind = \"127.0.0.1:0\"\npublic_url = \"https://chat.test\"\n",
+        images.display()
+    ));
+    let asked = serve_site(&ctx, 100);
+    let mut alice = client(&ctx, 13701, "alice", TAGGED, &["#c"]).await;
+    let mut old = client(&ctx, 13702, "old", "", &["#c"]).await;
+    alice
+        .send("PRIVMSG #c :look: https://site.test/article#part.")
+        .await;
+    let msgid = msgid_of(&alice.expect("look: https").await, "look: https");
+    let preview = alice.expect("link-preview-title").await;
+    let line = preview.lines().last().unwrap();
+    assert!(!preview.contains("PRIVMSG"), "the message came first");
+    assert!(line.contains(" :irc.test TAGMSG #c"), "{line}");
+    assert!(line.contains(&format!("+reply={msgid};")), "{line}");
+    assert!(
+        line.contains(r"obsidianirc/link-preview-title=An\sArticle\:\sreally;"),
+        "{line}"
+    );
+    assert!(
+        line.contains(r"obsidianirc/link-preview-snippet=What\sit\ssays;"),
+        "{line}"
+    );
+    let (_, picture) = line
+        .split_once("link-preview-meta=https://chat.test/previews/")
+        .unwrap_or_else(|| panic!("{line}"));
+    let picture = picture.split([';', ' ']).next().unwrap();
+    // The stored picture is a small JPEG, whatever the site had.
+    let stored = ctx.server.previews.picture(picture).await.unwrap();
+    assert!(stored.starts_with(&[0xff, 0xd8, 0xff]) && stored.len() < 20_000);
+    assert!(ctx.server.previews.picture("../Cargo.toml").await.is_none());
+
+    // The history has it with its message, also without event-playback.
+    let history = reply(&mut alice, "CHATHISTORY LATEST #c * 1").await;
+    assert!(
+        history.contains("look: https") && history.contains("link-preview-title=An"),
+        "{history}"
+    );
+    // Who cannot read tags gets the message only.
+    let plain = old.sync().await;
+    assert!(
+        plain.contains("look: https") && !plain.contains("TAGMSG"),
+        "{plain}"
+    );
+
+    // The same link again, in the last line of a batch: not read again.
+    for line in [
+        "BATCH +m draft/multiline #c",
+        "@batch=m PRIVMSG #c :first",
+        "@batch=m PRIVMSG #c :https://site.test/article",
+        "BATCH -m",
+    ] {
+        alice.send(line).await;
+    }
+    let again = alice.expect("link-preview-title").await;
+    let batch = again.lines().find(|l| l.contains("BATCH +")).unwrap();
+    let (_, id) = batch.split_once("msgid=").unwrap();
+    let id = id.split([';', ' ']).next().unwrap();
+    assert!(again.contains(&format!("+reply={id};")), "{again}");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["https://site.test/article", "https://site.test/a.png"]
+    );
+}
+
+#[tokio::test]
+async fn previews_are_only_made_where_they_are_wanted() {
+    let ctx = preview_context("per_minute = 100\n");
+    let asked = serve_site(&ctx, 0);
+    let mut alice = client(&ctx, 13711, "alice", TAGGED, &["#c"]).await;
+    let mut bob = client(&ctx, 13712, "bob", TAGGED, &["#c"]).await;
+    let link = "https://site.test/plain";
+    for line in [
+        format!("PRIVMSG bob :{link}"),
+        format!("NOTICE #c :{link}"),
+        format!("PRIVMSG @#c :{link}"),
+        format!("@+obby.world/e2ee=x PRIVMSG #c :{link}"),
+        "PRIVMSG #c :http://site.test/plain https://site.test:8080/".to_owned(),
+    ] {
+        reply(&mut alice, &line).await;
+    }
+    // An operator of the channel switches them off.
+    reply(&mut bob, "MODE #c +W").await;
+    assert!(reply(&mut alice, "MODE #c +W").await.contains("MODE #c +W"));
+    reply(&mut alice, &format!("PRIVMSG #c :{link}")).await;
+    assert!(reply(&mut alice, "MODE #c -W").await.contains("MODE #c -W"));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+
+    // Redirects are followed, but not to other addresses, nor for ever.
+    for path in ["inward", "loop", "file", "gone", "moved"] {
+        alice
+            .send(&format!("PRIVMSG #c :https://site.test/{path}"))
+            .await;
+    }
+    let seen = alice.expect("link-preview-title").await;
+    assert!(seen.contains("link-preview-title=Plain;"), "{seen}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let rest = alice.sync().await;
+    assert!(!rest.contains("link-preview"), "{rest}");
+    let asked = asked.lock().unwrap();
+    let count = |path: &str| asked.iter().filter(|url| url.ends_with(path)).count();
+    assert_eq!(
+        ["/inward", "/loop", "/file", "/plain"].map(count),
+        [1, 4, 1, 1]
+    );
+    assert!(
+        !asked.iter().any(|url| url.contains("127.0.0.1")),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_message_gets_no_preview() {
+    let ctx = preview_context("");
+    let asked = serve_site(&ctx, 400);
+    let mut alice = client(
+        &ctx,
+        13721,
+        "alice",
+        &format!("{TAGGED} draft/message-redaction"),
+        &["#c"],
+    )
+    .await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    let msgid = msgid_of(&alice.expect("site.test/plain").await, "site.test/plain");
+    assert!(
+        reply(&mut alice, &format!("REDACT #c {msgid}"))
+            .await
+            .contains("REDACT")
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+    assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
+}
+
+/// The message is gone before the page is even asked for, and its preview does
+/// not outlive it in the history.
+#[tokio::test]
+async fn neither_a_quick_nor_a_late_deletion_leaves_a_preview() {
+    let ctx = preview_context("");
+    serve_site(&ctx, 0);
+    let mut alice = client(&ctx, 13722, "alice", TAGGED, &["#c"]).await;
+    let channel = ctx.server.find_channel("#c").unwrap();
+    ctx.server.history.redact_all("#c", "quick");
+    ctx.server
+        .preview_link(&channel, "quick", "https://site.test/plain", "alice");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    let msgid = msgid_of(&alice.expect("site.test/plain").await, "site.test/plain");
+    alice.expect("link-preview-title").await;
+    let previews = || {
+        let stored = ctx.server.history.view("#c", true);
+        let previews = stored.iter().filter(|m| m.text.contains("link-preview"));
+        previews.count()
+    };
+    assert_eq!(previews(), 1);
+    reply(&mut alice, &format!("REDACT #c {msgid}")).await;
+    assert_eq!(previews(), 0);
+}
+
+/// Deleted on one server while the preview comes from another.
+#[tokio::test]
+async fn a_preview_from_another_server_does_not_follow_a_deletion() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("late-preview").await;
+    let mut alice = client(&hub_ctx, 13725, "alice", TAGGED, &["#c"]).await;
+    let mut dora = client(&leaf_ctx, 13726, "dora", TAGGED, &["#c"]).await;
+    alice.expect(":dora!").await;
+    leaf.server.history.redact_all("#c", "gone");
+    for msgid in ["gone", "kept"] {
+        let tags = format!("+reply={msgid};obsidianirc/link-preview-title=T{msgid}");
+        hub.server.relay_tagmsg(
+            "hub.test",
+            "#c",
+            &tags,
+            None,
+            Some((&format!("p-{msgid}"), 1)),
+        );
+    }
+    let seen = dora.expect("=Tkept").await;
+    assert!(!seen.contains("=Tgone"), "{seen}");
+    let stored = leaf.server.history.view("#c", true);
+    let has = |text: &str| stored.iter().any(|m| m.text.contains(text));
+    assert!(has("=Tkept") && !has("=Tgone"));
+}
+
+/// A deletion that has begun is done before the preview is decided on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_waits_for_a_deletion() {
+    let ctx = preview_context("");
+    let asked = serve_site(&ctx, 400);
+    let mut alice = client(&ctx, 13723, "alice", TAGGED, &["#c"]).await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    let msgid = msgid_of(&alice.expect("site.test/plain").await, "site.test/plain");
+    {
+        let _order = ctx.server.history_order("#c");
+        // The page is read meanwhile.
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let stored = ctx.server.history.view("#c", true);
+        assert!(!stored.iter().any(|m| m.text.contains("link-preview")));
+        ctx.server.history.redact("#c", &msgid).unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+    assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
+}
+
+/// Previews were turned off (`REHASH`) while the page was being read.
+#[tokio::test]
+async fn no_preview_comes_after_they_were_turned_off() {
+    let ctx = preview_context("");
+    let asked = serve_site(&ctx, 400);
+    let mut alice = client(&ctx, 13722, "alice", TAGGED, &["#c"]).await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    alice.expect("site.test/plain").await;
+    ctx.server
+        .previews
+        .set_config(Default::default(), None, Vec::new());
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!alice.sync().await.contains("link-preview"));
+    assert_eq!(asked.lock().unwrap().len(), 1, "it was being read");
+}
+
+#[tokio::test]
+async fn clients_cannot_make_previews() {
+    let ctx = preview_context("");
+    let mut alice = client(&ctx, 13731, "alice", TAGGED, &["#c"]).await;
+    let mut bob = client(&ctx, 13732, "bob", TAGGED, &["#c"]).await;
+    let fake = "obsidianirc/link-preview-title=Fake;obsidianirc/link-preview-snippet=x;obsidianirc/link-preview-meta=https://evil.test/";
+    alice.send(&format!("@+reply=x;{fake} TAGMSG #c")).await;
+    alice.send(&format!("@{fake} PRIVMSG #c :hello")).await;
+    alice.send(&format!("@+reply=x;{fake} TAGMSG bob")).await;
+    alice.sync().await;
+    let seen = bob.sync().await;
+    assert!(
+        seen.contains("hello") && seen.contains("+reply=x"),
+        "{seen}"
+    );
+    assert!(!seen.contains("link-preview"), "{seen}");
+}
+
+#[tokio::test]
+async fn one_server_of_a_network_makes_the_preview() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("previews").await;
+    let on = ferrixd::config::LinkPreviewConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    hub.server.previews.set_config(on.clone(), None, Vec::new());
+    leaf.server.previews.set_config(on, None, Vec::new());
+    let (here, there) = (serve_site(&hub_ctx, 0), serve_site(&leaf_ctx, 0));
+    let mut alice = client(&hub_ctx, 13741, "alice", TAGGED, &["#c"]).await;
+    let mut dora = client(&leaf_ctx, 13742, "dora", TAGGED, &["#c"]).await;
+    alice.expect(":dora!").await;
+    alice.send("PRIVMSG #c :https://site.test/plain").await;
+    let msgid = msgid_of(&dora.expect("site.test/plain").await, "site.test/plain");
+    let seen = dora.expect("link-preview-title=Plain").await;
+    let line = seen.lines().last().unwrap();
+    assert!(line.contains(" :hub.test TAGMSG #c"), "{line}");
+    assert!(line.contains(&format!("+reply={msgid};")), "{line}");
+    assert_eq!(here.lock().unwrap().len(), 1);
+    assert!(there.lock().unwrap().is_empty());
+    let history = reply(&mut dora, "CHATHISTORY LATEST #c * 1").await;
+    assert!(history.contains("link-preview-title=Plain"), "{history}");
+
+    // The tags of a user on a server that lets them through are taken off.
+    let mask = hub.server.find_client("alice").unwrap().hostmask();
+    let fake = "obsidianirc/link-preview-title=Fake";
+    for tags in [fake.to_owned(), format!("+reply=x;{fake}")] {
+        let source = mask.as_str();
+        hub.server.relay_tagmsg(source, "#c", &tags, None, None);
+        hub.server.relay_channel_message(
+            source,
+            "#c",
+            false,
+            None,
+            None,
+            Some(tags),
+            "forged",
+            None,
+        );
+    }
+    dora.expect("forged").await;
+    let seen = dora.expect("forged").await;
+    assert!(seen.contains("+reply=x"), "{seen}");
+    assert!(!seen.contains("Fake"), "{seen}");
+}
+
+/// `+M`: everybody may join and read, but who has no account speaks only with
+/// voice or as an operator.
+#[tokio::test]
+async fn an_account_can_be_needed_to_speak() {
+    let ctx = test_context_with_account("bob", pw("secret"));
+    ctx.server
+        .accounts
+        .set_password("eve", pw("secret"))
+        .unwrap();
+    let caps = "batch draft/multiline message-tags draft/named-modes";
+    // (An operator needs no account.)
+    let mut op = client(&ctx, 13800, "opal", caps, &["#c"]).await;
+    let changed = reply(&mut op, "PROP #c +obsidianirc/regonlyspeak").await;
+    assert!(
+        changed.contains(" PROP #c +obsidianirc/regonlyspeak\r\n"),
+        "{changed}"
+    );
+    let modes = reply(&mut op, "MODE #c").await;
+    assert!(modes.contains(" 324 opal #c +Mnt"), "{modes}");
+
+    let mut bob = Conn::spawn(ctx.clone(), 13801);
+    sasl_register_caps(&mut bob, "bob", pw("secret"), "message-tags").await;
+    assert!(reply(&mut bob, "JOIN #c").await.contains(" 366 "));
+    let mut eve = client(&ctx, 13802, "eve", &format!("{caps} sasl"), &["#c"]).await;
+    op.sync().await;
+
+    // Reading works, every way of speaking does not.
+    for conn in [&mut op, &mut bob] {
+        assert!(!reply(conn, "PRIVMSG #c :welcome").await.contains(" 404 "));
+    }
+    assert_eq!(eve.sync().await.matches(":welcome").count(), 2);
+    op.sync().await;
+    for line in [
+        "PRIVMSG #c :hi",
+        "PRIVMSG @#c :hi",
+        "PRIVMSG #c :\x01ACTION hi\x01",
+        "@+typing=active TAGMSG #c",
+    ] {
+        let refused = reply(&mut eve, line).await;
+        assert!(
+            refused.contains(" 404 eve #c :Cannot send to channel (+M: you need an account)"),
+            "{line}: {refused}"
+        );
+    }
+    eve.send("BATCH +1 draft/multiline #c").await;
+    eve.send("@batch=1 PRIVMSG #c :hi").await;
+    eve.send("BATCH -1").await;
+    assert_eq!(eve.sync().await.matches(" 404 ").count(), 1);
+    // (Nothing answers a NOTICE.)
+    assert!(!reply(&mut eve, "NOTICE #c :hi").await.contains(" 404 "));
+    let seen = op.sync().await;
+    assert!(!seen.contains("hi"), "{seen}");
+
+    // Voice and op each lift it, as long as they last.
+    for rank in ['v', 'o'] {
+        reply(&mut op, &format!("MODE #c +{rank} eve")).await;
+        assert!(!reply(&mut eve, "PRIVMSG #c :now").await.contains(" 404 "));
+        assert!(op.sync().await.contains("PRIVMSG #c :now"), "{rank}");
+        reply(&mut op, &format!("MODE #c -{rank} eve")).await;
+        assert!(reply(&mut eve, "PRIVMSG #c :now").await.contains(" 404 "));
+    }
+    // It takes nothing away from the other rules.
+    reply(&mut op, "MODE #c +m").await;
+    let refused = reply(&mut bob, "PRIVMSG #c :hi").await;
+    assert!(refused.contains(" 404 bob #c :Cannot send to channel (+m)"));
+    reply(&mut op, "MODE #c -m+b ~a:bob").await;
+    let refused = reply(&mut bob, "PRIVMSG #c :hi").await;
+    assert!(refused.contains(" 404 bob #c :Cannot send to channel (+b)"));
+
+    // From the login on, without joining again.
+    sasl_as(&mut eve, "eve", pw("secret")).await;
+    assert!(!reply(&mut eve, "PRIVMSG #c :hi").await.contains(" 404 "));
+
+    // Outside of a channel without `+n`, too.
+    reply(&mut op, "MODE #c -n").await;
+    let mut dan = client(&ctx, 13803, "dan", "", &[]).await;
+    assert!(reply(&mut dan, "PRIVMSG #c :hi").await.contains(" 404 "));
+    reply(&mut eve, "PART #c").await;
+    assert!(!reply(&mut eve, "PRIVMSG #c :hi").await.contains(" 404 "));
+    reply(&mut op, "MODE #c -M").await;
+    assert!(!reply(&mut dan, "PRIVMSG #c :hi").await.contains(" 404 "));
+}
+
+/// Who may not speak under `+M` starts no call, and only listens in one.
+#[tokio::test]
+async fn who_needs_an_account_to_speak_listens_in_calls() {
+    let ctx = group_calls_context();
+    let mut config = ctx.server.calls.config();
+    config.start_level = ferrixd::config::ChannelLevel::Member;
+    config.require_account = false;
+    ctx.server.calls.set_config(config);
+    let caps = "message-tags standard-replies ferrix.chat/calls";
+    let mut op = client(&ctx, 13804, "opal", caps, &["#room"]).await;
+    reply(&mut op, "MODE #room +M").await;
+    let mut alice = Conn::spawn(ctx.clone(), 13805);
+    tagged_login(&mut alice, "alice").await;
+    reply(&mut alice, "JOIN #room").await;
+    let mut eve = client(&ctx, 13806, "eve", caps, &["#room"]).await;
+    let refused = reply(&mut eve, "CALL START #room").await;
+    assert!(refused.contains("FAIL CALL NOT_PERMITTED"), "{refused}");
+
+    alice.send("CALL START #room").await;
+    let started = eve.expect("CALL STARTED #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    let mut joins = async |conn: &mut Conn, nick: &str| {
+        conn.send(&format!("CALL JOIN {id}")).await;
+        conn.expect("CALL JOINED").await;
+        let event = alice.expect(&format!("{nick} JOIN")).await;
+        event.lines().last().unwrap().to_owned()
+    };
+    let line = joins(&mut eve, "eve").await;
+    assert!(line.contains("muted=yes"), "{line}");
+    let line = joins(&mut op, "opal").await;
+    assert!(line.contains("muted=no"), "{line}");
+}
+
+/// `+c`: a message with a color code is refused, with an answer also to a
+/// `NOTICE`. Other formatting is not affected.
+#[tokio::test]
+async fn a_channel_can_refuse_colors() {
+    let ctx = test_context();
+    let caps = "batch draft/multiline message-tags draft/named-modes";
+    let mut op = client(&ctx, 13810, "opal", caps, &["#c"]).await;
+    let mut bob = client(&ctx, 13811, "bob", caps, &["#c", "#other"]).await;
+    let changed = reply(&mut op, "PROP #c +obsidianirc/nocolor").await;
+    assert!(
+        changed.contains(" PROP #c +obsidianirc/nocolor\r\n"),
+        "{changed}"
+    );
+    bob.sync().await;
+
+    let refusal =
+        |nick: &str| format!(" 404 {nick} #c :Cannot send to channel (+c: no color codes)");
+    for command in ["PRIVMSG #c", "NOTICE #c", "PRIVMSG @#c", "NOTICE @#c"] {
+        for text in [
+            "\x0304red",
+            "red at the \x034,12end",
+            "\x04ff0000exactly red",
+            "\x03",
+            "\x02bold\x02 and \x0304red",
+            "\x01ACTION is \x0304red\x01",
+        ] {
+            let refused = reply(&mut bob, &format!("{command} :{text}")).await;
+            assert_eq!(refused.matches(&refusal("bob")).count(), 1, "{refused}");
+        }
+        // Behind the first line of a batch. The whole batch is refused, once.
+        let (verb, target) = command.split_once(' ').unwrap();
+        bob.send(&format!("BATCH +1 draft/multiline {target}"))
+            .await;
+        bob.send(&format!("@batch=1 {verb} {target} :plain")).await;
+        bob.send(&format!("@batch=1 {verb} {target} :\x0304red"))
+            .await;
+        bob.send("BATCH -1").await;
+        let refused = bob.sync().await;
+        assert_eq!(refused.matches(&refusal("bob")).count(), 1, "{refused}");
+    }
+    let seen = op.sync().await;
+    assert!(!seen.contains("bob"), "{seen}");
+    // An operator is held to it, too.
+    let refused = reply(&mut op, "PRIVMSG #c :\x0304red").await;
+    assert!(refused.contains(&refusal("opal")), "{refused}");
+
+    // Bold, italic, underline, strikethrough, fixed width, reverse, reset;
+    // and a color that is only named.
+    for text in [
+        "plain",
+        "\x02b\x02 \x1di\x1d \x1fu\x1f \x1es\x1e \x11m\x11 \x16r\x16 \x0f.",
+        "^C04 \\x0304 #ff0000",
+    ] {
+        for command in ["PRIVMSG", "NOTICE"] {
+            let answer = reply(&mut bob, &format!("{command} #c :{text}")).await;
+            assert!(!answer.contains(" 404 "), "{answer}");
+            let seen = op.sync().await;
+            assert!(
+                seen.contains(&format!("{command} #c :{text}\r\n")),
+                "{seen}"
+            );
+        }
+    }
+    // Only in this channel, and only as long as it is set.
+    for line in ["PRIVMSG #other :\x0304red", "PRIVMSG opal :\x0304red"] {
+        assert!(!reply(&mut bob, line).await.contains(" 404 "), "{line}");
+    }
+    // Another reason still answers no NOTICE.
+    reply(&mut op, "MODE #c +m").await;
+    let answer = reply(&mut bob, "NOTICE #c :\x0304red").await;
+    assert!(!answer.contains(" 404 "), "{answer}");
+    reply(&mut op, "MODE #c -mc").await;
+    let answer = reply(&mut bob, "PRIVMSG #c :\x0304red").await;
+    assert!(!answer.contains(" 404 "), "{answer}");
+    op.expect("PRIVMSG #c :\x0304red").await;
+}
+
+/// What the server cannot read it does not judge, whatever stands in the text
+/// next to it, which nobody gets.
+#[tokio::test]
+async fn no_colors_lets_encrypted_messages_through() {
+    let ctx = calls_context(60);
+    let mut a = sealed_login(&ctx, 13812, "alice", "phone").await;
+    let mut b = sealed_login(&ctx, 13813, "bob", "phone").await;
+    reply(&mut a, "JOIN #room").await;
+    reply(&mut b, "JOIN #room").await;
+    reply(&mut a, "MODE #room +c").await;
+    let sealed = ciphertext("room");
+    b.send(&format!(
+        "@+ferrix.chat/e2ee={sealed} PRIVMSG #room :\x0304red"
+    ))
+    .await;
+    let got = a.expect("PRIVMSG #room").await;
+    assert!(got.contains(&sealed) && !got.contains('\x03'), "{got}");
+}
+
+/// `+R`: private messages only from people with an account, and from
+/// operators. Whoever is refused is told so, also after a `NOTICE`.
+#[tokio::test]
+async fn private_messages_can_need_an_account() {
+    let ctx = test_context_with_oper("root", pw("pw"));
+    for account in ["bob", "eve"] {
+        ctx.server.accounts.set_password(account, pw("pw")).unwrap();
+    }
+    let caps = "batch draft/multiline message-tags echo-message draft/chathistory";
+    let named = format!("{caps} draft/named-modes");
+    let mut zed = client(&ctx, 13820, "zed", &named, &["#c"]).await;
+    let changed = reply(&mut zed, "PROP zed +obsidianirc/regonlymsg").await;
+    assert!(
+        changed.contains(" PROP zed +obsidianirc/regonlymsg\r\n"),
+        "{changed}"
+    );
+    assert!(
+        reply(&mut zed, "MODE zed")
+            .await
+            .contains(" 221 zed +R\r\n")
+    );
+    // Setting it again changes nothing.
+    assert!(!reply(&mut zed, "MODE zed +R").await.contains("zed +"));
+
+    let mut eve = client(&ctx, 13821, "eve", &format!("{caps} sasl"), &["#c"]).await;
+    zed.sync().await;
+    let refusal = " 486 eve zed :You need an account to send private messages to this user\r\n";
+    for line in [
+        "PRIVMSG zed :psst",
+        "NOTICE zed :psst",
+        "PRIVMSG ZED :\x01VERSION\x01",
+        "@+typing=active TAGMSG zed",
+        "@+draft/react=x;+draft/reply=m1 TAGMSG zed",
+    ] {
+        let refused = reply(&mut eve, line).await;
+        let refusal = refusal.replace("zed", if line.contains("ZED") { "ZED" } else { "zed" });
+        assert_eq!(refused.matches(&refusal).count(), 1, "{line}: {refused}");
+        assert!(!refused.contains(":eve!"), "{line}: {refused}");
+    }
+    for verb in ["PRIVMSG", "NOTICE"] {
+        eve.send("BATCH +1 draft/multiline zed").await;
+        eve.send(&format!("@batch=1 {verb} zed :psst")).await;
+        eve.send(&format!("@batch=1 {verb} zed :hey")).await;
+        eve.send("BATCH -1").await;
+        let refused = eve.sync().await;
+        assert_eq!(refused.matches(refusal).count(), 1, "{refused}");
+        assert!(!refused.contains(":eve!"), "{refused}");
+    }
+    let seen = zed.sync().await;
+    assert!(!seen.contains(":eve!"), "{seen}");
+    // Nor is it in what either of them reads later.
+    for (conn, other) in [(&mut zed, "eve"), (&mut eve, "zed")] {
+        let old = reply(conn, &format!("CHATHISTORY LATEST {other} * 10")).await;
+        assert!(!old.contains("psst") && !old.contains("hey"), "{old}");
+    }
+
+    // Channels are not private messages, and an invitation is none either.
+    assert!(!reply(&mut eve, "PRIVMSG #c :hello").await.contains(" 486 "));
+    zed.expect("PRIVMSG #c :hello").await;
+    // Zed can write to a guest, who still cannot answer.
+    reply(&mut zed, "PRIVMSG eve :hello").await;
+    eve.expect("PRIVMSG eve :hello").await;
+    assert!(reply(&mut eve, "PRIVMSG zed :hi").await.contains(refusal));
+    // To oneself, without an account.
+    reply(&mut eve, "MODE eve +R").await;
+    let note = reply(&mut eve, "PRIVMSG eve :a note").await;
+    assert!(
+        note.contains("PRIVMSG eve :a note") && !note.contains(" 486 "),
+        "{note}"
+    );
+
+    // With an account; as an operator, for as long as one is it.
+    let mut bob = Conn::spawn(ctx.clone(), 13822);
+    sasl_register_caps(&mut bob, "bob", pw("pw"), caps).await;
+    let mut root = client(&ctx, 13823, "rooty", caps, &[]).await;
+    reply(&mut root, &format!("OPER root {}", pw("pw"))).await;
+    for (conn, nick) in [(&mut bob, "bob"), (&mut root, "rooty")] {
+        for line in ["PRIVMSG zed :hi", "@+typing=active TAGMSG zed"] {
+            assert!(!reply(conn, line).await.contains(" 486 "), "{nick}");
+            let command = line.rsplit_once(" zed").unwrap().0;
+            let command = command.rsplit(' ').next().unwrap();
+            zed.expect(&format!(":{nick}!~{nick}@127.0.0.1 {command} zed"))
+                .await;
+        }
+    }
+    reply(&mut root, "MODE rooty -o").await;
+    assert!(reply(&mut root, "PRIVMSG zed :hi").await.contains(" 486 "));
+    // From the login on.
+    sasl_as(&mut eve, "eve", pw("pw")).await;
+    assert!(!reply(&mut eve, "PRIVMSG zed :hi").await.contains(" 486 "));
+    zed.expect("PRIVMSG zed :hi").await;
+    // And everybody without the mode.
+    reply(&mut zed, "MODE zed -R").await;
+    assert!(reply(&mut zed, "MODE zed").await.contains(" 221 zed +\r\n"));
+    assert!(!reply(&mut root, "PRIVMSG zed :hi").await.contains(" 486 "));
+}
+
+/// A service and the bot of a plugin have no account, but belong to the
+/// server: `+R` does not hold them back.
+#[tokio::test]
+async fn services_and_plugin_bots_reach_who_wants_accounts_only() {
+    // Answers a private message to its bot.
+    let wat = r#"(module
+      (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "{\22target\22:\22zed\22,\22text\22:\22beep\22}")
+      (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+      (func (export "ferrix_on_bot_message") (param i32 i32) (result i32)
+        (call $say (i32.const 0) (i32.const 30))))"#;
+    let ctx = context_with_service();
+    ctx.server.attach_plugins(plugin_host("guard", wat));
+    let world: std::sync::Arc<dyn ferrixd::plugin::WorldView> = ctx.server.clone();
+    ctx.server
+        .plugins()
+        .unwrap()
+        .set_world(std::sync::Arc::downgrade(&world));
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "guard",
+        &ferrixd::config::BotConfig {
+            nick: "warden".to_owned(),
+            realname: "Guard".to_owned(),
+            channels: Vec::new(),
+            reconnect: false,
+            offered_in: Vec::new(),
+        },
+    );
+    wait_for("the bot", || {
+        ctx.server.bots.is_up("guard") && ctx.server.find_client("warden").is_some()
+    })
+    .await;
+    let mut zed = client(&ctx, 13824, "zed", "", &[]).await;
+    reply(&mut zed, "MODE zed +R").await;
+    zed.send("PRIVMSG warden :hello").await;
+    let answer = zed.expect("beep").await;
+    assert!(answer.contains(":warden!"), "{answer}");
+    let mut stats = Conn::spawn(ctx.clone(), 13825);
+    stats.send("PASS svcpw").await;
+    stats.send("SERVICE stats * * 0 0 :Statistics").await;
+    stats.expect(" 383 ").await;
+    stats.send("NOTICE zed :up 3 days").await;
+    zed.expect("up 3 days").await;
+}
+
+/// `+R` holds back calls as well, also where guests may call. Who has the
+/// mode can still call a guest.
+#[tokio::test]
+async fn guests_do_not_ring_who_wants_accounts_only() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("regonly").await;
+    for node in [&hub, &leaf] {
+        let mut config = node.server.calls.config();
+        config.require_account = false;
+        config.start_level = ferrixd::config::ChannelLevel::Member;
+        node.server.calls.set_config(config);
+    }
+    let caps = "message-tags standard-replies ferrix.chat/calls";
+    let mut zed = client(&hub_ctx, 13826, "zed", caps, &["#room"]).await;
+    reply(&mut zed, "MODE zed +R").await;
+    let mut near = client(&hub_ctx, 13827, "near", caps, &["#room"]).await;
+    let mut far = client(&leaf_ctx, 13828, "far", caps, &["#room"]).await;
+    wait_for("the leaf to know the mode", || {
+        leaf.server
+            .find_remote_user("zed")
+            .is_some_and(|u| u.only_accounts)
+            && hub.server.find_remote_user("far").is_some()
+    })
+    .await;
+    let frame = |kind: &str, id: &str, to: &str| {
+        format!(
+            "@+ferrix.chat/call={kind};+ferrix.chat/call-id={id};+ferrix.chat/call-data=eA TAGMSG {to}"
+        )
+    };
+    for (conn, id) in [(&mut near, "n1"), (&mut far, "f1")] {
+        let refused = reply(conn, &frame("offer", id, "zed")).await;
+        assert!(
+            refused.contains(&format!("FAIL TAGMSG ACCOUNT_REQUIRED zed {id} ")),
+            "{refused}"
+        );
+    }
+    // Into a call of the channel.
+    let started = reply(&mut near, "CALL START #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    let refused = reply(&mut near, &format!("CALL INVITE {id} zed")).await;
+    assert!(
+        refused.contains("FAIL CALL ACCOUNT_REQUIRED INVITE"),
+        "{refused}"
+    );
+    wait_for("the leaf to know the call", || {
+        leaf.server.calls.group(&id).is_some()
+    })
+    .await;
+    far.send(&format!("CALL JOIN {id}")).await;
+    far.expect("CALL JOINED").await;
+    let refused = reply(&mut far, &format!("CALL INVITE {id} zed")).await;
+    assert!(
+        refused.contains("FAIL CALL ACCOUNT_REQUIRED INVITE"),
+        "{refused}"
+    );
+    let seen = zed.sync().await;
+    assert!(
+        !seen.contains("call=offer") && !seen.contains("CALL INVITE"),
+        "{seen}"
+    );
+
+    // The answer of a guest is part of a call that zed made.
+    for (conn, nick, id) in [(&mut near, "near", "z1"), (&mut far, "far", "z2")] {
+        zed.send(&frame("offer", id, nick)).await;
+        conn.expect(&format!("call-id={id}")).await;
+        conn.send(&frame("answer", id, "zed")).await;
+        let answer = zed.expect("+ferrix.chat/call=answer").await;
+        assert!(answer.contains(&format!("call-id={id}")), "{answer}");
+        zed.send(&frame("hangup", id, nick)).await;
+        conn.expect("+ferrix.chat/call=hangup").await;
+    }
+
+    // A call that rang before the mode goes on: it can be hung up.
+    let leaf = &leaf;
+    let far_knows = |only_accounts: bool| {
+        wait_for("the leaf to know the mode", move || {
+            let zed = leaf.server.find_remote_user("zed");
+            zed.is_some_and(|u| u.only_accounts == only_accounts)
+        })
+    };
+    reply(&mut zed, "MODE zed -R").await;
+    far_knows(false).await;
+    for (conn, id) in [(&mut near, "n2"), (&mut far, "f2")] {
+        conn.send(&frame("offer", id, "zed")).await;
+        zed.expect(&format!("call-id={id}")).await;
+    }
+    reply(&mut zed, "MODE zed +R").await;
+    far_knows(true).await;
+    for (conn, id) in [(&mut near, "n2"), (&mut far, "f2")] {
+        conn.send(&frame("hangup", id, "zed")).await;
+        let end = zed.expect("+ferrix.chat/call=hangup").await;
+        assert!(end.contains(&format!("call-id={id}")), "{end}");
+    }
+    // A call that only the other server knows, as after a restart of this one.
+    let sent = reply(&mut far, &frame("candidate", "old1", "zed")).await;
+    assert!(!sent.contains(" 486 ") && !sent.contains("FAIL"), "{sent}");
+}
+
+/// How the list of a channel shows `mask` with an end in `secs` seconds. A
+/// client can set it like this, too.
+fn ends_in(secs: u64, mask: &str) -> String {
+    ferrixd::timedban::with_end(ferrixd::state::now_unix() + secs, mask)
+}
+
+/// The masks in the ban list (or, with `e` or `I`, another) of a channel.
+async fn list_masks(conn: &mut Conn, channel: &str, list: char) -> Vec<String> {
+    let number = match list {
+        'b' => " 367 ",
+        'e' => " 348 ",
+        _ => " 346 ",
+    };
+    reply(conn, &format!("MODE {channel} {list}"))
+        .await
+        .lines()
+        .filter(|l| l.contains(number))
+        .map(|l| l.split(' ').nth(4).unwrap().to_owned())
+        .collect()
+}
+
+/// Bans, mutes and exceptions that end: the server takes them away and says
+/// so, and none counts for a moment longer.
+#[tokio::test]
+async fn bans_can_end_by_themselves() {
+    let ctx = test_context();
+    let mut op = client(&ctx, 13830, "opal", "", &["#c"]).await;
+    let mut bob = client(&ctx, 13831, "bob", "", &["#c"]).await;
+    op.sync().await;
+
+    // Minutes become the time of the end, for whoever sees it.
+    let set = reply(&mut op, "MODE #c +b ~t:60:evil.example").await;
+    let bans = list_masks(&mut bob, "#c", 'b').await;
+    assert!(
+        set.contains(&format!("MODE #c +b {}\r\n", bans[0])),
+        "{set}"
+    );
+    let (end, mask) = ferrixd::timedban::split(&bans[0]).unwrap();
+    assert_eq!(mask, "*!*@evil.example");
+    let hour = ferrixd::state::now_unix() + 3600;
+    assert!((hour - 10..=hour).contains(&end), "{end}");
+    for lift in ["evil.example", "~t:5:evil.example", bans[0].as_str()] {
+        let lifted = reply(&mut op, &format!("MODE #c -b {lift}")).await;
+        assert!(
+            lifted.contains(&format!("MODE #c -b {}", bans[0])),
+            "{lifted}"
+        );
+        assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 0);
+        reply(&mut op, &format!("MODE #c +b {}", bans[0])).await;
+    }
+    // Another end, or none, takes the place of the one before.
+    let sooner = ends_in(600, "*!*@EVIL.example");
+    let changed = reply(&mut op, &format!("MODE #c +b {sooner}")).await;
+    assert!(
+        changed.contains(&format!("MODE #c -b+b {} {sooner}\r\n", bans[0])),
+        "{changed}"
+    );
+    let changed = reply(&mut op, "MODE #c +b evil.example").await;
+    assert!(
+        changed.contains(&format!("MODE #c -b+b {sooner} *!*@evil.example\r\n")),
+        "{changed}"
+    );
+    // The longest mask that fits a line can be lifted, though its end makes
+    // it longer in the list. (No user can set it, but another server.)
+    let long = "x".repeat(510 - "MODE #c +b ~t:60:".len() - "!*@*".len());
+    for lift in [format!("{long}!*@*"), format!("~t:1:{long}!*@*")] {
+        let entry = ends_in(3600, &format!("{long}!*@*"));
+        ctx.server.remote_mode("#c", "*", 0, "+b", &[entry]);
+        let set = op.sync().await;
+        assert!(set.contains(&format!("Z:{long}!*@*\r\n")), "{set}");
+        assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 2);
+        reply(&mut op, &format!("MODE #c -b {lift}")).await;
+        assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 1);
+    }
+    // A ban without an end is not lifted with one.
+    let kept = reply(&mut op, "MODE #c -b ~t:60:evil.example").await;
+    assert!(!kept.contains("MODE #c -b"), "{kept}");
+    reply(&mut op, "MODE #c -b evil.example").await;
+
+    for bad in [
+        "+b ~t:60",
+        "+b ~t:0:bob",
+        "+b ~t:1h:bob",
+        "+b ~t:60:~m:",
+        "+b ~t:60:~t:60:bob",
+        "+b ~m:~t:60:bob",
+        "+I ~t:60:~m:bob",
+        "+b ~t:2020-01-01T00:00:00Z:bob",
+        "-b ~t:x:bob",
+    ] {
+        let refused = reply(&mut op, &format!("MODE #c {bad}")).await;
+        assert!(refused.contains(" 696 opal #c "), "{bad}: {refused}");
+    }
+
+    // A mute and a ban count until their end, before anybody removes them.
+    let ends = [
+        ends_in(2, "~m:bob!*@*"),
+        ends_in(2, "bob!*@*"),
+        ends_in(2, "*!*@127.0.0.1"),
+        ends_in(2, "x!*@*"),
+    ];
+    let set = format!("MODE #c +b {}", ends[0]);
+    reply(&mut op, &set).await;
+    assert!(reply(&mut bob, "PRIVMSG #c :hi").await.contains(" 404 "));
+    reply(&mut op, &format!("MODE #c +beI {}", ends[1..].join(" "))).await;
+    bob.send("PART #c").await;
+    bob.send("JOIN #c").await;
+    assert!(bob.sync().await.contains("JOIN #c"), "the exception counts");
+    reply(&mut op, "MODE #c -e *!*@127.0.0.1").await;
+    bob.send("PART #c").await;
+    bob.send("JOIN #c").await;
+    assert!(bob.sync().await.contains(" 474 "));
+    ctx.server.end_timed_bans();
+    assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 2);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    reply(&mut op, "WHO #c").await;
+    let back = reply(&mut bob, "JOIN #c").await;
+    assert!(back.contains("JOIN #c"), "{back}");
+    let said = reply(&mut bob, "PRIVMSG #c :hi").await;
+    assert!(!said.contains(" 404 "), "{said}");
+    assert_eq!(list_masks(&mut op, "#c", 'b').await.len(), 2);
+
+    // Then the server removes them, and once.
+    ferrixd::state::spawn_ban_timer(&ctx.server);
+    op.expect(&format!("MODE #c -I {}", ends[3])).await;
+    let seen = bob.sync().await;
+    assert!(
+        seen.contains(&format!(
+            ":irc.test MODE #c -bb {} {}\r\n",
+            ends[0], ends[1]
+        )),
+        "{seen}"
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!bob.sync().await.contains("MODE"));
+    for list in ['b', 'e', 'I'] {
+        assert_eq!(list_masks(&mut op, "#c", list).await.len(), 0, "{list}");
+    }
+}
+
+/// More masks than fit one message, each in the place of another: every
+/// change is told, and `PROP` has a name for them.
+#[tokio::test]
+async fn long_bans_with_an_end_are_told_whole() {
+    let ctx = test_context();
+    let mut op = client(&ctx, 13832, "opal", "", &["#c"]).await;
+    let mut bob = client(&ctx, 13833, "bob", "", &["#c"]).await;
+    let names = "batch draft/named-modes";
+    let mut zed = client(&ctx, 13834, "zed", names, &["#c"]).await;
+    let masks: Vec<String> = (0..3)
+        .map(|i| format!("*!*@{}{i}.example", "x".repeat(120)))
+        .collect();
+    reply(&mut op, &format!("MODE #c +bbb {}", masks.join(" "))).await;
+    bob.sync().await;
+    let timed: Vec<String> = masks.iter().map(|m| format!("~t:9:{m}")).collect();
+    let echo = reply(&mut op, &format!("MODE #c +bbb {}", timed.join(" "))).await;
+    let bans = list_masks(&mut op, "#c", 'b').await;
+    for seen in [echo, bob.sync().await] {
+        assert!(seen.lines().all(|l| l.len() <= 510), "{seen}");
+        for mask in masks.iter().chain(&bans) {
+            assert_eq!(seen.matches(&format!(" {mask}")).count(), 1, "{seen}");
+        }
+    }
+
+    let set = "PROP #c +obsidianirc/timedban=5:zoe";
+    zed.sync().await;
+    assert!(reply(&mut zed, set).await.contains(" 482 "));
+    reply(&mut op, "MODE #c +o zed").await;
+    let set = reply(&mut zed, set).await;
+    let ban = list_masks(&mut op, "#c", 'b').await.pop().unwrap();
+    assert!(
+        ban.starts_with("~t:") && ban.ends_with("Z:zoe!*@*"),
+        "{ban}"
+    );
+    assert!(set.contains(&format!("PROP #c +ban={ban}\r\n")), "{set}");
+    let list = reply(&mut zed, "PROP #c obsidianirc/timedban").await;
+    assert!(list.contains(&format!(" 963 zed #c ban {ban} ")), "{list}");
+    let lifted = reply(&mut zed, "PROP #c -obsidianirc/timedban=5:zoe").await;
+    assert!(
+        lifted.contains(&format!("PROP #c -ban={ban}\r\n")),
+        "{lifted}"
+    );
+}
+
+/// An entry of a list is refused if a line with it could get too long, for
+/// anybody: the longest nick, host and server name, and any channel name.
+#[tokio::test]
+async fn masks_that_do_not_fit_a_line_are_refused() {
+    let server_name = format!("irc.{}", "s".repeat(59));
+    let nick = |start: &str| format!("{start}{}", "n".repeat(30 - start.len()));
+    let (oper, reader) = (nick("op"), nick("zed"));
+    let long_name = format!("#{}", "\u{1f980}".repeat(49));
+    for channel in ["#c", &format!("#{}", "c".repeat(49)), &long_name] {
+        let mut ctx = test_context();
+        ctx.server = Server::new(ServerInfo {
+            name: server_name.clone(),
+            ..ctx.server.info.clone()
+        });
+        let mut op = client(&ctx, 13840, &oper, "", &[channel]).await;
+        let caps = "batch draft/named-modes";
+        let mut zed = client(&ctx, 13841, &reader, caps, &[channel]).await;
+        let entry = ctx.server.find_client(&oper).unwrap();
+        {
+            let mut d = entry.data.lock();
+            (d.user, d.host) = ("~tenletters".to_owned(), "h".repeat(63));
+        }
+        // What the longest line has room for.
+        let max = 512 - 2 - 182 - channel.len().max(50);
+        let mask = |len: usize| format!("{}!*@*", "x".repeat(len - 4));
+        let sync = |seen: String| {
+            for line in seen.lines() {
+                assert!(line.len() <= 510, "{} bytes: {line}", line.len());
+            }
+            seen
+        };
+        for (list, prefix) in [('b', ""), ('e', "~m:"), ('I', ""), ('b', "~t:9:")] {
+            // (The end is longer in the list than what is typed.)
+            let end = if prefix == "~t:9:" { 24 } else { prefix.len() };
+            let fits = format!("{prefix}{}", mask(max - end));
+            let over = format!("{prefix}{}", mask(max - end + 1));
+            let told = sync(reply(&mut op, &format!("MODE {channel} +{list} {over}")).await);
+            assert!(
+                told.contains(&format!(" 696 {oper} {channel} {list} "))
+                    && told.contains(&format!("at most {max} bytes")),
+                "{told}"
+            );
+            assert!(!sync(zed.sync().await).contains(channel));
+            let told = sync(reply(&mut op, &format!("MODE {channel} +{list} {fits}")).await);
+            assert!(told.contains(&mask(max - end)), "{told}");
+            assert!(sync(zed.sync().await).contains("PROP"));
+        }
+        // Of an entry that is not too long, but wrong, the reason fits, too.
+        let wrong = format!("~t:x:{}", mask(max - 5));
+        let told = sync(reply(&mut op, &format!("MODE {channel} +b {wrong}")).await);
+        assert!(
+            told.contains(&format!(" b {wrong} :Invalid end: "))
+                && told.contains(" 5270400 minutes\r\n"),
+            "{told}"
+        );
+        // Also for the longest that can be sent, the reason is not cut off.
+        let longest = mask(510 - format!("MODE {channel} +b ").len());
+        let told = sync(reply(&mut op, &format!("MODE {channel} +b {longest}")).await);
+        assert!(told.contains(&format!("at most {max} bytes")), "{told}");
+        // Two that fit alone are told in two lines.
+        let two = ["y", "z"].map(|c| format!("{c}{}", &mask(180)[1..]));
+        if channel.len() <= 50 {
+            let told = reply(&mut op, &format!("MODE {channel} +bb {}", two.join(" "))).await;
+            for mask in &two {
+                assert_eq!(
+                    sync(told.clone()).matches(mask.as_str()).count(),
+                    1,
+                    "{told}"
+                );
+            }
+        }
+        for (list, name) in [('b', "ban"), ('e', "banex"), ('I', "invex")] {
+            for (conn, ask) in [
+                (&mut op, format!("MODE {channel} {list}")),
+                (&mut zed, format!("PROP {channel} {name}")),
+            ] {
+                let listed = sync(reply(conn, &ask).await);
+                assert!(listed.contains("xxx!*@*"), "{listed}");
+            }
+        }
+        // A mask that is too long can be lifted, whoever has set it.
+        let entry = mask(max + 60);
+        ctx.server
+            .remote_mode(channel, "*", 0, "+b", std::slice::from_ref(&entry));
+        assert!(op.sync().await.contains(&entry));
+        let lifted = reply(&mut op, &format!("MODE {channel} -b {entry}")).await;
+        assert!(!lifted.contains(" 696 "), "{lifted}");
+        assert!(!list_masks(&mut op, channel, 'b').await.contains(&entry));
+        // A plugin or service is held to it like a user.
+        let before = list_masks(&mut op, channel, 'b').await.len();
+        ctx.server.server_mode(channel, "+b", &[mask(max + 1)]);
+        assert_eq!(list_masks(&mut op, channel, 'b').await.len(), before);
+        ctx.server.server_mode(channel, "+b", &[mask(max - 1)]);
+        assert_eq!(list_masks(&mut op, channel, 'b').await.len(), before + 1);
+    }
+}
+
+/// A channel does not get a name that takes so many bytes that a line with an
+/// entry of its lists would be too long.
+#[tokio::test]
+async fn a_new_name_has_to_leave_room_for_the_lists() {
+    let ctx = test_context();
+    let mut op = client(&ctx, 13842, "opal", "standard-replies", &["#c"]).await;
+    let mask = |len: usize| format!("{}!*@*", "x".repeat(len - 4));
+    let long_name = |bytes: usize| format!("#{}{}", "\u{1f980}".repeat(12), "c".repeat(bytes - 49));
+    // One that was too long before does not count.
+    ctx.server.remote_mode("#c", "*", 0, "+b", &[mask(300)]);
+    for list in ['b', 'e', 'I'] {
+        reply(&mut op, &format!("MODE #c +{list} {}", mask(258))).await;
+        assert!(list_masks(&mut op, "#c", list).await.contains(&mask(258)));
+        // 70 bytes leave room for 258, and 71 do not.
+        let name = long_name(71);
+        let told = reply(&mut op, &format!("RENAME #c {name}")).await;
+        assert!(
+            told.contains(&format!("FAIL RENAME CANNOT_RENAME #c {name} :A ban")),
+            "{list}: {told}"
+        );
+        assert!(ctx.server.find_channel(&name).is_none());
+        let name = long_name(70);
+        for (from, to) in [("#c", name.as_str()), (name.as_str(), "#c")] {
+            let told = reply(&mut op, &format!("RENAME {from} {to}")).await;
+            assert!(!told.contains("FAIL"), "{told}");
+            assert!(ctx.server.find_channel(to).is_some());
+        }
+        reply(&mut op, &format!("MODE #c -{list} {}", mask(258))).await;
+    }
+    let name = long_name(71);
+    let told = reply(&mut op, &format!("RENAME #c {name}")).await;
+    assert!(!told.contains("FAIL"), "{told}");
+}
+
+/// The end outlives the server in a registered channel, and also comes while
+/// it is down or nobody is in the channel.
+#[tokio::test]
+async fn bans_of_a_registered_channel_end_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrixd.db").display().to_string();
+    let start = || {
+        let ctx = test_context();
+        let (store, records) = ferrixd::chanreg::ChanRegStore::open(&path).unwrap();
+        ctx.server.attach_chanreg(store, records).unwrap();
+        ctx
+    };
+    let ctx = start();
+    let mut op = account_user(&ctx, 13835, "olga").await;
+    reply(&mut op, "JOIN #kept").await;
+    assert!(reply(&mut op, "REGISTER #kept").await.contains("SUCCESS"));
+    let (soon, later) = (ends_in(2, "bob!*@*"), ends_in(4, "~m:zed!*@*"));
+    let last = ends_in(3600, "eve!*@*");
+    reply(&mut op, &format!("MODE #kept +bbb {soon} {later} {last}")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(op);
+
+    let ctx = start();
+    let mut eve = client(&ctx, 13836, "eve", "", &[]).await;
+    assert!(reply(&mut eve, "JOIN #kept").await.contains(" 474 "));
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    // `soon` was over before anybody was here.
+    let mut bob = client(&ctx, 13837, "bob", "", &["#kept"]).await;
+    assert_eq!(
+        list_masks(&mut bob, "#kept", 'b').await,
+        [later.clone(), last.clone()]
+    );
+    ferrixd::state::spawn_ban_timer(&ctx.server);
+    bob.expect(&format!("MODE #kept -b {later}")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(bob);
+    let ctx = start();
+    let mut bob = client(&ctx, 13838, "bob", "", &["#kept"]).await;
+    assert_eq!(list_masks(&mut bob, "#kept", 'b').await, [last]);
 }

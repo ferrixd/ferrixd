@@ -9,7 +9,8 @@ import { formatDate } from '../dates';
 import { LOCALES, type Locale, i18n, setLocale, t } from '../i18n';
 import { install, installWay } from '../install';
 import { type PasskeyInfo, cancelled, defaultPasskeyName, listPasskeys, passkeySupported, registerPasskey, removePasskey, renamePasskey } from '../passkey';
-import { minPasswordLength } from '../account';
+import { isHere, minPasswordLength, whoisSessions } from '../account';
+import { showPreviews } from '../preview';
 import { type Chat, sendTyping } from '../state';
 import type { UploadTarget } from '../upload';
 import type { CallManager } from '../calls/manager';
@@ -20,6 +21,7 @@ import { type AccountEvents, accountSettings } from './account-settings';
 import { privacyField } from './call';
 import { deviceSelects } from './call-preview';
 import { Scope, h, icon } from './dom';
+import { encryptionSettings } from './encryption';
 import { type Option, optionList } from './listbox';
 import { validNick } from './login';
 import { profileEditor } from './profile';
@@ -67,6 +69,7 @@ const INDEX: { tab: SettingsTab; id: string; text: string; also?: string[] }[] =
   { tab: 'appearance', id: 'set-events', text: 'settings.showEvents' },
   { tab: 'appearance', id: 'set-markdown', text: 'settings.markdown' },
   { tab: 'appearance', id: 'set-typing', text: 'settings.sendTyping', also: ['settings.privacy'] },
+  { tab: 'appearance', id: 'set-link-previews', text: 'settings.linkPreviews' },
   { tab: 'appearance', id: 'set-external-media', text: 'settings.externalMedia', also: ['settings.externalMediaHelp'] },
   { tab: 'appearance', id: 'install-heading', text: 'install.heading' },
   { tab: 'notifications', id: 'settings-panel', text: 'settings.notifications' },
@@ -75,6 +78,7 @@ const INDEX: { tab: SettingsTab; id: string; text: string; also?: string[] }[] =
   { tab: 'calls', id: 'set-audio', text: 'call.microphone', also: ['call.devices'] },
   { tab: 'calls', id: 'set-video', text: 'call.camera', also: ['call.devices'] },
   { tab: 'security', id: 'settings-panel', text: 'security.connection', also: ['security.tls'] },
+  { tab: 'security', id: 'crypt-heading', text: 'crypt.heading', also: ['crypt.devices', 'crypt.safetyNumber'] },
   { tab: 'security', id: 'account-heading', text: 'account.heading', also: ['account.changePassword', 'account.changeEmail', 'account.devices', 'account.delete', 'login.password'] },
   { tab: 'security', id: 'set-ignore', text: 'ignore.heading', also: ['ignore.add'] },
   { tab: 'security', id: 'passkey-label', text: 'passkey.heading', also: ['passkey.add'] },
@@ -197,7 +201,7 @@ function section(scope: Scope, options: SettingsOptions, tab: SettingsTab): HTML
     case 'calls':
       return callsSection(scope, options.calls);
     case 'security':
-      return h('div', {}, connectionSection(scope, options), options.chat.client.account.peek() && options.accountEvents ? accountSettings(scope, options.chat, options.accountEvents) : null, passkeySection(scope, options), ignoreSection(scope, options.chat));
+      return h('div', {}, connectionSection(scope, options), encryptionSettings(scope, options.chat), options.chat.client.account.peek() && options.accountEvents ? accountSettings(scope, options.chat, options.accountEvents) : null, passkeySection(scope, options), ignoreSection(scope, options.chat));
   }
 }
 
@@ -412,6 +416,8 @@ function appearanceSection(scope: Scope, options: SettingsOptions): HTMLElement 
   markdown.addEventListener('change', () => (options.markdown.value = markdown.checked));
   const typing = h('input', { id: 'set-typing', type: 'checkbox', role: 'switch', checked: sendTyping.peek(), 'aria-describedby': 'set-typing-help' });
   typing.addEventListener('change', () => (sendTyping.value = typing.checked));
+  const previews = h('input', { id: 'set-link-previews', type: 'checkbox', role: 'switch', checked: showPreviews.peek(), 'aria-describedby': 'set-link-previews-help' });
+  previews.addEventListener('change', () => (showPreviews.value = previews.checked));
   const external = h('input', { id: 'set-external-media', type: 'checkbox', role: 'switch', checked: externalMedia.peek(), 'aria-describedby': 'set-external-media-help' });
   external.addEventListener('change', () => (externalMedia.value = external.checked));
   return h(
@@ -443,6 +449,8 @@ function appearanceSection(scope: Scope, options: SettingsOptions): HTMLElement 
     h('p', { class: 'muted small', id: 'set-markdown-help' }, t('settings.markdownHelp')),
     h('div', { class: 'field switch' }, typing, h('label', { for: 'set-typing' }, t('settings.sendTyping'))),
     h('p', { class: 'muted small', id: 'set-typing-help' }, t('settings.sendTypingHelp')),
+    h('div', { class: 'field switch' }, previews, h('label', { for: 'set-link-previews' }, t('settings.linkPreviews'))),
+    h('p', { class: 'muted small', id: 'set-link-previews-help' }, t('settings.linkPreviewsHelp')),
     h('div', { class: 'field switch' }, external, h('label', { for: 'set-external-media' }, t('settings.externalMedia'))),
     h('p', { class: 'muted small', id: 'set-external-media-help' }, t('settings.externalMediaHelp')),
     installField(scope),
@@ -517,7 +525,11 @@ function connectionSection(scope: Scope, options: SettingsOptions): HTMLElement 
   scope.onCleanup(() => (alive = false));
   void client.request('WHOIS', [client.nick.peek()]).then((reply) => {
     if (!alive) return;
-    const secure = reply.find((m) => m.command === '671');
+    // (Without such a list, one line for the whole user. With one, but this
+    // connection not in it, what another one has says nothing about this.)
+    const sessions = whoisSessions(reply);
+    const mine = sessions.length ? (sessions.find(isHere) ?? []) : reply;
+    const secure = mine.find((m) => m.command === '671');
     const text = secure?.params.at(-1) ?? '';
     const group = /post-quantum key exchange (\S+)/.exec(text)?.[1];
     const tls = location.protocol === 'https:';

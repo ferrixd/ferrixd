@@ -7,13 +7,21 @@
 import { batch, effect, persistedSignal, signal, type Signal } from '@bquery/bquery/reactive';
 
 import { isCallFailure } from './calls/codes';
-import { plainError } from './errors';
-import { type Cursor, type Gap, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
+import type { Kept } from './e2ee/engine';
+import { type Content, FALLBACK_TEXT, MESSAGE_TAG, cutText } from './e2ee/wire';
+import { type Crypt, Encryption } from './encryption';
+import { plainError, whyRefused } from './errors';
+import { type Cursor, type Gap, HISTORY_CONTEXT, HISTORY_END, LooseReactions, type Reaction, adopt, cursorAt, cursorOf, deletedIn, leavesOpen, selector, withPage } from './history';
+import { type BotNews, readBotNews } from './channelbots';
+import { BOT_CMDS, Bots, CALL_ERROR, type Place, callError, readCall } from './botcmds';
+import { Workflows } from './bottools';
 import { t } from './i18n';
 import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
-import { type Message, formatTime, parseTime } from './irc/message';
+import { type Message, formatTime, parseTime, replyTag } from './irc/message';
+import { loadModes } from './moderation';
 import { Presence } from './presence';
+import { type LinkPreview, previewOf } from './preview';
 import { type SavedQueries, saveChannels, saveKeys, saveQueries, savedChannels, savedKeys, savedQueries } from './remember';
 import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone } from './irc/split';
 import { Profiles } from './profiles';
@@ -22,7 +30,7 @@ import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
 /** Numerics kept out of the server buffer: machine-readable lines (004
  * server modes, 005 ISUPPORT) and replies other views show (names, channel
  * modes, creation and topic times). */
-const QUIET_NUMERICS = new Set([4, 5, 324, 329, 333, 353, 366]);
+const QUIET_NUMERICS = new Set([4, 5, 324, 329, 333, 353, 366, 964, 965]);
 /** Numerics shown by their text alone (their counts are in it). */
 const TEXT_ONLY = new Set([265, 266]);
 
@@ -56,6 +64,17 @@ export interface Line {
   redacted: boolean;
   /** A voice message's duration and waveform (`+ferrix.chat/voice`). */
   voice?: VoiceMeta;
+  /** It came encrypted (its text is empty until it is decrypted). */
+  crypt?: Crypt;
+  /** The ID of a call of a bot's command: answers point to it, but the
+   * server does not keep it. */
+  call?: string;
+  /** Only the user sees this in the channel: between them and a bot. */
+  whisper?: boolean;
+  /** Stands for the work of a bot that no message here started. */
+  work?: string;
+  /** What the server says about a link in it. */
+  preview?: LinkPreview;
 }
 
 /** A message of ours on its way: shown below the conversation until the
@@ -77,6 +96,8 @@ export interface Outgoing {
   /** The parts of it (a long text goes out as several messages) without an
    * answer yet; `text` is what they say together. */
   missing: string[];
+  /** Goes out encrypted, also when it is tried again. */
+  sealed?: boolean;
 }
 
 /** What is left of a message of ours once its part `text` has arrived: null
@@ -86,7 +107,9 @@ function without(message: Outgoing, text: string): Outgoing | null {
   if (at < 0) return message;
   const missing = message.missing.filter((_, i) => i !== at);
   if (!missing.length) return null;
-  return { ...message, missing, text: message.action ? `/me ${missing.join('')}` : missing.join('\n') };
+  // (An encrypted text was cut without losing its line breaks.)
+  const left = missing.join(message.sealed ? '' : '\n');
+  return { ...message, missing, text: message.action ? `/me ${missing.join('')}` : left };
 }
 
 export interface Member {
@@ -94,6 +117,9 @@ export interface Member {
   prefix: string;
   away: boolean;
   account?: string;
+  /** Always the same object for a person while we see them, whatever nick they
+   * have, and another one for whoever takes their nick. */
+  who?: object;
 }
 
 export type BufferKind = 'server' | 'channel' | 'query';
@@ -111,6 +137,8 @@ const TYPING_MS = 6000;
 const SEND_TIMEOUT_MS = 30_000;
 /** How long a history request may take. */
 const HISTORY_TIMEOUT_MS = 20_000;
+/** What is kept for an answer, which may never come. */
+const MAX_MEANWHILE = 2000;
 /** Pages fetched at most to close a gap after a reconnect. */
 const GAP_PAGES = 10;
 /** New messages kept while the window is not at the newest one. */
@@ -164,11 +192,19 @@ export class Buffer {
   gap: Gap | null = null;
   /** The history request that is out or failed. */
   request: HistoryRequest | null = null;
+  /** The reactions set and taken back since that request: newer than those
+   * in its answer, which can come after them (it is sent as it is read). */
+  meanwhile: Reaction[] = [];
+  /** Who took another nick since that request: the reactions in its answer
+   * may still have the old one. */
+  renames: { from: string; to: string; time: number }[] = [];
   /** The ends of the window where they are not a line (a page can start with
    * a reaction, say). */
   start: Cursor | null = null;
   end: Cursor | null = null;
   readonly loose = new LooseReactions();
+  /** Previews whose message is not loaded (yet), by its ID. */
+  readonly previews = new Map<string, LinkPreview>();
   /** The newest messages are to be loaded once the request that is out has
    * its answer. */
   latestNext = false;
@@ -284,12 +320,13 @@ export class Buffer {
     return [...this.lines.peek(), ...(this.newer.peek() ?? [])].some((l) => l.msgid === msgid);
   }
 
-  /** A history request is out (`true`), answered (`false`) or failed. */
-  setLoading(state: boolean | 'failed'): void {
+  /** A history request is out (`true`), answered (`false`) or failed, or
+   * goes out once connected (`waiting`: no answer is due yet). */
+  setLoading(state: boolean | 'failed' | 'waiting'): void {
     clearTimeout(this.historyTimer);
     if (state === true) this.historyTimer = setTimeout(() => this.setLoading('failed'), HISTORY_TIMEOUT_MS);
     batch(() => {
-      this.loadingHistory.value = state === true;
+      this.loadingHistory.value = state === true || state === 'waiting';
       this.historyFailed.value = state === 'failed';
     });
   }
@@ -299,6 +336,17 @@ export class Buffer {
     this.lines.value = this.lines.peek().map(change);
     const waiting = this.newer.peek();
     if (waiting?.some((l) => l.msgid === key)) this.newer.value = waiting.map(change);
+  }
+
+  /** Show a preview with its message, or keep it until that is loaded. */
+  setPreview(target: string, preview: LinkPreview): void {
+    if (this.holds(target)) {
+      this.update(target, (l) => ({ ...l, preview }));
+      return;
+    }
+    this.previews.set(target, preview);
+    const oldest = this.previews.keys().next().value;
+    if (this.previews.size > MAX_MEANWHILE && oldest !== undefined) this.previews.delete(oldest);
   }
 
   setTyping(nick: string, active: boolean): void {
@@ -342,6 +390,18 @@ export interface Toast {
   action?: { label: string; run: () => void };
 }
 
+/** A page of history and what is known about it. */
+interface HistoryPage {
+  kind: HistoryRequest['kind'];
+  lines: Line[];
+  page: readonly Cursor[];
+  gap: Gap | null;
+  /** There may be more. */
+  full: boolean;
+  /** The server does not know where to go on from. */
+  lost: boolean;
+}
+
 export class Chat {
   readonly buffers = signal<Buffer[]>([]);
   readonly active = signal<string>('');
@@ -355,6 +415,11 @@ export class Chat {
   readonly opened = signal(0);
   /** Channels asked for before the connection was ready, with their keys. */
   private readonly waitingJoins = new Map<string, string | undefined>();
+  /** Conversations opened while not connected: their history is asked for
+   * after the welcome. */
+  private readonly waitingHistory = new Set<Buffer>();
+  /** Conversations read while not connected: the server is told then. */
+  private readonly waitingMarks = new Set<Buffer>();
   /** Channel keys by folded name: those that worked, and those just tried. */
   private readonly keys = savedKeys();
   private readonly triedKeys = new Map<string, string>();
@@ -375,6 +440,7 @@ export class Chat {
   /** People the user does not want to hear from. */
   readonly ignored: IgnoreList;
   readonly presence: Presence;
+  readonly encryption: Encryption;
 
   /** Reaction toggles sent but not answered yet, by buffer, message and
    * emoji: the state each one asked for, so a second click before the echo
@@ -383,6 +449,16 @@ export class Chat {
   /** The toggles sent and not yet echoed, per reaction, oldest first: an
    * echo answers the oldest (echoes come in the order the sends went). */
   private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
+  /** Until nothing said there waits any more (see `onceDecided`). */
+  private readonly deciding = new WeakMap<Buffer, Promise<void>>();
+  /** Closed channels until the server confirms that I left them: what still
+   * comes from there, like the echo of my last message, does not open them
+   * again. */
+  private readonly parting = new Map<string, Buffer>();
+  /** Channels to leave once what was written there has gone out. */
+  private readonly leaving = new WeakMap<Buffer, object>();
+  /** Reactions that wait until it is known whether they are encrypted. */
+  private readonly waitingReacts = new Set<string>();
   private nextReactId = 0;
   private nextBatchRef = 0;
   private nextOutgoing = 0;
@@ -399,10 +475,18 @@ export class Chat {
   private readonly reactSeen = new Map<string, number>();
   private readonly joinSeen = new Map<string, number>();
 
+  readonly bots: Bots;
+  /** The last thing the server said about the bots of a channel. */
+  readonly botNews: Signal<BotNews | null> = signal(null);
+  readonly work: Workflows;
+
   constructor(readonly client: IrcClient) {
     this.profiles = new Profiles(client);
+    this.bots = new Bots(client, (name) => this.keptFromBots(name));
+    this.work = new Workflows(client);
     this.ignored = new IgnoreList(client);
     this.presence = new Presence(client, () => this.buffers.peek());
+    this.encryption = new Encryption(client, this);
     this.server = this.buffer('*', 'server');
     this.active.value = this.key('*');
     client.onMessage((msg) => this.handle(msg));
@@ -429,17 +513,22 @@ export class Chat {
   /** The connection closed: nothing asked on it is answered any more. */
   private connectionGone(): void {
     this.presence.reset();
+    this.bots.reset();
+    this.work.reset();
     this.joining.clear();
     this.caughtUp = false;
     for (const { buffer, id } of this.sending.values()) this.outgoingUnconfirmed(buffer, id);
     this.sending.clear();
     for (const buffer of this.buffers.peek()) {
-      if (buffer.loadingHistory.peek()) buffer.setLoading(false);
+      // (What waits for the next welcome is still to come.)
+      if (buffer.loadingHistory.peek() && !this.waitingHistory.has(buffer)) buffer.setLoading(false);
       buffer.gap = null;
     }
   }
 
   private outgoingFailed(buffer: Buffer, id: number, reason: string, unconfirmed = false): void {
+    // (Closed meanwhile: nobody sees it there.)
+    if (!this.buffers.peek().includes(buffer) && buffer.outgoing.peek().some((o) => o.id === id)) this.toast(reason, 'error');
     buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, state: 'failed', reason, unconfirmed } : o));
   }
 
@@ -462,7 +551,7 @@ export class Chat {
     const message = buffer.outgoing.peek().find((o) => o.id === id);
     if (!message || message.state !== 'failed') return;
     this.discard(buffer, id);
-    this.say(buffer, message.text, message.replyTo, message.tags, () => false, message.action);
+    this.say(buffer, message.text, message.replyTo, message.tags, () => false, message.action, message.sealed);
   }
 
   /** The server's answer to a message of ours: its echo, or a refusal. */
@@ -470,9 +559,9 @@ export class Chat {
     const sent = this.sending.get(label);
     if (!sent) return false;
     this.sending.delete(label);
-    const refused = msg.command === 'FAIL' || /^[45]\d\d$/.test(msg.command);
+    const refused = isRefusal(msg);
     if (refused) {
-      this.outgoingFailed(sent.buffer, sent.id, msg.params.at(-1) ?? '');
+      this.outgoingFailed(sent.buffer, sent.id, whyRefused(msg));
     } else {
       // (Also late, or after another part was refused: only what is left is
       // sent again.)
@@ -538,9 +627,12 @@ export class Chat {
   buffer(name: string, kind: BufferKind): Buffer {
     const key = this.key(name);
     let buf = this.byKey.get(key);
+    // (`/msg #channel` is no direct conversation, and may be encrypted.)
+    if (kind === 'query' && this.client.isChannel(name)) kind = 'channel';
     if (!buf) {
       buf = new Buffer(name, kind);
       this.byKey.set(key, buf);
+      this.parting.delete(key);
       this.buffers.value = sortBuffers([...this.buffers.peek(), buf]);
       if (kind === 'query' && this.queries) {
         this.queries.closed.delete(key);
@@ -629,13 +721,13 @@ export class Chat {
   private targetBuffer(msg: Message): Buffer {
     const target = this.wholeChannel(msg.params[0] ?? '*');
     const from = msg.source?.name ?? '*';
-    if (this.client.isChannel(target)) return this.buffer(target, 'channel');
+    if (this.client.isChannel(target)) return this.parting.get(this.key(target)) ?? this.buffer(target, 'channel');
     if (target.startsWith('$') || !msg.source?.user || target === '*') return this.server;
     return this.me(from) ? this.buffer(target, 'query') : this.buffer(from, 'query');
   }
 
   /** `#chan` for a message to its operators (`@#chan`) only. */
-  private wholeChannel(target: string): string {
+  wholeChannel(target: string): string {
     const prefixes = this.client.isupport.get('STATUSMSG') ?? '';
     const channel = target.slice(1);
     return target && prefixes.includes(target[0]!) && this.client.isChannel(channel) ? channel : target;
@@ -645,11 +737,34 @@ export class Chat {
     const line = this.lineOf(msg);
     // The history does not keep what was not for everybody.
     if (line && this.wholeChannel(msg.params[0] ?? '') !== msg.params[0]) delete line.msgid;
-    return line && { buffer: this.targetBuffer(msg), line };
+    if (!line) return null;
+    const answered = this.answerOf(msg, line);
+    return { buffer: answered ?? this.targetBuffer(msg), line };
+  }
+
+  /** The channel in which `line`, sent to me alone, answers a call of mine. */
+  private answerOf(msg: Message, line: Line): Buffer | null {
+    const place = this.bots.placeOf(line.replyTo);
+    if (place === undefined || line.self) return null;
+    const error = msg.tags[CALL_ERROR];
+    if (error) line.text = callError(error, line.text);
+    const buffer = this.besides(msg, place);
+    if (buffer) line.whisper = true;
+    return buffer;
+  }
+
+  /** The channel `place`, if `msg` tells me alone something from there. */
+  private besides(msg: Message, place: string | undefined): Buffer | null {
+    const buffer = place === undefined ? undefined : this.find(place);
+    const here = buffer?.kind === 'channel' && this.me(msg.params[0]) && buffer.members.peek().has(this.client.fold(msg.source?.name ?? ''));
+    return here ? buffer : null;
   }
 
   private lineOf(msg: Message): Line | null {
     const notice = msg.command === 'NOTICE';
+    const sealed = msg.tags[MESSAGE_TAG];
+    // (What the server put in its place is for other clients.)
+    if (sealed) return { ...this.line(msg, notice ? 'notice' : 'privmsg', ''), crypt: { value: sealed, state: 'waiting' } };
     let text = msg.params[1] ?? '';
     let kind: LineKind = notice ? 'notice' : 'privmsg';
     if (text.startsWith('\x01')) {
@@ -711,11 +826,14 @@ export class Chat {
   private handle(msg: Message): void {
     // A refused message says so itself, where it stands.
     if (msg.tags.label && this.answered(msg, msg.tags.label)) return;
+    // Where one may not write, others are not told that one is writing: that
+    // is no news, and answers nothing else that was sent there.
+    if (msg.tags.label === TYPING_LABEL && isRefusal(msg)) return;
     if (HIDEABLE.has(msg.command) && this.ignored.has(msg.source?.name, msg.tags.account)) return;
     const handler = this.handlers.get(msg.command);
     if (handler) handler(msg, msg.params);
     // The answer to a question of the client's own is not for the log.
-    else if (/^[0-9]{3}$/.test(msg.command) && !(asked(msg.tags.label) && msg.command < '400')) this.numeric(msg);
+    else if (/^[0-9]{3}$/.test(msg.command) && !(asked(msg.tags.label) && (msg.command < '400' || /^96[0-5]$/.test(msg.command)))) this.numeric(msg);
   }
 
   /** What each command does to the chat; other numerics go to `numeric`. */
@@ -726,6 +844,9 @@ export class Chat {
     ['REDACT', (msg, [target = '', id = '']) => {
       const buffer = this.find(target) ?? this.find(msg.source?.name ?? '');
       buffer?.update(id, redacted);
+      this.encryption.forget(id);
+      // (It may still be on its way through the decryption.)
+      void this.encryption.idle().then(() => buffer?.update(id, redacted));
     }],
     ['JOIN', (msg) => this.joined(msg)],
     ['PART', (msg) => this.left(msg)],
@@ -754,6 +875,13 @@ export class Chat {
       this.applyModes(buffer, modes);
       buffer.add([this.line(msg, 'mode', modes.join(' '))], false);
     }],
+    // `MODE` with names. Those we do not know are shown as they are.
+    ['PROP', (msg, [target = '', ...items]) => {
+      const buffer = this.find(target);
+      if (buffer?.kind !== 'channel') return;
+      this.applyNamedModes(buffer, items);
+      buffer.add([this.line(msg, 'mode', items.join(' '))], false);
+    }],
     ['AWAY', (msg, params) => this.setMember(msg.source?.name ?? '', (m) => ({ ...m, away: params.length > 0 }))],
     ['ACCOUNT', (msg, [account = '*']) => this.setMember(msg.source?.name ?? '', ({ account: _old, ...m }) => (account === '*' ? m : { ...m, account }))],
     ['MARKREAD', (msg) => this.markedRead(msg)],
@@ -774,6 +902,7 @@ export class Chat {
     ['001', (_msg, params) => {
       this.rejoin();
       this.restoreQueries();
+      this.askWaiting();
       this.info(params.at(-1) ?? '');
     }],
     ['376', (msg) => this.greeted(msg)],
@@ -804,15 +933,137 @@ export class Chat {
    * by itself (a token among them, which is nobody's to read). */
   private noted(msg: Message, params: string[]): void {
     if (asked(msg.tags.label) || (params[0] === 'ACCOUNT' && /TOKEN/.test(params[1] ?? ''))) return;
+    const news = readBotNews(params);
+    if (news) {
+      this.botNews.value = news;
+      this.info(news.text, 'info', this.find(news.channel) ?? this.server);
+      return;
+    }
     this.info(params.at(-1) ?? '');
   }
 
   /** A message or notice. */
   private spoken(msg: Message): void {
+    this.worked(msg);
     const out = this.messageLine(msg);
     if (!out) return;
     out.buffer.setTyping(out.line.nick, false);
-    this.deliver(out.buffer, out.line);
+    if (out.line.crypt) void this.openLines(out.buffer, [out.line], true).then(([line = out.line]) => this.deliver(out.buffer, line));
+    else this.deliver(out.buffer, out.line);
+  }
+
+  // ----- encrypted messages ---------------------------------------------------
+
+  /** Decrypt `lines` of `buffer`; those that cannot be read say why. */
+  private openLines(buffer: Buffer, lines: readonly Line[], live = false): Promise<Line[]> {
+    return this.encryption.whileReading(buffer, this.openLinesNow(buffer, lines, live));
+  }
+
+  private async openLinesNow(buffer: Buffer, lines: readonly Line[], live: boolean): Promise<Line[]> {
+    const wanted = lines.map(({ crypt, ...line }) => ({ ...line, value: crypt?.value ?? '' }));
+    const opened = await this.encryption.open(buffer, wanted, live);
+    this.noticeNewest(buffer, lines, opened);
+    return lines.map((line, i) => this.withContent(line, opened[i]?.crypt, opened[i]?.content));
+  }
+
+  /** What was `opened` in `buffer` makes it an encrypted conversation, if it
+   * belongs there. */
+  private noticeNewest(buffer: Buffer, lines: readonly { nick: string; account?: string; time: number }[], opened: readonly { crypt: Crypt }[]): void {
+    const newest = lines.findLast((_, i) => ['open', 'unknown'].includes(opened[i]?.crypt.state ?? ''));
+    if (newest) this.encryption.noticed(buffer, newest);
+  }
+
+  private withContent(line: Line, crypt: Crypt | undefined, content: Content | undefined): Line {
+    if (!crypt) return line;
+    if (!content) return { ...line, crypt };
+    const { text = '', reply } = content;
+    const voice = decodeVoice(content.voice);
+    return { ...line, crypt, text, kind: content.action ? 'action' : line.kind, highlight: !line.self && this.mentions(text), ...(reply ? { replyTo: reply } : {}), ...(voice ? { voice } : {}) };
+  }
+
+  /** The conversation `name`, also when it is not open: what is remembered
+   * of its encryption counts then, too. */
+  conversation(name: string): Buffer {
+    return this.find(name) ?? new Buffer(name, this.client.isChannel(name) ? 'channel' : 'query');
+  }
+
+  /** `lines` of the conversation `name`, decrypted where they can be. */
+  async readable(name: string, lines: readonly Line[]): Promise<Line[]> {
+    if (!lines.some((l) => l.crypt)) return [...lines];
+    const buffer = this.conversation(name);
+    const sealed = await this.openLines(buffer, lines.filter((l) => l.crypt));
+    return lines.map((l) => sealed.find((s) => s.key === l.key) ?? l);
+  }
+
+  /** The line of a message kept decrypted in this browser. */
+  keptLine({ content, id = '', time, nick = '', account }: Kept): Line {
+    const line: Line = { key: id, msgid: id, time, kind: 'privmsg', nick, account, text: '', self: this.me(nick), highlight: false, reactions: {}, redacted: false };
+    return this.withContent(line, { value: '', state: 'open' }, content);
+  }
+
+  /** Decrypt what was loaded into `buffer`. */
+  private async openLoaded(buffer: Buffer, lines: readonly Line[]): Promise<void> {
+    if (!lines.length) return;
+    const opened = new Map((await this.openLines(buffer, lines)).map((l) => [l.key, l]));
+    batch(() => {
+      const change = (l: Line): Line => {
+        const now = opened.get(l.key);
+        // (Reactions, and that it was deleted, may have come meanwhile.)
+        return !now || l.redacted ? l : { ...now, reactions: l.reactions };
+      };
+      buffer.lines.value = buffer.lines.peek().map(change);
+      if (buffer.newer.peek()) buffer.newer.value = buffer.newer.peek()!.map(change);
+      this.dropConfirmed(buffer, [...opened.values()]);
+      if (!buffer.newer.peek() && !this.visible(buffer)) this.recount(buffer);
+    });
+  }
+
+  /** Encrypted reactions whose keys were not there. */
+  private lockedReactions: { buffer: Buffer; msg: Message }[] = [];
+  /** When a reaction was last set or taken back: they are read out of
+   * order. */
+  private readonly reactedAt = new Map<string, number>();
+
+  /** Decrypt reactions to messages of `buffer`. */
+  private openReactions(buffer: Buffer, messages: readonly Message[], live = false): Promise<void> {
+    if (!messages.length) return Promise.resolve();
+    return this.encryption.whileReading(buffer, this.openReactionsNow(buffer, messages, live));
+  }
+
+  private async openReactionsNow(buffer: Buffer, messages: readonly Message[], live: boolean): Promise<void> {
+    const wanted = messages.map((m) => ({ value: m.tags[MESSAGE_TAG]!, nick: m.source?.name ?? '', time: parseTime(m.tags.time), ...(m.tags.msgid ? { msgid: m.tags.msgid } : {}), ...(m.tags.account ? { account: m.tags.account } : {}) }));
+    const opened = await this.encryption.open(buffer, wanted, live);
+    this.noticeNewest(buffer, wanted, opened);
+    batch(() => {
+      for (const [i, { crypt, content }] of opened.entries()) {
+        const msg = messages[i]!;
+        if (crypt.state === 'unknown') this.lockedReactions = [...this.lockedReactions.slice(-499), { buffer, msg }];
+        if (!content?.reply || !(content.react || content.unreact)) continue;
+        const key = [this.key(buffer.name.peek()), content.reply, content.react ?? content.unreact, this.client.fold(wanted[i]!.nick)].join('\0');
+        if ((this.reactedAt.get(key) ?? 0) > wanted[i]!.time) continue;
+        this.reactedAt.set(key, wanted[i]!.time);
+        this.reaction(msg, buffer, content.reply, content.react, content.unreact);
+      }
+    });
+  }
+
+  /** Keys arrived (for these groups, or any): read what waited for them. */
+  unlock(groups: readonly string[] | null): void {
+    for (const buffer of this.buffers.peek()) {
+      const locked = [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])].filter(({ crypt }) => crypt && crypt.state !== 'open' && (!groups || !crypt.group || groups.includes(crypt.group)));
+      void this.openLoaded(buffer, locked);
+    }
+    const waiting = this.lockedReactions;
+    this.lockedReactions = [];
+    for (const { buffer, msg } of waiting) void this.openReactions(buffer, [msg]);
+  }
+
+  learnAccounts(buffer: Buffer): Promise<void> {
+    return this.presence.ask(buffer);
+  }
+
+  learnModes(buffer: Buffer): Promise<boolean | 'outside'> {
+    return loadModes(this, buffer, 'errors');
   }
 
   private setTopic(channel: string, topic: string): Buffer | undefined {
@@ -834,7 +1085,13 @@ export class Chat {
       if (known) pending.set(key, { ...known, nick: member.nick, prefix: member.prefix });
     }
     buffer.members.value = pending;
-    if (this.active.peek() === channel) this.presence.look(buffer);
+    if (this.active.peek() === channel) this.look(buffer);
+  }
+
+  /** `buffer` is shown: ask for what is needed only then. */
+  private look(buffer: Buffer): void {
+    this.presence.look(buffer);
+    this.encryption.look(buffer);
   }
 
   /** What is known about `nick` changes, in every channel. */
@@ -858,6 +1115,9 @@ export class Chat {
     // An unset profile key is an empty field, not an error: the
     // profile store clears it (see `Profiles`).
     if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET') return;
+    // The encryption says itself what it could not do.
+    if (p[0] === 'KEYS') return;
+    if (p[0] === 'CHANNEL' && p[1]?.startsWith('BOT_')) this.botNews.value = { channel: p[2] ?? '', text: '' };
     if (p[0] === 'CHATHISTORY') {
       for (const b of this.buffers.peek()) if (b.loadingHistory.peek() && p.some((x) => this.key(x) === this.key(b.name.peek()))) b.setLoading('failed');
     }
@@ -865,11 +1125,20 @@ export class Chat {
     this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
   }
 
-  /** A typing notice or a reaction. */
+  /** A typing notice, a reaction, or the preview of a link. */
   private tagged(msg: Message): void {
     // Call signalling is the call manager's, never a conversation.
-    if ('+ferrix.chat/call' in msg.tags) return;
+    if ('+ferrix.chat/call' in msg.tags || this.bots.heard(msg)) return;
+    if (this.called(msg)) return;
+    this.worked(msg);
+    const found = previewOf(msg);
+    if (found) this.targetBuffer(msg).setPreview(found.target, found.preview);
+    if (!['+typing', '+draft/react', '+draft/unreact', MESSAGE_TAG].some((tag) => tag in msg.tags)) return;
     const buffer = this.targetBuffer(msg);
+    if (msg.tags[MESSAGE_TAG]) {
+      void this.openReactions(buffer, [msg], true);
+      return;
+    }
     const nick = msg.source?.name ?? '';
     const typing = msg.tags['+typing'];
     if (typing !== undefined && !this.me(nick)) buffer.setTyping(nick, typing === 'active');
@@ -877,6 +1146,61 @@ export class Chat {
     const unreact = msg.tags['+draft/unreact'];
     const target = replyTag(msg.tags);
     if ((react || unreact) && target) this.reaction(msg, buffer, target, react, unreact);
+  }
+
+  /** A bot says what it is doing. It stands under the message that started
+   * it, or on a line of its own. */
+  private worked(msg: Message): void {
+    // (My own signals to a bot come back, too.)
+    if (!('+draft/bot-tools' in msg.tags) || this.me(msg.source?.name)) return;
+    const { trigger: started, place } = this.work.asideOf(msg);
+    const aside = this.besides(msg, place ?? this.bots.placeOf(started));
+    const buffer = aside ?? this.targetBuffer(msg);
+    this.work.heard(msg, this.key(buffer.name.peek()), (trigger) => {
+      const lines = [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])];
+      if (trigger && lines.some((l) => l.msgid === trigger || l.call === trigger)) return trigger;
+      const line = this.line(msg, 'action', t('steps.works'));
+      delete line.msgid;
+      line.highlight = false;
+      line.work = line.key;
+      this.deliver(buffer, line);
+      return line.key;
+    }, !!aside);
+  }
+
+  /** Somebody, maybe me, called a command of a bot: it reads like a message,
+   * but the server does not keep it. */
+  private called(msg: Message): boolean {
+    const call = readCall(msg);
+    if (!call) return false;
+    const line = this.line(msg, 'privmsg', call.text);
+    delete line.msgid;
+    line.highlight = false;
+    if (msg.tags.msgid) line.call = msg.tags.msgid;
+    // (Called privately: the conversation with the bot is not opened for it.)
+    const aside = line.self && call.channel && !this.client.isChannel(this.wholeChannel(msg.params[0] ?? '')) ? this.find(call.channel) : undefined;
+    if (aside?.kind === 'channel') line.whisper = true;
+    const buffer = aside?.kind === 'channel' ? aside : this.targetBuffer(msg);
+    if (line.self) this.bots.called(line.call, buffer.name.peek());
+    this.deliver(buffer, line);
+    return true;
+  }
+
+  /** Why a bot is told nothing about the conversation `name`: it is
+   * encrypted, which bots cannot read, or that is not known yet. */
+  keptFromBots(name: string): string | null {
+    const buffer = this.conversation(name);
+    const how = this.encryption.decide(buffer);
+    if (how === 'ask') void this.encryption.decided(buffer).catch(() => undefined);
+    return how === 'plain' ? null : t(how === 'seal' ? 'bots.encrypted' : 'bots.notYet');
+  }
+
+  /** `buffer` as a place to call commands in. */
+  placeOf(buffer: Buffer): Place {
+    const { fold } = this.client;
+    const name = buffer.name.peek();
+    const channel = buffer.kind === 'channel';
+    return { name, channel, has: (nick) => (channel ? buffer.members.peek().has(fold.call(this.client, nick)) : this.key(nick) === this.key(name)) };
   }
 
   /** The key we have for `channel` is wrong, or there is none yet. */
@@ -912,9 +1236,10 @@ export class Chat {
       buffer.joined.value = true;
       buffer.name.value = channel;
       this.presence.forget(channel);
+      this.encryption.moved(buffer);
       // Whoever has a nick now need not be who had it before.
       buffer.setMembers((m) => {
-        for (const [key, { account: _, ...member }] of m) m.set(key, member);
+        for (const [key, { account: _, ...member }] of m) m.set(key, { ...member, who: {} });
       });
       this.inChannel(channel);
       this.requestHistory(buffer);
@@ -925,13 +1250,14 @@ export class Chat {
       }
     } else {
       buffer.setMembers((m) => {
-        const member: Member = { nick, prefix: '', away: false };
+        const member: Member = { nick, prefix: '', away: false, who: {} };
         const account = p[1];
         if (account && account !== '*') member.account = account;
         m.set(this.client.fold(nick), member);
       });
       // A new membership: reactions seen before it are not this user's.
       this.joinSeen.set(`${this.key(channel)}\0${this.client.fold(nick)}`, this.reactSeq);
+      this.bots.arrived(msg, channel);
       buffer.add([this.line(msg, 'join', '')], false);
     }
   }
@@ -960,6 +1286,8 @@ export class Chat {
         buffer.add([this.line(msg, 'quit', p[0] ?? '')], false);
       }
     }
+    this.bots.forget(nick);
+    this.work.gone(nick);
   }
 
   /** Somebody changed their nick. */
@@ -969,6 +1297,8 @@ export class Chat {
     const to = p[0] ?? '';
     const folded = this.client.fold(from);
     this.ignored.renamed(from, to, msg.tags.account);
+    this.bots.renamed(from, to);
+    this.work.renamed(from, to);
     for (const buffer of this.buffers.peek()) {
       const member = buffer.members.peek().get(folded);
       if (member) {
@@ -978,13 +1308,15 @@ export class Chat {
         });
         buffer.add([this.line(msg, 'nick', to)], false);
       }
-      this.renameReactions(buffer, member, from, to);
+      this.renameReactions(buffer, member, from, to, parseTime(msg.tags.time));
     }
     const query = this.byKey.get(folded);
     if (query && query.kind === 'query') {
       this.byKey.delete(folded);
       this.byKey.set(this.client.fold(to), query);
+      this.encryption.renamed(query, from, to);
       query.name.value = to;
+      this.work.moved(folded, this.client.fold(to));
       this.saveQueries();
       if (this.active.peek() === folded) this.active.value = this.client.fold(to);
     }
@@ -999,7 +1331,7 @@ export class Chat {
       let i = 0;
       while (i < raw.length && prefixes.includes(raw[i] ?? '')) i++;
       const nick = raw.slice(i).split('!')[0] ?? '';
-      pending.set(this.client.fold(nick), { nick, prefix: raw.slice(0, i), away: false });
+      pending.set(this.client.fold(nick), { nick, prefix: raw.slice(0, i), away: false, who: {} });
     }
     this.pendingNames.set(channel, pending);
   }
@@ -1025,7 +1357,9 @@ export class Chat {
       const oldKey = this.key(p[0] ?? '');
       this.byKey.delete(oldKey);
       this.byKey.set(this.key(p[1] ?? ''), buffer);
+      this.encryption.renamed(buffer, p[0] ?? '', p[1] ?? '');
       buffer.name.value = p[1] ?? '';
+      this.work.moved(oldKey, this.key(p[1] ?? ''));
       const key = this.keys.get(oldKey);
       if (key) {
         this.keys.delete(oldKey);
@@ -1039,27 +1373,33 @@ export class Chat {
 
   /** Somebody left a channel or was removed from it, maybe me. */
   private left(msg: Message): void {
-    const p = msg.params;
-    const channel = p[0] ?? '';
+    const [channel = '', ...more] = msg.params;
+    if (this.me(msg.command === 'KICK' ? more[0] : msg.source?.name)) this.parting.delete(this.key(channel));
     const buffer = this.find(channel);
     if (!buffer) return;
-    const gone = msg.command === 'KICK' ? (p[1] ?? '') : (msg.source?.name ?? '');
-    const reason = (msg.command === 'KICK' ? p[2] : p[1]) ?? '';
-    if (this.me(gone)) {
+    const by = msg.source?.name ?? '';
+    const kicked = msg.command === 'KICK';
+    const [gone = '', reason = ''] = kicked ? more : [by, ...more];
+    const mine = this.me(gone);
+    const away = mine ? [...buffer.members.peek().keys()] : [this.client.fold(gone)];
+    buffer.setMembers((m) => away.forEach((nick) => m.delete(nick)));
+    if (mine) {
       buffer.joined.value = false;
-      buffer.setMembers((m) => m.clear());
+      this.encryption.moved(buffer);
       this.saveChannels();
-      if (msg.command === 'KICK') this.toast(t('chat.kickedYou', { nick: msg.source?.name ?? '', channel, reason: reason ? `: ${reason}` : '' }), 'error');
-    } else {
-      buffer.setMembers((m) => m.delete(this.client.fold(gone)));
+      if (kicked) this.toast(t('chat.kickedYou', { nick: by, channel, reason: reason ? `: ${reason}` : '' }), 'error');
     }
-    const line = this.line(msg, msg.command === 'KICK' ? 'kick' : 'part', reason);
-    if (msg.command === 'KICK') line.text = kickText(gone, reason);
+    const line = this.line(msg, kicked ? 'kick' : 'part', reason);
+    if (kicked) line.text = kickText(gone, reason);
     buffer.add([line], false);
+    // Whoever is out of sight can hand on the nick without us knowing.
+    const here = (nick: string): boolean => this.buffers.peek().some((b) => b.members.peek().has(nick));
+    this.bots.keep(here);
+    for (const nick of away) if (!here(nick)) this.work.gone(nick);
   }
 
   /** The reactions of a renamed user in one conversation follow the nick. */
-  private renameReactions(buffer: Buffer, member: Member | undefined, from: string, to: string): void {
+  private renameReactions(buffer: Buffer, member: Member | undefined, from: string, to: string, time: number): void {
     const folded = this.client.fold(from);
     // (The client may have taken the new nick already.)
     const me = this.client.fold(this.client.nick.peek());
@@ -1077,41 +1417,48 @@ export class Chat {
     // made before by an earlier holder of the nick stays with it).
     const bufferKey = this.key(buffer.name.peek());
     const joined = member && !selfRename ? this.joinSeen.get(`${bufferKey}\0${folded}`) : undefined;
-    // The membership boundary moves with the member (whether or not
-    // they reacted); a boundary left under the new nick by an
-    // earlier holder is not theirs. A case-only rename keeps it.
-    if (member && !selfRename && this.client.fold(to) !== folded) {
-      const newKey = `${bufferKey}\0${this.client.fold(to)}`;
-      this.joinSeen.delete(`${bufferKey}\0${folded}`);
-      if (joined !== undefined) this.joinSeen.set(newKey, joined);
-      else this.joinSeen.delete(newKey);
+    if (member && !selfRename) this.moveMembership(bufferKey, folded, this.client.fold(to), joined);
+    if (!theirs) return;
+    if (buffer.request) {
+      // (Those of `meanwhile` were all seen, those of the page were not.)
+      buffer.meanwhile = buffer.meanwhile.map((r) => (this.client.fold(r.nick) === folded ? { ...r, nick: to } : r));
+      if (joined === undefined && buffer.renames.push({ from: folded, to, time }) > MAX_MEANWHILE) buffer.renames.shift();
     }
-    const ofThisMembership = (msgid: string | undefined, emoji: string) =>
-      joined === undefined || (msgid !== undefined && (this.reactSeen.get(`${bufferKey}\0${msgid}\0${emoji}\0${folded}`) ?? -1) > joined);
-    const reactedBy = (l: Line) =>
-      Object.entries(l.reactions).some(([emoji, nicks]) => ofThisMembership(l.msgid, emoji) && nicks.some((n) => this.client.fold(n) === folded));
     const lines = buffer.lines.peek();
-    if (theirs && lines.some(reactedBy)) {
-      buffer.lines.value = lines.map((l) => {
-        if (!reactedBy(l)) return l;
-        const reactions = Object.fromEntries(
-          Object.entries(l.reactions).map(([emoji, nicks]) => {
-            if (!ofThisMembership(l.msgid, emoji)) return [emoji, nicks];
-            if (l.msgid !== undefined) {
-              const from = `${bufferKey}\0${l.msgid}\0${emoji}\0${folded}`;
-              const seen = this.reactSeen.get(from);
-              if (seen !== undefined) {
-                this.reactSeen.delete(from);
-                this.reactSeen.set(`${bufferKey}\0${l.msgid}\0${emoji}\0${this.client.fold(to)}`, seen);
-              }
-            }
-            const renamed = nicks.map((n) => (this.client.fold(n) === folded ? to : n));
-            return [emoji, renamed.filter((n, i) => renamed.findIndex((m) => this.client.fold(m) === this.client.fold(n)) === i)];
-          }),
-        );
-        return { ...l, reactions };
-      });
-    }
+    const renamed = lines.map((l) => this.renamedIn(l, bufferKey, folded, to, joined));
+    if (renamed.some((l, i) => l !== lines[i])) buffer.lines.value = renamed;
+  }
+
+  /** The membership boundary moves with the member (whether or not they
+   * reacted); a boundary left under the new nick by an earlier holder is not
+   * theirs. A case-only rename keeps it. */
+  private moveMembership(bufferKey: string, from: string, to: string, joined: number | undefined): void {
+    if (from === to) return;
+    this.joinSeen.delete(`${bufferKey}\0${from}`);
+    if (joined !== undefined) this.joinSeen.set(`${bufferKey}\0${to}`, joined);
+    else this.joinSeen.delete(`${bufferKey}\0${to}`);
+  }
+
+  /** `line` with the reactions of `from` (folded), as far as they were seen
+   * after `joined`, now being those of `to`: the same line if there are none. */
+  private renamedIn(line: Line, bufferKey: string, from: string, to: string, joined: number | undefined): Line {
+    const keyOf = (emoji: string, nick: string) => `${bufferKey}\0${line.msgid ?? ''}\0${emoji}\0${nick}`;
+    const seenAt = (emoji: string) => (line.msgid === undefined ? undefined : this.reactSeen.get(keyOf(emoji, from)));
+    const ofThisMembership = (emoji: string) => joined === undefined || (seenAt(emoji) ?? -1) > joined;
+    const has = (nicks: readonly string[], nick: string) => nicks.some((n) => this.client.fold(n) === nick);
+    const all = Object.entries(line.reactions);
+    if (!all.some(([emoji, nicks]) => ofThisMembership(emoji) && has(nicks, from))) return line;
+    const reactions = all.map(([emoji, nicks]): [string, string[]] => {
+      if (!ofThisMembership(emoji)) return [emoji, nicks];
+      const seen = seenAt(emoji);
+      if (seen !== undefined) {
+        this.reactSeen.delete(keyOf(emoji, from));
+        this.reactSeen.set(keyOf(emoji, this.client.fold(to)), seen);
+      }
+      const renamed = nicks.map((n) => (this.client.fold(n) === from ? to : n));
+      return [emoji, renamed.filter((n, i) => !has(renamed.slice(0, i), this.client.fold(n)))];
+    });
+    return { ...line, reactions: Object.fromEntries(reactions) };
   }
 
   /** `react` was added to, or `unreact` taken from, a message. */
@@ -1130,7 +1477,10 @@ export class Chat {
       else this.ownReacts.delete(ownKey);
     }
     if (react) this.noteReaction(bufferKey, target, react, nick);
-    if (buffer.loose.first(msg.tags.msgid)) this.reacted(buffer, { target, emoji, nick, on: Boolean(react) });
+    if (!buffer.loose.first(msg.tags.msgid)) return;
+    const reaction = { target, emoji, nick, on: Boolean(react) };
+    if (buffer.request && buffer.meanwhile.push(reaction) > MAX_MEANWHILE) buffer.meanwhile.shift();
+    this.reacted(buffer, reaction);
   }
 
   /** Show a reaction with its message, or keep it until that is loaded. */
@@ -1195,40 +1545,82 @@ export class Chat {
 
   /** Whether `prefix` is that of an operator, or a higher one. */
   isOperator(prefix: string): boolean {
-    const [modes = 'ov', chars = '@+'] = (this.client.isupport.get('PREFIX') ?? '(ov)@+').replace('(', '').split(')');
+    const [modes, chars] = this.memberModes();
     const operator = modes.indexOf('o');
     return [...prefix].some((c) => chars.includes(c) && chars.indexOf(c) <= operator);
   }
 
+  /** The single changes in `+ab-c x y`. */
+  private modeChanges([letters = '', ...args]: readonly string[]): { mode: string; adding: boolean; arg?: string; kind: 'member' | 'list' | 'channel' }[] {
+    const [members] = this.memberModes();
+    const [lists = '', always = '', setting = ''] = (this.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',');
+    let adding = true;
+    return [...letters].flatMap((mode) => {
+      if (mode === '+' || mode === '-') {
+        adding = mode === '+';
+        return [];
+      }
+      const kind = members.includes(mode) ? 'member' : lists.includes(mode) ? 'list' : 'channel';
+      const takes = kind !== 'channel' || always.includes(mode) || (adding && setting.includes(mode));
+      const arg = takes ? args.shift() : undefined;
+      return [{ mode, adding, kind, ...(arg === undefined ? {} : { arg }) }];
+    });
+  }
+
+  /** The modes of members, and the characters shown for them. */
+  private memberModes(): [modes: string, chars: string] {
+    const [modes = 'ov', chars = '@+'] = (this.client.isupport.get('PREFIX') ?? '(ov)@+').replace('(', '').split(')');
+    return [modes, chars];
+  }
+
   /** What a change of modes means for the members and the channel. */
   private applyModes(buffer: Buffer, args: string[]): void {
-    const prefix = this.client.isupport.get('PREFIX') ?? '(ov)@+';
-    const [modes = 'ov', chars = '@+'] = prefix.replace('(', '').split(')');
-    const [listModes = '', alwaysArg = '', setArg = ''] = (this.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',');
-    let adding = true;
-    let argIndex = 1;
     const set = new Map(buffer.modes.peek());
-    for (const c of args[0] ?? '') {
-      if (c === '+' || c === '-') {
-        adding = c === '+';
-        continue;
+    for (const { mode, adding, arg, kind } of this.modeChanges(args)) {
+      if (kind === 'member') this.setPrefix(buffer, arg, mode, adding);
+      if (kind !== 'channel') continue;
+      if (adding) set.set(mode, arg ?? '');
+      else set.delete(mode);
+      if (mode === 'k') this.keyChanged(buffer, adding ? arg : undefined);
+    }
+    buffer.modes.value = set;
+  }
+
+  /** The member `nick` gets (or loses) the status `mode`. */
+  private setPrefix(buffer: Buffer, nick: string | undefined, mode: string, on: boolean): void {
+    const folded = this.client.fold(nick ?? '');
+    const member = buffer.members.peek().get(folded);
+    if (!member) return;
+    const [modes, chars] = this.memberModes();
+    const char = chars[modes.indexOf(mode)] ?? '';
+    const prefix = on ? [...chars].filter((c) => c === char || member.prefix.includes(c)).join('') : member.prefix.replace(char, '');
+    buffer.setMembers((m) => m.set(folded, { ...member, prefix }));
+  }
+
+  /** The same for `+name=value -name`. A mode that has no letter is kept
+   * under its name. */
+  private applyNamedModes(buffer: Buffer, items: string[]): void {
+    let letters = '';
+    const args: string[] = [];
+    const others = new Map<string, string | null>();
+    for (const item of items.flatMap((i) => i.split(' '))) {
+      const [, sign, name, value] = /^([+-])([^=]+)(?:=(.*))?$/.exec(item) ?? [];
+      if (!sign || !name) continue;
+      const mode = this.client.modeNames.get(name);
+      if (!mode?.letter) {
+        // (Lists and the ranks of members are no settings of the channel.)
+        if (mode?.type !== 1 && mode?.type !== 5) others.set(name, sign === '+' ? (value ?? '') : null);
+      } else {
+        letters += sign + mode.letter;
+        if (value !== undefined) args.push(value);
       }
-      const needs = modes.includes(c) || listModes.includes(c) || alwaysArg.includes(c) || (adding && setArg.includes(c));
-      const arg = needs ? args[argIndex++] : undefined;
-      const idx = modes.indexOf(c);
-      if (idx === -1 && !listModes.includes(c)) {
-        if (adding) set.set(c, arg ?? '');
-        else set.delete(c);
-        if (c === 'k') this.keyChanged(buffer, adding ? arg : undefined);
-      }
-      if (idx === -1 || !arg) continue;
-      const folded = this.client.fold(arg);
-      const member = buffer.members.peek().get(folded);
-      if (!member) continue;
-      const char = chars[idx] ?? '';
-      let next = member.prefix.replace(char, '');
-      if (adding) next = [...chars].filter((ch) => ch === char || next.includes(ch)).join('');
-      buffer.setMembers((m) => m.set(folded, { ...member, prefix: next }));
+    }
+    this.applyModes(buffer, [letters, ...args]);
+    if (!others.size) return;
+    const set = new Map(buffer.modes.peek());
+    for (const [name, value] of others) {
+      if (value === null) set.delete(name);
+      else set.set(name, value);
     }
     buffer.modes.value = set;
   }
@@ -1265,9 +1657,20 @@ export class Chat {
       if (this.ignored.has(m.source?.name, m.tags.account)) continue;
       const line = this.storedLine(m);
       if (line) lines.push(line);
+      const found = previewOf(m);
+      if (found) buffer.setPreview(found.target, found.preview);
       const reaction = m.command === 'TAGMSG' ? reactionOf(m) : null;
-      if (reaction && buffer.loose.first(m.tags.msgid)) reactions.push(reaction);
+      if (!reaction || !buffer.loose.first(m.tags.msgid)) continue;
+      const time = parseTime(m.tags.time);
+      for (const r of buffer.renames) if (r.time >= time && r.from === this.client.fold(reaction.nick)) reaction.nick = r.to;
+      reactions.push(reaction);
     }
+    lines.forEach((line, i) => {
+      const preview = line.msgid && buffer.previews.get(line.msgid);
+      if (!preview) return;
+      lines[i] = { ...line, preview };
+      buffer.previews.delete(line.msgid!);
+    });
     const loaded = new Map(lines.flatMap((l, i) => (l.msgid && (restart || !buffer.holds(l.msgid)) ? [[l.msgid, i] as const] : [])));
     const change = (at: number, reaction: Reaction) => (lines[at] = this.withChange(lines[at]!, reaction));
     // What was known of them before, then this page's, then what newer
@@ -1277,12 +1680,18 @@ export class Chat {
       if (loose) lines[at] = { ...lines[at]!, reactions: loose.reactions };
       return loose ? [[at, loose.later] as const] : [];
     });
-    for (const reaction of reactions) {
+    const apply = (reaction: Reaction) => {
       const at = loaded.get(reaction.target);
       if (at === undefined) this.reacted(buffer, reaction);
       else change(at, reaction);
-    }
+    };
+    reactions.forEach(apply);
     for (const [at, later] of known) for (const reaction of later) change(at, reaction);
+    buffer.renames = [];
+    // (Only what the page changed: the rest is there already.)
+    const id = (r: Reaction) => JSON.stringify([r.target, r.emoji, this.client.fold(r.nick)]);
+    const touched = new Set(reactions.map(id));
+    for (const reaction of buffer.meanwhile.splice(0)) if (touched.has(id(reaction))) apply(reaction);
     return lines;
   }
 
@@ -1307,6 +1716,7 @@ export class Chat {
       case 'TOPIC':
         return event('topic', second);
       case 'MODE':
+      case 'PROP':
         return event('mode', m.params.slice(1).join(' '));
       default:
         return null;
@@ -1314,65 +1724,91 @@ export class Chat {
   }
 
   private handleBatch(b: Batch): void {
+    if (b.type === BOT_CMDS) {
+      if (!this.ignored.has(b.messages[0]?.source?.name, b.messages[0]?.tags.account)) this.bots.heardBatch(b.messages);
+      return;
+    }
     if (b.type !== 'chathistory') {
       // (The label of an answer in several lines is the batch's.)
       const { label } = b.tags;
       for (const m of b.messages) this.handle(label && !m.tags.label ? { ...m, tags: { ...m.tags, label } } : m);
       return;
     }
+    this.historyPage(b);
+  }
+
+  /** A page of history that was asked for. */
+  private historyPage(b: Batch): void {
     const target = b.params[0] ?? '';
-    const buffer = this.find(target) ?? (this.client.isChannel(target) ? this.buffer(target, 'channel') : this.buffer(target, 'query'));
-    const page = b.messages.map(cursorOf);
+    const buffer = this.find(target) ?? this.buffer(target, this.client.isChannel(target) ? 'channel' : 'query');
+    const page = b.messages.filter((m) => !(HISTORY_CONTEXT in m.tags)).map(cursorOf);
     const ended = HISTORY_END in b.tags;
     const { gap } = buffer;
     const { kind, from } = buffer.request ?? { kind: 'before' as const, from: null };
     buffer.gap = null;
     buffer.request = null;
     const known = new Set(buffer.lines.peek().map((l) => l.msgid));
+    // (More messages of the page's last millisecond may be on the next one.)
+    const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0) - 1;
     batch(() => {
-      const until = kind === 'latest' && from ? from.time : (page.at(-1)?.time ?? 0);
-      for (const id of deletedIn(buffer.lines.peek(), page, until)) buffer.update(id, redacted);
+      for (const id of deletedIn(buffer.lines.peek(), page, until)) {
+        buffer.update(id, redacted);
+        this.encryption.forget(id);
+      }
       const lines = this.readPage(buffer, b.messages, kind === 'restart');
       this.placePage(buffer, { kind, lines, page, gap, full: page.length >= HISTORY_PAGE && !ended, lost: kind === 'after' && !page.length && !ended });
       if (buffer.latestNext && !buffer.request) this.toLatest(buffer);
-      this.dropConfirmed(buffer, lines.filter((l) => !l.msgid || !known.has(l.msgid)));
+      this.dropConfirmed(buffer, lines.filter((l) => !l.crypt && (!l.msgid || !known.has(l.msgid))));
       if (!buffer.request) buffer.setLoading(false);
       if (!buffer.newer.peek() && !this.visible(buffer)) this.recount(buffer);
     });
+    this.openPage(buffer, b.messages, page[0]?.time, until);
     // Shown already, the missed messages of a reconnect included.
     if (this.visible(buffer) && !buffer.gap) this.markRead(buffer);
   }
 
+  /** Decrypt what a page of history, from `from` to `until`, has brought. */
+  private openPage(buffer: Buffer, messages: Message[], from: number | undefined, until: number): void {
+    const sealed = new Set(messages.flatMap((m) => (m.tags[MESSAGE_TAG] && m.tags.msgid ? [m.tags.msgid] : [])));
+    if (!sealed.size) return;
+    // (What this page showed is not all that is kept decrypted.)
+    if (from !== undefined) this.encryption.forgetOthers(buffer, new Set(messages.flatMap((m) => m.tags.msgid ?? [])), from, until);
+    void this.openLoaded(buffer, [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])].filter((l) => l.crypt?.state === 'waiting' && sealed.has(l.msgid ?? '')));
+    void this.openReactions(buffer, messages.filter((m) => m.command === 'TAGMSG' && m.tags[MESSAGE_TAG] && !this.ignored.has(m.source?.name, m.tags.account)));
+  }
+
   /** Put a page of history where it belongs, and ask for the next one if
    * messages are still missing in between. */
-  private placePage(
-    buffer: Buffer,
-    { kind, lines, page, gap, full, lost }: { kind: HistoryRequest['kind']; lines: Line[]; page: readonly Cursor[]; gap: Gap | null; full: boolean; lost: boolean },
-  ): void {
-    const [oldest] = page;
+  private placePage(buffer: Buffer, placed: HistoryPage): void {
+    const { kind, lines, page, full, lost } = placed;
     if (kind === 'restart') {
       buffer.restart(lines);
-      buffer.start = oldest ?? null;
+      buffer.start = page[0] ?? null;
       buffer.historyDone.value = !full;
-    } else if (kind === 'after') {
-      if (lost) {
-        // The server no longer knows the message to go on from.
-        this.toLatest(buffer);
-        return;
-      }
+    } else if (kind !== 'after') {
+      this.placeOlder(buffer, placed);
+    } else if (lost) {
+      // The server no longer knows the message to go on from.
+      this.toLatest(buffer);
+    } else {
       buffer.add(lines, false, 'latest');
       buffer.end = page.at(-1) ?? buffer.end;
       if (!full) buffer.attach();
-    } else {
-      // After a reconnect: everything missed, not only the newest page.
-      const older = kind === 'before' && !gap;
-      buffer.add(lines, false, kind === 'latest' ? 'latest' : 'before', older ? 'oldest' : 'newest');
-      if (older) buffer.start = oldest ?? buffer.start;
-      if (gap && full && oldest && leavesOpen(gap, page)) {
-        if (gap.pages > 0) this.askHistory(buffer, { kind: 'before', from: oldest, gap: { ...gap, pages: gap.pages - 1 } });
-        // Too much was missed: go on from here, without a hole.
-        else buffer.dropBefore(oldest.time);
-      } else if (!full && !gap) buffer.historyDone.value = true;
+    }
+  }
+
+  /** After a reconnect: everything missed, not only the newest page. */
+  private placeOlder(buffer: Buffer, { kind, lines, page, gap, full }: HistoryPage): void {
+    const [oldest] = page;
+    const older = kind === 'before' && !gap;
+    buffer.add(lines, false, kind === 'latest' ? 'latest' : 'before', older ? 'oldest' : 'newest');
+    if (older) buffer.start = oldest ?? buffer.start;
+    if (!gap) {
+      if (!full) buffer.historyDone.value = true;
+    } else if (full && oldest && leavesOpen(gap, page)) {
+      if (gap.pages > 0) this.askHistory(buffer, { kind: 'before', from: oldest, gap: { ...gap, pages: gap.pages - 1 } });
+      // Too much was missed: go on from here, without a hole.
+      else buffer.dropBefore(oldest.time);
     }
   }
 
@@ -1405,8 +1841,29 @@ export class Chat {
 
   // ----- actions ---------------------------------------------------------
 
+  /** Connected: ask for what was opened before, and tell what was read. */
+  private askWaiting(): void {
+    const open = new Set(this.buffers.peek());
+    const history = [...this.waitingHistory].filter((b) => open.has(b));
+    const marks = [...this.waitingMarks].filter((b) => open.has(b));
+    this.waitingHistory.clear();
+    this.waitingMarks.clear();
+    for (const buffer of history) {
+      buffer.setLoading(false);
+      this.requestHistory(buffer);
+    }
+    for (const buffer of marks) this.sendMarker(buffer);
+  }
+
   /** Ask for the latest history (and the read marker) of a buffer. */
   requestHistory(buffer: Buffer): void {
+    if (!this.client.ready) {
+      // Too early (the chat shows while it still connects). What the server
+      // supports is not known yet either.
+      this.waitingHistory.add(buffer);
+      buffer.setLoading('waiting');
+      return;
+    }
     const name = buffer.name.peek();
     if (this.client.has('draft/read-marker')) this.client.send('MARKREAD', [name]);
     if (!this.client.has('draft/chathistory')) return;
@@ -1431,9 +1888,12 @@ export class Chat {
     const { kind, from, gap } = request;
     buffer.gap = gap;
     buffer.request = request;
+    buffer.meanwhile = [];
+    buffer.renames = [];
     buffer.setLoading(true);
     const [sub, at] = kind === 'before' || kind === 'after' ? [kind.toUpperCase(), from ? selector(from) : '*'] : ['LATEST', '*'];
-    this.client.send('CHATHISTORY', [sub, buffer.name.peek(), at, String(HISTORY_PAGE)]);
+    // Not sent: there will be no answer to wait for.
+    if (!this.client.send('CHATHISTORY', [sub, buffer.name.peek(), at, String(HISTORY_PAGE)])) buffer.setLoading('failed');
   }
 
   /** Whether history can be asked for now; repeats what failed instead. */
@@ -1475,12 +1935,20 @@ export class Chat {
     // (The newest messages are not even loaded.)
     if (buffer.newer.peek()) return;
     const last = buffer.lines.peek().findLast((l) => isMessage(l.kind));
+    // Nothing to read yet, and what comes with the connection may never be
+    // looked at: it is read when it is shown.
+    if (!last && !this.client.ready) return;
     const time = last?.time ?? Date.now();
     const had = buffer.unread.peek() > 0 || time > buffer.readMarker.peek();
     buffer.markRead(time);
-    if (had && buffer.kind !== 'server' && this.client.has('draft/read-marker')) {
-      this.client.send('MARKREAD', [buffer.name.peek(), `timestamp=${formatTime(time)}`]);
-    }
+    if (!had || buffer.kind === 'server') return;
+    if (this.client.ready) this.sendMarker(buffer);
+    else this.waitingMarks.add(buffer);
+  }
+
+  /** Tell the server (and with it my other devices) what is read. */
+  private sendMarker(buffer: Buffer): void {
+    if (this.client.has('draft/read-marker')) this.client.send('MARKREAD', [buffer.name.peek(), `timestamp=${formatTime(buffer.readMarker.peek())}`]);
   }
 
   select(key: string): void {
@@ -1490,19 +1958,63 @@ export class Chat {
     // Restored from the last visit: its messages are loaded when needed.
     if (buffer.kind === 'query' && !buffer.lines.peek().length && !buffer.historyDone.peek() && !buffer.loadingHistory.peek()) this.requestHistory(buffer);
     this.markRead(buffer);
-    this.presence.look(buffer);
+    this.leaving.delete(buffer);
+    this.look(buffer);
   }
 
   join(channel: string, key?: string): void {
     this.pendingFocus = this.key(channel);
+    const here = this.find(channel);
+    if (here) this.leaving.delete(here);
     if (key) this.triedKeys.set(this.key(channel), key);
     // Too early (the chat shows while it still connects): not lost.
     if (['connecting', 'registering'].includes(this.client.state.peek()) || !this.client.send('JOIN', key ? [channel, key] : [channel])) this.waitingJoins.set(channel, key);
   }
 
+  /** Leave a channel, or close a conversation. What was written in a channel
+   * goes out before: it may still wait to be encrypted, or for whether it is.
+   * Whoever comes back or writes meanwhile stays. */
   part(buffer: Buffer, reason = ''): void {
+    if (this.leaving.has(buffer)) return;
+    if (buffer.kind !== 'channel' || !buffer.joined.peek() || (!this.deciding.has(buffer) && !this.sealing(buffer))) {
+      this.leave(buffer, reason);
+      return;
+    }
+    const mine = {};
+    this.leaving.set(buffer, mine);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<boolean>((resolve) => (timer = setTimeout(resolve, LEAVE_MS, true)));
+    void Promise.race([this.allOut(buffer), late]).then((gaveUp) => {
+      clearTimeout(timer);
+      if (this.leaving.get(buffer) !== mine) return;
+      this.leaving.delete(buffer);
+      // Nobody sees there any more what could not be sent. (What is being
+      // encrypted may still go out: see `outgoingFailed`.)
+      const failed = buffer.outgoing.peek().find((o) => o.state === 'failed');
+      const undecided = gaveUp ? buffer.outgoing.peek().filter((o) => o.state === 'sending' && !o.sealed && !o.missing.length) : [];
+      for (const { id } of undecided) this.discard(buffer, id);
+      if (failed || undecided.length) this.toast(failed?.reason ?? t('crypt.undecided'), 'error');
+      this.leave(buffer, reason);
+    });
+  }
+
+  /** Whether a message or reaction may still be on its way to be encrypted. */
+  private sealing(buffer: Buffer): boolean {
+    const reactions = `${this.key(buffer.name.peek())}\0`;
+    return buffer.outgoing.peek().some((o) => o.sealed && o.state === 'sending') || (this.encryption.encrypts(buffer) && [...this.pendingReacts.keys()].some((key) => key.startsWith(reactions)));
+  }
+
+  /** Once nothing for `buffer` waits any more before it goes out. */
+  private async allOut(buffer: Buffer): Promise<false> {
+    while (this.deciding.has(buffer)) await this.deciding.get(buffer);
+    await this.encryption.idle();
+    return false;
+  }
+
+  private leave(buffer: Buffer, reason: string): void {
     if (buffer.kind === 'channel' && buffer.joined.peek()) {
-      this.client.send('PART', reason ? [buffer.name.peek(), reason] : [buffer.name.peek()]);
+      const sent = this.client.send('PART', reason ? [buffer.name.peek(), reason] : [buffer.name.peek()]);
+      if (sent) this.parting.set(this.key(buffer.name.peek()), buffer);
     }
     this.remove(buffer.name.peek());
     this.joining.delete(this.key(buffer.name.peek()));
@@ -1510,7 +2022,7 @@ export class Chat {
   }
 
   openQuery(nick: string): void {
-    this.buffer(nick, 'query');
+    this.leaving.delete(this.buffer(nick, 'query'));
     this.select(this.key(nick));
   }
 
@@ -1526,12 +2038,51 @@ export class Chat {
    * connection, or the connection closed while its lines waited for the
    * send bucket. The caller then has the text back, unless it returns
    * false: it stays with the outgoing messages, to be tried again.
+   *
+   * It also stays there if the server does not say whether the conversation
+   * is encrypted. In an encrypted conversation (or `sealed`: it was one when
+   * the message was written) it goes out encrypted, or not at all.
    */
-  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => boolean | void, action = isAction(text)): void {
+  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => boolean | void, action = isAction(text), sealed = false): void {
+    this.leaving.delete(buffer);
+    this.utter(buffer, text, replyTo, extraTags, unsent, action, sealed);
+  }
+
+  private utter(buffer: Buffer, text: string, replyTo: string | undefined, extraTags: Record<string, string>, unsent: (() => boolean | void) | undefined, action: boolean, sealed: boolean, resumed = false): void {
+    const how = sealed ? 'seal' : this.encryption.decide(buffer);
+    const message: Outgoing = { id: ++this.nextOutgoing, text, time: Date.now(), tags: extraTags, action, state: 'sending', reason: '', unconfirmed: false, missing: [], ...(replyTo ? { replyTo } : {}), ...(how === 'seal' ? { sealed: true } : {}) };
+    if (this.mustWait(buffer, how, resumed)) {
+      // Shown as on its way meanwhile; the user may take it back.
+      const { id } = message;
+      const waits = () => buffer.outgoing.peek().some((o) => o.id === id);
+      buffer.outgoing.value = [...buffer.outgoing.peek(), message];
+      const goOn = () => {
+        if (!waits()) return;
+        // (Nothing more is learnt about a channel that was closed.)
+        if (buffer.kind === 'channel' && !this.buffers.peek().includes(buffer) && this.encryption.decide(buffer) !== 'seal') {
+          this.outgoingFailed(buffer, id, t('crypt.undecided'));
+          return;
+        }
+        this.discard(buffer, id);
+        const last = this.nextOutgoing;
+        try {
+          // (Written as an encrypted message, it stays one.)
+          this.utter(buffer, text, replyTo, extraTags, unsent, action, sealed || how === 'seal', true);
+        } catch (err) {
+          buffer.outgoing.value = [...buffer.outgoing.peek().filter((o) => o.id <= last), message];
+          this.outgoingFailed(buffer, id, (err as Error).message);
+        }
+      };
+      this.onceDecided(buffer, goOn, (err) => {
+        if (this.client.state.peek() === 'connected') this.outgoingFailed(buffer, id, err.message);
+        else if (waits()) this.notSent(buffer, message, unsent);
+      });
+      return;
+    }
+    const seal = how === 'seal';
     const target = buffer.name.peek();
-    const id = ++this.nextOutgoing;
-    const message: Outgoing = { id, text, time: Date.now(), tags: extraTags, action, state: 'sending', reason: '', unconfirmed: false, missing: [], ...(replyTo ? { replyTo } : {}) };
-    const tracked = this.client.has('echo-message') && this.client.has('labeled-response');
+    const { id } = message;
+    const tracked = seal || (this.client.has('echo-message') && this.client.has('labeled-response'));
     if (tracked) buffer.outgoing.value = [...buffer.outgoing.peek(), message];
     const parts: string[] = [];
     let lost = false;
@@ -1544,8 +2095,7 @@ export class Chat {
         this.outgoingUnconfirmed(buffer, id);
         return;
       }
-      this.discard(buffer, id);
-      if (unsent?.() === false) buffer.outgoing.value = [...buffer.outgoing.peek(), { ...message, missing: parts, state: 'failed', reason: t('chat.notSent') }];
+      this.notSent(buffer, { ...message, missing: parts }, unsent);
     };
     // The wait for the answer starts when the last line has gone out, not
     // while it waits for the send bucket.
@@ -1555,6 +2105,16 @@ export class Chat {
       clearTimeout(timer);
       if (tracked && !lost) timer = setTimeout(() => this.outgoingUnconfirmed(buffer, id), SEND_TIMEOUT_MS);
     };
+    if (seal) {
+      this.saySealed(buffer, message, action ? text.slice(4) : text, (value, target, label, piece) => {
+        // (Given up, or taken back, while it was encrypted.)
+        if (lost || !buffer.outgoing.peek().some((o) => o.id === id)) return false;
+        this.sending.set(label, { buffer, id, text: piece });
+        if (!this.client.send('PRIVMSG', [target, FALLBACK_TEXT], { [MESSAGE_TAG]: value, label }, { dropped, sent: () => sent(true) })) dropped();
+        return !lost;
+      }, parts);
+      return;
+    }
     const send = (command: string, params: string[], lineTags: Record<string, string> = {}) => {
       // A batch counts once it is closed.
       const complete = command === 'BATCH' ? !!params[0]?.startsWith('-') : !lineTags.batch;
@@ -1571,9 +2131,30 @@ export class Chat {
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     this.sendText(target, text, action, send, (piece) => labelled(tags, piece));
     if (tracked) buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, missing: parts } : o));
-    if (this.typingIn === buffer) this.client.send('TAGMSG', [target], { '+typing': 'done' });
+    if (this.typingIn === buffer) this.sendTyping(buffer, 'done');
     this.typingIn = null;
     if (!this.client.has('echo-message')) this.deliver(buffer, this.ownLine(text, action, replyTo, decodeVoice(extraTags[VOICE_TAG])));
+  }
+
+  /** Nothing of `message` could go out: `unsent` takes it back, or it stays. */
+  private notSent(buffer: Buffer, message: Outgoing, unsent?: () => boolean | void): void {
+    this.discard(buffer, message.id);
+    if (unsent?.() === false) buffer.outgoing.value = [...buffer.outgoing.peek(), { ...message, state: 'failed', reason: t('chat.notSent') }];
+  }
+
+  /** Encrypt `message` piece by piece, and `send` each. */
+  private saySealed(buffer: Buffer, message: Outgoing, text: string, send: (value: string, target: string, label: string, piece: string) => boolean, parts: string[]): void {
+    parts.push(...cutText(text.replace(/\r/g, '')));
+    const { id, replyTo, tags, action } = message;
+    const voice = tags[VOICE_TAG];
+    buffer.outgoing.value = buffer.outgoing.peek().map((o) => (o.id === id ? { ...o, missing: [...parts] } : o));
+    const contents = parts.map((part) => ({ text: part, ...(action ? { action } : {}), ...(replyTo ? { reply: replyTo } : {}), ...(voice ? { voice } : {}) }));
+    const pieces = [...parts];
+    this.encryption
+      .seal(buffer, contents, (value, target, i) => send(value, target, `m${id}.${i + 1}`, pieces[i]!))
+      .catch((err: Error) => this.outgoingFailed(buffer, id, err.message));
+    if (this.typingIn === buffer) this.sendTyping(buffer, 'done');
+    this.typingIn = null;
   }
 
   /** `text` as the message of ours it becomes, where no echo shows it. */
@@ -1631,23 +2212,42 @@ export class Chat {
     }
   }
 
+  /** Whether `line` shows a reaction of mine: by my nick (an ordinary echo), or
+   * acknowledged as mine. That only stands in for one that names no one (an
+   * anonymous channel's). */
+  private reactedByMe(line: Line, emoji: string, key: string): boolean {
+    const nicks = Object.hasOwn(line.reactions, emoji) ? (line.reactions[emoji] ?? []) : [];
+    const has = (nick: string) => nicks.some((n) => this.client.fold(n) === nick);
+    return has(this.client.fold(this.client.nick.peek())) || (has('anonymous') && this.ownReacts.has(key));
+  }
+
+  /** A reaction whose echo is to come. */
+  private noteSent(key: string, reaction: { want: boolean; id: number }): void {
+    const sent = this.sentReacts.get(key) ?? [];
+    // Bounded: echoes that never came (a refusal) are not kept forever.
+    sent.push(reaction);
+    if (sent.length > 16) sent.shift();
+    this.sentReacts.set(key, sent);
+  }
+
   /** React with `emoji`, or take my reaction back when I already gave it. */
-  react(buffer: Buffer, msgid: string, emoji: string): void {
+  react(buffer: Buffer, msgid: string, emoji: string, resumed = false, sealed = false): void {
+    const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;
+    const how = sealed ? 'seal' : this.encryption.decide(buffer);
+    if (this.mustWait(buffer, how, resumed)) {
+      this.reactOnceDecided(buffer, msgid, emoji, key, how === 'seal');
+      return;
+    }
     const me = this.client.nick.peek();
     const line = buffer.lines.peek().find((l) => l.msgid === msgid);
-    const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;
-    // Mine by nick (an ordinary echo), or acknowledged as mine (an
-    // anonymous channel's echo names no one).
-    const listed = line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined;
-    // Acknowledged ownership only stands in for a reaction that names no
-    // one (an anonymous channel's); an ordinary one is mine by my nick.
-    const shown = (listed?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false) || (!!listed?.some((n) => this.client.fold(n) === 'anonymous') && this.ownReacts.has(key));
+    const shown = !!line && this.reactedByMe(line, emoji, key);
     // A toggle whose result shows already was answered.
     if (this.pendingReacts.get(key)?.want === shown) this.clearPendingReact(key);
     const mine = this.pendingReacts.get(key)?.want ?? shown;
     const tag = mine ? '+draft/unreact' : '+draft/react';
     const params = [buffer.name.peek()];
     const tags = { [tag]: emoji, ...replyTags(msgid) };
+    const seal = how === 'seal';
     // Each request has its own id: an older request's answer (or timeout)
     // never clears a newer one's entry.
     const id = ++this.nextReactId;
@@ -1659,15 +2259,23 @@ export class Chat {
       // Refused or lost answers clear it too, after a while.
       this.pendingReacts.set(key, { want: !mine, id, timer: setTimeout(settle, 15_000) });
     };
-    if (this.client.has('echo-message')) {
+    /** Send the reaction; encrypted, that takes a moment. */
+    const send = (): boolean => {
+      if (!seal) return this.client.send('TAGMSG', params, tags);
+      const content = { reply: msgid, ...(mine ? { unreact: emoji } : { react: emoji }) };
+      this.encryption
+        .seal(buffer, [content], (value, target) => this.client.send('TAGMSG', [target], { [MESSAGE_TAG]: value, '+draft/persist': '' }))
+        .catch((err: Error) => {
+          settle();
+          this.toast(err.message, 'error');
+        });
+      return true;
+    };
+    if (seal || this.client.has('echo-message')) {
       // The echo shows the change once the server has taken it.
-      if (this.client.send('TAGMSG', params, tags)) {
+      if (send()) {
         expect();
-        const sent = this.sentReacts.get(key) ?? [];
-        // Bounded: echoes that never came (a refusal) are not kept forever.
-        sent.push({ want: !mine, id });
-        if (sent.length > 16) sent.shift();
-        this.sentReacts.set(key, sent);
+        this.noteSent(key, { want: !mine, id });
       }
       return;
     }
@@ -1696,6 +2304,41 @@ export class Chat {
     if (this.client.send('TAGMSG', params, tags)) apply();
   }
 
+  /** Whether what goes to `buffer` has to wait (see `onceDecided`). `resumed`:
+   * it did, and it is its turn. */
+  private mustWait(buffer: Buffer, how: ReturnType<Encryption['decide']>, resumed: boolean): boolean {
+    return how === 'ask' || (!resumed && this.deciding.has(buffer));
+  }
+
+  /** Do `go` once it is known whether `buffer` is encrypted, or `fail` if that
+   * cannot be found out: one after the other, in the order of the calls. */
+  private onceDecided(buffer: Buffer, go: () => void, fail: (err: Error) => void): void {
+    const asked = this.encryption.decided(buffer);
+    asked.catch(() => undefined);
+    const before = this.deciding.get(buffer) ?? Promise.resolve();
+    // (Something new may have come up while those before it had their turn.)
+    const done = before.then(() => asked).then(() => this.encryption.decided(buffer)).then(go).catch(fail);
+    this.deciding.set(buffer, done);
+    void done.finally(() => {
+      if (this.deciding.get(buffer) === done) this.deciding.delete(buffer);
+    });
+  }
+
+  /** Nothing shows yet that a click was heard: another one does not take the
+   * reaction back. */
+  private reactOnceDecided(buffer: Buffer, msgid: string, emoji: string, key: string, sealed: boolean): void {
+    if (this.waitingReacts.has(key)) return;
+    this.waitingReacts.add(key);
+    const go = () => {
+      this.waitingReacts.delete(key);
+      if (this.buffers.peek().includes(buffer)) this.react(buffer, msgid, emoji, true, sealed);
+    };
+    this.onceDecided(buffer, go, (err) => {
+      this.waitingReacts.delete(key);
+      this.toast(this.client.state.peek() === 'connected' ? err.message : t('chat.notSent'), 'error');
+    });
+  }
+
   redact(buffer: Buffer, msgid: string): void {
     this.client.send('REDACT', [buffer.name.peek(), msgid]);
   }
@@ -1712,7 +2355,12 @@ export class Chat {
     if (this.typingIn === buffer && now - this.lastTyping < 3000) return;
     this.lastTyping = now;
     this.typingIn = buffer;
-    this.client.send('TAGMSG', [buffer.name.peek()], { '+typing': 'active' });
+    this.sendTyping(buffer, 'active');
+  }
+
+  /** (With a label, as nobody asked for it: see `handle`.) */
+  private sendTyping(buffer: Buffer, state: 'active' | 'done'): void {
+    this.client.send('TAGMSG', [buffer.name.peek()], { '+typing': state, ...(this.client.has('labeled-response') ? { label: TYPING_LABEL } : {}) });
   }
 
   /** Hide `nick` (`hide`), or hear from them again. */
@@ -1846,7 +2494,16 @@ const JOIN_REFUSED = new Set([403, 405, 407, 437, 471, 473, 474, 476, 477]);
  * `IrcClient.request`). */
 const asked = (label: string | undefined): boolean => /^l\d/.test(label ?? '');
 
-const redacted = (line: Line): Line => ({ ...line, redacted: true, text: '' });
+/** How long leaving a conversation waits for what was written there. */
+const LEAVE_MS = 5000;
+
+/** The label of our typing notices. */
+const TYPING_LABEL = 'typing';
+
+/** Whether `msg` says that the server did not do what we asked for. */
+const isRefusal = (msg: Message): boolean => msg.command === 'FAIL' || /^[45]\d\d$/.test(msg.command);
+
+const redacted = ({ crypt: _, ...line }: Line): Line => ({ ...line, redacted: true, text: '' });
 
 /** The time of the newest message in `buffer`. */
 const lastTime = (buffer: Buffer): number => buffer.lines.peek().findLast((l) => isMessage(l.kind))?.time ?? 0;
@@ -1898,12 +2555,6 @@ export function withoutReaction<T extends { reactions: Record<string, string[]> 
   // the object's prototype instead of a key.
   const reactions = Object.fromEntries(Object.entries(line.reactions).filter(([e]) => e !== emoji));
   return { ...line, reactions: rest.length ? { ...reactions, [emoji]: rest } : reactions };
-}
-
-/** The message a line replies to: the ratified `+reply`, or the draft name
- * older clients still send. */
-export function replyTag(tags: Record<string, string>): string | undefined {
-  return tags['+reply'] || tags['+draft/reply'] || undefined;
 }
 
 /** Reply tags to send: the ratified `+reply` plus `+draft/reply` for clients

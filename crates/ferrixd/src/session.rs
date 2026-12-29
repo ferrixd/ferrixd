@@ -26,8 +26,8 @@ pub struct PasskeyEnrolment {
     pub data: String,
     /// The folded account that asked for the challenge.
     pub account: String,
-    /// That account's creation time (its incarnation).
-    pub created_ms: u64,
+    /// Which account of that name it was.
+    pub key: crate::account::AccountKey,
     /// The WebAuthn user handle sent with the challenge.
     pub user_handle: String,
 }
@@ -62,6 +62,12 @@ pub struct Session {
     pub registered: bool,
     /// Failed `VERIFY` attempts on this connection (brute-force guard).
     pub verify_failures: u8,
+    /// Held by every delivery of a verification code this connection asked
+    /// for, while it lasts. `None` once its time to register is up: it stays
+    /// for what is on its way, not for more.
+    pub(crate) deliveries: Option<Arc<()>>,
+    /// The same, to see whether one lasts.
+    deliveries_left: std::sync::Weak<()>,
     /// Failed SASL/`OPER` credential checks on this connection; the
     /// connection is closed after a few (see [`crate::authlimit`] for the
     /// per-network count that survives reconnects).
@@ -79,10 +85,14 @@ pub struct Session {
     /// `DATA` → `ADD`). Cleared on every login and logout, so it never
     /// completes for another account.
     pub passkey_reg: Option<PasskeyEnrolment>,
-    /// The creation time of the account this connection logged in to (its
-    /// incarnation): a later account registered under the same name is
+    /// Which account of its name this connection logged in to: a later account registered under the same name is
     /// another account, which this login does not speak for.
-    pub account_created_ms: Option<u64>,
+    pub account_key: Option<crate::account::AccountKey>,
+    /// When the credentials of the SASL exchange in progress were looked up
+    /// ([`Server::config_removals`]).
+    pub(crate) login_began: u64,
+    /// Which account of its name the SCRAM exchange in progress is about.
+    pub(crate) scram_key: crate::account::AccountKey,
     /// The subscribed metadata keys this connection knows the values of, or
     /// was told to ask for. The subscriptions are the user's, so another
     /// connection may have added some.
@@ -90,9 +100,21 @@ pub struct Session {
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
+    /// A client of the server itself (a plugin's bot), which has no account
+    /// and needs none (`[account_registration] required`).
+    pub internal: bool,
     /// Whether `RPL_ISUPPORT` has already been sent (draft/extended-isupport
     /// sends it during CAP negotiation; the registration burst then skips it).
     pub isupport_sent: bool,
+    /// Whether that list said that an account is required, which `REHASH`
+    /// may change before the registration ends.
+    isupport_account_required: bool,
+    /// Whether that was in replies held back for a label, so has to be
+    /// looked at again once they are sent.
+    isupport_unchecked: bool,
+    /// This command may have changed which commands the client can use:
+    /// see [`Session::sync_commands`].
+    pub(crate) commands_changed: bool,
     /// When this connection's recent `SETNAME` changes happened (rate limit,
     /// see [`crate::command::SETNAME_BURST`]).
     pub setname_times: Vec<std::time::Instant>,
@@ -109,6 +131,11 @@ pub struct Session {
     /// [`MAX_IGNORED_BATCHES`]: when full, no new batch is opened until a
     /// close frees room (none is forgotten early).
     pub ignored_batches: std::collections::VecDeque<String>,
+    /// What `KEYS DATA` and `KEYS TO` collected for the next `KEYS` command.
+    pub key_upload: KeyUpload,
+    /// How many `PRIVMSG` and `NOTICE` lines of this session went out, and
+    /// were not refused or blocked.
+    pub messages_accepted: u64,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
     /// The history record of the multiline batch being delivered: its lines
@@ -135,6 +162,16 @@ pub struct Session {
     /// (see [`Session::open_reply_batch`]): every reply sent meanwhile is
     /// tagged with it.
     reply_batch: RefCell<Option<String>>,
+}
+
+/// A value too long for one line, sent ahead of the `KEYS` command that uses
+/// it, and the devices a `KEYS SEND` is for.
+#[derive(Debug, Default)]
+pub struct KeyUpload {
+    /// base64url, at most [`crate::e2ee::MAX_UPLOAD`].
+    pub data: String,
+    /// The recipients so far.
+    pub to: Vec<crate::mailbox::Device>,
 }
 
 /// An inbound `draft/multiline` batch being assembled.
@@ -172,6 +209,17 @@ pub struct MultilineBatch {
     /// and never to another that took the name meanwhile (see
     /// [`BoundTarget`]). `None` for a channel that did not exist then.
     pub bound: Option<BoundTarget>,
+    /// What a bot sends in it, if it is not of `draft/multiline`.
+    pub bot: Option<BotBatch>,
+}
+
+/// An inbound batch of `TAGMSG`s of a bot.
+#[derive(Debug)]
+pub struct BotBatch {
+    /// Which batch.
+    pub kind: crate::botcmds::BatchKind,
+    /// The client tags of each message.
+    pub messages: Vec<String>,
 }
 
 /// The channel or user a multiline batch was opened for.
@@ -373,6 +421,7 @@ impl Session {
         peer: SocketAddr,
         cert_fp: Option<String>,
     ) -> Self {
+        let deliveries = Arc::new(());
         Self {
             server,
             conn: entry.clone(),
@@ -386,20 +435,30 @@ impl Session {
             sasl: SaslSession::default(),
             registered: false,
             is_service: false,
+            internal: false,
             verify_failures: 0,
+            deliveries_left: Arc::downgrade(&deliveries),
+            deliveries: Some(deliveries),
             auth_failures: 0,
             auth_slot: None,
             attempted_nick: None,
             password_failures: 0,
             passkey_reg: None,
-            account_created_ms: None,
+            account_key: None,
+            scram_key: crate::account::AccountKey::default(),
+            login_began: 0,
             metadata_offered: std::collections::HashSet::new(),
             isupport_sent: false,
+            isupport_account_required: false,
+            isupport_unchecked: false,
+            commands_changed: false,
             setname_times: Vec::new(),
             quit: None,
             first_command_received: false,
             multiline: None,
             ignored_batches: std::collections::VecDeque::new(),
+            key_upload: KeyUpload::default(),
+            messages_accepted: 0,
             multiline_send: None,
             multiline_history: None,
             label: RefCell::new(None),
@@ -514,11 +573,13 @@ impl Session {
             .server
             .plugins()
             .map_or(0, |_| crate::plugin::MAX_TEXT_BYTES);
-        let lines = 2 + batch
-            .lines
-            .iter()
-            .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
-            .sum::<usize>();
+        let lines = 2
+            + batch
+                .lines
+                .iter()
+                .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
+                .sum::<usize>()
+            + batch.bot.as_ref().map_or(0, |bot| bot.messages.len());
         let links = self.multiline_links();
         (!links.is_empty()).then_some((links, lines))
     }
@@ -589,6 +650,21 @@ impl Session {
         })
     }
 
+    /// Whether `msg` is a piece of an upload that still has room
+    /// (`KEYS DATA`): like a batch line it costs a fraction of a command.
+    #[must_use]
+    pub fn is_upload_piece(&self, msg: &Message<'_>) -> bool {
+        matches!(msg.command, Command::Named(name) if name.eq_ignore_ascii_case("KEYS"))
+            && msg
+                .params
+                .first()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("DATA"))
+            && msg
+                .tag(crate::e2ee::UPLOAD_TAG)
+                .flatten()
+                .is_some_and(|p| self.key_upload.data.len() + p.len() <= crate::e2ee::MAX_UPLOAD)
+    }
+
     /// If `msg` is a PRIVMSG/NOTICE tagged for the open multiline batch, absorb
     /// its text into the batch and return `true` (so dispatch skips it).
     ///
@@ -618,6 +694,10 @@ impl Session {
         let Command::Named(name) = msg.command else {
             return false;
         };
+        if multiline.bot.is_some() {
+            self.accumulate_bot(name, msg);
+            return true;
+        }
         let is_notice = name.eq_ignore_ascii_case("NOTICE");
         if !is_notice && !name.eq_ignore_ascii_case("PRIVMSG") {
             if multiline.failed {
@@ -691,6 +771,62 @@ impl Session {
         multiline.bytes += usize::from(!multiline.lines.is_empty() && !concat) + text.len();
         multiline.lines.push(((*text).to_owned(), concat));
         true
+    }
+
+    /// A message in the open batch of a bot: a `TAGMSG` to the batch's target
+    /// (for steps the target of the first one) with the tag it is about. Other
+    /// tags are ignored.
+    fn accumulate_bot(&mut self, command: &str, msg: &Message<'_>) {
+        let casemapping = self.server.info.casemapping;
+        let target = msg.params.first().copied().unwrap_or_default();
+        let bound = match &self.multiline {
+            Some(batch) if batch.target.is_empty() => self.bind_batch_target(target),
+            _ => None,
+        };
+        let Some(batch) = self.multiline.as_mut().filter(|b| !b.failed) else {
+            return;
+        };
+        let Some(bot) = &mut batch.bot else {
+            return;
+        };
+        if batch.target.is_empty() {
+            target.clone_into(&mut batch.target);
+            batch.bound = bound;
+        }
+        let value = msg.tag(bot.kind.tag()).flatten();
+        let problem = match value {
+            _ if !command.eq_ignore_ascii_case("TAGMSG") => "The batch may only contain TAGMSG",
+            _ if target.is_empty() => "A message has no target",
+            _ if casemapping.fold(target) != casemapping.fold(&batch.target) => {
+                "Every message goes to the target of the batch"
+            }
+            Some(value) => {
+                // base64: it stands in a tag as it is.
+                if value.is_empty()
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                {
+                    "The value must be base64"
+                } else if bot.messages.len() >= crate::botcmds::MAX_PARTS
+                    || batch.bytes + value.len() > crate::botcmds::MAX_BATCH_BYTES
+                {
+                    "The batch is too long"
+                } else {
+                    batch.bytes += value.len();
+                    bot.messages.push(format!("{}={value}", bot.kind.tag()));
+                    return;
+                }
+            }
+            None => "A message has not the tag of this batch",
+        };
+        batch.failed = true;
+        bot.messages = Vec::new();
+        let code = bot.kind.error();
+        let label = batch.label.take();
+        self.under_label(label, |this| {
+            this.fail("BATCH", code, &[], problem);
+        });
     }
 
     /// Take the active label away from the current command (its response is
@@ -805,6 +941,16 @@ impl Session {
         }
     }
 
+    /// [`Self::end_label`] after a command. What it told about
+    /// `draft/ACCOUNTREQUIRED` may be out of date by now, and the change
+    /// announced already, before the replies held back until here.
+    pub(crate) fn finish_label(&mut self) {
+        self.end_label();
+        if std::mem::take(&mut self.isupport_unchecked) {
+            self.correct_account_required();
+        }
+    }
+
     /// The reply lines `buffer` to the request labeled `label`, carrying the
     /// label as `labeled-response` asks: an `ACK` for none, the tag on a
     /// single line (or on the one batch that holds them all), else wrapped
@@ -862,7 +1008,9 @@ impl Session {
     /// A multiclient user's other connections see it too (it is the user's
     /// own action, done from another device).
     pub fn deliver_self(&self, event: &crate::deliver::Event) {
-        self.emit(event.render_for(self.caps()));
+        if event.reaches(self.caps()) {
+            self.emit(event.render_for(self.caps()));
+        }
         self.deliver_siblings(event);
     }
 
@@ -874,7 +1022,7 @@ impl Session {
             return;
         }
         for conn in self.entry.connections() {
-            if conn.id != self.conn.id {
+            if conn.id != self.conn.id && event.reaches(conn.own_caps()) {
                 conn.send_direct(event.render_for(conn.own_caps()));
             }
         }
@@ -1095,6 +1243,46 @@ impl Session {
         );
     }
 
+    /// Whether a verification code is on its way: its client is told if it
+    /// cannot be delivered, so the connection stays until that is known. For
+    /// a connection whose time to register is up: codes it asks for from now
+    /// on do not count.
+    pub fn awaits_last_delivery(&mut self) -> bool {
+        self.deliveries = None;
+        self.deliveries_left.strong_count() > 0
+    }
+
+    /// Open a batch inside the open reply batch; the replies that follow
+    /// belong to it. `tag` goes on its opening line. Returns what
+    /// [`Session::close_nested_batch`] needs, `None` without an open batch.
+    #[must_use]
+    pub fn open_nested_batch(&self, kind: &str, params: &[&str], tag: &str) -> Option<String> {
+        let outer = self.reply_batch.borrow().clone()?;
+        let reference = self.server.history.next_msgid();
+        let mut line = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param(kind);
+        for param in params {
+            line = line.param(param);
+        }
+        self.emit(prepend_tag(&line.build(), tag));
+        *self.reply_batch.borrow_mut() = Some(reference);
+        Some(outer)
+    }
+
+    /// Close the innermost batch and go on in `outer`.
+    pub fn close_nested_batch(&self, outer: String) {
+        let Some(reference) = self.reply_batch.borrow_mut().replace(outer) else {
+            return;
+        };
+        self.send(
+            Line::server(self.server_name())
+                .command("BATCH")
+                .param(&format!("-{reference}")),
+        );
+    }
+
     /// The client's logged-in account name, if any.
     #[must_use]
     pub fn account(&self) -> Option<String> {
@@ -1204,6 +1392,11 @@ impl Session {
         self.emit(line.build());
     }
 
+    /// Queue a `MODE` line, as `PROP` for a client with `draft/named-modes`.
+    pub fn send_modes(&self, line: Line) {
+        self.emit(crate::deliver::Event::new(line.body()).render_for(self.caps()));
+    }
+
     /// Queue raw, already-rendered bytes to this client (used by handlers like
     /// CHATHISTORY that frame their own batch). Labeled-response buffering
     /// applies, so a labeled request keeps its lines together and in order.
@@ -1257,7 +1450,8 @@ impl Session {
     /// defines its replies *as* standard replies: commands that exist only
     /// in IRCv3 specs written around `FAIL` (`REGISTER`/`VERIFY`, client
     /// `BATCH`, `REDACT`, `MARKREAD`, `CHATHISTORY`, `RENAME`, `METADATA`,
-    /// `SEARCH`) — a client using them understands `FAIL`.
+    /// `SEARCH`) — a client using them understands `FAIL`. `FAIL *
+    /// ACCOUNT_REQUIRED` is one of them: the connection ends with it.
     fn standard_reply(&self, kind: &str, command: &str, code: &str, context: &[&str], text: &str) {
         let caps = self.caps();
         let spec_mandated = matches!(
@@ -1272,7 +1466,8 @@ impl Session {
                 | "METADATA"
                 | "SEARCH"
                 | "WEBPUSH"
-        );
+                | "TOKEN"
+        ) || code == "ACCOUNT_REQUIRED" && command == "*";
         // The setname spec defines `FAIL SETNAME` itself: a client that
         // negotiated `setname` handles it without `standard-replies`.
         let setname = command == "SETNAME" && caps.has(Cap::SetName);
@@ -1361,8 +1556,63 @@ impl Session {
         self.complete_registration();
     }
 
+    /// Whether this client may not be here because it is not logged in
+    /// (`[account_registration] required`).
+    fn account_missing(&self) -> bool {
+        self.server.registration.account_required()
+            && !self.internal
+            && !self.is_service
+            && self.account().is_none()
+    }
+
+    /// Make this connection a connected user, unless an account is required
+    /// by now and it has none: who is let in as a guest is one before that
+    /// changes.
+    fn admit(&mut self) -> bool {
+        let exempt = self.internal || self.is_service;
+        let mut data = self.entry.data.lock();
+        self.registered = self.server.registration.with_required(|required| {
+            data.registered = !required || exempt || data.account.is_some();
+            data.registered
+        });
+        self.registered
+    }
+
+    /// `FAIL * ACCOUNT_REQUIRED` (draft/account-registration), and the end of
+    /// the connection.
+    fn refuse_without_account(&mut self) {
+        self.fail(
+            "*",
+            "ACCOUNT_REQUIRED",
+            &[],
+            "You must log in to an account to connect to this server",
+        );
+        self.quit = Some("Account required".to_owned());
+    }
+
+    /// After a logout the server forced (the account was dropped, say): where
+    /// an account is required, the user has to leave, on every device.
+    pub(crate) fn leave_without_account(&mut self) {
+        if self.registered && self.account_missing() {
+            self.refuse_without_account();
+            self.entry.request_kill("Account required");
+        }
+    }
+
+    /// Log out if the login was to an account that is there no more, or if
+    /// that is asked for already.
+    fn end_dead_login(&mut self) {
+        self.entry
+            .force_logout_if(|d| d.login().is_some_and(|l| self.server.login_ended(&l)));
+        self.apply_forced_logout();
+    }
+
     /// Emit the post-registration burst (001–005, LUSERS, MOTD) and flip state.
     fn complete_registration(&mut self) {
+        // Nobody knew of this connection yet when the account went.
+        self.end_dead_login();
+        #[cfg(test)]
+        self.server.race_hook.call_outer("register");
         // A configured connection password must have been supplied via PASS.
         if !self.server.client_password_ok(self.pass.as_deref()) {
             self.numeric(ERR_PASSWDMISMATCH, &[], Some("Password incorrect"));
@@ -1388,14 +1638,22 @@ impl Session {
             self.quit = Some(format!("{label}d: {reason}"));
             return;
         }
+        if self.account_missing() {
+            tracing::info!(
+                event = "connection.rejected",
+                peer = %self.peer,
+                cause = "account_required",
+                "registration refused: not logged in"
+            );
+            self.refuse_without_account();
+            return;
+        }
 
         // Multiclient: a connection logged in to an account that is already
         // online here becomes another device of that user.
-        let account = self.entry.data.lock().account.clone();
-        if let Some(account) = &account
-            && let Some(user) = self.server.multiclient_target(account, self.conn.id)
+        if let Some(user) = self.server.multiclient_target(&self.conn)
+            && self.attach_to(user)
         {
-            self.attach_to(user);
             return;
         }
 
@@ -1414,10 +1672,16 @@ impl Session {
             self.entry.data.lock().nick = "*".to_owned();
             return;
         }
+        // Known from here on: what ended before is seen here, what ends later
+        // reaches it.
+        self.end_dead_login();
+        let account = self.account();
 
         self.apply_cloak();
-        self.registered = true;
-        self.entry.data.lock().registered = true;
+        if !self.admit() {
+            self.refuse_without_account();
+            return;
+        }
         self.server.snotice(
             crate::oper::Watch::Connect,
             &format!(
@@ -1451,11 +1715,14 @@ impl Session {
             self.server.apply_plugin_actions(outcome.actions);
         }
 
+        crate::botlist::show(self, None);
+
         // `[multiclient] rejoin`: back into the channels the account was in.
         if let Some(account) = &account
             && self.server.multiclient_policy().rejoin
         {
-            for channel in self.server.take_account_channels(account) {
+            let login = self.account_key.unwrap_or_default();
+            for channel in self.server.take_account_channels(account, login) {
                 self.join_one(&channel, None);
             }
         }
@@ -1464,8 +1731,24 @@ impl Session {
     /// Become another connection of the already-online `user` (multiclient):
     /// drop this connection's own identity, take the user's, and replay its
     /// state — welcome burst, then every channel as a JOIN with topic and
-    /// names — so the new device looks exactly like the others.
-    fn attach_to(&mut self, user: Arc<ClientEntry>) {
+    /// names — so the new device looks exactly like the others. `false`, and
+    /// nothing has changed, if the user ends just now or is not one of the
+    /// same account any more.
+    fn attach_to(&mut self, user: Arc<ClientEntry>) -> bool {
+        let reattached = user.live_connections() == 0;
+        #[cfg(test)]
+        self.server.race_hook.call_outer("attach");
+        if !self.server.attach_device(&user, &self.conn) {
+            return false;
+        }
+        // Whoever ended the user before this told its connections, and this
+        // was none of them; from here on it is.
+        if user.has_ended() {
+            let remaining = user.detach(self.conn.id);
+            self.server
+                .after_connection_left(&user, remaining, "Connection closed");
+            return false;
+        }
         self.server.forget_connection_identity(&self.conn);
         // What this connection set and subscribed to before registration
         // (draft/metadata-3) is the user's now.
@@ -1477,7 +1760,6 @@ impl Session {
             )
         };
         crate::command::adopt_metadata(&self.server, &user, metadata, subs, self.conn.id);
-        let reattached = user.live_connections() == 0;
         {
             let (nick, uname, host) = {
                 let d = user.data.lock();
@@ -1489,7 +1771,6 @@ impl Session {
             d.host = host;
             d.registered = true;
         }
-        user.attach(self.conn.clone());
         self.entry = user.clone();
         self.registered = true;
         tracing::info!(
@@ -1550,6 +1831,17 @@ impl Session {
             let server = self.server_name();
             self.send_bytes(crate::metadata::sync_later(server, &nick, "*ALL", 0));
         }
+        crate::botlist::show(self, None);
+        true
+    }
+
+    /// Tell the client which commands it can use now, if that may have
+    /// changed (`obsidianirc/cmdslist`). Runs after the answer to a command:
+    /// this is no part of it.
+    pub fn sync_commands(&mut self) {
+        if std::mem::take(&mut self.commands_changed) {
+            self.server.sync_commands(&self.entry);
+        }
     }
 
     /// The registration burst: 001–005, LUSERS and MOTD.
@@ -1585,7 +1877,11 @@ impl Session {
         // Channel modes advertised in MYINFO derive from the single BOOL_MODES
         // table plus the parameterised key/limit modes.
         let chanmodes = format!("{}kl", state::bool_mode_letters());
-        let umodes = format!("iosw{}", crate::command::BOT_UMODE);
+        let umodes = format!(
+            "iosw{}{}",
+            crate::command::BOT_UMODE,
+            crate::command::ONLY_ACCOUNTS_UMODE
+        );
         self.numeric(
             RPL_MYINFO,
             &[&info.name, &info.version, &umodes, &chanmodes],
@@ -1593,9 +1889,14 @@ impl Session {
         );
         // draft/extended-isupport may have already sent this during CAP
         // negotiation; the spec lets the registration burst skip it then.
-        if !self.isupport_sent {
-            self.send_isupport();
-            self.isupport_sent = true;
+        // What changed since then has not been announced to this connection.
+        if self.isupport_sent {
+            self.correct_account_required();
+        } else {
+            self.send_isupport_once();
+        }
+        if self.caps().has(Cap::NamedModes) {
+            self.send_mode_names();
         }
         self.send_lusers();
         // draft/metadata: a client that negotiated the cap gets its own
@@ -1635,11 +1936,65 @@ impl Session {
             self.close_reply_batch();
         }
         self.send_motd();
+        self.commands_changed = true;
+    }
+
+    /// [`Self::send_isupport`], and note that the registration burst need not.
+    pub(crate) fn send_isupport_once(&mut self) {
+        self.send_isupport();
+        self.isupport_sent = true;
+    }
+
+    /// Tell the client what has changed about `draft/ACCOUNTREQUIRED` since
+    /// it was told. A `REHASH` can change it again, and announce that, before
+    /// this is sent: so look again until what was sent last is true.
+    pub(crate) fn correct_account_required(&mut self) {
+        // The list may be among the replies held back for a label, which this
+        // must not overtake: [`Self::finish_label`] looks once they are out.
+        if self.label_buffer.borrow().is_some() {
+            self.isupport_unchecked = true;
+            return;
+        }
+        loop {
+            let required = self.server.registration.account_required();
+            if self.isupport_account_required == required {
+                return;
+            }
+            self.isupport_account_required = required;
+            #[cfg(test)]
+            self.server.race_hook.call_outer("read");
+            self.server
+                .send_isupport_token(&self.conn, crate::verify::account_required_change(required));
+        }
+    }
+
+    /// `RPL_CHMODELIST` and `RPL_UMODELIST`: the names of all modes
+    /// (`draft/named-modes`).
+    pub(crate) fn send_mode_names(&self) {
+        let nick = self.nick_or_star();
+        // `:server 964 nick * …`
+        let taken = self.server_name().len() + nick.len() + 12;
+        let budget = crate::cap::MAX_LINE.saturating_sub(taken);
+        for (code, channel) in [(RPL_CHMODELIST, true), (RPL_UMODELIST, false)] {
+            let modes = crate::namedmodes::advertised(channel);
+            let lines = crate::cap::group_tokens(&modes, 13, budget);
+            for (at, modes) in lines.iter().enumerate() {
+                let more = (at + 1 < lines.len()).then_some("*");
+                let words: Vec<&str> = more
+                    .into_iter()
+                    .chain(modes.iter().map(String::as_str))
+                    .collect();
+                self.numeric(code, &words, None);
+            }
+        }
     }
 
     /// Send `RPL_ISUPPORT` (005) with the tokens we advertise, split across as
     /// many lines as needed (each well under the 512-byte line limit).
-    pub(crate) fn send_isupport(&self) {
+    pub(crate) fn send_isupport(&mut self) {
+        self.isupport_account_required = self.server.registration.account_required();
+        #[cfg(test)]
+        self.server.race_hook.call_outer("list");
         let info = &self.server.info;
         let max_ch = info.max_channels;
         // CHANMODES type groups: A=list (b,e,I), B=always-param (k), C=param-when-set
@@ -1654,11 +2009,13 @@ impl Session {
             // These four are enforced by the handlers from the same constants,
             // so the advertisement cannot drift from the behaviour.
             format!("MODES={}", crate::command::MAX_MODE_CHANGES),
+            // The same for `PROP` (draft/named-modes).
+            format!("MAXMODES={}", crate::command::MAX_MODE_CHANGES),
             "EXCEPTS=e".to_owned(),
             "INVEX=I".to_owned(),
             // `~a:<account>` matches an account (+b/+e/+I), `~m:<mask>` mutes
-            // instead of banning (+b/+e).
-            "EXTBAN=~,am".to_owned(),
+            // instead of banning (+b/+e), `~t:<minutes>:<mask>` ends by itself.
+            "EXTBAN=~,amt".to_owned(),
             // IRCv3 account-extban: `a` is the extban that matches accounts.
             "ACCOUNTEXTBAN=a".to_owned(),
             "MAXLIST=b:100,e:100,I:100".to_owned(),
@@ -1697,15 +2054,27 @@ impl Session {
         }
         // soju.im/filehost: where to upload files.
         if let Some(host) = self.server.filehost.get() {
-            tokens.push(format!(
-                "soju.im/FILEHOST={}",
-                isupport_value(&host.upload_url())
-            ));
+            let url = isupport_value(&host.upload_url());
+            tokens.push(format!("soju.im/FILEHOST={url}"));
+            // The same for Obby. `draft/FILEHOST` is not sent: there it
+            // means that anyone may upload without a login.
+            tokens.push(format!("obby.world/FILEHOST={url}"));
             // Whether uploads must be end-to-end encrypted (zero knowledge).
             tokens.push(format!(
                 "ferrix.chat/FILEHOST-E2EE={}",
                 host.config().encryption.as_str()
             ));
+        }
+        // Whether messages may or must be end-to-end encrypted.
+        if self.server.cap_available(Cap::E2ee) {
+            tokens.push(format!(
+                "ferrix.chat/E2EE={}",
+                self.server.keys.config().policy.as_str()
+            ));
+        }
+        // draft/account-registration: nobody gets in without an account.
+        if self.isupport_account_required {
+            tokens.push(crate::verify::ACCOUNT_REQUIRED_TOKEN.to_owned());
         }
         // What a line of a multiline batch costs in the inbound flood limit
         // (a command costs 1): clients may pace batch lines by it.
@@ -1774,6 +2143,7 @@ impl Session {
                     .param(&format!("-{reference}")),
             );
         }
+        self.correct_account_required();
     }
 
     /// Send the LUSERS burst.
@@ -1931,6 +2301,7 @@ mod tests {
             opened: std::time::Instant::now(),
             closed_at: None,
             bound: None,
+            bot: None,
         }
     }
 

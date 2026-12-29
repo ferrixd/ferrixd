@@ -16,6 +16,8 @@ import { ACTION_OVERHEAD, restoreFormatting, splitStandalone, splitText, textBud
  * inbound limit (a burst of 20, then 10 a second), with room for a margin. */
 const SEND_BURST = 14;
 const SEND_RATE = 6;
+/** What a piece of a key upload costs (`KEYS DATA`). */
+const KEY_PIECE_COST = 0.1;
 /** The least a line of a multiline batch may cost (see `batchLineCost`). */
 const MIN_BATCH_LINE_COST = 0.1;
 
@@ -86,10 +88,41 @@ export const WANTED_CAPS = [
   'draft/metadata-3',
   'draft/metadata-2',
   'draft/webpush',
+  'ferrix.chat/e2ee',
+  'draft/bot-cmds',
+  'draft/bot-tools',
+  'obby.world/channel-bots',
+  'obsidianirc/cmdslist',
+  'obby.world/whois',
+  'draft/named-modes',
 ];
 
+/** A mode of channels: its type (4 is a switch) and, if it has one, its letter in `MODE`. */
+export interface NamedMode {
+  type: number;
+  letter: string | undefined;
+}
+
+/** Longest list in a `CAP REQ`, in bytes: the server repeats it in its answer,
+ * after its own name and my nick, in a line of 512 bytes. */
+const MAX_CAP_REQUEST = 400;
+
+/** `words` in as few lines of at most `max` characters as it takes. */
+function inLines(words: readonly string[], max: number): string[] {
+  const lines: string[] = [];
+  for (const word of words) {
+    const last = lines.at(-1);
+    if (last !== undefined && last.length + 1 + word.length <= max) lines[lines.length - 1] = `${last} ${word}`;
+    else lines.push(word);
+  }
+  return lines;
+}
+
 /** Batch types whose lines are processed individually when the batch ends. */
-const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport']);
+const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport', 'obsidianirc/cmdslist']);
+/** One connection of a user in a `WHOIS` answer: a batch, and a tag with its
+ * number on the lines that were in it. */
+export const WHOIS_SESSION = 'obby.world/whois-session';
 /** Where a metadata line names its target: `METADATA <target> <key>`, `761 <me> <target> <key>`; -1 for others. */
 const metadataAt = (m: Message): number => (m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1);
 /** Transparent batches whose lines are handled on arrival, not at the end. */
@@ -97,6 +130,10 @@ const MEMBERSHIP_BATCHES = new Set(['netsplit', 'netjoin']);
 
 /** A batch whose lines are still arriving. */
 type OpenBatch = Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> };
+
+/** What may be sent before the welcome (001); the server refuses the rest
+ * with 451. */
+const REGISTRATION_COMMANDS = new Set(['CAP', 'AUTHENTICATE', 'NICK', 'USER', 'PING', 'PONG']);
 
 type Listener<T> = (value: T) => void;
 
@@ -162,6 +199,14 @@ function cutLines(item: OutLine, target: string, pieces: readonly string[]): Out
   return items;
 }
 
+/** What a batch inside another one passes on to it. */
+function nestedLines(batch: OpenBatch): Message[] {
+  // The lines of a WHOIS answer keep the connection they belong to.
+  if (batch.type === WHOIS_SESSION) return batch.messages.map((m) => ({ ...m, tags: { ...batch.tags, ...m.tags, [WHOIS_SESSION]: batch.params[0] ?? '' } }));
+  // (An answer about several users: a batch for each in that of the label.)
+  return batch.type === 'obby.world/whois' ? batch.messages : [];
+}
+
 export class IrcClient {
   readonly state: Signal<ConnectionState> = signal('disconnected');
   readonly nick: Signal<string> = signal('');
@@ -175,6 +220,8 @@ export class IrcClient {
   /** The server asked to try the login again later (a retryable 904) and
    * the client is backing off to do so: not a failure to report. */
   authRetry = false;
+  /** The server lets nobody connect without an account, and we had none. */
+  accountRequired = false;
   /** The secret the last SASL attempt sent as its PLAIN password (a
    * password or a login token): what a 904 rejected, even if the stored
    * credentials changed meanwhile. */
@@ -183,8 +230,13 @@ export class IrcClient {
   readonly caps = new Set<string>();
   /** Offered capabilities with their values. */
   readonly available = new Map<string, string>();
+  /** The commands the server lets this user use, in lower case
+   * (`obsidianirc/cmdslist`); null when it did not say. */
+  commands: Set<string> | null = null;
   /** RPL_ISUPPORT tokens. */
   readonly isupport = new Map<string, string>();
+  /** The channel modes with their names (`draft/named-modes`). */
+  readonly modeNames = new Map<string, NamedMode>();
   /** My username and host as the server shows them (welcome, CHGHOST,
    * my own echoes), once known: they size the prefix of what I send. */
   user: string | null = null;
@@ -206,6 +258,8 @@ export class IrcClient {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private lastSeen = 0;
+  /** Requests for capabilities that are not answered yet. */
+  private capRequests = 0;
   private capListing = false;
   private scram: ScramSha256 | null = null;
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
@@ -236,7 +290,7 @@ export class IrcClient {
   private readonly batchListeners = new Set<Listener<Batch>>();
   private readonly closeListeners = new Set<() => void>();
   private labelSeq = 0;
-  private readonly quietLabels = new Set<string>();
+  private readonly quietLabels = new Map<string, true | 'errors'>();
   private readonly pendingLabels = new Map<string, (messages: Message[]) => void>();
 
   constructor() {
@@ -288,6 +342,17 @@ export class IrcClient {
     return this.caps.has(cap);
   }
 
+  /** Whether there is an open connection. */
+  private get isOpen(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /** Whether the server takes ordinary commands now: connected, and past
+   * the welcome (the chat shows before that). */
+  get ready(): boolean {
+    return this.isOpen && this.state.peek() !== 'registering';
+  }
+
   /** Connect (and keep reconnecting until {@link disconnect}). */
   connect(options: ConnectOptions): void {
     this.options = options;
@@ -306,6 +371,11 @@ export class IrcClient {
    * an in-client `REGISTER`. */
   setCredentials(credentials: Credentials): void {
     if (this.options) this.options = { ...this.options, credentials };
+  }
+
+  /** The server's address. */
+  get url(): string {
+    return this.options?.url ?? '';
   }
 
   /** The credentials in use, if any. */
@@ -342,7 +412,8 @@ export class IrcClient {
     }
   }
 
-  /** Send a line; false when there is no open connection to send it on.
+  /** Send a line; false when there is no open connection to send it on, or
+   * the server would not take it yet (see `ready`).
    * Lines go out through a token bucket below the server's inbound flood
    * limit: joining (or rejoining after a reconnect) many channels at once
    * queues the extra lines instead of getting the connection dropped as a
@@ -373,6 +444,12 @@ export class IrcClient {
       return Number.isInteger(value) && value > 0 ? value : fallback;
     };
     return { maxBytes: limit('max-bytes', 4096), maxLines: limit('max-lines', Infinity) };
+  }
+
+  private costOf(command: string, params: readonly string[], tags: Tags): number {
+    // A piece of a key upload: the server charges a tenth.
+    if (command === 'KEYS' && params[0] === 'DATA' && tags['+ferrix.chat/data']) return KEY_PIECE_COST;
+    return tags.batch ? this.batchLineCost() : 1;
   }
 
   /** What a line of a multiline batch costs in the send bucket: what the
@@ -498,20 +575,12 @@ export class IrcClient {
   }
 
   private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
-    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    if (!(REGISTRATION_COMMANDS.has(command) ? this.isOpen : this.ready)) return false;
     if (command === 'NICK' && this.state.peek() === 'connected') this.askedNick = params[0] ?? null;
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
-    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, command, params, tags, ...hooks };
-    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, bytes: 0, open: item, text: '' });
-    const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
-    if (batch) {
-      const first = batch.lines++ === 0;
-      batch.bytes += batchBytes(item, first);
-      // A line feed between lines: formatting codes do not run across it.
-      item.before = batch.text + (first || isConcat(item) ? '' : '\n');
-      batch.text = item.before + (params[1] ?? '');
-    }
+    const item: OutLine = { line: serialize(command, params, tags), cost: this.costOf(command, params, tags), command, params, tags, ...hooks };
+    this.noteBatch(item);
     if (command === 'PONG') item.first = true;
     if (item.first) {
       // After the lines already let ahead, so they keep their order.
@@ -522,6 +591,19 @@ export class IrcClient {
     }
     this.flushOut();
     return true;
+  }
+
+  /** Count a line for the client batch it opens or is in. */
+  private noteBatch(item: OutLine): void {
+    const { command, params, tags } = item;
+    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, bytes: 0, open: item, text: '' });
+    const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
+    if (!batch) return;
+    const first = batch.lines++ === 0;
+    batch.bytes += batchBytes(item, first);
+    // A line feed between lines: formatting codes do not run across it.
+    item.before = batch.text + (first || isConcat(item) ? '' : '\n');
+    batch.text = item.before + (params[1] ?? '');
   }
 
   /** Forget the queued lines (the connection is gone) and tell their
@@ -571,7 +653,7 @@ export class IrcClient {
     command: string,
     params: readonly string[] = [],
     tags: Tags = {},
-    { first = false, timeoutMs = 15_000, sent, lost, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; lost?: () => void; quiet?: boolean } = {},
+    { first = false, timeoutMs = 15_000, sent, lost, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; lost?: () => void; quiet?: boolean | 'errors' } = {},
   ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
       this.enqueue(command, params, tags, sent ? { first, sent } : { first });
@@ -579,7 +661,9 @@ export class IrcClient {
     }
     const label = `l${++this.labelSeq}`;
     // The answer is for the caller alone: not for the batch listeners too.
-    if (quiet) this.quietLabels.add(label);
+    // (An error in a single line is shown all the same, unless `quiet` says
+    // that it is for the caller, too.)
+    if (quiet) this.quietLabels.set(label, quiet);
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const give = () => {
@@ -616,8 +700,10 @@ export class IrcClient {
     this.caps.clear();
     this.available.clear();
     this.isupport.clear();
+    this.modeNames.clear();
     this.user = null;
     this.host = null;
+    this.commands = null;
     this.openBatches.clear();
     this.quietLabels.clear();
     this.triedPlain = false;
@@ -648,6 +734,7 @@ export class IrcClient {
       this.state.value = 'registering';
       this.lastSeen = Date.now();
       this.capListing = true;
+      this.capRequests = 0;
       this.send('CAP', ['LS', '302']);
       this.send('NICK', [this.chosenNick.peek() ?? options.nick]);
       this.send('USER', [options.nick.toLowerCase().replace(/[^a-z0-9]/g, '') || 'web', '0', '*', options.realname ?? options.nick]);
@@ -767,6 +854,10 @@ export class IrcClient {
     this.noteLiveMetadata(msg);
     this.answerLabel(msg.tags.label, [msg]);
     this.learnUserHost(msg);
+    if (this.quietLabels.get(msg.tags.label ?? '') === 'errors' && /^[45]\d\d$/.test(msg.command)) {
+      this.quietLabels.delete(msg.tags.label ?? '');
+      return;
+    }
     switch (msg.command) {
       case 'PING':
         this.send('PONG', msg.params);
@@ -858,6 +949,12 @@ export class IrcClient {
       case '005':
         for (const token of msg.params.slice(1, -1)) this.learnIsupport(token);
         break;
+      case 'CMDSLIST':
+        this.learnCommands(msg.params);
+        break;
+      case '964':
+        this.learnModes(msg.params.slice(1));
+        break;
       case 'NICK':
         if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {
           this.nick.value = msg.params[0] ?? this.nick.value;
@@ -869,6 +966,10 @@ export class IrcClient {
         this.lastError.value = msg.params[0] ?? 'Disconnected';
         break;
       case 'FAIL':
+        if (msg.params[0] === '*' && msg.params[1] === 'ACCOUNT_REQUIRED') {
+          this.accountRequired = true;
+          throw new FatalError(t('login.accountRequired'));
+        }
         if (msg.params[0] === 'AUTHENTICATE' || (this.state.value === 'registering' && msg.params[0] === 'NICK')) {
           throw new FatalError(msg.params.at(-1) ?? t('errors.login'));
         }
@@ -922,11 +1023,34 @@ export class IrcClient {
     this.tokenTimer = setTimeout(() => this.fetchUploadToken(), 6 * 60 * 60 * 1000);
   }
 
+  /** `[*] <type>:<name>[=[<symbol>]<letter>]…`: types we do not know are left out. */
+  private learnModes(params: string[]): void {
+    for (const item of params.flatMap((p) => p.split(' '))) {
+      const [, type, name, letter] = /^([1-5]):([^=]+)(?:=.?(.))?$/.exec(item) ?? [];
+      if (type && name) this.modeNames.set(name, { type: Number(type), letter });
+    }
+  }
+
   private learnIsupport(token: string): void {
     const eq = token.indexOf('=');
     if (token.startsWith('-')) this.isupport.delete(token.slice(1));
     else if (eq === -1) this.isupport.set(token, '');
     else this.isupport.set(token.slice(0, eq), token.slice(eq + 1));
+  }
+
+  /** `+join -kill`: what this user can use now, or no longer. */
+  private learnCommands(changes: string[]): void {
+    this.commands ??= new Set();
+    for (const change of changes) {
+      const name = change.slice(1).toLowerCase();
+      if (change.startsWith('+')) this.commands.add(name);
+      else if (change.startsWith('-')) this.commands.delete(name);
+    }
+  }
+
+  /** Whether the server offers `command`, as far as it told us. */
+  offers(command: string): boolean {
+    return this.commands?.has(command.toLowerCase()) ?? true;
   }
 
   /** The server does not take our nick, before the welcome. */
@@ -1017,10 +1141,10 @@ export class IrcClient {
     // A multiline batch is one logical message.
     const whole = batch.type === 'draft/multiline' ? joinMultiline(batch) : null;
     if (parent) {
-      if (whole) parent.messages.push(whole);
+      parent.messages.push(...(whole ? [whole] : nestedLines(batch)));
       return;
     }
-    const answer = batch.type === 'labeled-response';
+    const answer = batch.type === 'labeled-response' || batch.type === 'obby.world/whois';
     const { label } = batch.tags;
     const awaited = this.answerLabel(label, whole ? [whole] : batch.messages);
     if ((label && this.quietLabels.delete(label)) || (awaited && answer)) return;
@@ -1040,41 +1164,57 @@ export class IrcClient {
     const list = msg.params.at(-1) ?? '';
     switch (sub) {
       case 'LS':
-      case 'NEW': {
-        for (const item of list.split(' ').filter(Boolean)) {
-          const eq = item.indexOf('=');
-          if (eq === -1) this.available.set(item, '');
-          else this.available.set(item.slice(0, eq), item.slice(eq + 1));
-        }
-        if (more) return;
-        const wanted = WANTED_CAPS.filter((c) => this.available.has(c) && !this.caps.has(c));
-        const request = wanted.filter((c) => {
-          // One version of the metadata draft, the newer one if there is a choice.
-          if (c === 'draft/metadata-2') return !this.available.has('draft/metadata-3');
-          return c !== 'sasl' || this.options?.credentials;
-        });
-        if (request.length) this.send('CAP', ['REQ', request.join(' ')]);
-        else if (sub === 'LS') this.finishCap();
+      case 'NEW':
+        this.offered(list, more, sub);
         break;
-      }
-      case 'ACK': {
+      case 'ACK':
         for (const cap of list.split(' ').filter(Boolean)) {
-          if (cap.startsWith('-')) this.caps.delete(cap.slice(1));
+          if (cap.startsWith('-')) this.dropCap(cap.slice(1));
           else this.caps.add(cap);
         }
-        if (this.capListing) this.finishCap();
+        if (!more) this.capAnswered();
         break;
-      }
       case 'NAK':
-        if (this.capListing) this.finishCap();
+        if (!more) this.capAnswered();
         break;
       case 'DEL':
         for (const cap of list.split(' ')) {
-          this.caps.delete(cap);
+          this.dropCap(cap);
           this.available.delete(cap);
         }
         break;
     }
+  }
+
+  /** The server offers the capabilities in `list` (and `more` follow): ask
+   * for those we want. */
+  private offered(list: string, more: boolean, sub: 'LS' | 'NEW'): void {
+    for (const item of list.split(' ').filter(Boolean)) {
+      const [name = '', ...value] = item.split('=');
+      this.available.set(name, value.join('='));
+    }
+    if (more) return;
+    const wanted = WANTED_CAPS.filter((c) => this.available.has(c) && !this.caps.has(c));
+    const request = wanted.filter((c) => {
+      // One version of the metadata draft, the newer one if there is a choice.
+      if (c === 'draft/metadata-2') return !this.available.has('draft/metadata-3');
+      return c !== 'sasl' || this.options?.credentials;
+    });
+    const lines = inLines(request, MAX_CAP_REQUEST);
+    if (this.capListing) this.capRequests += lines.length;
+    for (const line of lines) this.send('CAP', ['REQ', line]);
+    if (!lines.length && sub === 'LS') this.finishCap();
+  }
+
+  /** One of our requests was answered; the last answer ends the negotiation. */
+  private capAnswered(): void {
+    if (this.capListing && --this.capRequests <= 0) this.finishCap();
+  }
+
+  private dropCap(cap: string): void {
+    this.caps.delete(cap);
+    // Nobody tells us of changes any more; the list starts anew with the capability.
+    if (cap === 'obsidianirc/cmdslist' || cap === 'batch') this.commands = null;
   }
 
   private finishCap(): void {

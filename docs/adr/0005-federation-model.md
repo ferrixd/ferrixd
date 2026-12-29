@@ -63,7 +63,8 @@ channel or nick wins. Both rely on rough clock agreement between servers.
   - *Channels:* `SJOIN` and `SMODE` carry the channel's creation timestamp
     (Unix seconds from the creating server's wall clock); on a netjoin the
     **older** channel wins and the younger side loses its modes and member
-    status, as in TS6.
+    status, as in TS6. Since 1.17 a topic also says how old its channel is and
+    goes with it, but after a split the topic set last stays.
 - **Compatibility:** a link may be marked `protocol = "ts6"`; the TS6 bridge
   translates at that edge and the rest of the network keeps the native
   protocol. New native frames are added only backwards-compatibly

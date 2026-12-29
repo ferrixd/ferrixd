@@ -28,7 +28,7 @@ function webRoot(): string {
   return root;
 }
 
-const config = (dir: string, port: number, extra: string) => `
+const config = (dir: string, port: number, extra: string, registration: string) => `
 [server]
 name = "e2e.ferrixd.local"
 network = "TestNet"
@@ -53,6 +53,7 @@ max_connections = 8
 
 [account_registration]
 max_per_ip_per_hour = 1000
+${registration}
 
 [web]
 bind = "127.0.0.1:${port}"
@@ -93,10 +94,19 @@ export class Ferrixd {
   readonly dir = mkdtempSync(join(tmpdir(), 'ferrixd-e2e-'));
   private readonly file = join(this.dir, 'ferrixd.toml');
   readonly port: number;
+  private readonly extra: string;
 
-  constructor(port: number, extra = '') {
+  /** `registration`: more settings for `[account_registration]`. */
+  constructor(port: number, extra = '', registration = '') {
     this.port = port;
-    writeFileSync(this.file, config(this.dir, port, extra));
+    this.extra = extra;
+    writeFileSync(this.file, config(this.dir, port, extra, registration));
+  }
+
+  /** Other settings for `[account_registration]`, without a restart. */
+  reload(registration: string): void {
+    writeFileSync(this.file, config(this.dir, this.port, this.extra, registration));
+    this.process?.kill('SIGHUP');
   }
 
   /** Browsers treat `localhost` as a secure context: microphone, passkeys,
@@ -124,7 +134,9 @@ export class Ferrixd {
     // The child has its own copy.
     closeSync(log);
     this.process = child;
-    for (let i = 0; i < 100; i++) {
+    // (A new database has taken 7 s on a CI machine with a slow disk.)
+    const deadline = Date.now() + 25_000;
+    while (Date.now() < deadline) {
       if (child.exitCode !== null) throw new Error(`ferrixd exited:\n${this.log()}`);
       if ((await listening(this.port)) && (await listening(this.ircPort))) return;
       await new Promise((r) => setTimeout(r, 100));

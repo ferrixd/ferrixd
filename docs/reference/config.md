@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.17 | `[account_registration] required`; `[e2ee] policy`; `[link_previews]`; `[multiclient] whois_sessions`; `[plugins.bots.*] offered_in` |
 | 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
 | 1.11 | `[persistence] retain_messages` |
@@ -117,7 +118,7 @@ All fields optional; defaults shown. See also
 | `max_tag_bytes` | int | `4094` | budget for a client's message-tags section (the IRCv3 client limit); longer input is refused with `417 ERR_INPUTTOOLONG` |
 | `max_body_bytes` | int | `512` | wire budget for the message body (RFC 1459) |
 | `max_line_bytes` | int | `8704` | fatal frame length — longer frames drop the connection; must be ≥ `max_tag_bytes + max_body_bytes` |
-| `registration_timeout_secs` | int | `30` | seconds a connection may stay unregistered |
+| `registration_timeout_secs` | int | `30` | seconds a connection may stay unregistered; longer only while a verification code for it is being sent |
 | `handshake_timeout_secs` | int | `15` | TLS handshake budget |
 | `ping_interval_secs` | int | `120` | idle seconds before a server `PING`; a second missed interval disconnects |
 | `max_clients_per_ip` | int | `10` | simultaneous connections per source (IPv4 address or IPv6 /64) |
@@ -146,7 +147,10 @@ SASL seed accounts. See [Accounts & SASL](/guide/accounts).
 | `fingerprints` | array of string | `[]` | permitted TLS client-cert SHA-256 fingerprints (lowercase hex) for SASL EXTERNAL |
 
 `REHASH`-reloadable. Self-registered accounts (via `REGISTER`) are stored
-in `[persistence]` and merged on top.
+in `[persistence]` and merged on top. Whoever is logged in to an account that
+you take out is logged out, and disconnected where an account is
+[required](/guide/accounts#only-with-an-account). A new password counts for the
+next login only.
 
 ## `[[operators]]` — optional, repeatable {#operators-optional-repeatable}
 
@@ -232,6 +236,7 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
+| `required` | bool | `false` | nobody can connect without logging in to an account ([Accounts](/guide/accounts#only-with-an-account)); sent as `ISUPPORT draft/ACCOUNTREQUIRED` |
 | `verification` | string | `"none"` | `"none"` (accounts usable at once), `"smtp"` or `"command"` (code must be confirmed with `VERIFY`; the cap advertises `email-required`) |
 | `code_ttl_secs` | int | `86400` | how long a code is valid; an account still unverified then is deleted |
 | `code_length` | int | `8` | code length, 6–32 |
@@ -307,6 +312,21 @@ DNS blocklist checks at connect time. No `lists` = disabled.
 | `reason` | string | `"Your address is listed in {zone}"` | shown to refused clients; `{zone}` and `{ip}` are substituted |
 | `timeout_ms` | int | `1500` | per-lookup timeout (1–30000); a timeout counts as not listed |
 
+## `[link_previews]` — optional {#link-previews-optional}
+
+Title, description and picture of links in channel messages. See
+[Link Previews](/guide/link-previews).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | read the pages that messages link to; the sites see this server's address |
+| `per_minute` | int | `6` | previews one user may cause per minute |
+| `blocked_hosts` | list | `[]` | what the server never asks: addresses, ranges such as `203.0.113.0/24`, and host names such as `*.intern.example.org`. It never asks itself, anyway |
+| `cache_minutes` | int | `60` | how long a preview is used again for the same link |
+| `image_dir` | string | *unset* | where small copies of the pictures are kept; without it, previews have none. Needs `[web]` |
+| `image_quota_bytes` | int | `268435456` | the most bytes of pictures kept; the oldest are deleted first |
+| `image_days` | int | `30` | delete pictures after this many days (`0`: only when the quota is used up) |
+
 ## `[multiclient]` — optional {#multiclient-optional}
 
 Several connections per account. `REHASH`-reloadable. See
@@ -319,7 +339,8 @@ Several connections per account. `REHASH`-reloadable. See
 | `always_on` | bool | `false` | the user stays (auto-away) when its last connection leaves |
 | `always_on_expiry_secs` | int | `604800` | an always-on user without connections quits after this |
 | `auto_away_message` | string | `"Disconnected"` | away message while no device is connected |
-| `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`) |
+| `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`, deleted with the account) |
+| `whois_sessions` | bool | `true` | tell others in `WHOIS` how many connections a user has (with [`obby.world/whois`](/reference/commands#whois-in-batches)); operators and the user always see them |
 
 ## `[web]` — optional {#web-optional}
 
@@ -417,15 +438,17 @@ The [LiveKit](https://livekit.io)-compatible SFU for channel calls.
 
 ## `[e2ee]` — optional {#e2ee-optional}
 
-The experimental end-to-end encryption key directory (`ferrix.chat/e2ee`).
-`REHASH`-reloadable. See [Calls & E2EE](/guide/calls-e2ee#end-to-end-encryption-key-directory).
+The experimental [end-to-end encryption of messages](/guide/encryption#end-to-end-encryption-of-messages)
+and its key directory (`ferrix.chat/e2ee`). `REHASH`-reloadable. See
+[Calls & E2EE](/guide/calls-e2ee#end-to-end-encryption-key-directory).
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | offer the capability and the `KEYS` command |
+| `policy` | `"off"` \| `"optional"` \| `"required"` | `"optional"` | with `enabled`: `optional` lets clients encrypt, `required` refuses all messages that are not encrypted, `off` is the same as `enabled = false`. Since 1.17 |
 | `max_devices` | int | `10` | devices per account |
 | `max_prekeys` | int | `100` | one-time prekeys per device |
-| `fetches_per_minute` | int | `30` | bundle fetches per user per minute |
+| `fetches_per_minute` | int | `120` | bundle fetches, and handshakes sent, per user per minute (`30` before 1.17) |
 
 ## `[webpush]` — optional {#webpush-optional}
 
@@ -584,7 +607,7 @@ WASM plugin host. See [WASM Plugins](/guide/plugins).
 | `config` | table | `{}` | per-plugin operator settings, plugin name → string table, read back through `ferrix.config_get`; a `"$env:NAME"` value is read from the environment |
 | `on_missing_grants` | string | `"refuse"` | a plugin whose manifest requests ungranted capabilities is `"refuse"`d, or loaded with the granted subset (`"degrade"`) |
 | `http` | table | `{}` | plugin name → host names it may reach with `ferrix.http_request` (needs the `http` grant) |
-| `bots` | table | `{}` | plugin name → `{ nick, realname, channels, reconnect }` bot pseudo-client (needs the `bot` grant); `reconnect` (default `true`): it comes back after it was disconnected |
+| `bots` | table | `{}` | plugin name → `{ nick, realname, channels, reconnect, offered_in }` bot pseudo-client (needs the `bot` grant); `reconnect` (default `true`): it comes back after it was disconnected; `offered_in` (default `[]`): masks of the channels whose operators may bring it in — [guide](/guide/channel-bots) |
 
 Capability names for `grants`: `send_notice`, `send_message`, `kick`, `mode`,
 `topic`, `kline`, `gline`, `connect`, `squit`, `http`, `bot`. An
@@ -622,7 +645,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[operator_classes]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dns]`, `[dnsbl]`, `[proxy]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `server.admin_*`, `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]`, `[updates]`, `[reporting]`, `nick_changes` and its window, `[[links]]` definitions | listener bind addresses, the rest of `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[operator_classes]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dns]`, `[dnsbl]`, `[proxy]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[link_previews]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `server.admin_*`, `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]`, `[updates]`, `[reporting]`, `nick_changes` and its window, `[[links]]` definitions | listener bind addresses, the rest of `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). A changed

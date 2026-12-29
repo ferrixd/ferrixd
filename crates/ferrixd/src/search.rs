@@ -83,7 +83,7 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let mut sql = String::from(
-            "SELECT h.msgid, h.time_ms, h.source, h.account, h.kind, h.target, h.body \
+            "SELECT h.msgid, h.time_ms, h.source, h.account, h.kind, h.target, h.body, h.bot \
              FROM history h",
         );
         let mut args: Vec<Value> = Vec::new();
@@ -95,7 +95,12 @@ impl SearchIndex {
         // Only messages (PRIVMSG = 0, NOTICE = 1), never membership events.
         sql.push_str(" WHERE h.kind IN (0, 1)");
         // End-to-end encrypted bodies are ciphertext: never search results.
-        sql.push_str(" AND substr(h.body, 1, 12) != 'ferrix-e2ee:'");
+        // (Nor what older clients sent as text: a prefix, and no spaces. A
+        // text about it has some.)
+        sql.push_str(
+            " AND substr(h.body, 1, 13) != char(13) || 'ferrix-e2ee:' \
+             AND (substr(h.body, 1, 12) != 'ferrix-e2ee:' OR instr(h.body, ' ') > 0)",
+        );
         if let Some(expr) = fts {
             sql.push_str(" AND history_fts MATCH ?");
             args.push(Value::Text(expr));
@@ -163,6 +168,7 @@ impl SearchIndex {
         let rows = stmt.query_map(params_from_iter(args), |row| {
             Ok(StoredMessage {
                 withheld_from: None,
+                bot: row.get::<_, Option<bool>>(7)?.unwrap_or_default(),
                 msgid: row.get(0)?,
                 time_ms: row.get::<_, i64>(1)? as u64,
                 source: row.get(2)?,
@@ -225,6 +231,7 @@ mod tests {
         let msg = |n: u64, src: &str, target: &str, text: &str| {
             Arc::new(StoredMessage {
                 withheld_from: None,
+                bot: false,
                 msgid: format!("m{n}"),
                 time_ms: n,
                 source: format!("{src}!u@h"),
@@ -301,7 +308,10 @@ mod tests {
             .collect();
         assert_eq!(hits, ["m2"]);
 
-        let limited = Query { limit: 1, ..alice };
+        let limited = Query {
+            limit: 1,
+            ..alice.clone()
+        };
         let hits: Vec<String> = index
             .search(&limited)
             .unwrap()
@@ -309,6 +319,38 @@ mod tests {
             .map(|m| m.msgid)
             .collect();
         assert_eq!(hits, ["m4"], "the newest match wins the limit");
+
+        // Ciphertext is no search result, not by its letters either, nor
+        // with no words at all; a text about it is one.
+        let value = format!("1:AAEAAhborrow{}", "A".repeat(60));
+        let sealed = crate::e2ee::stored_text("", Some(&value));
+        for (n, text) in [
+            (6, sealed.as_str()),
+            (7, "borrow ferrix-e2ee: is what it is called"),
+            (8, "ferrix-e2ee: is what older clients put first"),
+            (9, "ferrix-e2ee:AAEAAhborrow"),
+        ] {
+            let m = msg(n, "bob", "#rust", text);
+            assert!(sink.send(crate::history::PersistOp::Store("#rust".to_owned(), m)));
+        }
+        let (ack, done) = tokio::sync::oneshot::channel();
+        assert!(sink.send(crate::history::PersistOp::Flush(ack)));
+        done.await.unwrap();
+        for text in [None, Some("AAEAAhborrow"), Some("ferrix")] {
+            let hits = index
+                .search(&Query {
+                    after_ms: Some(5),
+                    text: text.map(str::to_owned),
+                    ..alice.clone()
+                })
+                .unwrap();
+            let ids: Vec<&str> = hits.iter().map(|m| m.msgid.as_str()).collect();
+            let found: &[&str] = match text {
+                Some("AAEAAhborrow") => &[],
+                _ => &["m7", "m8"],
+            };
+            assert_eq!(ids, found, "{text:?}");
+        }
     }
 
     #[tokio::test]
@@ -329,6 +371,7 @@ mod tests {
             };
             let m = Arc::new(StoredMessage {
                 withheld_from: None,
+                bot: false,
                 msgid: format!("m{n}"),
                 time_ms: n,
                 source: "a!u@h".to_owned(),

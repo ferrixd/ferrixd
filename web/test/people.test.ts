@@ -2,6 +2,7 @@
  * channel list, and what tells others about oneself. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { formatDateTime } from '../src/dates';
 import type { Message } from '../src/irc/message';
 import { sendTyping } from '../src/state';
 import { openChannelSettings } from '../src/ui/channel-settings';
@@ -20,7 +21,7 @@ function inChannel(prefix = '@', answer: (msg: Message) => string[] | undefined 
   serve(fake, (msg) => answer(msg) ?? (msg.command === 'USERHOST' ? [`:srv 302 me :${msg.params[0]}=+user@host.example`] : undefined));
   const { client } = fake.chat;
   client.isupport.set('EXTBAN', '~,am');
-  client.isupport.set('CHANMODES', 'beI,k,l,Caimnpqst');
+  client.isupport.set('CHANMODES', 'beI,k,l,CMWacimnpqst');
   client.isupport.set('MODES', '6');
   client.isupport.set('SILENCE', '32');
   client.state.value = 'connected';
@@ -133,6 +134,169 @@ describe('moderation', () => {
     expect(plain(sent).filter((l) => /^(MODE|KICK)/.test(l))).toEqual(['MODE #c +b ~a:bobacc', 'KICK #c bob']);
   });
 
+  it('ends a ban or mute by itself, where the server can', async () => {
+    const { chat, c, sent } = inChannel();
+    const run = async (line: string) => {
+      sent.length = 0;
+      command(chat, c, line);
+      await settled();
+      await settled();
+      return plain(sent).filter((l) => /^(MODE|KICK)/.test(l));
+    };
+    // (Better no ban than one that stays.)
+    expect(await run('ban bob 30m')).toEqual([]);
+    expect(chat.toasts.value.at(-1)?.text).toBe('This server cannot end a ban by itself.');
+    chat.client.isupport.set('EXTBAN', '~,amt');
+    expect(await run('ban bob 30m')).toEqual(['MODE #c +b ~t:30:~a:bobacc']);
+    expect(await run('ban bob 90')).toEqual(['MODE #c +b ~t:90:~a:bobacc']);
+    expect(await run('mute ann 2h')).toEqual(['MODE #c +b ~t:120:~m:*!*@host.example']);
+    expect(await run('mute evil.example 1w')).toEqual(['MODE #c +b ~t:10080:~m:*!*@evil.example']);
+    expect(await run('ban bob ')).toEqual(['MODE #c +b ~a:bobacc']);
+    // Another word is a mistake. (Better no ban than one that stays.)
+    for (const verb of ['ban', 'mute']) {
+      for (const other of ['spam', '2hours', '0', '0d', '-5', '1y', '30m!']) {
+        sent.length = 0;
+        expect(() => command(chat, c, `${verb} bob ${other}`)).toThrow(`/${verb} needs: nick [30m|2h|1d]`);
+        await settled();
+        expect(plain(sent)).toEqual([]);
+      }
+    }
+
+    // On the profile card it asks for how long.
+    const choose = async (action: string, minutes: string) => {
+      sent.length = 0;
+      openProfileCard(chat, 'bob', { channel: c });
+      button(action)?.click();
+      const sheet = document.querySelector<HTMLDialogElement>('dialog.ask-ban')!;
+      expect(sheet.textContent).toContain('bob');
+      sheet.querySelector('select')!.value = minutes;
+      sheet.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+      await settled();
+      expect(document.querySelector('dialog')).toBeNull();
+      return plain(sent).filter((l) => /^(MODE|KICK)/.test(l));
+    };
+    expect(await choose('Ban', '1440')).toEqual(['MODE #c +b ~t:1440:~a:bobacc', 'KICK #c bob']);
+    expect(await choose('Ban', '')).toEqual(['MODE #c +b ~a:bobacc', 'KICK #c bob']);
+    expect(await choose('Mute', '10')).toEqual(['MODE #c +b ~t:10:~m:~a:bobacc']);
+    sent.length = 0;
+    openProfileCard(chat, 'bob', { channel: c });
+    button('Ban')?.click();
+    button('Cancel')?.click();
+    await settled();
+    expect(plain(sent).filter((l) => /^(MODE|KICK)/.test(l))).toEqual([]);
+  });
+
+  const actions = (sent: string[]) => plain(sent).filter((l) => /^(MODE|KICK)/.test(l));
+  const confirmBan = () => document.querySelector<HTMLButtonElement>('dialog.ask-ban button[type="submit"]')!.click();
+  const closeDialogs = () => document.querySelectorAll('dialog').forEach((dialog) => dialog.remove());
+
+  it('acts on the person that was chosen, not on whoever has the nick by then', async () => {
+    const cases: [string, string[], string[] | null][] = [
+      ['stays', [], ['MODE #c +b ~a:bobacc', 'KICK #c bob']],
+      ['is renamed', [':bob!b@h NICK robert'], ['MODE #c +b ~a:bobacc', 'KICK #c robert']],
+      ['is renamed, and the nick is taken', [':bob!b@h NICK robert', ':ann!a@h NICK bob'], ['MODE #c +b ~a:bobacc', 'KICK #c robert']],
+      ['changes in other ways', [':bob!b@h AWAY :tea', ':srv MODE #c +v bob', ':srv 353 me = #c :@me +bob ann', ':srv 366 me #c :End'], ['MODE #c +b ~a:bobacc', 'KICK #c bob']],
+      ['leaves', [':bob!b@h QUIT :bye'], ['MODE #c +b *!*@host.example']],
+      ['leaves, and the nick is taken', [':bob!b@h QUIT :bye', ':ann!a@h NICK bob'], null],
+      ['leaves, and another one comes', [':bob!b@h PART #c', ':bob!x@y JOIN #c'], null],
+      // (Nobody knows who has the nick after that.)
+      ['is there after we were away', [':me!u@h PART #c', ':me!u@h JOIN #c', ':srv 353 me = #c :@me bob', ':srv 366 me #c :End'], null],
+      ['is there when we connect again', [':me!u@h JOIN #c', ':srv 353 me = #c :@me bob', ':srv 366 me #c :End'], null],
+    ];
+    for (const timed of [true, false]) {
+      for (const [what, meanwhile, expected] of cases) {
+        const { chat, c, sent, feed } = inChannel();
+        chat.client.isupport.set('EXTBAN', timed ? '~,amt' : '~,am');
+        const news = () => feed(...meanwhile, ':srv MODE #c +o me');
+        // (The question of the browser lets nothing happen meanwhile.)
+        vi.stubGlobal('confirm', () => true);
+        openProfileCard(chat, 'bob', { channel: c });
+        if (timed) button('Ban')?.click();
+        news();
+        sent.length = 0;
+        if (timed) confirmBan();
+        else button('Ban')?.click();
+        await settled();
+        await settled();
+        expect(actions(sent), `${what}, timed: ${timed}`).toEqual(expected ?? []);
+        const said = chat.toasts.peek().some((toast) => toast.text === 'bob is not the person you chose any more. Nothing was done.');
+        expect(said, what).toBe(!expected);
+        closeDialogs();
+      }
+    }
+  });
+
+  it.each([false, true])('tells who came after us apart, too (while the ban is on its way: %s)', async (late) => {
+    // Who takes the nick meanwhile is not kicked for it.
+    const other = [':bob!b@h PART #c', ':bob!x@y JOIN #c'];
+    const { chat, c, sent, feed } = inChannel();
+    chat.client.isupport.set('EXTBAN', '~,amt');
+    feed(...other);
+    openProfileCard(chat, 'bob', { channel: c });
+    button('Ban')?.click();
+    sent.length = 0;
+    if (!late) feed(...other);
+    confirmBan();
+    if (late) feed(...other);
+    await settled();
+    await settled();
+    expect(actions(sent)).toEqual(late ? ['MODE #c +b *!*@host.example'] : []);
+    closeDialogs();
+  });
+
+  it.each(['Kick', 'Mute', 'Make operator', 'Give voice'])('does so with the other buttons, too: %s', async (action) => {
+    vi.stubGlobal('prompt', () => 'spam');
+    vi.stubGlobal('confirm', () => true);
+    const taken = ':ann!a@h NICK bob';
+    for (const [gone, nick] of [[':bob!b@h NICK robert', 'robert'], [':bob!b@h QUIT', null]] as const) {
+      const { chat, c, sent, feed } = inChannel();
+      openProfileCard(chat, 'bob', { channel: c });
+      feed(gone, taken);
+      sent.length = 0;
+      expect(button(action), action).toBeDefined();
+      button(action)?.click();
+      await settled();
+      const of = action === 'Mute' ? /~a:bobacc$/ : / robert\b/;
+      expect(actions(sent)).toEqual(nick ? [expect.stringMatching(of)] : []);
+      closeDialogs();
+    }
+  });
+
+  it('shows when a ban or mute ends, and lifts it before', async () => {
+    const until = '2027-01-31T18:00:00Z';
+    const { chat, c, sent } = inChannel('@', (msg) =>
+      msg.command !== 'MODE' || msg.params.length > 2
+        ? undefined
+        : msg.params.length === 1
+          ? [':srv 324 me #c +n']
+          : [`:srv 367 me #c ~t:${until}:~a:bobacc me!u@h 1700000003`, `:srv 367 me #c ~t:${until}:~m:*!*@evil.example me!u@h 1700000002`, ':srv 367 me #c ann!*@* me!u@h 1700000001', ':srv 368 me #c :End'],
+    );
+    chat.client.isupport.set('EXTBAN', '~,amt');
+    const scope = new Scope();
+    await openChannelSettings(chat, c, scope);
+    await settled();
+    const [bob, evil, ann] = [...document.querySelectorAll('.ban-list li')].map((li) => li.textContent ?? '');
+    const shown = `until ${formatDateTime(Date.parse(until))}`;
+    expect(bob).toMatch(/^~a:bobaccBanned/);
+    expect(evil).toMatch(/^\*!\*@evil\.exampleMuted/);
+    expect(bob).toContain(shown);
+    expect(evil).toContain(shown);
+    expect(ann).not.toContain('until');
+
+    sent.length = 0;
+    (document.getElementById('channel-ban') as HTMLInputElement).value = 'zoe.example';
+    (document.getElementById('channel-ban-length') as HTMLSelectElement).value = '60';
+    button('Mute')?.click();
+    await settled();
+    expect(plain(sent)).toContain('MODE #c +b ~t:60:~m:*!*@zoe.example');
+    scope.dispose();
+    for (const line of ['unban bob', 'unmute evil.example']) command(chat, c, line);
+    await settled();
+    await settled();
+    expect(plain(sent)).toContain(`MODE #c -b ~t:${until}:~a:bobacc`);
+    expect(plain(sent)).toContain(`MODE #c -b ~t:${until}:~m:*!*@evil.example`);
+  });
+
   it('says what went wrong in plain words', () => {
     const { chat, feed } = inChannel('');
     feed(":srv 482 me #c :You're not channel operator");
@@ -159,13 +323,114 @@ describe('moderation', () => {
     expect(plain(sent)).toContain('MODE #c -b *!*@evil.example');
 
     input('channel-topic').value = 'New topic';
+    expect(document.querySelector('label[for="channel-mode-M"]')?.textContent).toContain('Writing needs an account');
     input('channel-mode-m').checked = true;
+    input('channel-mode-M').checked = true;
+    expect(document.querySelector('label[for="channel-mode-c"]')?.textContent).toContain('No messages with colors');
+    input('channel-mode-c').checked = true;
     input('channel-mode-t').checked = false;
     input('channel-key').value = 'new';
     input('channel-limit').value = '50';
     sent.length = 0;
     button('Save')?.click();
-    expect(plain(sent)).toEqual(['TOPIC #c :New topic', 'MODE #c -k old', 'MODE #c +mlk-t 50 new']);
+    expect(plain(sent)).toEqual(['TOPIC #c :New topic', 'MODE #c -k old', 'MODE #c +mMclk-t 50 new']);
+    scope.dispose();
+  });
+
+  it('tells ranks, lists and names of one character from settings with a letter', async () => {
+    const { chat, c, sent, feed } = inChannel('@', (msg) => {
+      if (msg.command === 'PROP' && msg.params.length === 1) return [':srv 961 me #c noextmsg', ':srv 960 me #c :End'];
+      return msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +n'] : undefined;
+    });
+    feed(':srv 964 me 5:op=@o 5:example.org/founder 1:example.org/quiet 4:noextmsg=n 4:x');
+    // The modes of users have names, too. They are no modes of channels.
+    feed(':srv 965 me 4:invisible=i 4:bot=B', ':me!u@h PROP me +invisible +bot');
+    expect([...chat.client.modeNames.keys()]).toEqual(['op', 'example.org/founder', 'example.org/quiet', 'noextmsg', 'x']);
+    expect(c.modes.peek().size).toBe(0);
+    feed(':me!u@h PROP #c +example.org/founder=bob +example.org/quiet=a!*@* +op=bob');
+    expect(c.modes.peek().size).toBe(0);
+    expect(c.members.peek().get('bob')?.prefix).toBe('@');
+
+    const scope = new Scope();
+    await openChannelSettings(chat, c, scope);
+    (document.getElementById('channel-mode-x') as HTMLInputElement).checked = true;
+    (document.getElementById('channel-mode-n') as HTMLInputElement).checked = false;
+    sent.length = 0;
+    button('Save')?.click();
+    expect(plain(sent)).toEqual(['PROP #c +x', 'MODE #c -n']);
+    scope.dispose();
+  });
+
+  it('offers a mode that is rare only where the server has it', async () => {
+    const { chat, c, feed } = inChannel('@', (msg) => (msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +n'] : undefined));
+    const shown = async (mode: string) => {
+      const scope = new Scope();
+      await openChannelSettings(chat, c, scope);
+      const input = document.getElementById(`channel-mode-${mode}`);
+      scope.dispose();
+      document.querySelector('dialog')?.remove();
+      return input !== null;
+    };
+    expect(await shown('M')).toBe(true);
+    chat.client.isupport.set('CHANMODES', 'beI,k,l,imnpst');
+    expect([await shown('M'), await shown('W'), await shown('m')]).toEqual([false, false, true]);
+    // `+M` of another server, by its name.
+    feed(':srv 964 me 4:noextmsg=n 4:example.org/operpeace=M');
+    expect(await shown('M')).toBe(true);
+    feed(':srv 964 me 4:noextmsg=n 4:obsidianirc/regonlyspeak=R');
+    expect(await shown('R')).toBe(true);
+  });
+
+  it('offers the switch for colors only where the server has it', async () => {
+    const { chat, c, feed } = inChannel('@', (msg) => (msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +n'] : undefined));
+    const labels = async (mode: string) => {
+      const scope = new Scope();
+      await openChannelSettings(chat, c, scope);
+      const label = document.querySelector(`label[for="channel-mode-${mode}"]`)?.textContent;
+      scope.dispose();
+      document.querySelector('dialog')?.remove();
+      return label;
+    };
+    expect(await labels('c')).toContain('No messages with colors');
+    chat.client.isupport.set('CHANMODES', 'beI,k,l,imnpst');
+    expect(await labels('c')).toBeUndefined();
+    expect(await labels('m')).toBeDefined();
+    // As a list, or with a parameter, it is no switch.
+    chat.client.isupport.set('CHANMODES', 'beI,k,cl,imnpst');
+    expect(await labels('c')).toBeUndefined();
+    // The name decides, not the letter.
+    feed(':srv 964 me 4:noextmsg=n 4:example.org/calm=c 4:obsidianirc/nocolor=S');
+    expect(await labels('c')).toContain('example.org/calm');
+    expect(await labels('S')).toContain('No messages with colors');
+  });
+
+  it('shows modes it does not know by their names', async () => {
+    const { chat, c, sent, feed } = inChannel('@', (msg) => {
+      if (msg.command === 'PROP' && msg.params.length === 1) return [':srv 961 me #c noextmsg example.org/calm', ':srv 960 me #c :End'];
+      return msg.command === 'MODE' && msg.params.length === 1 ? [':srv 324 me #c +nR'] : undefined;
+    });
+    feed(':srv 964 me * 5:op=o 1:ban=b 2:key=k 3:limit=l 4:moderated=m 9:later=x', ':srv 964 me 4:noextmsg=n 4:regonly=R 4:example.org/calm 4:ferrix.chat/quiet=q 4:ferrix.chat/nolinkpreviews=W 4:example.org/colorless=C 4:secret=S');
+    // Changes come as PROP.
+    feed(':bob!b@h PROP #c +moderated +limit=5 +op=bob', ':bob!b@h PROP #c -limit -example.org/calm +example.org/loud=3');
+    expect([...c.modes.peek()]).toEqual([['m', ''], ['example.org/loud', '3']]);
+    expect(c.members.peek().get('bob')?.prefix).toBe('@');
+    expect(c.lines.peek().at(-1)?.text).toBe('-limit -example.org/calm +example.org/loud=3');
+
+    const scope = new Scope();
+    await openChannelSettings(chat, c, scope);
+    const input = (id: string) => document.getElementById(id) as HTMLInputElement;
+    expect(input('channel-mode-R').checked).toBe(true);
+    expect(document.querySelector('label[for="channel-mode-R"]')?.textContent).toBe('regonly +R');
+    expect(input('channel-mode-example.org/calm').checked).toBe(true);
+    expect(input('channel-mode-q')).toBeNull();
+    // The name says what a letter means here. What the server lacks is not shown.
+    const label = (mode: string) => document.querySelector(`label[for="channel-mode-${mode}"]`)?.textContent;
+    expect([label('C'), label('W'), label('S'), label('s'), label('t')]).toEqual(['example.org/colorless +C', 'No link previews +W', 'Secret: not in the channel list +S', undefined, undefined]);
+    input('channel-mode-R').checked = false;
+    input('channel-mode-example.org/calm').checked = false;
+    sent.length = 0;
+    button('Save')?.click();
+    expect(plain(sent)).toEqual(['PROP #c -example.org/calm', 'MODE #c -R']);
     scope.dispose();
   });
 
@@ -313,6 +578,31 @@ describe('the typing notice', () => {
     sendTyping.value = true;
     chat.typing(c, 'hello');
     expect(notices()).toBe(1);
+  });
+
+  it('is refused without a word, and answers nothing else', () => {
+    const { chat, c, sent, feed } = inChannel();
+    const { caps } = chat.client as unknown as { caps: Set<string> };
+    for (const cap of ['echo-message', 'labeled-response']) caps.add(cap);
+    feed('@msgid=m1 :bob!b@h PRIVMSG #c :one');
+    const log = () => chat.server.lines.value.length;
+    const before = log();
+    const waiting = (chat as unknown as { pendingReacts: Map<string, unknown> }).pendingReacts;
+    chat.react(c, 'm1', '👍');
+    chat.typing(c, 'hello');
+    const label = /label=([^; ]+)/.exec(sent.findLast((l) => l.includes('+typing='))!)![1];
+    feed(`@label=${label} :srv 404 me #c :Cannot send to channel (+m)`, `@label=${label} :srv FAIL TAGMSG SOMETHING #c :No`);
+    expect([chat.toasts.value, log(), waiting.size]).toEqual([[], before, 1]);
+    // A refusal of anything else is told.
+    feed(':srv 404 me #c :Cannot send to channel (+m)');
+    expect([chat.toasts.value.length, log(), waiting.size]).toEqual([1, before + 1, 0]);
+  });
+
+  it('has no label where the server knows none', () => {
+    const { chat, c, sent } = inChannel();
+    (chat.client as unknown as { caps: Set<string> }).caps.delete('labeled-response');
+    chat.typing(c, 'hello');
+    expect(sent.findLast((l) => l.includes('+typing='))).toBe('@+typing=active TAGMSG #c');
   });
 });
 

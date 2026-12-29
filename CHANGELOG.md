@@ -4,6 +4,251 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.17.0] — 2026-12-29
+
+End-to-end encrypted messages as an experiment, bots with commands that work in
+channels, servers only for people with an account, bans that end by themselves,
+and linked servers that agree on their users and channels. Six security fixes
+concern accounts, above all names that are deleted and registered again.
+
+### Upgrading from 1.16
+
+- **Replace the binary and restart**, and replace the web client (`[web] root`).
+  The database gets new tables and columns by itself. All new
+  [settings](https://ferrixd.github.io/ferrixd/reference/config#keys-by-version) are optional,
+  and encrypted messages, link previews and required accounts are off until you
+  switch them on.
+- **In a network, update every server.** An older one passes the channel modes
+  `+M` and `+c` and bans with an end (`~t:`) on, but does not hold its users to
+  them, and the fixes for linked servers need the new version on both sides.
+  Details:
+  [Server Compatibility](https://ferrixd.github.io/ferrixd/reference/server-compatibility).
+- **`REHASH` logs out whoever uses an account that you took out of `[[accounts]]`.**
+- **`[e2ee] fetches_per_minute` is 120 by default** and counts more than before. If
+  you use the key directory and have set the value, look whether it is still enough.
+- **A ban, exception or invite entry longer than 278 bytes is refused** with `696`.
+  Entries that are there already stay.
+- **Some words are new for clients and bots**: `CHANMODES` has `E`, `M`, `W` and `c`,
+  the user modes have `R`, and `EXTBAN` is `~,amt`.
+- **Reactions** come right after their message in `CHATHISTORY`, also to clients
+  without `draft/event-playback`.
+- **Plugins**: the ABI is 6, and all plugins that worked keep working. A plugin that
+  uses the new functions needs this version.
+- **Rolling back** to 1.16 needs no conversion, but the older server refuses the new
+  settings and ignores the new modes, bans with an end and the bots of channels.
+  Details:
+  [Rolling back](https://ferrixd.github.io/ferrixd/guide/deployment#rolling-back).
+
+### Security
+
+- **A new account no longer joins the channels of a deleted one.** With `[multiclient]
+  rejoin = true`, whoever registered the name of a deleted account was put into the
+  channels that one had been in, secret ones included. The channels are now deleted
+  with the account, and noted for that one account instead of for its name. The
+  database gets a new column by itself, and an older server can go on with it. What an
+  older version stored counts once more, as it does not say which account it is of.
+- **A login is to the account whose credentials were checked.** Whoever began a SCRAM
+  login and finished it only after the account was deleted and its name registered again
+  was logged in to the new account with the old password. The old password also still
+  worked for a login begun before it was changed. Such a login now fails. And a session
+  that is to be logged out, as its account is gone, stays logged in if it has logged in
+  to another one by then.
+- **A SASL login no longer ends up in another account of the same name.** If an account was
+  dropped, or replaced by one of the same name, while a login to it was under way, that
+  login could still succeed.
+- **`REGISTER` and `VERIFY` only log in to the account that was registered or verified.**
+  If it was deleted and registered again by somebody else at that moment, they logged in
+  to the other one, and `VERIFY` confirmed that one's e-mail address.
+- **Two accounts of one name are never taken for the same one.** Servers told them apart
+  by the time they were registered. If two servers that were not linked registered a name
+  in the same millisecond, both accounts lived on, each server with its own password, and
+  a login to one counted as a login to the other. A new account now gets a random number
+  as well, and once the servers are linked, all of them keep the same one of the two.
+  Whoever is logged in to the other one is logged out; until now such a login went on,
+  with the rights of the account that took its place.
+  Nor does the deletion of one, arriving late from another server, delete the other.
+  Accounts from before 1.17 have no such number, and an older server in the network does
+  not pass it on when it is linked: for those, the time decides as before.
+- **A device joins a user only if both are logged in to the very same account.** With
+  `[multiclient]`, an account that was registered again under the name of a deleted one
+  counted as the same.
+
+### Added
+
+- **End-to-end encrypted messages** (#259, experimental). With `[e2ee] enabled = true`,
+  the web client encrypts direct messages and channels, including replies, reactions,
+  voice messages and the links to files. The server and linked servers keep and
+  forward ciphertext. The lock in the header turns it on and shows who can read; people
+  compare a safety number, and a changed key stops sending until it is accepted. Nobody
+  independent has [reviewed the design](https://ferrixd.github.io/ferrixd/internals/message-encryption) yet.
+- **Encryption can be required**: `[e2ee] policy = "required"` for the whole server,
+  channel mode `+E` for a channel.
+- **`KEYS` has a mailbox** for handshakes (`TO`, `SEND`, `MAIL`, `ACK`), takes long keys in
+  pieces (`DATA`), and reports changed devices (`CHANGED`). Linked servers pass
+  handshakes on with `SKMAIL`, `SKDATA` and `SKACK`, and with `SKEPT` encrypted direct
+  messages for an account that is away; older ones ignore them.
+- **Servers only for people with an account** (#261): with
+  `[account_registration] required = true`, a connection without a login ends
+  with `FAIL * ACCOUNT_REQUIRED`. Clients learn it from
+  `ISUPPORT draft/ACCOUNTREQUIRED`, also when `REHASH` changes it. An account can
+  still be registered before connecting, and the web client does that: it offers
+  login and registration, no session without an account. Services, plugin bots and
+  linked servers are not affected.
+- **A verification code that cannot be sent is reported** as
+  `FAIL VERIFY DELIVERY_FAILED` to clients with `standard-replies` (before, and
+  still for others: a `NOTICE`). The web client says so instead of waiting for the code.
+  A connection is not closed by `registration_timeout_secs` before that is known.
+  A code left for later can be entered from the login screen.
+- **Reactions come with their message in the history** (#260). `CHATHISTORY`
+  sends the reactions to a message right after it, tagged
+  `draft/chathistory-context`, also when they are newer than the page. They do not
+  count towards the limit. For clients with `message-tags`; `draft/event-playback`
+  is no longer needed for reactions. The web client uses them.
+- **Commands of bots** (#303, `draft/bot-cmds`). A bot says which commands it has;
+  clients complete them, check the options, and show the answer with the call.
+  Works across linked servers. The web client offers them after `/`.
+- **Steps of bots** (#304, `draft/bot-tools`). A bot shows what it is doing before it
+  answers, and the person who asked or a channel operator can stop it, or allow or
+  refuse a step. Works across linked servers. The steps are not kept in the history.
+- **Bots in channels** (#305, `obby.world/channel-bots`). `offered_in` releases the bot of
+  a plugin for channels; their operators bring it in with `CHANNEL <#chan> BOT ADD`, and
+  members can ask for it. In registered channels it is there again after a restart. The
+  server tells clients which bots there are, with their commands. In the web client:
+  `/bots` and the channel settings.
+- **Plugin ABI 6**: the bot of a plugin has commands, too (`bot_commands`, hook
+  `ferrix_on_bot_command`). The server checks each call before the plugin sees it.
+  `bot_say` takes a `channel_context`. The bot also reports its steps (`bot_workflow`)
+  and gets the decisions of those who may decide (`ferrix_on_bot_action`). Older
+  plugins run unchanged.
+- **User mode `+R`** (#321): private messages, notices and calls only from people with an
+  account. Others are told so (`486`), also on linked servers. IRC operators, services and
+  plugin bots still get through, also with an older server in between.
+- **Bans, mutes and exceptions that end** (#322): `MODE #chan +b ~t:60:<mask>` bans for 60
+  minutes. The server lifts it then and tells the channel, on linked servers and after a
+  restart, too. The web client asks for how long, `/ban nick 2h` works as well, and the
+  channel settings show the end. `ISUPPORT EXTBAN` is now `~,amt`.
+- **Uploads for Obby** (#308). With `[filehost]`, the server also names its upload
+  address as `obby.world/FILEHOST`, gives tokens for it with
+  `TOKEN GENERATE FILEHOST` (15 minutes, for uploads only), and takes the form
+  uploads that Obby sends. Obby cannot encrypt files the way ferrixd asks for, so it
+  needs `encryption = "optional"`.
+- **Clients learn which commands they can use** (#301). With
+  `obsidianirc/cmdslist` and `batch`, the server lists them after the welcome and
+  sends the changes when an operator status, the configuration or a runtime setting
+  changes them. The web client completes `/quote` with them and does not suggest its
+  own commands that the server does not offer.
+- **`WHOIS` shows each connection** (#302). With `obby.world/whois` and `batch`, a
+  reply is one batch, and every connection of a user has its own inside: address,
+  encryption, certificate, idle time. Only the user and operators with `inspect` see
+  them; others see how many there are, unless `[multiclient] whois_sessions` is off.
+  The web client lists your connected devices in Settings → Security → Devices.
+- **Previews of links** (#306), off by default. With `[link_previews]`, the server
+  reads the page a channel message links to and sends title, description and a small
+  copy of the picture. Readers' clients do not have to ask the site. The channel mode
+  `+W` switches previews off, and each user can hide them in the web client.
+  The server never asks itself, nor what `blocked_hosts` names.
+- **Modes with names** (#309, `draft/named-modes`). `PROP #chan +moderated` does what
+  `MODE #chan +m` does. Clients with the capability get a list of all names, and mode
+  changes with them; others and linked servers see `MODE` as before.
+- **Channel mode `+M`** (#319): everybody can join and read, but only people with an
+  account, voice or operator status speak. The web client tells who is refused to log in.
+  Every server of a network needs this version to hold its users to it.
+- **Channel mode `+c`** (#320): messages with color codes are refused with `404`, a
+  `NOTICE` and multi-line messages included. Bold and italic are allowed. The web client
+  says why. Every server of a network needs this version to hold its users to it.
+
+### Changed
+
+- **`[e2ee] fetches_per_minute`** is 120 by default instead of 30, and also counts
+  handshakes sent.
+- A ban, exception or invite entry can have 278 bytes, with its `~t:` end; a longer one
+  gives `696`. Lines with such an entry could get longer than the 512 bytes a client has
+  to read. Long entries that are there already stay, and can be removed.
+- With `draft/event-playback`, a reaction whose message is in the same answer moves
+  to that message. Other reactions keep their place.
+- A client with `draft/event-playback` but without `message-tags` no longer gets
+  `TAGMSG` lines without their tags in the history.
+- **An account taken out of `[[accounts]]` ends its logins with `REHASH`**, like a
+  deleted one: the user is logged out, and disconnected where an account is required.
+  The same happens to whoever is logged in to a registered account when
+  `[[accounts]]` gets one of its name.
+- The idle time in `WHOIS` and `ferrixd ctl clients` no longer starts anew with every
+  `PING` or `PONG`, which clients send by themselves (#302).
+
+### Fixed
+
+- **Linked servers no longer end up with different users or channels.** Several things that
+  happened at the same moment on two servers left them in disagreement for good:
+  - After a nick collision, servers that did not see the collision themselves kept the user
+    who lost it.
+  - If everybody in a channel lost a nick collision when servers linked, only one side
+    dropped the channel. The other kept its topic, modes, lists and age. The user who lost
+    now also leaves at once, not a moment later.
+  - Two operators on two servers changed the same topic or mode, and each server kept the
+    other's change. Both now end up with the same one.
+  - The last user left a channel while somebody on another server joined it. One server
+    then had a new channel, with an operator and without the topic, the others the old one.
+    It now stays the old one everywhere. If the channel was registered, the server with
+    the registration could even lose the saved modes and bans.
+  - A topic, mode or ban set at the moment the last user of another server left the
+    channel, or while two halves of the network linked, could stay on some servers only.
+  - Two servers created a channel at nearly the same time, and one of them had it without
+    `+nt`.
+  - A ban, topic or kick by somebody who had just lost a nick collision was ignored by some
+    servers.
+
+  Both servers of a link need this version to be sure of it; with an older one, some of
+  these can still happen.
+- **A multiline message from a linked server is from whoever began it.** If they lost or
+  changed their nick before its end and somebody else took it, the message got that
+  person's account and `bot` mark, and a direct message went into the history of the
+  conversation with them. If the sender is gone by then and the nick is taken, the message
+  is now dropped, like a single one.
+- **A login counts only while its account is there.** Whoever logged in before connecting
+  stayed logged in if the account was deleted before the connection was registered.
+- **The end of an account does not log out who has just logged in to another one.** The
+  logout was carried out on whatever login the connection had by then.
+- **A user kept online by `always_on` ends with the account.** Without a connection, the
+  user stayed after the account was deleted.
+- **The `bot` tag was missing on multiline messages** (#293): the lines had it,
+  but the start of the batch, which carries the tags of the whole message, did
+  not. The same went for messages from linked servers.
+- **Search finds ordinary messages that start with `ferrix-e2ee:`.** It only leaves out
+  those without spaces, the form in which older clients sent encrypted text.
+- **History keeps the `bot` tag.** `CHATHISTORY` and `SEARCH` return a bot's
+  messages with it, as they were delivered. Messages stored before this version
+  stay without it. The database gets a new column by itself, and an older server
+  can go on with it.
+- **Web client: a conversation opened while still connecting is loaded.** The chat
+  shows before the login is done. A conversation opened that early stayed at
+  "Loading messages…" with several `You have not registered` errors, or looked empty.
+  Its history and read marker are now requested once connected, also after a lost
+  connection, and only registration commands go out before that.
+- **Web client: scrolling no longer marks a message as deleted that is still there.**
+  It could happen to one with the same time as the last message of a loaded page.
+- **A device is only told of a deletion if it asked for that.** With `[multiclient]`, the
+  `REDACT` of a direct message went to all devices of the recipient as soon as one of
+  them had `draft/message-redaction`. The sender's other devices got it only if the one
+  that deleted the message had asked for it, and then all of them.
+- **Only the registration whose code could not be sent is undone.** If somebody else had
+  registered the name by then, that account was deleted, and so was one that had been
+  verified all the same. The same went for registrations that nobody completed in time.
+- **Nobody is told that they are logged in to an account that was deleted a moment ago.**
+  The login fails now. Before, they were logged in and out again.
+- **`REHASH` no longer takes accounts away for a moment.** While the configuration was
+  read again, no account existed until the passwords in it were hashed: logins failed
+  then, and with `[multiclient] rejoin` a user who left lost its channels. If the
+  configuration was refused, or the database could not be read, self-registered accounts
+  stayed away until the next `REHASH`; without `[persistence]` they always did. Now
+  accounts are exchanged one by one, and a registered one goes on unless the
+  configuration has its name. The log says when stored accounts cannot be read
+  (`account.load_failed`).
+- **No error while typing where one may not write.** In a moderated channel, the web client
+  showed one for each typing notice that the server refused. On a phone they could cover
+  the refused message and its "Try again".
+
 ## [1.16.1] — 2026-12-24
 
 Patch release for clients that ask for every version of a capability, such as
@@ -2349,7 +2594,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.16.1...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.17.0...HEAD
+[1.17.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.17.0
 [1.16.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.1
 [1.16.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.0
 [1.15.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.15.0

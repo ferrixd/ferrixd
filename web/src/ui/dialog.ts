@@ -21,7 +21,12 @@ export function openSheet(title: string, cls: string, build: (sheet: Sheet) => (
   const id = `sheet-${++sheets}`;
   const dialog = h('dialog', { class: `sheet ${cls}`, 'aria-labelledby': id });
   const scope = new Scope();
-  const close = () => dialog.close();
+  const close = () => {
+    dialog.close();
+    // The event comes later: whoever opens another one until then has one
+    // sheet, not two. (It still comes, and ends the rest.)
+    dialog.remove();
+  };
   const sheet: Sheet = { dialog, scope, close };
   const card = h(
     'div',

@@ -70,7 +70,7 @@ features:
       SCRAM-SHA-256 and passkeys over Argon2id-hashed accounts.
   - title: Extensive IRCv3 support
     details: >-
-      35 negotiable capabilities — 19 ratified specifications, 13 drafts or
+      41 negotiable capabilities — 19 ratified specifications, 14 drafts or
       proposals and vendor extensions — including server-time, batch,
       labeled-response, draft/chathistory and draft/multiline, checked by
       the irctest conformance suite in CI. See the capability matrix.
@@ -87,7 +87,7 @@ features:
       locally or in S3) — plus a loopback admin
       dashboard — with passkey login, profiles and voice messages.
       Voice/video calls with optional post-quantum E2EE media are opt-in;
-      chat messages are not end-to-end encrypted.
+      end-to-end encrypted chat messages are an experiment.
   - title: History that survives restarts
     details: >-
       Server-side chathistory with msgid continuity and full-text search,

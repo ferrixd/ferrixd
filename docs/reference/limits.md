@@ -55,11 +55,15 @@ collected in [Known Limitations](/guide/known-limitations).
 | Channels per NAMES | 10 | fixed | `TARGMAX=NAMES:10` — further ones are ignored |
 | Mode changes per MODE | 6 | fixed | `MODES=6` |
 | Ban/exception/invite entries | 100 per list | fixed | `MAXLIST`; `478` beyond |
+| Length of a ban, exception or invite entry | 278 B, with its `~t:` end | fixed | `696` beyond, so that a line with it always fits. Less in a channel whose name takes more than 50 bytes; `RENAME` to one that leaves no room for an entry fails with `CANNOT_RENAME`. Entries from other servers are kept, and a longer one can be removed |
 | Access list of a registered channel | 100 accounts | fixed | `FAIL CHANNEL ACCESS_FULL` |
 | Channels per client | 50 | `max_channels` | `CHANLIMIT`; opers exempt |
 | MONITOR entries | 100 | fixed | `ERR_MONLISTFULL` beyond |
 | SILENCE entries | 32 | fixed | `SILENCE=32`; `ERR_SILELISTFULL` beyond |
 | Metadata subscriptions | 20 keys | fixed | `FAIL METADATA TOO_MANY_SUBS` beyond |
+| Commands of a bot | 64, with 16 options each and 24 KiB in total for a plugin's bot; 64 messages and 32 KiB for a batch from any other | fixed | the list is refused (`FAIL BATCH BOT_CMDS_INVALID`) |
+| Steps of a bot | for a plugin's bot, 32 workflows at a time, each with 64 steps and 256 reports; 64 messages and 32 KiB for a batch from any other | fixed | the report is dropped (see the log), the batch refused (`FAIL BATCH BOT_TOOLS_INVALID`) |
+| Request for a bot in a channel | 200 characters; kept for 7 days, a refusal for 24 hours | fixed | the text is cut; asking again gives `FAIL CHANNEL BOT_ALREADY_REQUESTED` or `BOT_REQUEST_DENIED` |
 | Multiline batch | 100 lines / 4096 bytes | fixed | advertised as the `draft/multiline` cap value; exceeding either kills the batch with `FAIL BATCH MULTILINE_MAX_LINES`/`MULTILINE_MAX_BYTES` |
 
 ## Metadata (`draft/metadata-3`)
@@ -92,6 +96,7 @@ refuse control characters (`FAIL METADATA INVALID_VALUE`); see
 | Passkey challenge | 5 minutes, single use | enrolment (`ACCOUNT PASSKEY CHALLENGE`) and SASL `WEBAUTHN` |
 | Passkey enrolment data | 16,384 B | sum of `ACCOUNT PASSKEY DATA` chunks; `FAIL ACCOUNT PASSKEY_TOO_LONG` beyond |
 | Login tokens (`ACCOUNT LOGINTOKEN`) | 30 days; 10 per account | stored as SHA-256 hashes on the account, synced to linked servers |
+| Tokens for uploads only (`TOKEN GENERATE FILEHOST`) | 15 minutes; 256 live per account | kept like upload tokens; one more drops the oldest |
 | Upload tokens (`ACCOUNT TOKEN`) | 12 hours; 8 live per account, 100,000 per server | kept in memory as SHA-256 hashes; a restart revokes them |
 
 ## History
@@ -108,13 +113,15 @@ refuse control characters (`FAIL METADATA INVALID_VALUE`); see
 
 ## Outbound requests of the server itself
 
-Neither is made unless configured; see [Updates](/guide/updates) and
-[Reporting](/guide/reporting).
+None is made unless configured; see [Updates](/guide/updates),
+[Reporting](/guide/reporting) and [Link Previews](/guide/link-previews).
 
 | Limit | Value | Adjustable |
 | --- | --- | --- |
 | Update check | every 24 h; 10 s timeout, 256 KiB answer | `[updates] interval_hours` (1–720) |
 | Reports | every 6 h; 10 s timeout, 16 KiB answer | `[reporting] interval_hours` (1–168) |
+| Link previews | 1 MiB of a page, 5 MiB of a picture; 8 s per request, 25 s in all; 3 redirects; 4 at once, 64 waiting; 1,000 kept | fixed |
+| Link previews per user | 6 a minute | `[link_previews] per_minute` |
 | Retry after a failure | from 1 h (update check) or 1 min (reports), doubling up to the interval | fixed |
 
 ## Plugins & links
@@ -129,6 +136,8 @@ Neither is made unless configured; see [Updates](/guide/updates) and
 | Plugin store writes | every second | fixed | and once more when the server stops |
 | Link reconnect delay | 30 s | fixed | dial-side retry; resolving and connecting have 10 s, the TLS and link handshake 10 s each |
 | Quiet link | `PING` after 60 s, closed after 60 s more | fixed | the link is down and dialled again |
+| Dropped channels remembered | 120 s; 4 per name, 1,024 or 4 MiB in all | fixed | only while servers are linked. Somebody on another server may have joined just before the last member left: the channel then comes back as it was. After that, or when newer ones take its place, the channel is gone for good on this server |
+| Topic and mode changes a peer has not confirmed | 4,096 per link | fixed | the oldest are forgotten: if one of those crossed a change from the peer, the two servers can disagree until the next change or relink |
 | Inbound link TLS handshake | 10 s; 64 at once | fixed | until a peer has shown a pinned certificate; excess connections are closed at once |
 
 ## Web, uploads, calls & E2EE
@@ -149,7 +158,10 @@ All of these are off by default; values are the defaults when enabled.
 | Call ban decisions (merged) | 1.5 MiB per call | fixed | room for 256 servers' full lists; past it the oldest decisions drop out on every server alike (`calls.ban_limit`), and nothing as old comes back |
 | E2EE devices | 10 per account | `[e2ee] max_devices` | `FAIL KEYS TOO_MANY_DEVICES` |
 | One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
-| Key-bundle fetches | 30 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
+| Key-bundle fetches and handshakes sent | 120 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
+| Size of a key or handshake upload | 384 KiB | fixed | `FAIL KEYS INVALID_DATA` |
+| Handshakes waiting for a device | 256, for 30 days; 128 MiB in total | fixed | the oldest of the sender with the most are deleted |
+| Devices in an encrypted conversation | 80 | fixed in the web client | the message is not sent |
 | Push subscriptions | 10 per account | `[webpush] max_subscriptions` | `FAIL WEBPUSH MAX_REGISTRATIONS` |
 | Pushes | 30 triggering messages per account per minute | `[webpush] pushes_per_minute` | further messages are not pushed; each admitted message goes to every subscription of the account |
 | Push endpoint | 1024 bytes, `https://`, public addresses only | fixed | `FAIL WEBPUSH INVALID_PARAMS`; a non-public address is refused when pushing |

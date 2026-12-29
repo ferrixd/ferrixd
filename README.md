@@ -13,7 +13,7 @@ TLS-first, with extensive IRCv3 support and federation over mutual TLS.
 [![CI](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
-![IRCv3](https://img.shields.io/badge/IRCv3-35_capabilities-d4581e)
+![IRCv3](https://img.shields.io/badge/IRCv3-41_capabilities-d4581e)
 [![irctest](https://img.shields.io/badge/irctest-results_per_release-d4581e)](https://ferrixd.github.io/ferrixd/reference/conformance)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
@@ -36,15 +36,16 @@ guaranteed — for example
 [when a message is durable](https://ferrixd.github.io/ferrixd/guide/persistence).
 
 **Version 1.16.1** is the current release of the 1.x line, which has been
-stable since 1.0 (July 2026). 1.16 is the security and reliability release:
-six [security fixes](CHANGELOG.md), bans that end and survive a restart,
-[operator classes](https://ferrixd.github.io/ferrixd/guide/operators#operator-classes),
-client addresses [behind a proxy](https://ferrixd.github.io/ferrixd/guide/deployment#behind-a-proxy),
-password resets by e-mail, certificates with `dns-01`, and moderation, an
-ignore list and account settings in the web client.
+stable since 1.0 (July 2026). 1.17 brings
+[end-to-end encrypted messages](https://ferrixd.github.io/ferrixd/guide/encryption#end-to-end-encryption-of-messages)
+as an experiment, [commands](https://ferrixd.github.io/ferrixd/guide/bot-commands) and
+[steps](https://ferrixd.github.io/ferrixd/guide/bot-steps) of bots,
+[bots in channels](https://ferrixd.github.io/ferrixd/guide/channel-bots), servers only for
+people with an account, [link previews](https://ferrixd.github.io/ferrixd/guide/link-previews),
+bans that end by themselves, and [security fixes](CHANGELOG.md) for accounts.
 The 1.x line includes:
 
-- the IRC core with **35 negotiable IRCv3 capabilities**, server-side
+- the IRC core with **41 negotiable IRCv3 capabilities**, server-side
   **message history** with SQLite persistence, **search**, accounts with
   SASL and **passkeys**, channel registration and moderation tools;
 - **federation** over pinned mutual-TLS links in a loop-free tree, and a
@@ -67,7 +68,8 @@ and are marked **Beta**. Before you rely on a feature, check:
 - [Encryption & Trust Model](https://ferrixd.github.io/ferrixd/guide/encryption) —
   what is end-to-end encrypted (call media), what is encrypted before
   storage but readable by the chat server, which sees the keys in the
-  links (uploads), and what the server operator can read (chat messages);
+  links (uploads), and what the server operator can read (chat messages,
+  unless a conversation is encrypted, which is experimental);
 - [Security Reviews](https://ferrixd.github.io/ferrixd/internals/security-reviews) —
   internal and AI-assisted reviews so far; no independent audit yet.
 
@@ -98,7 +100,7 @@ allowed. SASL <code>PLAIN</code>, <code>EXTERNAL</code>,
 </td>
 <td width="33%" valign="top">
 <b>📡 Extensive IRCv3 support</b><br>
-35 negotiable capabilities — 19 ratified, 13 drafts or proposals, and
+41 negotiable capabilities — 19 ratified, 14 drafts or proposals, and
 vendor extensions — from <code>server-time</code> to
 <code>draft/chathistory</code>, checked with irctest in CI
 (<a href="https://ferrixd.github.io/ferrixd/reference/conformance">results per release</a>).
@@ -161,8 +163,8 @@ case mapping. `WHO` supports mask queries (globs against nick, user, host,
 and realname) and **WHOX** field selectors; `WHO`/`WHOIS` resolve users
 anywhere on the network. **`MONITOR`** provides presence notifications for up
 to 100 targets. Channel modes `+i/+k/+l/+m/+n/+s/+p/+t`, `+C` (no CTCP),
-`+q` (quiet) and `+a` (anonymous), member status `+o/+v`, and the lists
-`+b/+e/+I`.
+`+M` (only people with an account speak), `+c` (no colors), `+E` (encrypted
+messages only), `+W` (no link previews), `+q` (quiet) and `+a` (anonymous), member status `+o/+v`, and the lists `+b/+e/+I`.
 
 *Docs: [Channels](https://ferrixd.github.io/ferrixd/guide/channels)*
 
@@ -175,7 +177,8 @@ Argon2id-hashed and verified in constant time. Account-bound **profiles**
 to every device and linked server. Users can
 self-register with `REGISTER` (`draft/account-registration`), optionally
 confirmed by an e-mail code (`VERIFY`), and manage their account themselves
-(`ACCOUNT PASSWORD|CERT|EMAIL|DROP`, `ACCOUNT RESET` for a forgotten password); accounts are persisted in SQLite,
+(`ACCOUNT PASSWORD|CERT|EMAIL|DROP`, `ACCOUNT RESET` for a forgotten password). A server
+can be only for people with an account. Accounts are persisted in SQLite,
 synced across the network, and survive restarts and `REHASH`. With
 **multiclient**, several devices share one user — optionally always-on, like
 a bouncer — and account names can be reserved as nicks.
@@ -186,7 +189,7 @@ a bouncer — and account names can be reserved as nicks.
 
 `KICK`, `INVITE` (with `invite-notify` and `+i` bypass), channel ban,
 exception, and invite-exemption lists (`+b/+e/+I`: glob masks, accounts with
-`~a:`, mutes with `~m:`), IRC operators (`OPER`) with **operator classes** that
+`~a:`, mutes with `~m:`, and with `~t:` an end), IRC operators (`OPER`) with **operator classes** that
 limit what each may do, `KILL`, `SAMODE`/`SAJOIN`, `CHGHOST`, **HMAC host
 cloaking**, and server bans (`KLINE`/`GLINE` at registration, `DLINE` by IP at
 connect) that can end by themselves and survive a restart. `REHASH` reloads
@@ -224,16 +227,19 @@ store with quotas and retention — **end-to-end encrypted by default**:
 files, voice messages and avatars are encrypted in the browser
 (AES-256-GCM, key only in the link's `#fragment`), so the upload store
 holds only ciphertext. The link, key included, travels in a chat message,
-which the server can read — see
+which the server can read unless the
+conversation is encrypted — see
 [Encryption & Trust Model](https://ferrixd.github.io/ferrixd/guide/encryption).
 **Voice and video calls** — 1:1 across
 several devices and in channels, through a peer-to-peer mesh or a
 LiveKit-compatible SFU, with screen sharing (including the shared app's
 or window's sound), moderation and end-to-end
 encrypted media (post-quantum hybrid: ML-KEM-1024 + ECDH P-384) — work across linked servers and are built into the web
-client. An **experimental** E2EE key directory brokers Signal-style prekey
-bundles for third-party clients; the web client does not encrypt chat
-messages end to end.
+client. **Experimental** and off by default: the web client can encrypt
+[direct messages and channels end to end](https://ferrixd.github.io/ferrixd/guide/encryption#end-to-end-encryption-of-messages),
+with keys from the server's key directory. The server can send
+[previews of links](https://ferrixd.github.io/ferrixd/guide/link-previews), if you switch
+them on.
 
 *Docs: [Web Client & Admin](https://ferrixd.github.io/ferrixd/guide/web-client) ·
 [File Uploads](https://ferrixd.github.io/ferrixd/guide/uploads) ·
@@ -281,7 +287,8 @@ S2S; observe-only hooks cover connects, quits, away and account changes, plus a
 periodic timer. A plugin can rewrite message text, keep bounded key-value
 state, and — only with a per-plugin grant — act: send notices and messages,
 kick, set modes and topics, K-/G-line, `CONNECT`/`SQUIT`, call allowlisted
-HTTP APIs or run a bot pseudo-client. Each call runs under a bounded *fuel*
+HTTP APIs or run a bot pseudo-client with its own
+[commands](https://ferrixd.github.io/ferrixd/guide/bot-commands). Each call runs under a bounded *fuel*
 and memory budget, so a runaway plugin traps instead of wedging the server
 (a trapping plugin fails open). Plugins have no ambient authority — only the
 host functions the operator grants. Manifests are checked at load, and network
@@ -346,7 +353,8 @@ reload when they change, or come from the built-in **ACME** client.
 `draft/multiline` · `draft/account-registration` · `draft/read-marker` ·
 `draft/event-playback` · `draft/message-redaction` ·
 `draft/channel-rename` · `draft/pre-away` · `draft/extended-isupport` ·
-`draft/oper-tag` ·
+`draft/oper-tag` · `draft/named-modes` · `draft/bot-cmds` · `draft/bot-tools` ·
+`obby.world/channel-bots` · `obby.world/whois` · `obsidianirc/cmdslist` ·
 `soju.im/search` · `draft/webpush` (also as `soju.im/webpush`) ·
 `ferrix.chat/calls` · `ferrix.chat/e2ee`
 
@@ -398,7 +406,7 @@ irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.16.1` (PowerShell: `... install v1.16.1`);
+`sh -s -- install --version v1.17.0` (PowerShell: `... install v1.17.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -462,7 +470,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/ferrixd/ferrixd:latest` (or a version tag such as
-`1.16.1`). Map `8443` as well when you enable the `[web]` listener.
+`1.17.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and

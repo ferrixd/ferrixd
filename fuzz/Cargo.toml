@@ -40,6 +40,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "link_preview"
+path = "fuzz_targets/link_preview.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "http_request"
 path = "fuzz_targets/http_request.rs"
 test = false
@@ -63,6 +70,20 @@ bench = false
 [[bin]]
 name = "webauthn"
 path = "fuzz_targets/webauthn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bot_cmds"
+path = "fuzz_targets/bot_cmds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multipart"
+path = "fuzz_targets/multipart.rs"
 test = false
 doc = false
 bench = false

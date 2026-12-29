@@ -82,31 +82,51 @@ self.addEventListener('fetch', (event) => {
 // IRC formatting codes (bold, colour, reset, ...) are dropped from previews.
 const FORMATTING = /\x03(\d{1,2}(,\d{1,2})?)?|\x04[0-9a-fA-F]{0,6}(,[0-9a-fA-F]{6})?|[\x02\x0f\x11\x16\x1d\x1e\x1f]/g;
 
+/** What the server puts in the place of an encrypted message's text. */
+const SEALED = '[Encrypted message: this client cannot show it]';
+
+/** The first word of `rest` and what follows it, or null if nothing does. */
+function cutWord(rest) {
+  const space = rest.indexOf(' ');
+  return space === -1 ? null : [rest.slice(0, space), rest.slice(space + 1).trimStart()];
+}
+
+/** Who wrote what to whom in one IRC line, or null if it is no PRIVMSG. */
+function privmsgOf(line) {
+  let rest = line.replace(/[\r\n]+$/, '');
+  if (rest.startsWith('@')) rest = rest.slice(rest.indexOf(' ') + 1).trimStart();
+  let source = '';
+  if (rest.startsWith(':')) {
+    const cut = cutWord(rest);
+    if (!cut) return null;
+    [source, rest] = cut;
+  }
+  const [command, params] = cutWord(rest) ?? [''];
+  if (command.toUpperCase() !== 'PRIVMSG') return null;
+  const [target, text] = cutWord(params) ?? [];
+  if (text === undefined) return null;
+  return { nick: source.slice(1).split('!')[0].split('@')[0], target, text: text.startsWith(':') ? text.slice(1) : text };
+}
+
+/** What a notification says of a message. */
+function plainText(nick, text) {
+  const action = text.startsWith('\x01ACTION ');
+  const plain = (action ? `* ${nick} ${text.slice(8).replace(/\x01$/, '')}` : text).replace(FORMATTING, '').trim();
+  // Only the open app has the keys: the text is the server's stand-in. (The
+  // tag with the ciphertext is mostly too long for a push.)
+  if (plain !== SEALED) return plain;
+  return /^de\b/i.test(self.navigator?.language ?? '') ? 'Verschlüsselte Nachricht' : 'Encrypted message';
+}
+
 /** A notification ({title, body, tag, target}) for one pushed IRC line, or
  * null for anything that is not a PRIVMSG. */
 function pushNotification(line) {
-  let rest = String(line).replace(/[\r\n]+$/, '');
-  if (rest.startsWith('@')) rest = rest.slice(rest.indexOf(' ') + 1).trimStart();
-  let nick = '';
-  if (rest.startsWith(':')) {
-    const end = rest.indexOf(' ');
-    if (end === -1) return null;
-    nick = rest.slice(1, end).split('!')[0].split('@')[0];
-    rest = rest.slice(end + 1).trimStart();
-  }
-  const space = rest.indexOf(' ');
-  if (space === -1 || rest.slice(0, space).toUpperCase() !== 'PRIVMSG') return null;
-  rest = rest.slice(space + 1).trimStart();
-  const targetEnd = rest.indexOf(' ');
-  if (targetEnd === -1) return null;
-  const target = rest.slice(0, targetEnd);
-  let text = rest.slice(targetEnd + 1).trimStart();
-  if (text.startsWith(':')) text = text.slice(1);
-  const channel = /^[#&+!]/.test(target);
-  const action = /^\x01ACTION /.exec(text);
-  text = action ? `* ${nick} ${text.slice(8).replace(/\x01$/, '')}` : text;
-  text = text.replace(FORMATTING, '').trim();
+  const message = privmsgOf(String(line));
+  if (!message) return null;
+  const { nick, target } = message;
+  const text = plainText(nick, message.text);
   if (!nick || !text) return null;
+  const channel = /^[#&+!]/.test(target);
   const buffer = channel ? target : nick;
   return {
     title: channel ? `${nick} \u00b7 ${target}` : nick,

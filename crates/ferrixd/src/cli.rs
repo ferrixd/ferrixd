@@ -187,6 +187,10 @@ enum Command {
         toml: bool,
     },
 
+    /// Make a small copy of the picture on stdin (for link previews).
+    #[command(name = crate::preview::SHRINK_COMMAND, hide = true)]
+    ShrinkPicture,
+
     /// Print the SHA-256 fingerprint of a certificate.
     ///
     /// Use it for `[[links]].fingerprint` or an account's SASL EXTERNAL
@@ -310,6 +314,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             force,
         }) => cmd_gen_cert(&hosts, &chain, &key, force, color),
         Some(Command::HashPassword { confirm, toml }) => cmd_hash_password(confirm, toml),
+        Some(Command::ShrinkPicture) => crate::preview::shrink_main().map(|()| ExitCode::SUCCESS),
         Some(Command::Fingerprint { path }) => cmd_fingerprint(&path),
         Some(Command::Completions { shell }) => cmd_completions(shell),
         Some(Command::Plugin {
@@ -562,6 +567,9 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         }
     }
 
+    // Bans of channels that end by themselves.
+    crate::state::spawn_ban_timer(&server);
+
     // Housekeeping: expire registrations that were never verified, and
     // forget lapsed nick holds and rate-limit windows.
     {
@@ -588,6 +596,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                     );
                 }
                 housekeeping.expire_device_tombstones();
+                housekeeping.expire_key_mail();
                 for ban in housekeeping.expire_bans() {
                     info!(event = "ban.expired", kind = ban.kind.as_str(), mask = %ban.mask, "server ban ended");
                     housekeeping.snotice(
@@ -596,6 +605,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                     );
                 }
                 housekeeping.nicks.purge_expired();
+                housekeeping.forget_reaped();
                 housekeeping.registration.purge();
                 housekeeping.auth_throttle.purge();
                 housekeeping.web_auth_throttle.purge();
@@ -649,6 +659,8 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
             }
         });
     }
+
+    crate::preview::spawn_tidying(params.server.clone());
 
     // Optional HTTP(S) server: file uploads (and, later, the web client).
     if let Some(web) = &config.web {

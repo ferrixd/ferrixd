@@ -56,12 +56,17 @@ test('an operator moderates: kick, ban, delete, settings', async ({ page, server
 
   await page.locator('.members').getByRole('button', { name: bob.nick }).click();
   await page.locator('.moderation').getByRole('button', { name: 'Ban' }).click();
+  const asked = page.getByRole('dialog', { name: 'Ban' });
+  await asked.getByLabel('For how long').selectOption('1 hour');
+  await asked.getByRole('button', { name: 'Ban' }).click();
   await bob.expect(new RegExp(` KICK ${channel} ${bob.nick}`));
   bob.send(`JOIN ${channel}`);
   await bob.expect(/ 474 /);
 
   await page.getByRole('button', { name: 'Channel settings' }).click();
   const sheet = page.getByRole('dialog', { name: `Settings of ${channel}` });
+  await expect(sheet.locator('.ban-list li')).toContainText(/Banned · by \S+ · .* · until /);
+  await expect(sheet.locator('.ban-list li')).not.toContainText('~t:');
   await sheet.getByRole('button', { name: /^Remove the entry for/ }).click();
   await expect(sheet.locator('.ban-list li')).toHaveCount(0);
   await sheet.getByLabel('Topic', { exact: true }).fill('All welcome');
@@ -71,7 +76,9 @@ test('an operator moderates: kick, ban, delete, settings', async ({ page, server
   bob.send(`JOIN ${channel} sesame`);
   await bob.expect(new RegExp(` 366 \\S+ ${channel} [\\s\\S]*`));
 
-  // The key is known here, too: after a reload one is back in the channel.
+  // The key is known here, too: after a reload one is back in the channel. It
+  // goes out after the topic, and is only known once the server has answered.
+  await expect(line(page, 'sesame')).toBeVisible();
   await page.reload();
   await page.locator('#login-nick').fill(unique('ann'));
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
@@ -99,6 +106,29 @@ test('finds channels and asks for a key', async ({ page, server, irc }) => {
   await question.getByLabel('Key').fill('sesame');
   await question.getByRole('button', { name: 'Join', exact: true }).click();
   await expect(composer(page, locked)).toBeVisible();
+});
+
+test('the settings list the connected devices', async ({ page, server, browser }) => {
+  const account = unique('ann');
+  await register(page, server, account, PASSWORD, true);
+  const context = await browser.newContext();
+  const other = await context.newPage();
+  await other.goto(server.url);
+  await other.getByRole('tab', { name: 'Log in with an account' }).click();
+  await other.locator('#login-nick').fill(account);
+  await other.locator('#login-account').fill(account);
+  await other.locator('#login-password').fill(PASSWORD);
+  await other.locator('#login-panel button[type=submit]').click();
+  await expect(other.locator('.shell .state')).toHaveText('Connected');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Security' }).click();
+  await page.locator('#account-devices summary').click();
+  const devices = page.getByRole('list', { name: 'Connected now' }).getByRole('listitem');
+  await expect(devices).toHaveCount(2);
+  await expect(devices.first()).toContainText('This device');
+  await expect(devices.last()).toContainText('Last active');
+  await expect(devices.last()).toContainText('127.0.0.1');
+  await context.close();
 });
 
 test('says so when the current password is wrong', async ({ page, server }) => {

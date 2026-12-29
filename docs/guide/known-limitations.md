@@ -2,7 +2,7 @@
 
 The technical limits and known gaps of ferrixd, collected in one place.
 Each entry links to the page with the details and, where work is planned,
-to the GitHub issue that tracks it. This page describes **1.16.0**; it is
+to the GitHub issue that tracks it. This page describes **1.17.0**; it is
 reviewed with every minor release.
 
 For the maturity of each feature see [Feature Maturity](/reference/maturity);
@@ -75,11 +75,12 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   1.12 can disagree about a channel after a netsplit, and a feature works
   only if every server on the path knows it.
   [Server Compatibility → Rolling updates](/reference/server-compatibility#rolling-updates)
-- **Crossing changes on a healthy link.** A burst settles conflicts; live
-  changes do not carry enough to do so. If two operators on two servers set
-  different topics, keys or limits for the same channel within the time a
-  frame needs to cross, each server keeps the other's until the next change
-  or relink.
+- **Crossing changes with older or TS6 servers.** If two operators on two
+  servers set different topics, keys or limits for the same channel within the
+  time a frame needs to cross, the servers agree on one of them since 1.17. On
+  a link to a TS6 server, and on some links to an older server, each
+  server keeps the other's until the next change or relink.
+  [S2S protocol → Crossing changes](/reference/s2s-protocol#crossing-changes)
 - **Merged channels can bring a removed ban back.** After a split, a ban or
   mode removed on one side returns if the other side still had it
   ([Federation → Nick collisions](/guide/federation#nick-collisions)). Lists
@@ -87,15 +88,15 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 
 ## Clients and compatibility
 
-- **Drafts change.** Thirteen negotiated capabilities follow IRCv3 drafts or
+- **Drafts change.** Fourteen negotiated capabilities follow IRCv3 drafts or
   an unmerged proposal; their behaviour follows upstream and may change.
   [Capability matrix](/reference/capabilities#capability-matrix)
 - **Vendor features need ferrixd-aware clients.** Calls (`ferrix.chat/calls`)
   and encrypted uploads are usable in the first-party web client; other
   clients cannot join calls and see encrypted uploads as links (opened by
-  the viewer page only while the web client is served). The key directory
-  (`ferrix.chat/e2ee`) needs a client implementation — the first-party web
-  client does not use it.
+  the viewer page only while the web client is served). [Encrypted
+  messages](/guide/encryption#end-to-end-encryption-of-messages) show a placeholder in
+  other clients.
 - **Some lengths are not advertised.** User names are cut to 10 characters, and
   no ISUPPORT token says so.
 - **Third-party upload clients** cannot upload while
@@ -142,15 +143,19 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 
 ## Encryption and privacy
 
-- **No end-to-end encrypted messages** in ferrixd's own clients: the server
-  and its operator can read all messages, including direct messages and
-  their history.
+- **Messages are readable for the server** and its operator, including direct
+  messages and their history, unless a conversation is
+  [encrypted end to end](/guide/encryption#end-to-end-encryption-of-messages).
 - **Encrypted uploads** hide files from the upload store, not from the chat
-  server: the link with its key is in a chat message.
+  server: the link with its key is in a chat message (unless that is encrypted).
 - **E2EE call keys** can be substituted by a malicious server unless
   participants compare the safety code.
-- **The key directory** (`ferrix.chat/e2ee`) is experimental and not used by
-  any first-party client.
+- **Encrypted messages** are experimental and off by default. New devices see no
+  older messages, a conversation can have at most 80 devices, and mentions in encrypted
+  channels cause no push. Nobody independent has reviewed the design.
+  [Threat model](/internals/message-encryption#threat-model)
+- **A message to an account that is away waits on one server**: the one the
+  sender uses. History is not copied between linked servers.
 - **No independent security audit** has been done yet; one is
   [prepared](/internals/security-assessment), not commissioned.
   [Security Reviews](/internals/security-reviews)
@@ -190,8 +195,8 @@ The published numbers are narrow measurements, not capacity guarantees:
   through; a broken moderation plugin does not block spam.
 - **A restart to load or update** a plugin; `REHASH` only applies changed
   grants.
-- **SDK 1.0.0 is GPL-3.0-or-later** and not on crates.io or npm. From 1.1.0 on
-  the SDK has ferrixd's license.
+- **SDK 1.0.0 is GPL-3.0-or-later.** From 1.1.0 on the SDK has ferrixd's
+  license.
   [What that means](/guide/plugin-development#the-sdk)
 - **Catalog plugins are not audited.** Most have to be built from source, and an
   entry says only that the plugin was tried with the version it names.

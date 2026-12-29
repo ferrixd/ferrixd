@@ -5,7 +5,7 @@ for which versions, and with which limits — so that "audited" is never
 read as more than it was.
 
 ::: warning No independent external audit yet
-As of 1.16.0, **no independent third party has audited ferrixd**. All
+As of 1.17.0, **no independent third party has audited ferrixd**. All
 reviews listed here were done by the project itself, with AI-assisted
 tooling, or by automated services. An external assessment is
 [prepared](/internals/security-assessment), but not commissioned.
@@ -69,7 +69,8 @@ Anyone relying on these reviews should know their limits:
   scope; there are no separate review reports beyond the commit messages,
   the changelog and the pull request discussions linked above.
 - **Cryptography** (post-quantum TLS via rustls, the call E2EE scheme,
-  the upload container, Web Push encryption) has not been reviewed by a
+  [encrypted messages](/internals/message-encryption), the upload container,
+  Web Push encryption) has not been reviewed by a
   cryptographer. The schemes use standard primitives, but their
   composition is project-specific.
 - **Point in time.** A review covers the code at that version. Code
@@ -81,6 +82,7 @@ Anyone relying on these reviews should know their limits:
 | --- | --- |
 | Independent external security assessment | [prepared](/internals/security-assessment): scope, documents, candidates, publication; not commissioned |
 | Longer fuzzing (hours per target, before a release) | not yet planned |
+| Review of [message encryption](/internals/message-encryption) by a cryptographer: the design, the web client's code (`web/src/e2ee/`) and its use of `ts-mls` | needed before it is more than experimental; not commissioned |
 | Review of the call E2EE and upload encryption design by a cryptographer | not yet planned |
 
 New reviews are added to the log above when they are completed, with the

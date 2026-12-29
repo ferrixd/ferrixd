@@ -101,6 +101,9 @@ pub const ERR_NOPRIVILEGES: u16 = 481;
 pub const ERR_NOPRIVS: u16 = 723;
 pub const ERR_CANTKILLSERVER: u16 = 483;
 pub const ERR_NOOPERHOST: u16 = 491;
+/// A user with the mode `+R`, and a sender without an account (Bahamut,
+/// charybdis, `UnrealIRCd`).
+pub const ERR_NONONREG: u16 = 486;
 
 // --- STATS ---
 pub const RPL_STATSKLINE: u16 = 216;
@@ -143,6 +146,8 @@ pub const RPL_WHOISBOT: u16 = 335;
 pub const RPL_WHOISIDLE: u16 = 317;
 pub const RPL_WHOISSECURE: u16 = 671;
 pub const RPL_WHOISACTUALLY: u16 = 338;
+pub const RPL_WHOISHOST: u16 = 378;
+pub const RPL_WHOISCERTFP: u16 = 276;
 pub const RPL_WHOSPCRPL: u16 = 354;
 pub const RPL_ENDOFWHO: u16 = 315;
 pub const RPL_LISTSTART: u16 = 321;
@@ -217,4 +222,13 @@ pub const ERR_SUMMONDISABLED: u16 = 445;
 pub const ERR_USERSDISABLED: u16 = 446;
 pub const ERR_NOCHANMODES: u16 = 477;
 pub const ERR_BANLISTFULL: u16 = 478;
+
+// --- draft/named-modes ---
+pub const RPL_ENDOFPROPLIST: u16 = 960;
+pub const RPL_PROPLIST: u16 = 961;
+pub const RPL_ENDOFLISTPROPLIST: u16 = 962;
+pub const RPL_LISTPROPLIST: u16 = 963;
+pub const RPL_CHMODELIST: u16 = 964;
+pub const RPL_UMODELIST: u16 = 965;
+
 pub const RPL_WHOISSPECIAL: u16 = 320;
