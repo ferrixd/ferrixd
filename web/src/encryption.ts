@@ -58,6 +58,9 @@ const LEAVE_MS = 10_000;
  * and at most. */
 const REREAD_MS = 5000;
 const REREAD_MAX_MS = 5 * 60_000;
+/** How often something new may come up before it is given up to find out
+ * whether a conversation is encrypted. */
+const MAX_ROUNDS = 8;
 /** How long a search in all channels waits to learn whether one is encrypted. */
 const LEARN_MS = 3000;
 /** How long the modes of a channel one is not in count as known. */
@@ -415,12 +418,16 @@ export class Encryption {
     return !this.encrypts(buffer) && this.reading.has(buffer);
   }
 
-  /** Once `decide` and `undecided` may say something else than before. Fails
-   * if it cannot be found out: then nothing may go out unencrypted. */
+  /** Once `decide` no longer says `ask`. Fails if it cannot be found out:
+   * then nothing may go out unencrypted. */
   async decided(buffer: Buffer): Promise<void> {
-    await this.reading.get(buffer);
-    if (this.modesMissing(buffer)) await this.learnModes(buffer);
-    else if (this.decide(buffer) === 'ask' && !this.undecided(buffer)) await this.settle(buffer);
+    // (While one thing is found out, there may be something new to read.)
+    for (let round = 0; this.decide(buffer) === 'ask'; round++) {
+      if (round === MAX_ROUNDS) throw new Unsendable(t('crypt.undecided'));
+      if (this.undecided(buffer)) await this.reading.get(buffer);
+      else if (this.modesMissing(buffer)) await this.learnModes(buffer);
+      else await this.settle(buffer);
+    }
   }
 
   /** I joined this channel, or left it: its modes may be others than before. */

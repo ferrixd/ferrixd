@@ -455,6 +455,63 @@ describe('what is encrypted stays so', () => {
     expect(out()).toEqual([]);
   });
 
+  test('who comes back or writes before a channel is left stays there', async () => {
+    const network = new Network();
+    const { chat, feed, sent } = await setup(network);
+    const names = ['#join', '#write'];
+    feed(...names.map((name) => `:me!u@h JOIN ${name}`));
+    for (const name of names) {
+      const buffer = chat.find(name)!;
+      chat.say(buffer, 'one');
+      chat.part(buffer);
+      if (name === '#join') chat.join(name);
+      else chat.say(buffer, 'two');
+    }
+    await vi.waitFor(() => expect(sent.filter((l) => l.includes('PRIVMSG'))).toHaveLength(3));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sent.filter((l) => l.includes('PART'))).toEqual([]);
+    expect(names.every((name) => chat.find(name))).toBe(true);
+  });
+
+  test('leaving does not wait for ever', async () => {
+    const network = new Network();
+    const { chat, feed, out } = await setup(network);
+    feed(':me!u@h JOIN #slow');
+    const slow = chat.find('#slow')!;
+    let answer = (): void => undefined;
+    void chat.encryption.whileReading(slow, new Promise<void>((resolve) => (answer = resolve)));
+    chat.toasts.value = [];
+    vi.useFakeTimers();
+    chat.say(slow, 'hello');
+    chat.part(slow);
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(chat.find('#slow')).toBe(slow);
+    await vi.advanceTimersByTimeAsync(200);
+    vi.useRealTimers();
+    expect(chat.find('#slow')).toBeUndefined();
+    expect(chat.toasts.value).toHaveLength(1);
+    // Nor does it go out after that.
+    answer();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(out()).toEqual([]);
+  });
+
+  test('what is found out counts only if nothing new is being read', async () => {
+    const network = new Network();
+    const { chat, feed } = await setup(network);
+    feed(':me!u@h JOIN #room');
+    const room = chat.find('#room')!;
+    // While the server is asked for the modes, encrypted history arrives.
+    const maybe = chat.encryption.maybeSecrets(room);
+    let read = (): void => undefined;
+    void chat.encryption.whileReading(room, new Promise<void>((resolve) => (read = resolve)));
+    setTimeout(() => {
+      chat.encryption.noticed(room, { nick: 'bob', account: 'bob', time: Date.now() });
+      read();
+    }, 30);
+    expect(await maybe).toBe(true);
+  });
+
   test('a server without encryption is not asked for keys', async () => {
     const network = new Network();
     await device(network, 'alice');

@@ -452,7 +452,7 @@ export class Chat {
   /** Until the last message said there is no longer undecided. */
   private readonly deciding = new WeakMap<Buffer, Promise<void>>();
   /** Channels to leave once what was written there has gone out. */
-  private readonly leaving = new WeakSet<Buffer>();
+  private readonly leaving = new WeakMap<Buffer, object>();
   /** Reactions that wait until it is known whether they are encrypted. */
   private readonly waitingReacts = new Set<string>();
   private nextReactId = 0;
@@ -1946,28 +1946,47 @@ export class Chat {
 
   join(channel: string, key?: string): void {
     this.pendingFocus = this.key(channel);
+    const here = this.find(channel);
+    if (here) this.leaving.delete(here);
     if (key) this.triedKeys.set(this.key(channel), key);
     // Too early (the chat shows while it still connects): not lost.
     if (['connecting', 'registering'].includes(this.client.state.peek()) || !this.client.send('JOIN', key ? [channel, key] : [channel])) this.waitingJoins.set(channel, key);
   }
 
   /** Leave a channel, or close a conversation. What was written there goes
-   * out before: it may still wait to be encrypted, or for whether it is. */
+   * out before: it may still wait to be encrypted, or for whether it is.
+   * Whoever comes back or writes meanwhile stays. */
   part(buffer: Buffer, reason = ''): void {
     if (this.leaving.has(buffer)) return;
-    const waiting = this.deciding.get(buffer) ?? (buffer.outgoing.peek().some((o) => o.sealed && o.state === 'sending') ? Promise.resolve() : undefined);
-    if (!waiting) {
+    if (!this.deciding.has(buffer) && !buffer.outgoing.peek().some((o) => o.sealed && o.state === 'sending')) {
       this.leave(buffer, reason);
       return;
     }
-    this.leaving.add(buffer);
-    void waiting.then(() => this.encryption.idle()).then(() => {
+    const mine = {};
+    this.leaving.set(buffer, mine);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<boolean>((resolve) => (timer = setTimeout(resolve, LEAVE_MS, true)));
+    void Promise.race([this.allOut(buffer), late]).then((gaveUp) => {
+      clearTimeout(timer);
+      if (this.leaving.get(buffer) !== mine) return;
       this.leaving.delete(buffer);
+      const left = buffer.outgoing.peek();
       // Nobody sees there any more what could not be sent.
-      const failed = buffer.outgoing.peek().find((o) => o.state === 'failed');
-      if (failed) this.toast(failed.reason, 'error');
+      const reasons = left.filter((o) => o.state === 'failed').map((o) => o.reason);
+      if (gaveUp) {
+        for (const { id } of left) this.discard(buffer, id);
+        reasons.push(t('crypt.undecided'));
+      }
+      if (reasons[0]) this.toast(reasons[0], 'error');
       this.leave(buffer, reason);
     });
+  }
+
+  /** Once no message of `buffer` waits any more before it goes out. */
+  private async allOut(buffer: Buffer): Promise<false> {
+    while (this.deciding.has(buffer)) await this.deciding.get(buffer);
+    await this.encryption.idle();
+    return false;
   }
 
   private leave(buffer: Buffer, reason: string): void {
@@ -1980,7 +1999,7 @@ export class Chat {
   }
 
   openQuery(nick: string): void {
-    this.buffer(nick, 'query');
+    this.leaving.delete(this.buffer(nick, 'query'));
     this.select(this.key(nick));
   }
 
@@ -1998,10 +2017,15 @@ export class Chat {
    * false: it stays with the outgoing messages, to be tried again.
    *
    * It also stays there if the server does not say whether the conversation
-   * is encrypted. In an encrypted conversation (or `sealed`: it was one when the message
-   * was written) it goes out encrypted, or not at all.
+   * is encrypted. In an encrypted conversation (or `sealed`: it was one when
+   * the message was written) it goes out encrypted, or not at all.
    */
   say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => boolean | void, action = isAction(text), sealed = false): void {
+    this.leaving.delete(buffer);
+    this.utter(buffer, text, replyTo, extraTags, unsent, action, sealed);
+  }
+
+  private utter(buffer: Buffer, text: string, replyTo: string | undefined, extraTags: Record<string, string>, unsent: (() => boolean | void) | undefined, action: boolean, sealed: boolean): void {
     const how = sealed ? 'seal' : this.encryption.decide(buffer);
     const message: Outgoing = { id: ++this.nextOutgoing, text, time: Date.now(), tags: extraTags, action, state: 'sending', reason: '', unconfirmed: false, missing: [], ...(replyTo ? { replyTo } : {}), ...(how === 'seal' ? { sealed: true } : {}) };
     if (how === 'ask') {
@@ -2011,7 +2035,7 @@ export class Chat {
       const goOn = () => {
         if (!buffer.outgoing.peek().some((o) => o.id === id)) return;
         this.discard(buffer, id);
-        this.say(buffer, text, replyTo, extraTags, unsent, action);
+        this.utter(buffer, text, replyTo, extraTags, unsent, action, sealed);
       };
       const done = this.encryption.decided(buffer).then(goOn, (err: Error) => {
         if (this.client.state.peek() === 'connected') this.outgoingFailed(buffer, id, err.message);
@@ -2418,6 +2442,9 @@ const JOIN_REFUSED = new Set([403, 405, 407, 437, 471, 473, 474, 476, 477]);
 /** Whether `label` is one the client itself put on a question (see
  * `IrcClient.request`). */
 const asked = (label: string | undefined): boolean => /^l\d/.test(label ?? '');
+
+/** How long leaving a conversation waits for what was written there. */
+const LEAVE_MS = 5000;
 
 /** The label of our typing notices. */
 const TYPING_LABEL = 'typing';
