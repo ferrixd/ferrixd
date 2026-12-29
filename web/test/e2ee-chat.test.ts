@@ -455,6 +455,25 @@ describe('what is encrypted stays so', () => {
     expect(out()).toEqual([]);
   });
 
+  test('what waits goes out in its order, reactions too, and before one leaves', async () => {
+    const network = new Network();
+    const { chat, feed, sent } = await setup(network);
+    feed(':me!u@h JOIN #room', '@msgid=x :bob!u@h PRIVMSG #room :hello');
+    const room = chat.find('#room')!;
+    chat.say(room, 'first');
+    // Encrypted history arrives, which turns out not to matter.
+    let read = (): void => undefined;
+    void chat.encryption.whileReading(room, new Promise<void>((resolve) => (read = resolve)));
+    chat.say(room, 'second');
+    chat.react(room, 'x', '👍');
+    chat.say(room, 'third');
+    chat.part(room);
+    setTimeout(() => read(), 20);
+    await vi.waitFor(() => expect(chat.find('#room')).toBeUndefined());
+    const lines = sent.filter((l) => /PRIVMSG|TAGMSG|PART/.test(l)).map((l) => /first|second|third|TAGMSG|PART/.exec(l)?.[0]);
+    expect(lines).toEqual(['first', 'second', 'TAGMSG', 'third', 'PART']);
+  });
+
   test('who comes back or writes before a channel is left stays there', async () => {
     const network = new Network();
     const { chat, feed, sent } = await setup(network);

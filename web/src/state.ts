@@ -449,7 +449,7 @@ export class Chat {
   /** The toggles sent and not yet echoed, per reaction, oldest first: an
    * echo answers the oldest (echoes come in the order the sends went). */
   private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
-  /** Until the last message said there is no longer undecided. */
+  /** Until nothing said there waits any more (see `onceDecided`). */
   private readonly deciding = new WeakMap<Buffer, Promise<void>>();
   /** Channels to leave once what was written there has gone out. */
   private readonly leaving = new WeakMap<Buffer, object>();
@@ -1958,7 +1958,7 @@ export class Chat {
    * Whoever comes back or writes meanwhile stays. */
   part(buffer: Buffer, reason = ''): void {
     if (this.leaving.has(buffer)) return;
-    if (!this.deciding.has(buffer) && !buffer.outgoing.peek().some((o) => o.sealed && o.state === 'sending')) {
+    if (!this.deciding.has(buffer) && !this.sealing(buffer)) {
       this.leave(buffer, reason);
       return;
     }
@@ -1973,7 +1973,7 @@ export class Chat {
       const left = buffer.outgoing.peek();
       // Nobody sees there any more what could not be sent.
       const reasons = left.filter((o) => o.state === 'failed').map((o) => o.reason);
-      if (gaveUp) {
+      if (gaveUp && (left.length || this.deciding.has(buffer))) {
         for (const { id } of left) this.discard(buffer, id);
         reasons.push(t('crypt.undecided'));
       }
@@ -1982,7 +1982,13 @@ export class Chat {
     });
   }
 
-  /** Once no message of `buffer` waits any more before it goes out. */
+  /** Whether a message or reaction may still be on its way to be encrypted. */
+  private sealing(buffer: Buffer): boolean {
+    const reactions = `${this.key(buffer.name.peek())}\0`;
+    return buffer.outgoing.peek().some((o) => o.sealed && o.state === 'sending') || (this.encryption.encrypts(buffer) && [...this.pendingReacts.keys()].some((key) => key.startsWith(reactions)));
+  }
+
+  /** Once nothing for `buffer` waits any more before it goes out. */
   private async allOut(buffer: Buffer): Promise<false> {
     while (this.deciding.has(buffer)) await this.deciding.get(buffer);
     await this.encryption.idle();
@@ -2025,25 +2031,22 @@ export class Chat {
     this.utter(buffer, text, replyTo, extraTags, unsent, action, sealed);
   }
 
-  private utter(buffer: Buffer, text: string, replyTo: string | undefined, extraTags: Record<string, string>, unsent: (() => boolean | void) | undefined, action: boolean, sealed: boolean): void {
+  private utter(buffer: Buffer, text: string, replyTo: string | undefined, extraTags: Record<string, string>, unsent: (() => boolean | void) | undefined, action: boolean, sealed: boolean, resumed = false): void {
     const how = sealed ? 'seal' : this.encryption.decide(buffer);
     const message: Outgoing = { id: ++this.nextOutgoing, text, time: Date.now(), tags: extraTags, action, state: 'sending', reason: '', unconfirmed: false, missing: [], ...(replyTo ? { replyTo } : {}), ...(how === 'seal' ? { sealed: true } : {}) };
-    if (how === 'ask') {
+    if (this.mustWait(buffer, how, resumed)) {
       // Shown as on its way meanwhile; the user may take it back.
       const { id } = message;
+      const waits = () => buffer.outgoing.peek().some((o) => o.id === id);
       buffer.outgoing.value = [...buffer.outgoing.peek(), message];
       const goOn = () => {
-        if (!buffer.outgoing.peek().some((o) => o.id === id)) return;
+        if (!waits()) return;
         this.discard(buffer, id);
-        this.utter(buffer, text, replyTo, extraTags, unsent, action, sealed);
+        this.utter(buffer, text, replyTo, extraTags, unsent, action, sealed, true);
       };
-      const done = this.encryption.decided(buffer).then(goOn, (err: Error) => {
+      this.onceDecided(buffer, goOn, (err) => {
         if (this.client.state.peek() === 'connected') this.outgoingFailed(buffer, id, err.message);
-        else if (buffer.outgoing.peek().some((o) => o.id === id)) this.notSent(buffer, message, unsent);
-      });
-      this.deciding.set(buffer, done);
-      void done.then(() => {
-        if (this.deciding.get(buffer) === done) this.deciding.delete(buffer);
+        else if (waits()) this.notSent(buffer, message, unsent);
       });
       return;
     }
@@ -2199,9 +2202,9 @@ export class Chat {
   }
 
   /** React with `emoji`, or take my reaction back when I already gave it. */
-  react(buffer: Buffer, msgid: string, emoji: string): void {
+  react(buffer: Buffer, msgid: string, emoji: string, resumed = false): void {
     const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;
-    if (this.encryption.decide(buffer) === 'ask') {
+    if (this.mustWait(buffer, this.encryption.decide(buffer), resumed)) {
       this.reactOnceDecided(buffer, msgid, emoji, key);
       return;
     }
@@ -2271,21 +2274,39 @@ export class Chat {
     if (this.client.send('TAGMSG', params, tags)) apply();
   }
 
+  /** Whether what goes to `buffer` has to wait (see `onceDecided`). `resumed`:
+   * it did, and it is its turn. */
+  private mustWait(buffer: Buffer, how: ReturnType<Encryption['decide']>, resumed: boolean): boolean {
+    return how === 'ask' || (!resumed && this.deciding.has(buffer));
+  }
+
+  /** Do `go` once it is known whether `buffer` is encrypted, or `fail` if that
+   * cannot be found out: one after the other, in the order of the calls. */
+  private onceDecided(buffer: Buffer, go: () => void, fail: (err: Error) => void): void {
+    const asked = this.encryption.decided(buffer);
+    asked.catch(() => undefined);
+    const before = this.deciding.get(buffer) ?? Promise.resolve();
+    // (Something new may have come up while those before it had their turn.)
+    const done = before.then(() => asked).then(() => this.encryption.decided(buffer)).then(go, fail);
+    this.deciding.set(buffer, done);
+    void done.then(() => {
+      if (this.deciding.get(buffer) === done) this.deciding.delete(buffer);
+    });
+  }
+
   /** Nothing shows yet that a click was heard: another one does not take the
    * reaction back. */
   private reactOnceDecided(buffer: Buffer, msgid: string, emoji: string, key: string): void {
     if (this.waitingReacts.has(key)) return;
     this.waitingReacts.add(key);
-    void this.encryption.decided(buffer).then(
-      () => {
-        this.waitingReacts.delete(key);
-        this.react(buffer, msgid, emoji);
-      },
-      (err: Error) => {
-        this.waitingReacts.delete(key);
-        this.toast(this.client.state.peek() === 'connected' ? err.message : t('chat.notSent'), 'error');
-      },
-    );
+    const go = () => {
+      this.waitingReacts.delete(key);
+      if (this.buffers.peek().includes(buffer)) this.react(buffer, msgid, emoji, true);
+    };
+    this.onceDecided(buffer, go, (err) => {
+      this.waitingReacts.delete(key);
+      this.toast(this.client.state.peek() === 'connected' ? err.message : t('chat.notSent'), 'error');
+    });
   }
 
   redact(buffer: Buffer, msgid: string): void {
