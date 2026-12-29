@@ -1048,7 +1048,7 @@ export class Chat {
   }
 
   learnModes(buffer: Buffer): Promise<boolean> {
-    return loadModes(this, buffer);
+    return loadModes(this, buffer, 'errors');
   }
 
   private setTopic(channel: string, topic: string): Buffer | undefined {
@@ -1956,7 +1956,7 @@ export class Chat {
   part(buffer: Buffer, reason = ''): void {
     if (this.leaving.has(buffer)) return;
     const waiting = this.deciding.get(buffer) ?? (buffer.outgoing.peek().some((o) => o.sealed && o.state === 'sending') ? Promise.resolve() : undefined);
-    if (!waiting || buffer.kind !== 'channel' || !buffer.joined.peek()) {
+    if (!waiting) {
       this.leave(buffer, reason);
       return;
     }

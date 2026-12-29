@@ -290,7 +290,7 @@ export class IrcClient {
   private readonly batchListeners = new Set<Listener<Batch>>();
   private readonly closeListeners = new Set<() => void>();
   private labelSeq = 0;
-  private readonly quietLabels = new Set<string>();
+  private readonly quietLabels = new Map<string, true | 'errors'>();
   private readonly pendingLabels = new Map<string, (messages: Message[]) => void>();
 
   constructor() {
@@ -653,7 +653,7 @@ export class IrcClient {
     command: string,
     params: readonly string[] = [],
     tags: Tags = {},
-    { first = false, timeoutMs = 15_000, sent, lost, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; lost?: () => void; quiet?: boolean } = {},
+    { first = false, timeoutMs = 15_000, sent, lost, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; lost?: () => void; quiet?: boolean | 'errors' } = {},
   ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
       this.enqueue(command, params, tags, sent ? { first, sent } : { first });
@@ -661,7 +661,9 @@ export class IrcClient {
     }
     const label = `l${++this.labelSeq}`;
     // The answer is for the caller alone: not for the batch listeners too.
-    if (quiet) this.quietLabels.add(label);
+    // (An error in a single line is shown all the same, unless `quiet` says
+    // that it is for the caller, too.)
+    if (quiet) this.quietLabels.set(label, quiet);
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const give = () => {
@@ -852,9 +854,10 @@ export class IrcClient {
     this.noteLiveMetadata(msg);
     this.answerLabel(msg.tags.label, [msg]);
     this.learnUserHost(msg);
-    // (An error is for the caller alone, too.)
-    const quiet = !!msg.tags.label && this.quietLabels.delete(msg.tags.label);
-    if (quiet && /^[45]\d\d$/.test(msg.command)) return;
+    if (this.quietLabels.get(msg.tags.label ?? '') === 'errors' && /^[45]\d\d$/.test(msg.command)) {
+      this.quietLabels.delete(msg.tags.label ?? '');
+      return;
+    }
     switch (msg.command) {
       case 'PING':
         this.send('PONG', msg.params);

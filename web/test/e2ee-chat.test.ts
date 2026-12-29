@@ -444,6 +444,17 @@ describe('what is encrypted stays so', () => {
     expect(sent.filter((l) => l.includes('PRIVMSG #secret')).join()).not.toContain('sorry');
   });
 
+  test('nor is a message lost that was written before the conversation was closed', async () => {
+    const network = new Network();
+    const { chat, out } = await setup(network, { silent: true });
+    chat.toasts.value = [];
+    chat.say(query(chat, 'bob'), 'hello');
+    chat.part(chat.find('bob')!);
+    await vi.waitFor(() => expect(chat.find('bob')).toBeUndefined());
+    expect(chat.toasts.value.map((toast) => toast.text)).toEqual([expect.stringContaining('did not say')]);
+    expect(out()).toEqual([]);
+  });
+
   test('a server without encryption is not asked for keys', async () => {
     const network = new Network();
     await device(network, 'alice');
@@ -663,6 +674,8 @@ test('nor before it is known whether a channel demands encryption', async () => 
     document.querySelector<HTMLDialogElement>('dialog')!.remove();
   }
   expect(sent.filter((l) => l.includes('SEARCH '))).toEqual([]);
+  // (That #secret is one was known by the last time: no other matters.)
+  expect(sent.filter((l) => l.includes('MODE '))).toHaveLength(2);
   server.modes = { '#secret': '+nt', '#mute': '+nt' };
   feed(':op!u@h MODE #secret -E');
   openSearch(chat, chat.server, scope, 'salary');

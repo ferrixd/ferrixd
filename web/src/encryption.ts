@@ -58,6 +58,8 @@ const LEAVE_MS = 10_000;
  * and at most. */
 const REREAD_MS = 5000;
 const REREAD_MAX_MS = 5 * 60_000;
+/** How long a search in all channels waits to learn whether one is encrypted. */
+const LEARN_MS = 3000;
 /** How long the modes of a channel one is not in count as known. */
 const OUTSIDE_MS = 10_000;
 /** Renewed handshakes are not asked for messages older than this. */
@@ -117,6 +119,8 @@ export class Encryption {
    * them, and one says that the server takes nothing but encrypted messages. */
   private modesKnown = new WeakMap<Buffer, number>();
   private modesAsked = new WeakMap<Buffer, Promise<void>>();
+  /** All channels are being asked for their modes. */
+  private learningAll: Promise<boolean> | null = null;
   /** Direct conversations with encrypted messages, before it is known whom
    * they are with. */
   private readonly early = new WeakSet<Buffer>();
@@ -369,12 +373,29 @@ export class Encryption {
     return this.encrypts(buffer) || (!!place && places[placeKey(place)] !== undefined);
   }
 
-  /** The same, once that is known. If it cannot be found out, there may be. */
+  /** The same, once that is known. If it cannot be found out (of all
+   * channels: soon), there may be. */
   async maybeSecrets(buffer?: Buffer): Promise<boolean> {
     if (this.secrets(buffer)) return true;
-    const asked = buffer ? [buffer] : this.host.buffers.peek().filter((b) => b.kind === 'channel' && b.joined.peek());
-    const answers = await Promise.allSettled(asked.filter((b) => this.decide(b) === 'ask').map((b) => this.decided(b)));
-    return answers.some((a) => a.status === 'rejected') || this.secrets(buffer);
+    if (buffer) return this.decided(buffer).then(() => this.secrets(buffer), () => true);
+    this.learningAll ??= this.learnAll().finally(() => (this.learningAll = null));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<boolean>((resolve) => (timer = setTimeout(resolve, LEARN_MS, true)));
+    const maybe = await Promise.race([this.learningAll, late]);
+    clearTimeout(timer);
+    return maybe || this.secrets();
+  }
+
+  /** Find out about all channels, one at a time: what the user does meanwhile
+   * is not to wait behind that. Whether there is one that does not say, or
+   * that is encrypted: then the others do not matter. */
+  private async learnAll(): Promise<boolean> {
+    for (const buffer of [...this.host.buffers.peek()]) {
+      if (buffer.kind !== 'channel' || !buffer.joined.peek() || this.decide(buffer) !== 'ask') continue;
+      const known = await this.decided(buffer).then(() => true, () => false);
+      if (!known || this.secrets(buffer)) return true;
+    }
+    return false;
   }
 
   /** Note that encrypted messages of `buffer` are being read until `task`,
