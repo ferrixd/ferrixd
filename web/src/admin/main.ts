@@ -133,6 +133,17 @@ function equivalentField(el: HTMLElement): string | null {
   return el.id ? `#${CSS.escape(el.id)}` : null;
 }
 
+/** Whatever field in `content` has the focus right now (the operator may have
+ * moved on while a refresh was loading) gets it back in the new view, if the
+ * view still owns it: call the result once that is there. */
+function keepFocus(content: HTMLElement): () => void {
+  const active = document.activeElement;
+  const same = active instanceof HTMLElement && content.contains(active) ? equivalentField(active) : null;
+  return () => {
+    if (same) content.querySelector<HTMLElement>(same)?.focus();
+  };
+}
+
 /** A logout request still on its way (see the login form). */
 let pendingLogout: Promise<unknown> | null = null;
 
@@ -272,14 +283,10 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       if (view === null || seq !== renderSeq) return nextScope.dispose();
       sectionScope.dispose();
       sectionScope = nextScope;
-      // Whatever field has the focus right now (the operator may have
-      // moved on while the refresh was loading) gets it back in the new
-      // view, if the view still owns it.
-      const active = document.activeElement;
-      const same = soft && active instanceof HTMLElement && content.contains(active) ? equivalentField(active) : null;
+      const focusAgain = soft ? keepFocus(content) : () => undefined;
       content.replaceChildren(view);
       if (fresh) markUpdated(which);
-      if (same) content.querySelector<HTMLElement>(same)?.focus();
+      focusAgain();
     } catch (err) {
       nextScope.dispose();
       if (seq !== renderSeq) return;
@@ -385,27 +392,26 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
   scope.attr(themeButton, 'aria-label', () => `Colour theme: ${theme.value}`);
 
   // ----- keyboard -----
+  const keys: Readonly<Record<string, () => void>> = {
+    '/': () => {
+      const search = content.querySelector<HTMLInputElement>('[data-admin-search]');
+      search?.focus();
+      search?.select();
+    },
+    r: () => void renderTab(true),
+    a: () => void (autoRefresh.value = !autoRefresh.peek()),
+    t: () => cycleTheme(),
+    '?': () => void showShortcuts(),
+  };
   const onKey = (e: KeyboardEvent) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const target = e.target as HTMLElement | null;
     if (target && (target.closest('input, textarea, select, [contenteditable]') || target.closest('dialog'))) return;
     if (document.querySelector('dialog[open]')) return;
-    const index = Number(e.key);
-    if (Number.isInteger(index) && index >= 1 && index <= TAB_IDS.length) {
-      const next = TAB_IDS[index - 1];
-      if (next) go(next);
-    } else if (e.key === '/') {
-      const search = content.querySelector<HTMLInputElement>('[data-admin-search]');
-      if (search) {
-        e.preventDefault();
-        search.focus();
-        search.select();
-      }
-    } else if (e.key === 'r') void renderTab(true);
-    else if (e.key === 'a') autoRefresh.value = !autoRefresh.peek();
-    else if (e.key === 't') cycleTheme();
-    else if (e.key === '?') void showShortcuts();
-    else return;
+    const next = TAB_IDS[Number(e.key) - 1];
+    const does = next ? () => go(next) : keys[e.key];
+    if (!does) return;
+    does();
     e.preventDefault();
   };
   document.addEventListener('keydown', onKey);

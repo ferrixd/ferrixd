@@ -68,6 +68,18 @@ export interface SectionContext {
 const str = (v: unknown): string => (v === null || v === undefined ? '' : String(v));
 const num = (v: unknown): number => Number(v ?? 0) || 0;
 
+/** What became of the items of a bulk action. */
+function bulkText({ done, unchanged, failed, unconfirmed, skipped }: { done: number; unchanged: string[]; failed: string[]; unconfirmed: string | null; skipped: number }): string {
+  const parts = [
+    `${done} done`,
+    unchanged.length && `${unchanged.length} not set any more: ${unchanged.join(', ')}`,
+    failed.length && `${failed.length} failed: ${failed.join(', ')}`,
+    unconfirmed !== null && `${unconfirmed} unconfirmed (no answer in time; check the refreshed list)`,
+    skipped && `${skipped} not attempted${unconfirmed === null ? ' (session ended)' : ''}`,
+  ];
+  return parts.filter(Boolean).join(', ');
+}
+
 /** Run `fn` for every item, then report one summary toast and log entry. */
 async function bulk<T>(action: string, items: T[], label: (item: T) => string, fn: (item: T) => Promise<unknown | false>, after: () => void): Promise<void> {
   // Bound to the session that started it: once that ends (even if another
@@ -101,13 +113,8 @@ async function bulk<T>(action: string, items: T[], label: (item: T) => string, f
     }
   }
   if (session !== sessionGeneration()) return;
-  const parts = [`${done} done`];
-  if (unchanged.length) parts.push(`${unchanged.length} not set any more: ${unchanged.join(', ')}`);
-  if (failed.length) parts.push(`${failed.length} failed: ${failed.join(', ')}`);
-  if (unconfirmed !== null) parts.push(`${unconfirmed} unconfirmed (no answer in time; check the refreshed list)`);
-  if (skipped) parts.push(`${skipped} not attempted${unconfirmed === null ? ' (session ended)' : ''}`);
-  const detail = parts.join(', ');
   const clean = failed.length === 0 && skipped === 0 && unconfirmed === null;
+  const detail = bulkText({ done, unchanged, failed, unconfirmed, skipped });
   record(action, clean, detail);
   notify(`${action}: ${detail}`, clean ? 'ok' : 'error');
   after();
@@ -287,6 +294,35 @@ function updateState(update: Json | undefined): HTMLElement | string {
   return update.enabled === true ? 'not checked yet' : 'the update check is off ([updates])';
 }
 
+type Certificate = ReturnType<typeof certStatus>;
+
+/** The figures of the overview. */
+function statCards(ctx: SectionContext, s: Json, r: Partial<ReturnType<SectionContext['rates']['peek']>[number]> = {}, cert: Certificate): HTMLElement[] {
+  return [
+    stat('Users here', fmtNumber(num(s.clients)), { iconName: 'user', hint: `${fmtNumber(num(s.opers))} operator(s)`, onClick: () => ctx.go('users') }),
+    stat('Users network-wide', fmtNumber(num(s.clients) + num(s.remote_users)), { iconName: 'users', hint: `${fmtNumber(num(s.remote_users))} on other servers` }),
+    stat('Channels', fmtNumber(num(s.channels)), { iconName: 'hash', onClick: () => ctx.go('channels') }),
+    stat('Servers', fmtNumber(num(s.servers)), { iconName: 'server', hint: `${fmtNumber(num(s.links))} direct link(s)`, onClick: () => ctx.go('network') }),
+    stat('Accounts', fmtNumber(num(s.accounts)), { iconName: 'key', hint: `${fmtNumber(num(s.services))} service(s)`, onClick: () => ctx.go('accounts') }),
+    stat('Messages / s', fmtRate(r.messages ?? 0), { iconName: 'send', hint: `${fmtNumber(num(s.messages_total))} total` }),
+    stat('Commands / s', fmtRate(r.commands ?? 0), { iconName: 'sliders', hint: `${fmtNumber(num(s.commands_total))} total` }),
+    stat('Connections / min', fmtRate(r.connections ?? 0), { iconName: 'link', hint: `${fmtNumber(num(s.connections_total))} since start` }),
+    stat('Uptime', fmtDuration(num(s.uptime_secs)), { iconName: 'clock', hint: str(s.version) }),
+    stat('Certificate', cert.days === null ? 'no TLS' : fmtDaysLeft(cert.days), { iconName: 'lock', level: cert.level === 'unknown' ? undefined : cert.level, hint: cert.days === null ? undefined : `until ${fmtDate(num(s.tls_cert_not_after))}`, onClick: () => ctx.go('server') }),
+  ];
+}
+
+/** What needs the operator's attention. */
+function statusBanners(draining: boolean, { level, days }: Certificate): HTMLElement[] {
+  const banners: HTMLElement[] = [];
+  if (draining) banners.push(h('div', { class: 'banner danger', role: 'alert' }, icon('alert'), h('span', {}, h('strong', {}, 'Draining. '), 'The server refuses new connections and is shutting down.')));
+  if (level === 'critical' || level === 'warn') {
+    const when = days !== null && days < 0 ? 'has expired.' : `expires in ${days} day(s).`;
+    banners.push(h('div', { class: `banner ${level === 'critical' ? 'danger' : 'warn'}` }, icon('lock'), h('span', {}, h('strong', {}, 'TLS certificate '), when, ' Renew it, then reload it from the Server tab.')));
+  }
+  return banners;
+}
+
 export async function overviewSection(ctx: SectionContext): Promise<HTMLElement> {
   const stats = h('div', { class: 'stats' });
   const chartBox = h('div', {});
@@ -306,22 +342,10 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
       return;
     }
     const s = data.status as Json;
-    const r = rates.at(-1);
     const cert = certStatus(num(s.tls_cert_not_after));
     // A card that has the keyboard focus keeps it across the refresh.
     const focusedCard = [...stats.children].findIndex((c) => c === document.activeElement || c.contains(document.activeElement));
-    stats.replaceChildren(
-      stat('Users here', fmtNumber(num(s.clients)), { iconName: 'user', hint: `${fmtNumber(num(s.opers))} operator(s)`, onClick: () => ctx.go('users') }),
-      stat('Users network-wide', fmtNumber(num(s.clients) + num(s.remote_users)), { iconName: 'users', hint: `${fmtNumber(num(s.remote_users))} on other servers` }),
-      stat('Channels', fmtNumber(num(s.channels)), { iconName: 'hash', onClick: () => ctx.go('channels') }),
-      stat('Servers', fmtNumber(num(s.servers)), { iconName: 'server', hint: `${fmtNumber(num(s.links))} direct link(s)`, onClick: () => ctx.go('network') }),
-      stat('Accounts', fmtNumber(num(s.accounts)), { iconName: 'key', hint: `${fmtNumber(num(s.services))} service(s)`, onClick: () => ctx.go('accounts') }),
-      stat('Messages / s', fmtRate(r?.messages ?? 0), { iconName: 'send', hint: `${fmtNumber(num(s.messages_total))} total` }),
-      stat('Commands / s', fmtRate(r?.commands ?? 0), { iconName: 'sliders', hint: `${fmtNumber(num(s.commands_total))} total` }),
-      stat('Connections / min', fmtRate(r?.connections ?? 0), { iconName: 'link', hint: `${fmtNumber(num(s.connections_total))} since start` }),
-      stat('Uptime', fmtDuration(num(s.uptime_secs)), { iconName: 'clock', hint: str(s.version) }),
-      stat('Certificate', cert.days === null ? 'no TLS' : fmtDaysLeft(cert.days), { iconName: 'lock', level: cert.level === 'unknown' ? undefined : cert.level, hint: cert.days === null ? undefined : `until ${fmtDate(num(s.tls_cert_not_after))}`, onClick: () => ctx.go('server') }),
-    );
+    stats.replaceChildren(...statCards(ctx, s, rates.at(-1), cert));
     if (focusedCard >= 0) (stats.children[focusedCard] as HTMLElement | undefined)?.focus();
     chartBox.replaceChildren(
       rateChart(rates, [
@@ -331,10 +355,7 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
       ], ctx.slots),
     );
     banners.replaceChildren(
-      ...(s.draining ? [h('div', { class: 'banner danger', role: 'alert' }, icon('alert'), h('span', {}, h('strong', {}, 'Draining. '), 'The server refuses new connections and is shutting down.'))] : []),
-      ...(cert.level === 'critical' || cert.level === 'warn'
-        ? [h('div', { class: `banner ${cert.level === 'critical' ? 'danger' : 'warn'}` }, icon('lock'), h('span', {}, h('strong', {}, 'TLS certificate '), cert.days !== null && cert.days < 0 ? 'has expired.' : `expires in ${cert.days} day(s).`, ' Renew it, then reload it from the Server tab.'))]
-        : []),
+      ...statusBanners(!!s.draining, cert),
       ...updateBanner(s.update as Json | undefined),
     );
     footer.textContent = `${str(s.name)} (${str(s.sid)}) · ${str(s.network)} · ${str(s.version)} · log filter ${str(s.log_filter)}${s.draining ? ' · DRAINING' : ''}`;

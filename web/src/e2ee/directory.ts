@@ -74,7 +74,7 @@ export class ServerDirectory implements Directory {
   /** Nothing asked before is answered any more, and no change reported. */
   private reset(): void {
     this.lists.clear();
-    for (const question of [...this.questions]) question.fail(new KeysRefused('CLOSED', 'The connection closed'));
+    for (const question of this.questions) question.fail(new KeysRefused('CLOSED', 'The connection closed'));
   }
 
   private heard(msg: Message): void {
@@ -86,7 +86,7 @@ export class ServerDirectory implements Directory {
       this.events.changed(this.client.fold(name));
     } else if (verb === 'WAITING') this.events.mail(name);
     else if (refusal && !msg.tags.label && (msg.params[2] === 'DATA' || msg.params[2] === 'TO')) this.trouble ??= refused(msg);
-    else for (const question of [...this.questions]) if (question.take(msg)) break;
+    else for (const question of this.questions) if (question.take(msg)) break;
   }
 
   /** `send` calls `sent` when the question goes out. */

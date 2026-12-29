@@ -2618,8 +2618,8 @@ mod tests {
         let _new = bursting(&server, "5EE");
         let (ann, _rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
         assert!(server.claim_nick("ann", &ann));
-        for known in ["3CC1".to_owned(), server.local_uid(1)] {
-            assert!(!server.keep_early_umodes("5EE", &known, "+S"), "{known}");
+        for (what, known) in [("theirs", "3CC1".to_owned()), ("ours", server.local_uid(1))] {
+            assert!(!server.keep_early_umodes("5EE", &known, "+S"), "{what}");
         }
         // More for the same one, up to a length.
         assert!(server.keep_early_umodes("2BB", "4DD000000", "-S"));
@@ -2670,6 +2670,9 @@ mod tests {
             ("+b *!*@x", "-b", &["*!*@x"], "+b *!*@x", "+b *!*@x"),
             ("", "+b", &["*!*@x"], "-b *!*@x", "-b *!*@x"),
             ("", "+v", &["eve2BB"], "-v 2BB2", "-v 2BB2"),
+            // The same mask, however it is written.
+            ("", "+b", &["*!*@foo"], "-b *!*@FOO", "-b *!*@FOO"),
+            ("+b *!*@x", "-b", &["*!*@x"], "+b *!*@X", "+b *!*@X"),
             // Only what crossed, of all they changed.
             ("", "+l", &["45"], "+mlb 38 *!*@y", "+l 38"),
         ] {
@@ -2700,6 +2703,20 @@ mod tests {
             feed(&server, "2BB", "SMODE #c 2BB1 100 +lk-m 7 new").await;
             assert!(drained(&mut sent).is_empty());
         }
+    }
+
+    /// Until the peer has seen our burst, all it changes may have crossed that.
+    /// A ban it has in another spelling is there: it is not to be removed.
+    #[tokio::test]
+    async fn an_entry_in_another_spelling_is_the_same() {
+        let server = test_server();
+        let mut sent = bursting(&server, "2BB");
+        let burst = "UID 2BB 2BB1 0 bob u h * :r\nSJOIN #c 2BB1 o 100\nPING :2BB";
+        feed(&server, "2BB", burst).await;
+        server.server_mode("#c", "+b", &["*!*@foo".to_owned()]);
+        drained(&mut sent);
+        feed(&server, "2BB", "SMODE #c 2BB1 100 +b *!*@FOO").await;
+        assert_eq!(drained(&mut sent), ["SMODE #c irc.a 100 +b *!*@foo"]);
     }
 
     /// Topics, set and cleared, from a user two servers away.
@@ -3486,7 +3503,7 @@ mod tests {
         let known_as = |uid: &str| server.server_of_unknown_uid("2BB", uid);
         assert_eq!(known_as("2BB1").as_deref(), Some("irc.2bb"));
         for uid in ["2BB", "2B", "", "0ZZ9", "1AA9", "äöü"] {
-            assert_eq!(known_as(uid), None, "{uid}");
+            assert!(known_as(uid).is_none());
         }
         feed(&server, "2BB", "SMODE #c 0ZZ9 100 +m\nSMODE #c 1AA9 100 +m").await;
         assert!(state_of_c(&server).starts_with("100 +nt "));

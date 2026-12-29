@@ -186,8 +186,11 @@ describe('moderation', () => {
     expect(plain(sent).filter((l) => /^(MODE|KICK)/.test(l))).toEqual([]);
   });
 
+  const actions = (sent: string[]) => plain(sent).filter((l) => /^(MODE|KICK)/.test(l));
+  const confirmBan = () => document.querySelector<HTMLButtonElement>('dialog.ask-ban button[type="submit"]')!.click();
+  const closeDialogs = () => document.querySelectorAll('dialog').forEach((dialog) => dialog.remove());
+
   it('acts on the person that was chosen, not on whoever has the nick by then', async () => {
-    const lines = (sent: string[]) => plain(sent).filter((l) => /^(MODE|KICK)/.test(l));
     const cases: [string, string[], string[] | null][] = [
       ['stays', [], ['MODE #c +b ~a:bobacc', 'KICK #c bob']],
       ['is renamed', [':bob!b@h NICK robert'], ['MODE #c +b ~a:bobacc', 'KICK #c robert']],
@@ -211,51 +214,51 @@ describe('moderation', () => {
         if (timed) button('Ban')?.click();
         news();
         sent.length = 0;
-        if (timed) document.querySelector<HTMLButtonElement>('dialog.ask-ban button[type="submit"]')!.click();
+        if (timed) confirmBan();
         else button('Ban')?.click();
         await settled();
         await settled();
-        const found = lines(sent);
-        expect(found, `${what}, timed: ${timed}`).toEqual(expected ?? []);
+        expect(actions(sent), `${what}, timed: ${timed}`).toEqual(expected ?? []);
         const said = chat.toasts.peek().some((toast) => toast.text === 'bob is not the person you chose any more. Nothing was done.');
         expect(said, what).toBe(!expected);
-        for (const dialog of document.querySelectorAll('dialog')) dialog.remove();
+        closeDialogs();
       }
     }
-    // Whoever came after us is told apart, too, and so is who takes the nick
-    // while the ban is on its way: they are not kicked for it.
+  });
+
+  it.each([false, true])('tells who came after us apart, too (while the ban is on its way: %s)', async (late) => {
+    // Who takes the nick meanwhile is not kicked for it.
     const other = [':bob!b@h PART #c', ':bob!x@y JOIN #c'];
-    for (const late of [false, true]) {
-      const { chat, c, sent, feed } = inChannel();
-      chat.client.isupport.set('EXTBAN', '~,amt');
-      feed(...other);
-      openProfileCard(chat, 'bob', { channel: c });
-      button('Ban')?.click();
-      sent.length = 0;
-      if (!late) feed(...other);
-      document.querySelector<HTMLButtonElement>('dialog.ask-ban button[type="submit"]')!.click();
-      if (late) feed(...other);
-      await settled();
-      await settled();
-      expect(lines(sent)).toEqual(late ? ['MODE #c +b *!*@host.example'] : []);
-      for (const dialog of document.querySelectorAll('dialog')) dialog.remove();
-    }
-    // The other buttons, too.
+    const { chat, c, sent, feed } = inChannel();
+    chat.client.isupport.set('EXTBAN', '~,amt');
+    feed(...other);
+    openProfileCard(chat, 'bob', { channel: c });
+    button('Ban')?.click();
+    sent.length = 0;
+    if (!late) feed(...other);
+    confirmBan();
+    if (late) feed(...other);
+    await settled();
+    await settled();
+    expect(actions(sent)).toEqual(late ? ['MODE #c +b *!*@host.example'] : []);
+    closeDialogs();
+  });
+
+  it.each(['Kick', 'Mute', 'Make operator', 'Give voice'])('does so with the other buttons, too: %s', async (action) => {
     vi.stubGlobal('prompt', () => 'spam');
-    for (const action of ['Kick', 'Mute', 'Make operator', 'Give voice']) {
-      for (const [meanwhile, nick] of [[[':bob!b@h NICK robert', ':ann!a@h NICK bob'], 'robert'], [[':bob!b@h QUIT', ':ann!a@h NICK bob'], null]] as const) {
-        const { chat, c, sent, feed } = inChannel();
-        openProfileCard(chat, 'bob', { channel: c });
-        feed(...meanwhile);
-        sent.length = 0;
-        expect(button(action), action).toBeDefined();
-        button(action)?.click();
-        await settled();
-        const found = lines(sent);
-        expect(found.length, `${action}: ${found}`).toBe(nick ? 1 : 0);
-        if (nick) expect(found[0]).toMatch(action === 'Mute' ? /~a:bobacc$/ : / robert\b/);
-        for (const dialog of document.querySelectorAll('dialog')) dialog.remove();
-      }
+    vi.stubGlobal('confirm', () => true);
+    const taken = ':ann!a@h NICK bob';
+    for (const [gone, nick] of [[':bob!b@h NICK robert', 'robert'], [':bob!b@h QUIT', null]] as const) {
+      const { chat, c, sent, feed } = inChannel();
+      openProfileCard(chat, 'bob', { channel: c });
+      feed(gone, taken);
+      sent.length = 0;
+      expect(button(action), action).toBeDefined();
+      button(action)?.click();
+      await settled();
+      const of = action === 'Mute' ? /~a:bobacc$/ : / robert\b/;
+      expect(actions(sent)).toEqual(nick ? [expect.stringMatching(of)] : []);
+      closeDialogs();
     }
   });
 

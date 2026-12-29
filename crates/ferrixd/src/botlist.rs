@@ -336,10 +336,18 @@ impl BotLists {
 
     /// `plugin`'s bot left a channel: it is not to come back by itself.
     pub fn left(&self, server: &Server, plugin: &str, folded: &str) {
-        let known = |r: &Record| r.added.iter().any(|p| p == plugin);
-        if self.records.lock().get(folded).is_some_and(known) {
+        if self.was_brought_into(plugin, folded) {
             self.change(server, folded, |r| r.added.retain(|p| p != plugin));
         }
+    }
+
+    /// Whether `plugin`'s bot was brought into this channel.
+    #[must_use]
+    pub fn was_brought_into(&self, plugin: &str, folded: &str) -> bool {
+        self.records
+            .lock()
+            .get(folded)
+            .is_some_and(|r| r.added.iter().any(|p| p == plugin))
     }
 
     /// The channels `plugin`'s bot was brought into, folded.

@@ -199,6 +199,14 @@ function cutLines(item: OutLine, target: string, pieces: readonly string[]): Out
   return items;
 }
 
+/** What a batch inside another one passes on to it. */
+function nestedLines(batch: OpenBatch): Message[] {
+  // The lines of a WHOIS answer keep the connection they belong to.
+  if (batch.type === WHOIS_SESSION) return batch.messages.map((m) => ({ ...m, tags: { ...batch.tags, ...m.tags, [WHOIS_SESSION]: batch.params[0] ?? '' } }));
+  // (An answer about several users: a batch for each in that of the label.)
+  return batch.type === 'obby.world/whois' ? batch.messages : [];
+}
+
 export class IrcClient {
   readonly state: Signal<ConnectionState> = signal('disconnected');
   readonly nick: Signal<string> = signal('');
@@ -282,7 +290,7 @@ export class IrcClient {
   private readonly batchListeners = new Set<Listener<Batch>>();
   private readonly closeListeners = new Set<() => void>();
   private labelSeq = 0;
-  private readonly quietLabels = new Set<string>();
+  private readonly quietLabels = new Map<string, true | 'errors'>();
   private readonly pendingLabels = new Map<string, (messages: Message[]) => void>();
 
   constructor() {
@@ -572,15 +580,7 @@ export class IrcClient {
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
     const item: OutLine = { line: serialize(command, params, tags), cost: this.costOf(command, params, tags), command, params, tags, ...hooks };
-    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, bytes: 0, open: item, text: '' });
-    const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
-    if (batch) {
-      const first = batch.lines++ === 0;
-      batch.bytes += batchBytes(item, first);
-      // A line feed between lines: formatting codes do not run across it.
-      item.before = batch.text + (first || isConcat(item) ? '' : '\n');
-      batch.text = item.before + (params[1] ?? '');
-    }
+    this.noteBatch(item);
     if (command === 'PONG') item.first = true;
     if (item.first) {
       // After the lines already let ahead, so they keep their order.
@@ -591,6 +591,19 @@ export class IrcClient {
     }
     this.flushOut();
     return true;
+  }
+
+  /** Count a line for the client batch it opens or is in. */
+  private noteBatch(item: OutLine): void {
+    const { command, params, tags } = item;
+    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, bytes: 0, open: item, text: '' });
+    const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
+    if (!batch) return;
+    const first = batch.lines++ === 0;
+    batch.bytes += batchBytes(item, first);
+    // A line feed between lines: formatting codes do not run across it.
+    item.before = batch.text + (first || isConcat(item) ? '' : '\n');
+    batch.text = item.before + (params[1] ?? '');
   }
 
   /** Forget the queued lines (the connection is gone) and tell their
@@ -640,7 +653,7 @@ export class IrcClient {
     command: string,
     params: readonly string[] = [],
     tags: Tags = {},
-    { first = false, timeoutMs = 15_000, sent, lost, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; lost?: () => void; quiet?: boolean } = {},
+    { first = false, timeoutMs = 15_000, sent, lost, quiet = false }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void; lost?: () => void; quiet?: boolean | 'errors' } = {},
   ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
       this.enqueue(command, params, tags, sent ? { first, sent } : { first });
@@ -648,7 +661,9 @@ export class IrcClient {
     }
     const label = `l${++this.labelSeq}`;
     // The answer is for the caller alone: not for the batch listeners too.
-    if (quiet) this.quietLabels.add(label);
+    // (An error in a single line is shown all the same, unless `quiet` says
+    // that it is for the caller, too.)
+    if (quiet) this.quietLabels.set(label, quiet);
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const give = () => {
@@ -839,6 +854,10 @@ export class IrcClient {
     this.noteLiveMetadata(msg);
     this.answerLabel(msg.tags.label, [msg]);
     this.learnUserHost(msg);
+    if (this.quietLabels.get(msg.tags.label ?? '') === 'errors' && /^[45]\d\d$/.test(msg.command)) {
+      this.quietLabels.delete(msg.tags.label ?? '');
+      return;
+    }
     switch (msg.command) {
       case 'PING':
         this.send('PONG', msg.params);
@@ -1121,12 +1140,8 @@ export class IrcClient {
   private finishBatch(batch: OpenBatch, parent: OpenBatch | undefined): void {
     // A multiline batch is one logical message.
     const whole = batch.type === 'draft/multiline' ? joinMultiline(batch) : null;
-    // The lines of a WHOIS answer keep the connection they belong to.
-    if (parent && batch.type === WHOIS_SESSION) parent.messages.push(...batch.messages.map((m) => ({ ...m, tags: { ...batch.tags, ...m.tags, [WHOIS_SESSION]: batch.params[0] ?? '' } })));
     if (parent) {
-      if (whole) parent.messages.push(whole);
-      // (An answer about several users: a batch for each in that of the label.)
-      else if (batch.type === 'obby.world/whois') parent.messages.push(...batch.messages);
+      parent.messages.push(...(whole ? [whole] : nestedLines(batch)));
       return;
     }
     const answer = batch.type === 'labeled-response' || batch.type === 'obby.world/whois';
@@ -1149,33 +1164,16 @@ export class IrcClient {
     const list = msg.params.at(-1) ?? '';
     switch (sub) {
       case 'LS':
-      case 'NEW': {
-        for (const item of list.split(' ').filter(Boolean)) {
-          const eq = item.indexOf('=');
-          if (eq === -1) this.available.set(item, '');
-          else this.available.set(item.slice(0, eq), item.slice(eq + 1));
-        }
-        if (more) return;
-        const wanted = WANTED_CAPS.filter((c) => this.available.has(c) && !this.caps.has(c));
-        const request = wanted.filter((c) => {
-          // One version of the metadata draft, the newer one if there is a choice.
-          if (c === 'draft/metadata-2') return !this.available.has('draft/metadata-3');
-          return c !== 'sasl' || this.options?.credentials;
-        });
-        const lines = inLines(request, MAX_CAP_REQUEST);
-        if (this.capListing) this.capRequests += lines.length;
-        for (const line of lines) this.send('CAP', ['REQ', line]);
-        if (!lines.length && sub === 'LS') this.finishCap();
+      case 'NEW':
+        this.offered(list, more, sub);
         break;
-      }
-      case 'ACK': {
+      case 'ACK':
         for (const cap of list.split(' ').filter(Boolean)) {
           if (cap.startsWith('-')) this.dropCap(cap.slice(1));
           else this.caps.add(cap);
         }
         if (!more) this.capAnswered();
         break;
-      }
       case 'NAK':
         if (!more) this.capAnswered();
         break;
@@ -1186,6 +1184,26 @@ export class IrcClient {
         }
         break;
     }
+  }
+
+  /** The server offers the capabilities in `list` (and `more` follow): ask
+   * for those we want. */
+  private offered(list: string, more: boolean, sub: 'LS' | 'NEW'): void {
+    for (const item of list.split(' ').filter(Boolean)) {
+      const [name = '', ...value] = item.split('=');
+      this.available.set(name, value.join('='));
+    }
+    if (more) return;
+    const wanted = WANTED_CAPS.filter((c) => this.available.has(c) && !this.caps.has(c));
+    const request = wanted.filter((c) => {
+      // One version of the metadata draft, the newer one if there is a choice.
+      if (c === 'draft/metadata-2') return !this.available.has('draft/metadata-3');
+      return c !== 'sasl' || this.options?.credentials;
+    });
+    const lines = inLines(request, MAX_CAP_REQUEST);
+    if (this.capListing) this.capRequests += lines.length;
+    for (const line of lines) this.send('CAP', ['REQ', line]);
+    if (!lines.length && sub === 'LS') this.finishCap();
   }
 
   /** One of our requests was answered; the last answer ends the negotiation. */

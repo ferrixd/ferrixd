@@ -56,7 +56,7 @@ describe('accessibility', () => {
     const scope = new Scope();
     const sig = <T,>(v: T) => ({ value: v, peek: () => v });
     const el = settingsView(scope, { chat, calls, uploadTarget: () => null, theme: sig('system' as const), applyTheme: () => undefined, density: sig('comfortable' as const), showEvents: sig(true), markdown: sig(true), logout: () => undefined }, () => undefined);
-    for (const tab of [...el.querySelectorAll<HTMLButtonElement>('[role=tab]')]) {
+    for (const tab of el.querySelectorAll<HTMLButtonElement>('[role=tab]')) {
       tab.click();
       expect(audit(el), tab.id).toEqual([]);
     }

@@ -404,30 +404,36 @@ function itemBody(lines: string[], i: number, indent: number, width: number, bod
 function readList(lines: string[], i: number, depth: number): Read {
   const first = ITEM.exec(lines[i] ?? '');
   if (!first) return null;
-  const ordered = isOrdered(first[2] ?? '');
-  const delimiter = (first[2] ?? '').slice(-1);
+  const [, , marker = ''] = first;
+  const ordered = isOrdered(marker);
   // Another kind of marker starts another list.
   const itemAt = (j: number): RegExpExecArray | null => {
-    const m = ITEM.exec(lines[j] ?? '');
-    if (!m || RULE.test(lines[j] ?? '') || isOrdered(m[2] ?? '') !== ordered) return null;
-    return !ordered || (m[2] ?? '').endsWith(delimiter) ? m : null;
+    const line = lines[j] ?? '';
+    const m = ITEM.exec(line);
+    if (!m || RULE.test(line)) return null;
+    const [, , own = ''] = m;
+    return isOrdered(own) === ordered && (!ordered || own.endsWith(marker.slice(-1))) ? m : null;
   };
   const items: ListItem[] = [];
   let j = i;
   for (let m = itemAt(j); m; m = itemAt(j)) {
-    const width = (m[1]?.length ?? 0) + (m[2]?.length ?? 0) + (m[3]?.length ?? 0);
-    const body = [m[4] ?? ''];
-    j = itemBody(lines, j + 1, m[1]?.length ?? 0, width, body, (k) => !!itemAt(k));
-    const task = TASK.exec(body[0] ?? '');
-    if (task) body[0] = (body[0] ?? '').slice(task[0].length);
-    const content = body.join('\n');
-    items.push({
-      checked: task ? task[1] !== ' ' : null,
-      c: depth < MAX_DEPTH ? parseMarkdown(content, depth + 1) : [{ t: 'para', c: parseInline(content, depth) }],
-    });
+    const [, indent = '', mark = '', gap = '', head = ''] = m;
+    const body = [head];
+    j = itemBody(lines, j + 1, indent.length, indent.length + mark.length + gap.length, body, (k) => !!itemAt(k));
+    items.push(listItem(body, depth));
   }
-  const start = ordered ? Number.parseInt(first[2] ?? '1', 10) : 1;
+  const start = ordered ? Number.parseInt(marker, 10) : 1;
   return { block: { t: 'list', ordered, start, items }, next: j };
+}
+
+/** The item with the lines `body`, maybe a task. */
+function listItem([head = '', ...more]: string[], depth: number): ListItem {
+  const task = TASK.exec(head);
+  const content = [task ? head.slice(task[0].length) : head, ...more].join('\n');
+  return {
+    checked: task ? task[1] !== ' ' : null,
+    c: depth < MAX_DEPTH ? parseMarkdown(content, depth + 1) : [{ t: 'para', c: parseInline(content, depth) }],
+  };
 }
 
 /** Whether `lines[i]` ends the paragraph before it: any block start does,
@@ -719,46 +725,53 @@ function newBudget(s: string): ScanBudget {
   return { left: s.length * 8 + 8192, spans: new Map() };
 }
 
+/** The end of the code span opening at `i`, or of the backticks there. */
+function spanEnd(s: string, i: number, budget: ScanBudget): number {
+  let span = budget.spans.get(i);
+  if (!span) {
+    span = codeSpanEnd(s, i);
+    // Charged by the distance it looked ahead.
+    budget.left -= (span.close === -1 ? s.length : span.close) - i;
+    budget.spans.set(i, span);
+  }
+  return (span.close === -1 ? i : span.close) + span.len;
+}
+
+/** How many of `s[i]` there are in a row. */
+function runAt(s: string, i: number): number {
+  let run = 1;
+  while (s[i + run] === s[i]) run++;
+  return run;
+}
+
+/** The end of what begins at `i` and is one unit, in which nothing is a
+ * delimiter: an escaped character, a code span, a complete link (links bind
+ * tighter than emphasis). */
+function unitEnd(s: string, i: number, ch: string, budget: ScanBudget): number | null {
+  const c = s[i];
+  if (c === '\\') return i + 2;
+  if (c === '`') return spanEnd(s, i, budget);
+  if (c === '[' && ch !== '[') return linkAt(s, i, budget)?.end ?? null;
+  return null;
+}
+
 /** Find the closer for a `len`-long run of `ch` opened before `from`, or -1
  * (also once the message's scan budget is used up). */
 function findCloser(s: string, from: number, ch: string, len: number, budget: ScanBudget): number {
   let j = from;
   while (j < s.length) {
     if (--budget.left < 0) return -1;
-    const c = s[j];
-    if (c === '\\') {
-      j += 2;
+    const unit = unitEnd(s, j, ch, budget);
+    if (unit !== null) {
+      j = unit;
       continue;
     }
-    if (c === '`') {
-      let span = budget.spans.get(j);
-      if (!span) {
-        span = codeSpanEnd(s, j);
-        // Charged by the distance it looked ahead.
-        budget.left -= (span.close === -1 ? s.length : span.close) - j;
-        budget.spans.set(j, span);
-      }
-      j = span.close === -1 ? j + span.len : span.close + span.len;
-      continue;
-    }
-    if (c === '[' && ch !== '[') {
-      // A complete link is one unit (links bind tighter than emphasis): a
-      // delimiter inside its destination cannot close the emphasis.
-      const link = linkAt(s, j, budget);
-      if (link) {
-        j = link.end;
-        continue;
-      }
-    }
-    if (c !== ch) {
+    if (s[j] !== ch) {
       j++;
       continue;
     }
-    let run = 0;
-    while (s[j + run] === ch) run++;
-    const before = s[j - 1];
-    const after = s[j + run];
-    const canClose = !isSpace(before) && (ch !== '_' || !isWordChar(after));
+    const run = runAt(s, j);
+    const canClose = !isSpace(s[j - 1]) && (ch !== '_' || !isWordChar(s[j + run]));
     // A run of exactly two is a strong delimiter, never an emphasis closer.
     const fits = len === 1 ? run !== 2 : run >= len;
     if (canClose && fits) return j + run - len;
@@ -767,87 +780,94 @@ function findCloser(s: string, from: number, ch: string, len: number, budget: Sc
   return -1;
 }
 
-/** `[label](url)` starting at `i` (the `[`): the label and URL, or null. */
-function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url: string; end: number; title?: string } | null {
+/** The `]` that ends the label whose `[` is at `i`, or -1. */
+function labelEnd(s: string, i: number, budget: ScanBudget): number {
   let depth = 0;
-  let j = i;
-  for (; j < s.length; j++) {
+  for (let j = i; j < s.length; j++) {
     // A bounded amount of scanning per message: many unclosed brackets
     // would otherwise rescan the rest of the text from each one.
-    if (--budget.left < 0) return null;
+    if (--budget.left < 0) return -1;
     const c = s[j];
+    if (c === '\n') return -1;
     if (c === '\\') j++;
-    else if (c === '`') {
-      // A bracket inside a code span is code, not the label's end.
-      let span = budget.spans.get(j);
-      if (!span) {
-        span = codeSpanEnd(s, j);
-        budget.left -= (span.close === -1 ? s.length : span.close) - j;
-        budget.spans.set(j, span);
-      }
-      j = (span.close === -1 ? j + span.len : span.close + span.len) - 1;
-    } else if (c === '[') depth++;
-    else if (c === ']' && --depth === 0) break;
-    else if (c === '\n') return null;
+    // A bracket inside a code span is code, not the label's end.
+    else if (c === '`') j = spanEnd(s, j, budget) - 1;
+    else if (c === '[') depth++;
+    else if (c === ']' && --depth === 0) return j;
   }
-  if (j >= s.length || s[j + 1] !== '(') return null;
+  return -1;
+}
+
+/** A part of a link and the index after it. */
+type Part = { text: string; next: number } | null;
+
+/** The `<url>` whose `<` is at `i`. */
+function angledUrl(s: string, i: number, budget: ScanBudget): Part {
+  const close = s.indexOf('>', i + 1);
+  const nl = s.indexOf('\n', i + 1);
+  if (close === -1 || (nl !== -1 && nl < close)) return null;
+  budget.left -= close - i;
+  const text = s.slice(i + 1, close);
+  return budget.left < 0 || text.includes('<') ? null : { text, next: close + 1 };
+}
+
+/** The URL at `i`, up to a blank or a `)` it did not open. */
+function plainUrl(s: string, i: number, budget: ScanBudget): Part {
+  let parens = 0;
+  let k = i;
+  for (; k < s.length; k++) {
+    // The URL scan counts too: many `[x](` would rescan the rest each.
+    if (--budget.left < 0) return null;
+    const c = s[k];
+    if (isSpace(c) || (c === ')' && parens === 0)) break;
+    if (c === '(') parens++;
+    else if (c === ')') parens--;
+  }
+  return parens === 0 ? { text: s.slice(i, k), next: k } : null;
+}
+
+const TITLE_CLOSERS: Readonly<Record<string, string>> = { '"': '"', "'": "'", '(': ')' };
+
+/** The title whose opening mark, which `closer` ends, is at `i`. */
+function linkTitle(s: string, i: number, closer: string, budget: ScanBudget): Part {
+  let text = '';
+  for (let k = i + 1; k < s.length; k++) {
+    if (--budget.left < 0) return null;
+    const c = s[k] ?? '';
+    if (c === '\n' || (closer === ')' && c === '(')) return null;
+    if (c === closer) return { text, next: k + 1 };
+    const escaped = s[k + 1] ?? '';
+    if (c === '\\' && ESCAPABLE_TITLE.has(escaped)) {
+      text += escaped;
+      k++;
+    } else text += c;
+  }
+  return null;
+}
+
+/** The index after the blanks at `i`. */
+function afterBlanks(s: string, i: number): number {
+  let k = i;
+  while (s[k] === ' ' || s[k] === '\t') k++;
+  return k;
+}
+
+/** `[label](url)` starting at `i` (the `[`): the label and URL, or null. */
+function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url: string; end: number; title?: string } | null {
+  const close = labelEnd(s, i, budget);
+  if (close === -1 || s[close + 1] !== '(') return null;
   // `(url)`, `(<url>)`, either with an optional title: `(url "title")`,
   // `(url 'title')` or `(url (title))`. All on one line.
-  let k = j + 2;
-  const blanks = () => {
-    while (s[k] === ' ' || s[k] === '\t') k++;
-  };
-  blanks();
-  let url: string;
-  if (s[k] === '<') {
-    const close = s.indexOf('>', k + 1);
-    const nl = s.indexOf('\n', k + 1);
-    if (close === -1 || (nl !== -1 && nl < close)) return null;
-    budget.left -= close - k;
-    if (budget.left < 0) return null;
-    url = s.slice(k + 1, close);
-    if (url.includes('<')) return null;
-    k = close + 1;
-  } else {
-    const start = k;
-    let parens = 0;
-    for (; k < s.length; k++) {
-      // The URL scan counts too: many `[x](` would rescan the rest each.
-      if (--budget.left < 0) return null;
-      const c = s[k];
-      if (c === '(') parens++;
-      else if (c === ')' && parens === 0) break;
-      else if (c === ')') parens--;
-      else if (isSpace(c)) break;
-    }
-    if (parens !== 0) return null;
-    url = s.slice(start, k);
-  }
-  const afterUrl = k;
-  blanks();
-  let title: string | undefined;
-  const open = s[k];
-  if (k > afterUrl && (open === '"' || open === "'" || open === '(')) {
-    const closer = open === '(' ? ')' : open;
-    let t = '';
-    k++;
-    for (; k < s.length; k++) {
-      if (--budget.left < 0) return null;
-      const c = s[k];
-      if (c === '\n' || (open === '(' && c === '(')) return null;
-      if (c === '\\' && ESCAPABLE_TITLE.has(s[k + 1] ?? '')) {
-        t += s[k + 1];
-        k++;
-      } else if (c === closer) break;
-      else t += c;
-    }
-    if (k >= s.length) return null;
-    title = t;
-    k++;
-    blanks();
-  }
-  if (s[k] !== ')') return null;
-  return { label: s.slice(i + 1, j), url, end: k + 1, ...(title !== undefined ? { title } : {}) };
+  const start = afterBlanks(s, close + 2);
+  const url = s[start] === '<' ? angledUrl(s, start, budget) : plainUrl(s, start, budget);
+  if (!url) return null;
+  let end = afterBlanks(s, url.next);
+  const closer = end > url.next ? TITLE_CLOSERS[s[end] ?? ''] : undefined;
+  const title = closer ? linkTitle(s, end, closer, budget) : undefined;
+  if (title === null) return null;
+  if (title) end = afterBlanks(s, title.next);
+  if (s[end] !== ')') return null;
+  return { label: s.slice(i + 1, close), url: url.text, end: end + 1, ...(title ? { title: title.text } : {}) };
 }
 
 type Emphasis = 'strong' | 'em' | 'del' | 'mark' | 'sub' | 'sup';
@@ -871,119 +891,132 @@ function delimiterTries(c: string, run: number): [number, Emphasis][] {
   }
 }
 
+/** Where inline Markdown is read. */
+interface InlineContext {
+  depth: number;
+  /** Links inside links are left as text. */
+  inLink: boolean;
+  budget: ScanBudget;
+}
+
+/** What was read at an index: nodes or text, and the index after it. */
+type Token = { node?: Inline; text?: string; next: number };
+type Reader = (s: string, i: number, ctx: InlineContext) => Token | null;
+
+function escapeAt(s: string, i: number): Token | null {
+  const text = s[i + 1] ?? '';
+  return ESCAPABLE.has(text) ? { text, next: i + 2 } : null;
+}
+
+function codeAt(s: string, i: number): Token {
+  const { len, close } = codeSpanEnd(s, i);
+  if (close === -1) return { text: s.slice(i, i + len), next: i + len };
+  const code = s.slice(i + len, close).replace(/\n/g, ' ');
+  const padded = code.length > 2 && code.startsWith(' ') && code.endsWith(' ') && code.trim();
+  return { node: { t: 'code', v: padded ? code.slice(1, -1) : code }, next: close + len };
+}
+
+function bareAt(s: string, i: number, { inLink }: InlineContext): Token | null {
+  const link = inLink ? null : bareLinkAt(s, i);
+  if (!link) return null;
+  const { href, text, len } = link;
+  return { node: { t: 'url', href, ...(text === href ? {} : { v: text }) }, next: i + len };
+}
+
+/** `<https://…>` */
+function autolinkAt(s: string, i: number, { inLink }: InlineContext): Token | null {
+  const close = inLink ? -1 : s.indexOf('>', i);
+  const href = close > i ? safeHref(s.slice(i + 1, close)) : null;
+  return href ? { node: { t: 'url', href }, next: close + 1 } : null;
+}
+
+/** `[^label]` */
+function noteAt(s: string, i: number): Token | null {
+  if (s[i + 1] !== '^' || !notes) return null;
+  // A label is at most 32 characters: look no further for its `]`.
+  const close = s.slice(i + 2, i + 35).indexOf(']') + i + 2;
+  const label = close > i + 2 ? s.slice(i + 2, close).toLowerCase() : '';
+  if (!label || !notes.defs.has(label)) return null;
+  const n = notes.order.get(label) ?? notes.order.size + 1;
+  notes.order.set(label, n);
+  return { node: { t: 'fnref', n }, next: close + 1 };
+}
+
+/** `[label](url)`, or an image. */
+function linkOrImage(s: string, i: number, { depth, inLink, budget }: InlineContext): Token | null {
+  if (inLink || depth >= MAX_DEPTH) return null;
+  const image = s[i] === '!';
+  if (image && s[i + 1] !== '[') return null;
+  const link = linkAt(s, image ? i + 1 : i, budget);
+  const href = link ? safeHref(link.url) : null;
+  if (!link || !href) return null;
+  const { label, end: next } = link;
+  const title = link.title ? { title: link.title } : {};
+  if (image) return { node: { t: 'image', href, alt: label, ...title }, next };
+  return { node: { t: 'link', href, c: label ? parseInline(label, depth + 1, true, newBudget(label)) : [{ t: 'text', v: href }], ...title }, next };
+}
+
+function emphasisAt(s: string, i: number, { depth, inLink, budget }: InlineContext): Token | null {
+  if (depth >= MAX_DEPTH) return null;
+  const c = s[i] ?? '';
+  const run = runAt(s, i);
+  const canOpen = !isSpace(s[i + run]) && (c !== '_' || !isWordChar(s[i - 1]));
+  for (const [len, kind] of canOpen ? delimiterTries(c, run) : []) {
+    // The opener is the first `len` characters of the run; the rest
+    // of the run belongs to the content ("***x***" is strong(em(x))).
+    const close = findCloser(s, i + run, c, len, budget);
+    if (close === -1) continue;
+    const content = s.slice(i + len, close);
+    // Sub- and superscript are short and hold no spaces, paths or
+    // links (H~2~O, X^2^), so a lone `~` or `^` in a sentence, or
+    // around a path or link, stays text.
+    if ((kind === 'sub' || kind === 'sup') && !scriptContent(content)) continue;
+    // The content is scanned on the same budget.
+    const inner: ScanBudget = { left: budget.left, spans: new Map() };
+    const node: Inline = { t: kind, c: parseInline(content, depth + 1, inLink, inner) };
+    budget.left = inner.left;
+    return { node, next: close + len };
+  }
+  return { text: s.slice(i, i + run), next: i + run };
+}
+
+/** What may begin with a character; the first that is there counts. */
+const READERS: ReadonlyMap<string, readonly Reader[]> = new Map<string, readonly Reader[]>([
+  ['\\', [escapeAt]],
+  ['`', [codeAt]],
+  ...['h', 'H', 'w', 'W'].map((c): [string, readonly Reader[]] => [c, [bareAt]]),
+  ['<', [autolinkAt]],
+  ['[', [noteAt, linkOrImage]],
+  ['!', [linkOrImage]],
+  ...['*', '_', '~', '=', '^'].map((c): [string, readonly Reader[]] => [c, [emphasisAt]]),
+]);
+
+function tokenAt(s: string, i: number, ctx: InlineContext): Token {
+  const c = s[i] ?? '';
+  for (const read of READERS.get(c) ?? []) {
+    const token = read(s, i, ctx);
+    if (token) return token;
+  }
+  return { text: c, next: i + 1 };
+}
+
 /** Parse inline Markdown. Links inside links are left as text. */
 export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBudget = newBudget(s)): Inline[] {
+  const ctx: InlineContext = { depth, inLink, budget };
   const out: Inline[] = [];
   let buf = '';
   const flush = () => {
     if (buf) out.push({ t: 'text', v: buf });
     buf = '';
   };
-  const nested = depth < MAX_DEPTH;
-  let i = 0;
-  while (i < s.length) {
-    const c = s[i] ?? '';
-    if (c === '\\' && ESCAPABLE.has(s[i + 1] ?? '')) {
-      buf += s[i + 1];
-      i += 2;
-      continue;
-    }
-    if (c === '`') {
-      const span = codeSpanEnd(s, i);
-      if (span.close === -1) {
-        buf += s.slice(i, i + span.len);
-        i += span.len;
-        continue;
-      }
-      let code = s.slice(i + span.len, span.close).replace(/\n/g, ' ');
-      if (code.length > 2 && code.startsWith(' ') && code.endsWith(' ') && code.trim()) code = code.slice(1, -1);
+  for (let i = 0; i < s.length; ) {
+    const { node, text = '', next } = tokenAt(s, i, ctx);
+    if (node) {
       flush();
-      out.push({ t: 'code', v: code });
-      i = span.close + span.len;
-      continue;
+      out.push(node);
     }
-    if (!inLink && (c === 'h' || c === 'H' || c === 'w' || c === 'W')) {
-      const link = bareLinkAt(s, i);
-      if (link) {
-        flush();
-        out.push(link.text === link.href ? { t: 'url', href: link.href } : { t: 'url', href: link.href, v: link.text });
-        i += link.len;
-        continue;
-      }
-    }
-    if (!inLink && c === '<') {
-      const close = s.indexOf('>', i);
-      const href = close > i ? safeHref(s.slice(i + 1, close)) : null;
-      if (href) {
-        flush();
-        out.push({ t: 'url', href });
-        i = close + 1;
-        continue;
-      }
-    }
-    if (c === '[' && s[i + 1] === '^' && notes) {
-      // A label is at most 32 characters: look no further for its `]`.
-      const close = s.slice(i + 2, i + 35).indexOf(']') + i + 2;
-      const label = close > i + 2 ? s.slice(i + 2, close).toLowerCase() : '';
-      if (label && notes.defs.has(label)) {
-        let n = notes.order.get(label);
-        if (n === undefined) {
-          n = notes.order.size + 1;
-          notes.order.set(label, n);
-        }
-        flush();
-        out.push({ t: 'fnref', n });
-        i = close + 1;
-        continue;
-      }
-    }
-    if (!inLink && nested && (c === '[' || (c === '!' && s[i + 1] === '['))) {
-      const image = c === '!';
-      const link = linkAt(s, image ? i + 1 : i, budget);
-      const href = link ? safeHref(link.url) : null;
-      if (link && href) {
-        flush();
-        const title = link.title ? { title: link.title } : {};
-        if (image) out.push({ t: 'image', href, alt: link.label, ...title });
-        else out.push({ t: 'link', href, c: link.label ? parseInline(link.label, depth + 1, true, newBudget(link.label)) : [{ t: 'text', v: href }], ...title });
-        i = link.end;
-        continue;
-      }
-    }
-    if (nested && (c === '*' || c === '_' || c === '~' || c === '=' || c === '^')) {
-      let run = 0;
-      while (s[i + run] === c) run++;
-      const after = s[i + run];
-      const canOpen = !isSpace(after) && (c !== '_' || !isWordChar(s[i - 1]));
-      if (canOpen) {
-        const tries: [number, Emphasis][] = delimiterTries(c, run);
-        let matched = false;
-        for (const [len, kind] of tries) {
-          // The opener is the first `len` characters of the run; the rest
-          // of the run belongs to the content ("***x***" is strong(em(x))).
-          const close = findCloser(s, i + run, c, len, budget);
-          if (close === -1) continue;
-          // Sub- and superscript are short and hold no spaces, paths or
-          // links (H~2~O, X^2^), so a lone `~` or `^` in a sentence, or
-          // around a path or link, stays text.
-          if ((kind === 'sub' || kind === 'sup') && !scriptContent(s.slice(i + len, close))) continue;
-          flush();
-          // The content is scanned on the same budget.
-          const innerBudget: ScanBudget = { left: budget.left, spans: new Map() };
-          out.push({ t: kind, c: parseInline(s.slice(i + len, close), depth + 1, inLink, innerBudget) });
-          budget.left = innerBudget.left;
-          i = close + len;
-          matched = true;
-          break;
-        }
-        if (matched) continue;
-      }
-      buf += s.slice(i, i + run);
-      i += run;
-      continue;
-    }
-    buf += c;
-    i++;
+    buf += text;
+    i = next;
   }
   flush();
   return out;

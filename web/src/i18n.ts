@@ -133,6 +133,7 @@ const en = {
     nobody: "{account} has no device that can read encrypted messages.",
     tooMany: "{channel} has too many devices for encrypted messages.",
     raw: "Messages to {target} are encrypted; this one would not be.",
+    undecided: "The server did not say whether this conversation is encrypted. Try again.",
     not: {
       off: "This server does not carry encrypted messages at the moment. Nothing is sent without encryption here.",
       guest: "Encrypted messages need an account.",
@@ -1084,6 +1085,7 @@ const de: typeof en = {
     nobody: "{account} hat kein Gerät, das verschlüsselte Nachrichten lesen kann.",
     tooMany: "{channel} hat zu viele Geräte für verschlüsselte Nachrichten.",
     raw: "Nachrichten an {target} sind verschlüsselt; diese wäre es nicht.",
+    undecided: "Der Server hat nicht gesagt, ob diese Unterhaltung verschlüsselt ist. Versuch es noch einmal.",
     not: {
       off: "Dieser Server überträgt gerade keine verschlüsselten Nachrichten. Unverschlüsselt wird hier nichts gesendet.",
       guest: "Verschlüsselte Nachrichten brauchen ein Konto.",

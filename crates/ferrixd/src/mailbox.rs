@@ -10,7 +10,8 @@
 //! `SKACK`), because an account may log in anywhere. The server cannot read
 //! an entry; it knows who sent it, for which devices, when, and its size.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -24,7 +25,8 @@ pub const MAIL_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
 /// push out what others sent.
 pub const MAX_PER_DEVICE: usize = 256;
 
-/// Bytes all entries together may take; the oldest are dropped first.
+/// Bytes all entries together may take. When there are more, the oldest of the
+/// sender whose entries take the most are dropped, for the same reason.
 pub const MAX_TOTAL: usize = 128 * 1024 * 1024;
 
 /// Devices one entry may be for.
@@ -78,12 +80,21 @@ struct State {
     /// Per device, its entries oldest first: (time, id).
     boxes: HashMap<Device, BTreeMap<(u64, String), String>>,
     /// All entries oldest first.
-    order: BTreeMap<(u64, String), ()>,
+    order: BTreeSet<(u64, String)>,
     bytes: usize,
+    senders: HashMap<String, Sent>,
     /// By link and id: what a dead link began does not stop another copy.
     partial: HashMap<(String, String), Partial>,
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
+}
+
+/// The entries of one sender.
+#[derive(Debug, Default)]
+struct Sent {
+    /// Oldest first.
+    order: BTreeSet<(u64, String)>,
+    bytes: usize,
 }
 
 /// What storing an entry led to.
@@ -152,6 +163,13 @@ impl State {
         let key = (entry.mail.time_ms, id.to_owned());
         self.order.remove(&key);
         self.bytes = self.bytes.saturating_sub(entry.mail.content.len());
+        if let Some(sent) = self.senders.get_mut(&entry.mail.sender) {
+            sent.order.remove(&key);
+            sent.bytes = sent.bytes.saturating_sub(entry.mail.content.len());
+            if sent.order.is_empty() {
+                self.senders.remove(&entry.mail.sender);
+            }
+        }
         for device in &entry.waiting {
             if let Some(held) = self.boxes.get_mut(device) {
                 held.remove(&key);
@@ -176,6 +194,25 @@ impl State {
             .map(|((_, id), _)| id.clone())
     }
 
+    /// The entry to drop so that `new` has room: the oldest of the sender whose
+    /// entries take the most, with `new` counted (of several, the one with the
+    /// oldest entry, so that linked servers drop the same).
+    fn oldest_of_the_biggest(&self, new: &Mail) -> Option<String> {
+        let (_, Reverse((_, id))) = self
+            .senders
+            .iter()
+            .filter_map(|(sender, sent)| {
+                let more = if *sender == new.sender {
+                    new.content.len()
+                } else {
+                    0
+                };
+                Some((sent.bytes + more, Reverse(sent.order.first()?)))
+            })
+            .max()?;
+        Some(id.clone())
+    }
+
     fn store(&mut self, mail: Mail, recipients: Vec<Device>) -> Stored {
         let mut out = Stored::default();
         self.note_seen(&mail.id);
@@ -191,10 +228,9 @@ impl State {
             }
         }
         while self.bytes + mail.content.len() > MAX_TOTAL {
-            let Some(((_, id), ())) = self.order.first_key_value() else {
+            let Some(id) = self.oldest_of_the_biggest(&mail) else {
                 break;
             };
-            let id = id.clone();
             self.forget(&id);
             out.dropped.push((id, None));
         }
@@ -208,7 +244,10 @@ impl State {
         out.recipients = recipients.iter().cloned().collect();
         out.recipients.sort();
         self.bytes += mail.content.len();
-        self.order.insert(key, ());
+        let sent = self.senders.entry(mail.sender.clone()).or_default();
+        sent.bytes += mail.content.len();
+        sent.order.insert(key.clone());
+        self.order.insert(key);
         self.entries.insert(
             mail.id.clone(),
             Entry {
@@ -284,7 +323,7 @@ impl Mailbox {
             .retain(|_, p| now_ms.saturating_sub(p.started_ms) < PARTIAL_TTL_MS);
         let old: Vec<String> = state
             .order
-            .keys()
+            .iter()
             .take_while(|(time, _)| now_ms.saturating_sub(*time) > MAIL_TTL_MS)
             .map(|(_, id)| id.clone())
             .collect();
@@ -370,24 +409,36 @@ impl Mailbox {
     }
 
     /// The newest entries with at most `max_bytes` of content together,
-    /// oldest first: for the burst to a new link.
+    /// oldest first: for the burst to a new link. Every sender has the same
+    /// share, so that one who sent much does not leave out the others.
     #[must_use]
     pub fn newest(&self, max_bytes: usize) -> Vec<(Mail, Vec<Device>)> {
-        let ids: Vec<String> = {
+        let ids: BTreeSet<(u64, String)> = {
             let state = self.state.lock();
+            // By how much their sender sent since: (that, size, key).
+            let mut all: Vec<(usize, usize, &(u64, String))> = Vec::new();
+            for sent in state.senders.values() {
+                let mut since = 0;
+                all.extend(sent.order.iter().rev().map(|key| {
+                    let size = state
+                        .entries
+                        .get(&key.1)
+                        .map_or(0, |e| e.mail.content.len());
+                    since += size;
+                    (since, size, key)
+                }));
+            }
+            all.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(a.2)));
             let mut bytes = 0;
-            state
-                .order
-                .keys()
-                .rev()
-                .take_while(|(_, id)| {
-                    bytes += state.entries.get(id).map_or(0, |e| e.mail.content.len());
+            all.into_iter()
+                .take_while(|(_, size, _)| {
+                    bytes += size;
                     bytes <= max_bytes
                 })
-                .map(|(_, id)| id.clone())
+                .map(|(.., key)| key.clone())
                 .collect()
         };
-        ids.iter().rev().filter_map(|id| self.get(id)).collect()
+        ids.iter().filter_map(|(_, id)| self.get(id)).collect()
     }
 
     /// Whether an entry was stored here before and `device` is done with it.
@@ -493,6 +544,52 @@ mod tests {
         assert!(!more);
         assert_eq!(held.len(), MAX_PER_DEVICE);
         assert_eq!(held[0].id, "alice1");
+    }
+
+    #[test]
+    fn a_flood_of_bytes_costs_only_its_sender() {
+        let mailbox = Mailbox::default();
+        let phone = device("bob/phone");
+        mailbox.store(mail("alice1", "alice", 1, "AA"), vec![phone.clone()]);
+        let big = "A".repeat(MAX_TOTAL / 4);
+        let mut dropped = Vec::new();
+        for i in 0..6 {
+            let to = vec![device(&format!("mallory/d{i}"))];
+            let stored = mailbox.store(mail(&format!("big{i}"), "mallory", 10 + i, &big), to);
+            dropped.extend(stored.dropped);
+        }
+        let gone = ["big0", "big1", "big2"].map(|id| (id.to_owned(), None));
+        assert_eq!(dropped, gone);
+        assert!(mailbox.get("alice1").is_some());
+        // Nor does a new server miss what others sent.
+        let burst = |max| -> Vec<String> {
+            let newest = mailbox.newest(max);
+            newest.into_iter().map(|(mail, _)| mail.id).collect()
+        };
+        assert_eq!(burst(big.len() + 2), ["alice1", "big5"]);
+        assert_eq!(burst(big.len()), ["alice1"]);
+        // Who sends for the first time finds room as well.
+        let stored = mailbox.store(mail("carol1", "carol", 30, "AAAA"), vec![phone.clone()]);
+        assert!(stored.dropped.is_empty());
+        for id in ["alice1", "carol1"] {
+            assert_eq!(mailbox.acknowledge(&phone, &[id]), [id]);
+        }
+        let state = mailbox.state.lock();
+        assert_eq!(state.bytes, 3 * big.len());
+        assert_eq!(state.senders.len(), 1);
+        assert_eq!(state.senders["mallory"].bytes, state.bytes);
+    }
+
+    #[test]
+    fn of_senders_with_as_much_the_oldest_entry_goes() {
+        let mailbox = Mailbox::default();
+        let part = "A".repeat(MAX_TOTAL / 8);
+        for i in 0..12 {
+            let to = vec![device(&format!("bob/d{i}"))];
+            let stored = mailbox.store(mail(&format!("m{i}"), &format!("u{i}"), i, &part), to);
+            let gone = i.checked_sub(8).map(|old| (format!("m{old}"), None));
+            assert_eq!(stored.dropped, Vec::from_iter(gone));
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@
 //! It can also show the steps of its work (`bot_workflow`, `draft/bot-tools`).
 //! What users want of that work comes to `ferrix_on_bot_action`, if they may.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -221,6 +221,7 @@ pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
     let plugin = plugin.to_owned();
     let mut config = config.clone();
     let home = config.channels.clone();
+    let mut was_in = HashMap::new();
     tokio::spawn(async move {
         let mut pause = FIRST_RETURN;
         loop {
@@ -232,12 +233,7 @@ pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
                 known.1 = None;
             }
             if end.registered {
-                config.channels.clone_from(&home);
-                for channel in end.channels {
-                    if !config.channels.contains(&channel) {
-                        config.channels.push(channel);
-                    }
-                }
+                was_in = end.channels;
                 tell(&server, &plugin, &end.nick, Some(&end.reason));
             }
             if !config.reconnect || server.is_draining() {
@@ -250,6 +246,15 @@ pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
             pause = (pause * 2).min(LAST_RETURN);
             if server.is_draining() {
                 return;
+            }
+            config.channels.clone_from(&home);
+            for (folded, channel) in &was_in {
+                // If a channel it was brought into has ended meanwhile, that
+                // is over: it does not make a new one of that name.
+                let over = channel.brought && !server.bot_lists.was_brought_into(&plugin, folded);
+                if !over && !home.contains(&channel.name) {
+                    config.channels.push(channel.name.clone());
+                }
             }
             let (tx, rx) = mpsc::channel(64);
             server.bots.handles.insert(plugin.clone(), tx);
@@ -273,8 +278,8 @@ struct End {
     registered: bool,
     nick: String,
     reason: String,
-    /// The channels it was in.
-    channels: Vec<String>,
+    /// The channels it was in, by folded name.
+    channels: HashMap<String, Joined>,
 }
 
 async fn bot_task(
@@ -323,7 +328,7 @@ async fn bot_task(
             registered: false,
             nick: config.nick.clone(),
             reason,
-            channels: Vec::new(),
+            channels: HashMap::new(),
         };
     }
     let nick = entry.nick();
@@ -349,7 +354,8 @@ async fn bot_task(
     for channel in &config.channels {
         run(&mut session, &format!("JOIN {channel}"));
     }
-    let mut channels = entry.data.lock().channels.clone();
+    let mut channels = HashMap::new();
+    note_channels(server, plugin, &entry, &mut channels);
     info!(event = "plugin.bot_up", %plugin, %nick, "plugin bot connected");
     tell(server, plugin, &nick, None);
     let mut asked = HashMap::new();
@@ -406,16 +412,12 @@ async fn bot_task(
         if let Some(reason) = session.quit.take() {
             break reason;
         }
-        note_departures(server, plugin, &entry, &mut channels);
+        note_channels(server, plugin, &entry, &mut channels);
     };
     // It may have been kicked right before the end.
-    note_departures(server, plugin, &entry, &mut channels);
+    note_channels(server, plugin, &entry, &mut channels);
     info!(event = "plugin.bot_down", %plugin, %reason, "plugin bot disconnected");
     let nick = entry.nick();
-    let channels = channels
-        .iter()
-        .filter_map(|folded| Some(server.find_channel(folded)?.data.lock().name.clone()))
-        .collect();
     server.teardown_user(&entry, &reason);
     End {
         registered: true,
@@ -425,20 +427,42 @@ async fn bot_task(
     }
 }
 
-/// Where the bot left or was kicked since `before`, it does not go again by
-/// itself.
-fn note_departures(
+/// A channel the bot is in.
+struct Joined {
+    name: String,
+    /// It was brought there (see [`crate::botlist`]).
+    brought: bool,
+}
+
+/// Note the `channels` the bot is in (by folded name), or was in when
+/// it was disconnected. Where it left or was kicked since the last time, it
+/// does not go again by itself.
+fn note_channels(
     server: &Server,
     plugin: &str,
     entry: &ClientEntry,
-    before: &mut HashSet<String>,
+    channels: &mut HashMap<String, Joined>,
 ) {
-    let now = entry.data.lock().channels.clone();
-    if now != *before {
-        for folded in before.difference(&now) {
+    let now = {
+        let d = entry.data.lock();
+        d.gone_from.as_ref().unwrap_or(&d.channels).clone()
+    };
+    channels.retain(|folded, _| {
+        let there = now.contains(folded);
+        if !there {
             server.bot_lists.left(server, plugin, folded);
         }
-        *before = now;
+        there
+    });
+    for folded in now {
+        let brought = server.bot_lists.was_brought_into(plugin, &folded);
+        let channel = channels.entry(folded).or_insert_with_key(|folded| Joined {
+            name: server
+                .find_channel(folded)
+                .map_or_else(|| folded.clone(), |c| c.data.lock().name.clone()),
+            brought,
+        });
+        channel.brought |= brought;
     }
 }
 

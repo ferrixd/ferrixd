@@ -710,6 +710,40 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     return true;
   };
 
+  /** What is new in `lines` since the last time. Sending a message brings the
+   * view back to the newest one. Compared by key: a reaction or edit replaces
+   * the line object, not the message. (While the window moves through the
+   * history, its last line is not something new.) */
+  const newsIn = (lines: readonly Line[]) => {
+    const last = lines.at(-1);
+    const detached = buffer.newer.peek() !== null;
+    const moved = detached || wasDetached;
+    wasDetached = detached;
+    const ownNew = !moved && !!last?.self && last.key !== lastKey;
+    const arrived = moved ? 0 : arrivedIn(lines);
+    lastKey = last?.key;
+    return { detached, moved, ownNew, arrived };
+  };
+
+  /** Call the result once the rows have changed: what is being read stays in
+   * place. */
+  const keepPlace = (lines: readonly Line[]): (() => void) => {
+    const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
+    const firstBefore = firstKey();
+    const { scrollHeight, scrollTop } = scroller;
+    const anchor = anchorRow(lines);
+    return () => {
+      const kept = anchor && rowOf(anchor.key);
+      if (kept) {
+        // Lines came or went above.
+        const by = kept.getBoundingClientRect().top - anchor.top;
+        if (by) setTop(scroller.scrollTop + by);
+      } else if (firstBefore && firstKey() !== firstBefore) {
+        setTop(scrollTop + (scroller.scrollHeight - scrollHeight));
+      }
+    };
+  };
+
   scope.effect(() => {
     const lines = buffer.lines.value;
     checkPicker(lines);
@@ -719,43 +753,21 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     // turned off stops previews that have not been fetched yet.
     const look: Look = { markdown, external: externalMedia.value, moderating: chat.operates(buffer), encrypted: chat.encryption.encrypts(buffer) };
     moveMarker();
-    const last = lines.at(-1);
-    // Sending a message brings the view back to the newest one. Compared by
-    // key: a reaction or edit replaces the line object, not the message.
-    // (While the window moves through the history, its last line is not
-    // something new.)
-    const detached = buffer.newer.peek() !== null;
-    const moved = detached || wasDetached;
-    wasDetached = detached;
-    const ownNew = !moved && !!last?.self && last.key !== lastKey;
-    const arrived = moved ? 0 : arrivedIn(lines);
-    lastKey = last?.key;
+    const { detached, moved, ownNew, arrived } = newsIn(lines);
     if (detached) pinned = false;
     const jumped = buffer.toEnd && !detached;
     if (jumped) buffer.toEnd = false;
     const stick = pinned || ownNew || jumped || list.childElementCount === 0;
-    const firstKey = () => list.querySelector<HTMLElement>('li[data-key]')?.dataset.key;
-    const firstBefore = firstKey();
-    const prevHeight = scroller.scrollHeight;
-    const prevTop = scroller.scrollTop;
-    const anchor = stick ? null : anchorRow(lines);
+    const stay = stick ? toBottom : keepPlace(lines);
 
     const nodes = rowsFor(lines, showEvents, look);
     dropRows(lines);
     placeRows(nodes);
     announce(lines, moved);
-    const kept = anchor && rowOf(anchor.key);
-    if (restore()) {
-      // Where it was left, not at the newest message.
-    } else if (stick) {
-      pinned = !detached;
-      toBottom();
-    } else if (kept) {
-      // Lines came or went above: keep what is being read in place.
-      const by = kept.getBoundingClientRect().top - anchor.top;
-      if (by) setTop(scroller.scrollTop + by);
-    } else if (firstBefore && firstKey() !== firstBefore) {
-      setTop(prevTop + (scroller.scrollHeight - prevHeight));
+    // Where it was left, not at the newest message.
+    if (!restore()) {
+      if (stick) pinned = !detached;
+      stay();
     }
     if (!pinned && arrived && !ownNew) below.value += arrived;
     requestAnimationFrame(checkUnread);
@@ -1179,89 +1191,87 @@ function channelCommand(chat: Chat, buffer: Buffer, verb: string, rest: string[]
   return true;
 }
 
-export function command(chat: Chat, buffer: Buffer, line: string, ctx: Pick<MessageContext, 'search' | 'help' | 'channels' | 'bots'> = {}): void {
-  const [verb = '', ...rest] = line.split(' ');
-  const arg = rest.join(' ');
-  const keepUnsent = () => {
-    chat.toast(t('chat.notSent'), 'error');
-    return false;
-  };
-  switch (verb.toLowerCase()) {
-    case 'join':
-    case 'j':
-      if (rest[0]) chat.join(rest[0], rest[1]);
-      break;
-    case 'part':
-    case 'leave':
-      chat.part(buffer, arg);
-      break;
-    case 'msg':
-    case 'query':
-      if (rest[0]) {
-        chat.openQuery(rest[0]);
-        const text = rest.slice(1).join(' ');
-        if (text) chat.say(chat.buffer(rest[0], 'query'), text, undefined, {}, keepUnsent);
-      }
-      break;
-    case 'nick':
-      if (rest[0]) chat.client.send('NICK', [rest[0]]);
-      break;
-    case 'away':
-      chat.client.send('AWAY', arg ? [arg] : []);
-      break;
-    case 'back':
-      chat.client.send('AWAY', []);
-      break;
-    case 'topic':
-      chat.client.send('TOPIC', arg ? [buffer.name.peek(), arg] : [buffer.name.peek()]);
-      break;
-    case 'me':
-      chat.say(buffer, `/me ${arg}`, undefined, {}, keepUnsent);
-      break;
-    case 'quote':
-    case 'raw':
-      if (arg) {
-        const [cmd = '', ...params] = arg.split(' ');
-        // Not even this way does a plain text get into an encrypted
-        // conversation by mistake: not with tags before the command, to the
-        // operators of a channel only, or to somebody whose conversation is
-        // closed either.
-        const words = arg.split(' ').filter(Boolean);
-        const [verb = '', targets = ''] = words.slice(words.findIndex((w) => !/^[@:]/.test(w)));
-        const into = /^(privmsg|notice|tagmsg)$/i.test(verb) && targets.split(',').filter(Boolean).map((name) => chat.conversation(chat.wholeChannel(name))).find((b) => chat.encryption.encrypts(b) || chat.encryption.undecided(b));
-        if (into) throw new Error(t('crypt.raw', { target: into.name.peek() }));
-        const trailing = arg.indexOf(' :');
-        if (trailing !== -1) {
-          const head = arg.slice(0, trailing).split(' ').slice(1);
-          chat.client.send(cmd.toUpperCase(), [...head, arg.slice(trailing + 2)]);
-        } else {
-          chat.client.send(cmd.toUpperCase(), params);
-        }
-      }
-      break;
-    case 'list':
-      ctx.channels?.(arg);
-      break;
-    case 'ignore':
-    case 'unignore':
-      if (!rest[0]) throw needs(verb);
-      // (The server is told `nick!*@*`: with `*` it would drop everybody's.)
-      if (verb.toLowerCase() === 'ignore' && /[!@*?,]/.test(rest[0])) throw new Error(t('login.badNick', { nick: rest[0] }));
-      ignorePerson(chat, rest[0], undefined, verb.toLowerCase() === 'ignore');
-      break;
-    case 'search':
-      ctx.search?.(arg);
-      break;
-    case 'help':
-      ctx.help?.();
-      break;
-    case 'bots':
-      if (buffer.kind === 'channel') ctx.bots?.();
-      break;
-    default:
-      if (channelCommand(chat, buffer, verb.toLowerCase(), rest)) break;
-      if (buffer.kind !== 'server' && chat.bots.call(chat.placeOf(buffer), verb, arg.trim(), isOwnCommand)) break;
-      // The text is given back (see the composer).
-      throw new Error(t('chat.unknownCommand', { command: `/${verb}`, known: COMMANDS.map((c) => `/${c.name}`).join(' ') }));
-  }
+type CommandContext = Pick<MessageContext, 'search' | 'help' | 'channels' | 'bots'>;
+/** What a command does with its words. */
+type Run = (chat: Chat, buffer: Buffer, words: string[], ctx: CommandContext, verb: string) => void;
+
+const keepUnsent = (chat: Chat) => () => {
+  chat.toast(t('chat.notSent'), 'error');
+  return false;
+};
+
+function rawLine(chat: Chat, arg: string): void {
+  if (!arg) return;
+  // Not even this way does a plain text get into an encrypted
+  // conversation by mistake: not with tags before the command, to the
+  // operators of a channel only, or to somebody whose conversation is
+  // closed either.
+  const words = arg.split(' ').filter(Boolean);
+  const [verb = '', targets = ''] = words.slice(words.findIndex((w) => !/^[@:]/.test(w)));
+  if (/^(privmsg|notice|tagmsg)$/i.test(verb)) for (const name of targets.split(',').filter(Boolean)) refuseReadable(chat, chat.wholeChannel(name));
+  const [cmd = '', ...params] = arg.split(' ');
+  const trailing = arg.indexOf(' :');
+  if (trailing === -1) chat.client.send(cmd.toUpperCase(), params);
+  else chat.client.send(cmd.toUpperCase(), [...arg.slice(0, trailing).split(' ').slice(1), arg.slice(trailing + 2)]);
+}
+
+/** Fail if the conversation `name` is encrypted, or may be. */
+function refuseReadable(chat: Chat, name: string): void {
+  const buffer = chat.conversation(name);
+  const how = chat.encryption.decide(buffer);
+  if (how === 'plain') return;
+  if (how === 'seal') throw new Error(t('crypt.raw', { target: buffer.name.peek() }));
+  void chat.encryption.decided(buffer).catch(() => undefined);
+  throw new Error(t('bots.notYet'));
+}
+
+const message: Run = (chat, _buffer, [nick, ...words]) => {
+  if (!nick) return;
+  chat.openQuery(nick);
+  const text = words.join(' ');
+  if (text) chat.say(chat.buffer(nick, 'query'), text, undefined, {}, keepUnsent(chat));
+};
+const join: Run = (chat, _buffer, [channel, key]) => {
+  if (channel) chat.join(channel, key);
+};
+const leave: Run = (chat, buffer, words) => chat.part(buffer, words.join(' '));
+const raw: Run = (chat, _buffer, words) => rawLine(chat, words.join(' '));
+const ignore: Run = (chat, _buffer, [nick], _ctx, verb) => {
+  if (!nick) throw needs(verb);
+  // (The server is told `nick!*@*`: with `*` it would drop everybody's.)
+  if (verb === 'ignore' && /[!@*?,]/.test(nick)) throw new Error(t('login.badNick', { nick }));
+  ignorePerson(chat, nick, undefined, verb === 'ignore');
+};
+
+const RUNS: ReadonlyMap<string, Run> = new Map<string, Run>([
+  ['join', join],
+  ['j', join],
+  ['part', leave],
+  ['leave', leave],
+  ['msg', message],
+  ['query', message],
+  ['nick', (chat, _buffer, [nick]) => void (nick && chat.client.send('NICK', [nick]))],
+  ['away', (chat, _buffer, words) => void chat.client.send('AWAY', words.join(' ') ? [words.join(' ')] : [])],
+  ['back', (chat) => void chat.client.send('AWAY', [])],
+  ['topic', (chat, buffer, words) => void chat.client.send('TOPIC', [buffer.name.peek(), ...(words.join(' ') ? [words.join(' ')] : [])])],
+  ['me', (chat, buffer, words) => chat.say(buffer, `/me ${words.join(' ')}`, undefined, {}, keepUnsent(chat))],
+  ['quote', raw],
+  ['raw', raw],
+  ['list', (_chat, _buffer, words, ctx) => ctx.channels?.(words.join(' '))],
+  ['ignore', ignore],
+  ['unignore', ignore],
+  ['search', (_chat, _buffer, words, ctx) => ctx.search?.(words.join(' '))],
+  ['help', (_chat, _buffer, _words, ctx) => ctx.help?.()],
+  ['bots', (_chat, buffer, _words, ctx) => void (buffer.kind === 'channel' && ctx.bots?.())],
+]);
+
+export function command(chat: Chat, buffer: Buffer, line: string, ctx: CommandContext = {}): void {
+  const [typed = '', ...words] = line.split(' ');
+  const verb = typed.toLowerCase();
+  const run = RUNS.get(verb);
+  if (run) return run(chat, buffer, words, ctx, verb);
+  if (channelCommand(chat, buffer, verb, words)) return;
+  if (buffer.kind !== 'server' && chat.bots.call(chat.placeOf(buffer), typed, words.join(' ').trim(), isOwnCommand)) return;
+  // The text is given back (see the composer).
+  throw new Error(t('chat.unknownCommand', { command: `/${typed}`, known: COMMANDS.map((c) => `/${c.name}`).join(' ') }));
 }
