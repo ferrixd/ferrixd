@@ -13,7 +13,8 @@ later 1.x release, without being rebuilt.**
 
 | ABI | Since ferrixd | What it added | Status |
 | --- | --- | --- | --- |
-| **5** | 1.16.0 | hooks for tag messages and for the state of the bot | current |
+| **6** | 1.17.0 | commands and steps of bots, more fields for `bot_say` | current |
+| **5** | 1.16.0 | hooks for tag messages and for the state of the bot | supported |
 | **4** | 1.4.0 | manifests, G-Lines and links, outbound HTTP, bots | supported |
 | **3** | 1.3.0 | messages, kicks, modes, topics, K-Lines, timer, settings, server and channel queries | supported |
 | **2** | 1.2.0 | part, kick, mode, invite, private-message and lifecycle hooks, rewriting, key-value store, notices | supported |
@@ -30,7 +31,7 @@ of each ferrixd release is in the
 To see what a module needs and what a server has:
 
 ```sh
-ferrixd plugin inspect my-plugin.wasm    # uses       plugin ABI 3 (server provides 5)
+ferrixd plugin inspect my-plugin.wasm    # uses       plugin ABI 3 (server provides 6)
 ```
 
 ## The version number

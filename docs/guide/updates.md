@@ -97,9 +97,9 @@ The format (unknown fields are ignored):
 {
   "schema": 1,
   "releases": [
-    { "version": "1.16.0", "date": "2026-12-24", "security": true, "plugin_abi": 5 }
+    { "version": "1.17.0", "date": "2026-12-29", "security": true, "plugin_abi": 6 }
   ],
-  "support": { "1.16": null, "1.15": "2027-03-24", "1.14": "2027-03-23" }
+  "support": { "1.17": null, "1.16": "2027-03-29", "1.15": "2027-03-24" }
 }
 ```
 

@@ -1,6 +1,6 @@
 {
   "name": "ferrixd-web",
-  "version": "1.16.1",
+  "version": "1.17.0",
   "private": true,
   "description": "The first-party ferrixd web client and admin dashboard",
   "license": "MIT OR Apache-2.0",
@@ -21,18 +21,18 @@
     "@hpke/ml-kem": "0.3.1",
     "@noble/curves": "2.5.1",
     "@noble/post-quantum": "^0.8.0",
-    "livekit-client": "^2.26.2",
+    "livekit-client": "^2.26.3",
     "ts-mls": "2.0.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",
-    "@playwright/test": "1.63.0",
+    "@playwright/test": "1.66.1",
     "happy-dom": "^21.0.4",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   },
   "overrides": {
-    "playwright-core": "1.63.0"
+    "playwright-core": "1.66.1"
   }
 }
