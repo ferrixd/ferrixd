@@ -38,11 +38,13 @@ interface KeySetter {
   set(key: CryptoKey, identity: string, index: number): void;
 }
 
+type LiveKit = typeof import('livekit-client');
+
 export class SfuSession {
   private room: Room | null = null;
   private readonly streams = new Map<string, MediaStream>();
   private readonly screens = new Map<string, MediaStream>();
-  private lk: typeof import('livekit-client') | null = null;
+  private lk: LiveKit | null = null;
   private keys: KeySetter | null = null;
   private maxBitrateKbps: number | undefined;
   /** Keys that arrived before the key provider existed. */
@@ -74,20 +76,7 @@ export class SfuSession {
   private async join(url: string, token: string, local: MediaStream | null, options: SfuOptions): Promise<void> {
     const lk = (this.lk = await import('livekit-client'));
     this.maxBitrateKbps = options.maxBitrateKbps;
-    let encryption: { keyProvider: InstanceType<typeof lk.BaseKeyProvider>; worker: Worker } | undefined;
-    if (options.e2ee) {
-      if (!lk.isE2EESupported()) throw new Error('e2ee unsupported');
-      class Keys extends lk.BaseKeyProvider implements KeySetter {
-        set(key: CryptoKey, identity: string, index: number): void {
-          this.onSetEncryptionKey(key, identity, index);
-        }
-      }
-      const keyProvider = new Keys({ sharedKey: false, ratchetWindowSize: 0, failureTolerance: -1, keyringSize: SFU_KEYRING, keySize: 256 });
-      const { default: E2eeWorker } = await import('livekit-client/e2ee-worker?worker');
-      encryption = { keyProvider, worker: new E2eeWorker() };
-      this.keys = keyProvider;
-      for (const [identity, raw, index] of this.pendingKeys.splice(0)) await this.setKey(identity, raw, index);
-    }
+    const encryption = options.e2ee ? await this.encryption(lk) : undefined;
     if (this.closed) {
       encryption?.worker.terminate();
       throw new Error('disconnected');
@@ -113,27 +102,28 @@ export class SfuSession {
       .on(lk.RoomEvent.Disconnected, () => this.events.onState('disconnected'));
     // Disposing the room (not only disconnecting it) also ends its E2EE
     // worker, which would otherwise live until the page closes.
-    const abandon = (): never => {
+    const dispose = () => {
       room.removeAllListeners();
       void room.dispose();
       if (this.room === room) this.room = null;
+    };
+    const stillWanted = () => {
+      if (!this.closed) return;
+      dispose();
       throw new Error('disconnected');
     };
     try {
       if (encryption) await (room as unknown as { setE2EEEnabled(on: boolean): Promise<void> }).setE2EEEnabled(true);
       // Hung up while encryption was set up: do not join at all.
-      if (this.closed) abandon();
+      stillWanted();
       await room.connect(url, token);
+      // Hung up while connecting: do not stay in the room.
+      stillWanted();
     } catch (err) {
-      if (!this.closed) {
-        room.removeAllListeners();
-        void room.dispose();
-        if (this.room === room) this.room = null;
-      }
+      // (Hung up: whoever did that ends the room, or it was ended above.)
+      if (!this.closed) dispose();
       throw err;
     }
-    // Hung up while connecting: do not stay in the room.
-    if (this.closed) abandon();
     this.events.onState('connected');
     for (const track of local?.getTracks() ?? []) {
       if (track.kind === 'audio' && options.microphone === false) continue;
@@ -143,6 +133,26 @@ export class SfuSession {
     // What was asked for while connecting (a microphone after a moderator's
     // unmute, a camera switched on): never lost, and never failing the join
     // (a grant revoked again meanwhile refuses the microphone).
+    await this.putDeferred();
+  }
+
+  /** What a room needs for end-to-end encryption. */
+  private async encryption(lk: LiveKit): Promise<{ keyProvider: InstanceType<LiveKit['BaseKeyProvider']>; worker: Worker }> {
+    if (!lk.isE2EESupported()) throw new Error('e2ee unsupported');
+    class Keys extends lk.BaseKeyProvider implements KeySetter {
+      set(key: CryptoKey, identity: string, index: number): void {
+        this.onSetEncryptionKey(key, identity, index);
+      }
+    }
+    const keyProvider = new Keys({ sharedKey: false, ratchetWindowSize: 0, failureTolerance: -1, keyringSize: SFU_KEYRING, keySize: 256 });
+    const { default: E2eeWorker } = await import('livekit-client/e2ee-worker?worker');
+    const worker = new E2eeWorker();
+    this.keys = keyProvider;
+    for (const [identity, raw, index] of this.pendingKeys.splice(0)) await this.setKey(identity, raw, index);
+    return { keyProvider, worker };
+  }
+
+  private async putDeferred(): Promise<void> {
     while (this.deferred.size && !this.closed) {
       const [kind, { track, waiters }] = this.deferred.entries().next().value!;
       this.deferred.delete(kind);

@@ -95,15 +95,7 @@ export function completionsAt(chat: Chat, buffer: Buffer, text: string, caret: n
   const start = caret - word.length;
   const result = (items: Completion[]): Completions | null => (items.length ? { start, end: caret, items: items.slice(0, MAX) } : null);
 
-  if (start === 0 && /^\/[^/\s]*$/.test(word)) {
-    const typed = word.slice(1).toLowerCase();
-    const own = COMMANDS.filter((c) => c.name.startsWith(typed) && (!c.irc || chat.client.offers(c.irc))).map((c) => ({ value: `/${c.name}${c.args ? ' ' : ''}`, label: `/${c.name} ${c.args}`.trim(), hint: t(`commands.${c.name}`) }));
-    const bots = offersIn(chat, buffer)
-      .filter((o) => o.written.toLowerCase().startsWith(typed))
-      .map((o) => ({ value: `/${o.written}${o.command.options.length ? ' ' : ''}`, label: `/${o.written} ${usage(o.command)}`.trim(), hint: `${o.command.description} · ${from(o)}` }));
-    // Both have a place in the list, however many the client has.
-    return result([...own.slice(0, MAX - Math.min(bots.length, MAX / 2)), ...bots]);
-  }
+  if (start === 0 && /^\/[^/\s]*$/.test(word)) return result(commandsFor(chat, buffer, word.slice(1).toLowerCase()));
   if (word && /^\/(quote|raw) \S+$/i.test(before) && chat.client.commands) {
     const typed = word.toLowerCase();
     const names = [...chat.client.commands].filter((name) => name.startsWith(typed)).sort();
@@ -118,8 +110,23 @@ export function completionsAt(chat: Chat, buffer: Buffer, text: string, caret: n
     const typed = word.toLocaleLowerCase();
     return result(chat.buffers.peek().filter((b) => b.kind === 'channel' && b.name.peek().toLocaleLowerCase().startsWith(typed)).map((b) => ({ value: `${b.name.peek()} `, label: b.name.peek() })));
   }
+  return word.startsWith('@') || (tab && word) ? result(peopleFor(chat, buffer, word, start === 0)) : null;
+}
+
+/** The commands that begin with `typed`. */
+function commandsFor(chat: Chat, buffer: Buffer, typed: string): Completion[] {
+  const own = COMMANDS.filter((c) => c.name.startsWith(typed) && (!c.irc || chat.client.offers(c.irc))).map((c) => ({ value: `/${c.name}${c.args ? ' ' : ''}`, label: `/${c.name} ${c.args}`.trim(), hint: t(`commands.${c.name}`) }));
+  const bots = offersIn(chat, buffer)
+    .filter((o) => o.written.toLowerCase().startsWith(typed))
+    .map((o) => ({ value: `/${o.written}${o.command.options.length ? ' ' : ''}`, label: `/${o.written} ${usage(o.command)}`.trim(), hint: `${o.command.description} · ${from(o)}` }));
+  // Both have a place in the list, however many the client has.
+  return [...own.slice(0, MAX - Math.min(bots.length, MAX / 2)), ...bots];
+}
+
+/** The people here whose name begins with `word`; with an `@` before it, the
+ * name they show counts, too. `first`: the message begins with it. */
+function peopleFor(chat: Chat, buffer: Buffer, word: string, first: boolean): Completion[] {
   const at = word.startsWith('@');
-  if (!at && !(tab && word)) return null;
   const typed = word.slice(at ? 1 : 0).toLocaleLowerCase();
   const me = chat.client.fold(chat.client.nick.peek());
   // Whoever spoke last comes first.
@@ -131,7 +138,7 @@ export function completionsAt(chat: Chat, buffer: Buffer, text: string, caret: n
     .map((nick) => ({ nick, name: chat.profiles.displayName(nick), last: spoke.get(chat.client.fold(nick)) ?? 0 }))
     .filter((m) => m.nick.toLocaleLowerCase().startsWith(typed) || (at && m.name.toLocaleLowerCase().startsWith(typed)))
     .sort((a, b) => b.last - a.last || a.nick.localeCompare(b.nick, undefined, { sensitivity: 'base' }));
-  return result(named.map(({ nick, name }) => ({ value: start === 0 ? `${nick}: ` : `${nick} `, label: nick, ...(name !== nick ? { hint: name } : {}) })));
+  return named.map(({ nick, name }) => ({ value: first ? `${nick}: ` : `${nick} `, label: nick, ...(name !== nick ? { hint: name } : {}) }));
 }
 
 let popups = 0;

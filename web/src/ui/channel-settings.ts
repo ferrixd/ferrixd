@@ -37,6 +37,25 @@ function switchesOf(chat: Chat, modes: ReadonlyMap<string, unknown>): { mode: st
     .map(([name, { letter }]) => ({ mode: letter ?? name, named: !letter, label: name in NAMES ? t(`channel.mode_${NAMES[name]!}`) : name }));
 }
 
+interface ModeChange {
+  mode: string;
+  on: boolean;
+  arg?: string;
+}
+
+/** Send these changes of modes, first those that set one. */
+function sendModes(chat: Chat, channel: string, changes: readonly ModeChange[]): void {
+  const sorted = [...changes.filter((c) => c.on), ...changes.filter((c) => !c.on)];
+  // (The server ignores what is more than it takes at a time.)
+  const most = Number(chat.client.isupport.get('MODES')) || 3;
+  const letters = (sign: string, some: readonly ModeChange[]) => (some.length ? sign + some.map((c) => c.mode).join('') : '');
+  for (let i = 0; i < sorted.length; i += most) {
+    const some = sorted.slice(i, i + most);
+    const change = letters('+', some.filter((c) => c.on)) + letters('-', some.filter((c) => !c.on));
+    chat.client.send('MODE', [channel, change, ...some.flatMap((c) => c.arg ?? [])]);
+  }
+}
+
 export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Scope): Promise<void> {
   await loadModes(chat, buffer);
   const { client } = chat;
@@ -55,30 +74,17 @@ export async function openChannelSettings(chat: Chat, buffer: Buffer, owner: Sco
     const text = topic.value.replace(/\s*\n\s*/g, ' ').trim();
     if (text !== buffer.topic.peek()) client.send('TOPIC', [name, text]);
     const now = buffer.modes.peek();
-    const on: { mode: string; arg?: string }[] = [];
-    const off: { mode: string; arg?: string }[] = [];
-    for (const [mode, input] of switches) if (input.checked !== now.has(mode)) (input.checked ? on : off).push({ mode });
+    const changes: ModeChange[] = [...switches].filter(([mode, input]) => input.checked !== now.has(mode)).map(([mode, input]) => ({ mode, on: input.checked }));
     const wantedLimit = limit.value.trim();
-    if (wantedLimit !== (now.get('l') ?? '')) {
-      if (wantedLimit) on.push({ mode: 'l', arg: wantedLimit });
-      else off.push({ mode: 'l' });
-    }
+    if (wantedLimit !== (now.get('l') ?? '')) changes.push({ mode: 'l', on: !!wantedLimit, ...(wantedLimit ? { arg: wantedLimit } : {}) });
     const newKey = key.value.trim();
     const oldKey = now.get('k');
     // (The old key goes first: a server may refuse a second one.)
     if (newKey !== (oldKey ?? '') && oldKey !== undefined) client.send('MODE', [name, '-k', oldKey || '*']);
-    if (newKey && newKey !== oldKey) on.push({ mode: 'k', arg: newKey });
-    // (The server ignores what is more than it takes at a time.)
-    const most = Number(client.isupport.get('MODES')) || 3;
-    const letters = (sign: string, some: typeof on) => (some.length ? sign + some.map((c) => c.mode).join('') : '');
+    if (newKey && newKey !== oldKey) changes.push({ mode: 'k', on: true, arg: newKey });
     const named = new Set(shown.filter((s) => s.named).map((s) => s.mode));
-    for (const { mode } of [...on, ...off]) if (named.has(mode)) client.send('PROP', [name, (on.some((c) => c.mode === mode) ? '+' : '-') + mode]);
-    const changes = [...on, ...off].filter((c) => !named.has(c.mode));
-    for (let i = 0; i < changes.length; i += most) {
-      const some = changes.slice(i, i + most);
-      const change = letters('+', some.filter((c) => on.includes(c))) + letters('-', some.filter((c) => off.includes(c)));
-      client.send('MODE', [name, change, ...some.flatMap((c) => c.arg ?? [])]);
-    }
+    for (const { mode, on } of changes) if (named.has(mode)) client.send('PROP', [name, (on ? '+' : '-') + mode]);
+    sendModes(chat, name, changes.filter((c) => !named.has(c.mode)));
   };
 
   const list = h('ul', { class: 'ban-list', 'aria-label': t('channel.bans') });

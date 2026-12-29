@@ -119,20 +119,22 @@ function change(chat: Chat, buffer: Buffer, sign: '+' | '-', mode: string, value
   }
 }
 
-/** Ask for the modes of a channel, so `buffer.modes` holds them. */
-export async function loadModes(chat: Chat, buffer: Buffer): Promise<void> {
-  if (!chat.client.has('labeled-response')) return;
+/** Ask for the modes of a channel, so `buffer.modes` holds them. Says whether
+ * the server told them. */
+export async function loadModes(chat: Chat, buffer: Buffer): Promise<boolean> {
+  if (!chat.client.has('labeled-response')) return false;
   const answer = await chat.client.request('MODE', [buffer.name.peek()], {}, { quiet: true });
   const [, , letters = '', ...args] = answer.find((m) => m.command === '324')?.params ?? [];
-  if (!letters) return;
+  if (!letters) return false;
   const valued = (chat.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',').slice(1, 3).join('');
   buffer.modes.value = new Map([...letters.replace('+', '')].map((c) => [c, valued.includes(c) ? (args.shift() ?? '') : ''] as const));
   // Modes that have a name only.
   const named = [...chat.client.modeNames].filter(([, m]) => m.type === 4 && !m.letter).map(([name]) => name);
-  if (!named.length) return;
+  if (!named.length) return true;
   const props = await chat.client.request('PROP', [buffer.name.peek()], {}, { quiet: true });
   const on = props.filter((m) => m.command === '961').flatMap((m) => m.params.slice(2)).flatMap((p) => p.split(' '));
   buffer.modes.value = new Map([...buffer.modes.peek(), ...named.filter((name) => on.includes(name)).map((name) => [name, ''] as const)]);
+  return true;
 }
 
 /** The bans and mutes of a channel, newest first. */

@@ -667,29 +667,36 @@ async function main(): Promise<void> {
       requestLoginToken();
       chat.toast(msg.params.at(-1) ?? text);
     };
-    client.onMessage((msg) => {
-      // (Before the welcome is complete, the list may be, too.)
-      if (msg.command === '376' || msg.command === '422' || (msg.command === '005' && welcomed)) noteAccountRequired(config, login.url, client.isupport);
-      // The burst (ISUPPORT, account) is complete: renew the push subscription.
-      if (msg.command === '376' || msg.command === '422') {
-        // A reconnect: the server may have been upgraded meanwhile.
-        void updates.check();
-        void syncPush(client);
-        requestLoginToken();
-      }
-      lateRevocations.refused(msg);
-      if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
-        receiveLoginToken(msg.params[3], msg.params[2], msg.tags.label);
-      }
-      if (msg.command === '001') greeted();
+    /** The end of the MOTD: the burst (ISUPPORT, account) is complete. */
+    const burstEnded = () => {
+      // A reconnect: the server may have been upgraded meanwhile.
+      void updates.check();
+      // Renew the push subscription.
+      void syncPush(client);
+      requestLoginToken();
+    };
+    /** The answer to a registration or its verification. */
+    const accountAnswer = (msg: Message) => {
       const answered = registers.take(msg);
       if (answered && msg.command === 'REGISTER') finishRegistration(answered);
-      if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS') accountReady(msg, t('login.registered'));
+      const success = msg.params[0] === 'SUCCESS';
+      if (msg.command === 'REGISTER' && success) accountReady(msg, t('login.registered'));
       verifying.answer(msg, login.account);
       // (That registration is over: a reconnect does not repeat it.)
       if (isUndelivered(msg) && !client.account.peek()) pendingRegister = null;
       // (With an account already, a new e-mail address was confirmed.)
-      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && !client.account.peek()) accountReady(msg, t('login.verified'));
+      if (msg.command === 'VERIFY' && success && !client.account.peek()) accountReady(msg, t('login.verified'));
+    };
+    client.onMessage((msg) => {
+      const ended = msg.command === '376' || msg.command === '422';
+      // (Before the welcome is complete, the list may be, too.)
+      if (ended || (msg.command === '005' && welcomed)) noteAccountRequired(config, login.url, client.isupport);
+      if (ended) burstEnded();
+      lateRevocations.refused(msg);
+      const [about, what, account, token] = msg.params;
+      if (msg.command === 'NOTE' && about === 'ACCOUNT' && what === 'LOGINTOKEN' && token) receiveLoginToken(token, account, msg.tags.label);
+      if (msg.command === '001') greeted();
+      accountAnswer(msg);
     });
 
     // A failure before the first welcome (bad password, unreachable
@@ -697,6 +704,38 @@ async function main(): Promise<void> {
     // token rejected on a later reconnect (expired, revoked): the client
     // stops reconnecting then, and only a new login can go on. Ordinary
     // network failures after the welcome keep reconnecting.
+    /** The connection ended for good with `error`. */
+    const ended = (error: string) => {
+      client.disconnect();
+      // A token that no longer works (revoked, expired) is forgotten; a
+      // connection that failed before the server checked it (or was told
+      // to try again) keeps it, and so does a newer token another tab
+      // saved meanwhile.
+      const saved = savedTokenFor(login.url, login.account);
+      // The token SASL actually rejected: another tab may have renewed the
+      // stored one (and this tab's credentials) meanwhile.
+      const used = usingToken && client.authRejected ? client.submittedSecret : null;
+      abandon();
+      if (used && saved === used) {
+        saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
+      } else if (used && saved && !login.retried) {
+        // Another tab renewed the token after this one was sent: try
+        // once more with the one it saved, instead of asking for a
+        // password that is not needed.
+        start({ ...login, password: saved, fromToken: true, retried: true });
+        return;
+      }
+      // A transport failure before SASL (server down, network gone) says
+      // nothing about the token: keep it and offer to try again with it.
+      if (usingToken && !client.authRejected && savedTokenFor(login.url, login.account)) retryLogin = login;
+      if (client.accountRequired) {
+        // Learned only now (no `config.json` of this server, or a change).
+        config.accountRequired.add(login.url);
+        if (login.register && !welcomed) return void registerFirst(login);
+      }
+      loginError = error;
+      showLogin();
+    };
     effect(() => {
       const state = client.state.value;
       // Disconnected: a clicked target waits for the next welcome.
@@ -704,37 +743,7 @@ async function main(): Promise<void> {
       const error = client.lastError.value;
       // (A remembered login the server asked to retry later keeps retrying.)
       const terminal = (!welcomed && !(usingToken && client.authRetry)) || (usingToken && client.authRejected) || client.accountRequired;
-      if (terminal && state === 'disconnected' && error) {
-        client.disconnect();
-        // A token that no longer works (revoked, expired) is forgotten; a
-        // connection that failed before the server checked it (or was told
-        // to try again) keeps it, and so does a newer token another tab
-        // saved meanwhile.
-        // The token SASL actually rejected: another tab may have renewed the
-        // stored one (and this tab's credentials) meanwhile.
-        const used = client.submittedSecret;
-        const saved = savedTokenFor(login.url, login.account);
-        abandon();
-        if (client.authRejected && usingToken && used && saved === used) {
-          saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
-        } else if (client.authRejected && usingToken && used && saved && saved !== used && !login.retried) {
-          // Another tab renewed the token after this one was sent: try
-          // once more with the one it saved, instead of asking for a
-          // password that is not needed.
-          start({ ...login, password: saved, fromToken: true, retried: true });
-          return;
-        }
-        // A transport failure before SASL (server down, network gone) says
-        // nothing about the token: keep it and offer to try again with it.
-        if (usingToken && !client.authRejected && savedTokenFor(login.url, login.account)) retryLogin = login;
-        if (client.accountRequired) {
-          // Learned only now (no `config.json` of this server, or a change).
-          config.accountRequired.add(login.url);
-          if (login.register && !welcomed) return void registerFirst(login);
-        }
-        loginError = error;
-        showLogin();
-      }
+      if (terminal && state === 'disconnected' && error) ended(error);
     });
 
     // Unread count in the title; notifications for mentions and DMs.

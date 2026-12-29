@@ -65,6 +65,15 @@ const FRESH_MS = 10 * 60_000;
  * `constructor` is one. */
 const only = <T>(entries: Record<string, T> | undefined): Record<string, T> => Object.assign(Object.create(null) as Record<string, T>, entries);
 
+/** An encrypted message as it came. */
+interface Sealed {
+  value: string;
+  nick: string;
+  account?: string;
+  msgid?: string;
+  time: number;
+}
+
 /** Why a message was not sent, in the user's language. */
 export class Unsendable extends Error {}
 
@@ -77,6 +86,8 @@ export interface Host {
   unlock(groups: readonly string[] | null): void;
   /** Find out the accounts of the members of a channel. */
   learnAccounts(buffer: Buffer): Promise<void>;
+  /** Find out the modes of a channel. Says whether the server told them. */
+  learnModes(buffer: Buffer): Promise<boolean>;
 }
 
 export type Loader = (client: IrcClient, name: string, options: Parameters<typeof import('./e2ee/load').loadEngine>[2]) => Promise<Loaded>;
@@ -100,6 +111,10 @@ export class Encryption {
   private account = '';
   private readonly lookups = new Map<string, Promise<string | undefined>>();
   private readonly looked = new Map<string, string | undefined>();
+  /** Channels whose modes are known on this connection. A JOIN does not tell
+   * them, and one says that the server takes nothing but encrypted messages. */
+  private modesKnown = new WeakSet<Buffer>();
+  private modesAsked = new WeakMap<Buffer, Promise<void>>();
   /** Direct conversations with encrypted messages, before it is known whom
    * they are with. */
   private readonly early = new WeakSet<Buffer>();
@@ -125,6 +140,8 @@ export class Encryption {
     client.onClose(() => {
       this.lookups.clear();
       this.looked.clear();
+      this.modesKnown = new WeakSet();
+      this.modesAsked = new WeakMap();
     });
     effect(() => {
       const connected = client.state.value === 'connected';
@@ -367,10 +384,43 @@ export class Encryption {
     return !this.encrypts(buffer) && this.reading.has(buffer);
   }
 
-  /** Once `decide` and `undecided` may say something else than before. */
+  /** Once `decide` and `undecided` may say something else than before. Fails
+   * if it cannot be found out: then nothing may go out unencrypted. */
   async decided(buffer: Buffer): Promise<void> {
     await this.reading.get(buffer);
-    if (this.decide(buffer) === 'ask' && !this.undecided(buffer)) await this.settle(buffer);
+    if (this.modesMissing(buffer)) await this.learnModes(buffer);
+    else if (this.decide(buffer) === 'ask' && !this.undecided(buffer)) await this.settle(buffer);
+  }
+
+  /** I joined this channel: its modes may be others than before. */
+  entered(buffer: Buffer): void {
+    this.modesKnown.delete(buffer);
+    this.modesAsked.delete(buffer);
+  }
+
+  /** `buffer` is shown: find out whether it is encrypted. */
+  look(buffer: Buffer): void {
+    if (this.modesMissing(buffer)) void this.learnModes(buffer).catch(() => undefined);
+  }
+
+  private modesMissing(buffer: Buffer): boolean {
+    return buffer.kind === 'channel' && this.policy.peek() !== 'off' && this.client.has('labeled-response') && !this.modesKnown.has(buffer) && this.host.buffers.peek().includes(buffer);
+  }
+
+  private learnModes(buffer: Buffer): Promise<void> {
+    const before = this.modesAsked.get(buffer);
+    if (before) return before;
+    const asked: Promise<void> = this.host.learnModes(buffer).then((told) => {
+      // (Joined again meanwhile, or on another connection.)
+      if (this.modesAsked.get(buffer) !== asked) return this.modesMissing(buffer) ? this.learnModes(buffer) : undefined;
+      this.modesAsked.delete(buffer);
+      if (!told) throw new Unsendable(t('crypt.undecided'));
+      this.modesKnown.add(buffer);
+      this.version.value++;
+      return undefined;
+    });
+    this.modesAsked.set(buffer, asked);
+    return asked;
   }
 
   /** What to do with a message for this conversation: with `ask`, whom it
@@ -378,9 +428,15 @@ export class Encryption {
    * (`decided`). */
   decide(buffer: Buffer): 'plain' | 'seal' | 'ask' {
     if (this.encrypts(buffer)) return 'seal';
-    if (this.undecided(buffer)) return 'ask';
-    const unknown = buffer.kind === 'query' && this.available(buffer) && !this.peerOf(buffer) && !this.looked.has(this.client.fold(buffer.name.peek()));
+    if (this.undecided(buffer) || this.modesMissing(buffer)) return 'ask';
+    const unknown = buffer.kind === 'query' && this.mayBeSecret(buffer) && !this.peerOf(buffer) && !this.looked.has(this.client.fold(buffer.name.peek()));
     return unknown ? 'ask' : 'plain';
+  }
+
+  /** Whether a direct conversation can be an encrypted one: here, or because
+   * others are, also while this browser cannot encrypt. */
+  private mayBeSecret(buffer: Buffer): boolean {
+    return this.available(buffer) || (this.client.has('labeled-response') && Object.entries(this.memory().places).some(([place, on]) => on === true && place.startsWith('@')));
   }
 
   /** Find out the account behind the nick of a direct conversation. */
@@ -392,17 +448,30 @@ export class Encryption {
     if (!lookup) {
       lookup = this.client.request('WHOIS', [buffer.name.peek()], {}, { quiet: true, timeoutMs: 8000 }).then(async (answer) => {
         let account = answer.find((m) => m.command === '330')?.params[2];
+        // (No answer is not the same as nobody.)
+        if (!answer.some((m) => ['311', '318', '401'].includes(m.command))) throw new Unsendable(t('crypt.undecided'));
         // Nobody is there, but there is an account of that name with keys:
         // the server keeps the message for it.
-        if (!answer.some((m) => m.command === '311') && (await this.running()) && (await this.loaded?.directory.devices([nick]).catch(() => undefined))?.get(nick)?.length) account = nick;
+        if (!answer.some((m) => m.command === '311') && (await this.isAccount(nick))) account = nick;
+        if (this.lookups.get(nick) !== lookup) return this.settle(buffer);
         this.looked.set(nick, account && this.client.fold(account));
-        this.lookups.delete(nick);
         this.version.value++;
         return this.peerOf(buffer);
       });
+      const over = () => {
+        if (this.lookups.get(nick) === lookup) this.lookups.delete(nick);
+      };
+      lookup.then(over, over);
       this.lookups.set(nick, lookup);
     }
     return lookup;
+  }
+
+  /** Whether encrypted messages can be for an account called `nick`. */
+  private async isAccount(nick: string): Promise<boolean> {
+    if (this.memory().places[placeKey(dmPlace(this.owner(), nick))] !== undefined) return true;
+    if (!(await this.running())) return false;
+    return !!(await this.loaded?.directory.devices([nick]))?.get(nick)?.length;
   }
 
   /** The user turns encryption on or off. */
@@ -490,47 +559,51 @@ export class Encryption {
 
   /** Read these messages of `buffer`, in their order. `live`: they come in
    * now, and a missing key may be on its way. */
-  open(buffer: Buffer, lines: readonly { value: string; nick: string; account?: string; msgid?: string; time: number }[], live = false): Promise<{ crypt: Crypt; content?: Content }[]> {
+  open(buffer: Buffer, lines: readonly Sealed[], live = false): Promise<{ crypt: Crypt; content?: Content }[]> {
     return this.queue(async () => {
       const engine = await this.running();
       const results: { crypt: Crypt; content?: Content }[] = [];
-      let fetched = !live;
-      let failed = false;
-      let failing = false;
-      const read = async (engine: Engine, ...args: Parameters<Engine['open']>): Promise<Opened> => {
-        try {
-          return await engine.open(...args);
-        } catch (err) {
-          // Not the message's fault: it stays, to be read later.
-          console.warn('Could not read an encrypted message', err);
-          failed = true;
-          return { ok: false, reason: 'unknown' };
-        }
-      };
-      for (const line of lines) {
-        const at = { account: line.account && this.client.fold(line.account), to: this.fits(buffer, line), ...(line.msgid ? { id: line.msgid } : {}), time: line.time, nick: line.nick };
-        let result: Opened = engine ? await read(engine, line.value, at) : { ok: false, reason: 'unknown' };
-        if (engine && !result.ok && result.reason === 'unknown' && !fetched) {
-          // The handshake went out before the message: it is in the mailbox.
-          fetched = true;
-          await engine.receive().catch(() => undefined);
-          failed = false;
-          result = await read(engine, line.value, at);
-        }
-        if (result.ok) {
-          const stranger = line.account !== undefined && this.isStranger(buffer, line.nick, line.account);
-          results.push({ content: result.content, crypt: { value: line.value, state: 'open', trust: stranger ? 'changed' : result.trust } });
-        } else {
-          results.push({ crypt: { value: line.value, state: result.reason, ...(result.group ? { group: result.group } : {}) } });
-          if (engine && result.reason === 'unknown' && result.group && at.account && Date.now() - line.time < FRESH_MS) void engine.askAgain(at.account, result.group).catch(() => undefined);
-        }
-        failing ||= failed;
-        failed = false;
-      }
-      if (failing) this.readAgain();
+      const how = { fetched: !live, failing: false };
+      for (const line of lines) results.push(engine ? await this.openLine(engine, buffer, line, how) : { crypt: { value: line.value, state: 'unknown' } });
+      if (how.failing) this.readAgain();
       else if (engine && lines.length) this.rereadMs = REREAD_MS;
       return results;
     });
+  }
+
+  /** Read one message. `how.fetched`: the mailbox was asked for what may be
+   * missing. Sets `how.failing` if it is not the message's fault. */
+  private async openLine(engine: Engine, buffer: Buffer, line: Sealed, how: { fetched: boolean; failing: boolean }): Promise<{ crypt: Crypt; content?: Content }> {
+    const { value, nick, time, msgid } = line;
+    const account = line.account && this.client.fold(line.account);
+    const at = { account, to: this.fits(buffer, line), ...(msgid ? { id: msgid } : {}), time, nick };
+    let failed = false;
+    const read = async (): Promise<Opened> => {
+      try {
+        failed = false;
+        return await engine.open(value, at);
+      } catch (err) {
+        // It stays, to be read later.
+        console.warn('Could not read an encrypted message', err);
+        failed = true;
+        return { ok: false, reason: 'unknown' };
+      }
+    };
+    let result = await read();
+    if (!result.ok && result.reason === 'unknown' && !how.fetched) {
+      // The handshake went out before the message: it is in the mailbox.
+      how.fetched = true;
+      await engine.receive().catch(() => undefined);
+      result = await read();
+    }
+    how.failing ||= failed;
+    if (result.ok) {
+      const stranger = line.account !== undefined && this.isStranger(buffer, nick, line.account);
+      return { content: result.content, crypt: { value, state: 'open', trust: stranger ? 'changed' : result.trust } };
+    }
+    const { reason, group } = result;
+    if (reason === 'unknown' && group && account && Date.now() - time < FRESH_MS) void engine.askAgain(account, group).catch(() => undefined);
+    return { crypt: { value, state: reason, ...(group ? { group } : {}) } };
   }
 
   /** The server's history of `buffer` has the messages `ids` and no others

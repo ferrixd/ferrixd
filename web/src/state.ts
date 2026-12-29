@@ -19,6 +19,7 @@ import { t } from './i18n';
 import { IgnoreList } from './ignore';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime, replyTag } from './irc/message';
+import { loadModes } from './moderation';
 import { Presence } from './presence';
 import { type LinkPreview, previewOf } from './preview';
 import { type SavedQueries, saveChannels, saveKeys, saveQueries, savedChannels, savedKeys, savedQueries } from './remember';
@@ -387,6 +388,18 @@ export interface Toast {
   text: string;
   /** What can be done about it. */
   action?: { label: string; run: () => void };
+}
+
+/** A page of history and what is known about it. */
+interface HistoryPage {
+  kind: HistoryRequest['kind'];
+  lines: Line[];
+  page: readonly Cursor[];
+  gap: Gap | null;
+  /** There may be more. */
+  full: boolean;
+  /** The server does not know where to go on from. */
+  lost: boolean;
 }
 
 export class Chat {
@@ -1028,6 +1041,10 @@ export class Chat {
     return this.presence.ask(buffer);
   }
 
+  learnModes(buffer: Buffer): Promise<boolean> {
+    return loadModes(this, buffer);
+  }
+
   private setTopic(channel: string, topic: string): Buffer | undefined {
     const buffer = this.find(channel);
     if (buffer) buffer.topic.value = topic;
@@ -1047,7 +1064,13 @@ export class Chat {
       if (known) pending.set(key, { ...known, nick: member.nick, prefix: member.prefix });
     }
     buffer.members.value = pending;
-    if (this.active.peek() === channel) this.presence.look(buffer);
+    if (this.active.peek() === channel) this.look(buffer);
+  }
+
+  /** `buffer` is shown: ask for what is needed only then. */
+  private look(buffer: Buffer): void {
+    this.presence.look(buffer);
+    this.encryption.look(buffer);
   }
 
   /** What is known about `nick` changes, in every channel. */
@@ -1191,6 +1214,7 @@ export class Chat {
       buffer.joined.value = true;
       buffer.name.value = channel;
       this.presence.forget(channel);
+      this.encryption.entered(buffer);
       // Whoever has a nick now need not be who had it before.
       buffer.setMembers((m) => {
         for (const [key, { account: _, ...member }] of m) m.set(key, { ...member, who: {} });
@@ -1327,23 +1351,22 @@ export class Chat {
 
   /** Somebody left a channel or was removed from it, maybe me. */
   private left(msg: Message): void {
-    const p = msg.params;
-    const channel = p[0] ?? '';
+    const [channel = '', ...more] = msg.params;
     const buffer = this.find(channel);
     if (!buffer) return;
-    const gone = msg.command === 'KICK' ? (p[1] ?? '') : (msg.source?.name ?? '');
-    const reason = (msg.command === 'KICK' ? p[2] : p[1]) ?? '';
-    const away = this.me(gone) ? [...buffer.members.peek().keys()] : [this.client.fold(gone)];
-    if (this.me(gone)) {
+    const by = msg.source?.name ?? '';
+    const kicked = msg.command === 'KICK';
+    const [gone = '', reason = ''] = kicked ? more : [by, ...more];
+    const mine = this.me(gone);
+    const away = mine ? [...buffer.members.peek().keys()] : [this.client.fold(gone)];
+    buffer.setMembers((m) => away.forEach((nick) => m.delete(nick)));
+    if (mine) {
       buffer.joined.value = false;
-      buffer.setMembers((m) => m.clear());
       this.saveChannels();
-      if (msg.command === 'KICK') this.toast(t('chat.kickedYou', { nick: msg.source?.name ?? '', channel, reason: reason ? `: ${reason}` : '' }), 'error');
-    } else {
-      buffer.setMembers((m) => m.delete(this.client.fold(gone)));
+      if (kicked) this.toast(t('chat.kickedYou', { nick: by, channel, reason: reason ? `: ${reason}` : '' }), 'error');
     }
-    const line = this.line(msg, msg.command === 'KICK' ? 'kick' : 'part', reason);
-    if (msg.command === 'KICK') line.text = kickText(gone, reason);
+    const line = this.line(msg, kicked ? 'kick' : 'part', reason);
+    if (kicked) line.text = kickText(gone, reason);
     buffer.add([line], false);
     // Whoever is out of sight can hand on the nick without us knowing.
     const here = (nick: string): boolean => this.buffers.peek().some((b) => b.members.peek().has(nick));
@@ -1370,46 +1393,48 @@ export class Chat {
     // made before by an earlier holder of the nick stays with it).
     const bufferKey = this.key(buffer.name.peek());
     const joined = member && !selfRename ? this.joinSeen.get(`${bufferKey}\0${folded}`) : undefined;
-    // The membership boundary moves with the member (whether or not
-    // they reacted); a boundary left under the new nick by an
-    // earlier holder is not theirs. A case-only rename keeps it.
-    if (member && !selfRename && this.client.fold(to) !== folded) {
-      const newKey = `${bufferKey}\0${this.client.fold(to)}`;
-      this.joinSeen.delete(`${bufferKey}\0${folded}`);
-      if (joined !== undefined) this.joinSeen.set(newKey, joined);
-      else this.joinSeen.delete(newKey);
-    }
-    const ofThisMembership = (msgid: string | undefined, emoji: string) =>
-      joined === undefined || (msgid !== undefined && (this.reactSeen.get(`${bufferKey}\0${msgid}\0${emoji}\0${folded}`) ?? -1) > joined);
-    const reactedBy = (l: Line) =>
-      Object.entries(l.reactions).some(([emoji, nicks]) => ofThisMembership(l.msgid, emoji) && nicks.some((n) => this.client.fold(n) === folded));
-    if (theirs && buffer.request) {
+    if (member && !selfRename) this.moveMembership(bufferKey, folded, this.client.fold(to), joined);
+    if (!theirs) return;
+    if (buffer.request) {
       // (Those of `meanwhile` were all seen, those of the page were not.)
       buffer.meanwhile = buffer.meanwhile.map((r) => (this.client.fold(r.nick) === folded ? { ...r, nick: to } : r));
       if (joined === undefined && buffer.renames.push({ from: folded, to, time }) > MAX_MEANWHILE) buffer.renames.shift();
     }
     const lines = buffer.lines.peek();
-    if (theirs && lines.some(reactedBy)) {
-      buffer.lines.value = lines.map((l) => {
-        if (!reactedBy(l)) return l;
-        const reactions = Object.fromEntries(
-          Object.entries(l.reactions).map(([emoji, nicks]) => {
-            if (!ofThisMembership(l.msgid, emoji)) return [emoji, nicks];
-            if (l.msgid !== undefined) {
-              const from = `${bufferKey}\0${l.msgid}\0${emoji}\0${folded}`;
-              const seen = this.reactSeen.get(from);
-              if (seen !== undefined) {
-                this.reactSeen.delete(from);
-                this.reactSeen.set(`${bufferKey}\0${l.msgid}\0${emoji}\0${this.client.fold(to)}`, seen);
-              }
-            }
-            const renamed = nicks.map((n) => (this.client.fold(n) === folded ? to : n));
-            return [emoji, renamed.filter((n, i) => renamed.findIndex((m) => this.client.fold(m) === this.client.fold(n)) === i)];
-          }),
-        );
-        return { ...l, reactions };
-      });
-    }
+    const renamed = lines.map((l) => this.renamedIn(l, bufferKey, folded, to, joined));
+    if (renamed.some((l, i) => l !== lines[i])) buffer.lines.value = renamed;
+  }
+
+  /** The membership boundary moves with the member (whether or not they
+   * reacted); a boundary left under the new nick by an earlier holder is not
+   * theirs. A case-only rename keeps it. */
+  private moveMembership(bufferKey: string, from: string, to: string, joined: number | undefined): void {
+    if (from === to) return;
+    this.joinSeen.delete(`${bufferKey}\0${from}`);
+    if (joined !== undefined) this.joinSeen.set(`${bufferKey}\0${to}`, joined);
+    else this.joinSeen.delete(`${bufferKey}\0${to}`);
+  }
+
+  /** `line` with the reactions of `from` (folded), as far as they were seen
+   * after `joined`, now being those of `to`: the same line if there are none. */
+  private renamedIn(line: Line, bufferKey: string, from: string, to: string, joined: number | undefined): Line {
+    const keyOf = (emoji: string, nick: string) => `${bufferKey}\0${line.msgid ?? ''}\0${emoji}\0${nick}`;
+    const seenAt = (emoji: string) => (line.msgid === undefined ? undefined : this.reactSeen.get(keyOf(emoji, from)));
+    const ofThisMembership = (emoji: string) => joined === undefined || (seenAt(emoji) ?? -1) > joined;
+    const has = (nicks: readonly string[], nick: string) => nicks.some((n) => this.client.fold(n) === nick);
+    const all = Object.entries(line.reactions);
+    if (!all.some(([emoji, nicks]) => ofThisMembership(emoji) && has(nicks, from))) return line;
+    const reactions = all.map(([emoji, nicks]): [string, string[]] => {
+      if (!ofThisMembership(emoji)) return [emoji, nicks];
+      const seen = seenAt(emoji);
+      if (seen !== undefined) {
+        this.reactSeen.delete(keyOf(emoji, from));
+        this.reactSeen.set(keyOf(emoji, this.client.fold(to)), seen);
+      }
+      const renamed = nicks.map((n) => (this.client.fold(n) === from ? to : n));
+      return [emoji, renamed.filter((n, i) => !has(renamed.slice(0, i), this.client.fold(n)))];
+    });
+    return { ...line, reactions: Object.fromEntries(reactions) };
   }
 
   /** `react` was added to, or `unreact` taken from, a message. */
@@ -1496,42 +1521,56 @@ export class Chat {
 
   /** Whether `prefix` is that of an operator, or a higher one. */
   isOperator(prefix: string): boolean {
-    const [modes = 'ov', chars = '@+'] = (this.client.isupport.get('PREFIX') ?? '(ov)@+').replace('(', '').split(')');
+    const [modes, chars] = this.memberModes();
     const operator = modes.indexOf('o');
     return [...prefix].some((c) => chars.includes(c) && chars.indexOf(c) <= operator);
   }
 
+  /** The single changes in `+ab-c x y`. */
+  private modeChanges([letters = '', ...args]: readonly string[]): { mode: string; adding: boolean; arg?: string; kind: 'member' | 'list' | 'channel' }[] {
+    const [members] = this.memberModes();
+    const [lists = '', always = '', setting = ''] = (this.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',');
+    let adding = true;
+    return [...letters].flatMap((mode) => {
+      if (mode === '+' || mode === '-') {
+        adding = mode === '+';
+        return [];
+      }
+      const kind = members.includes(mode) ? 'member' : lists.includes(mode) ? 'list' : 'channel';
+      const takes = kind !== 'channel' || always.includes(mode) || (adding && setting.includes(mode));
+      const arg = takes ? args.shift() : undefined;
+      return [{ mode, adding, kind, ...(arg === undefined ? {} : { arg }) }];
+    });
+  }
+
+  /** The modes of members, and the characters shown for them. */
+  private memberModes(): [modes: string, chars: string] {
+    const [modes = 'ov', chars = '@+'] = (this.client.isupport.get('PREFIX') ?? '(ov)@+').replace('(', '').split(')');
+    return [modes, chars];
+  }
+
   /** What a change of modes means for the members and the channel. */
   private applyModes(buffer: Buffer, args: string[]): void {
-    const prefix = this.client.isupport.get('PREFIX') ?? '(ov)@+';
-    const [modes = 'ov', chars = '@+'] = prefix.replace('(', '').split(')');
-    const [listModes = '', alwaysArg = '', setArg = ''] = (this.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',');
-    let adding = true;
-    let argIndex = 1;
     const set = new Map(buffer.modes.peek());
-    for (const c of args[0] ?? '') {
-      if (c === '+' || c === '-') {
-        adding = c === '+';
-        continue;
-      }
-      const needs = modes.includes(c) || listModes.includes(c) || alwaysArg.includes(c) || (adding && setArg.includes(c));
-      const arg = needs ? args[argIndex++] : undefined;
-      const idx = modes.indexOf(c);
-      if (idx === -1 && !listModes.includes(c)) {
-        if (adding) set.set(c, arg ?? '');
-        else set.delete(c);
-        if (c === 'k') this.keyChanged(buffer, adding ? arg : undefined);
-      }
-      if (idx === -1 || !arg) continue;
-      const folded = this.client.fold(arg);
-      const member = buffer.members.peek().get(folded);
-      if (!member) continue;
-      const char = chars[idx] ?? '';
-      let next = member.prefix.replace(char, '');
-      if (adding) next = [...chars].filter((ch) => ch === char || next.includes(ch)).join('');
-      buffer.setMembers((m) => m.set(folded, { ...member, prefix: next }));
+    for (const { mode, adding, arg, kind } of this.modeChanges(args)) {
+      if (kind === 'member') this.setPrefix(buffer, arg, mode, adding);
+      if (kind !== 'channel') continue;
+      if (adding) set.set(mode, arg ?? '');
+      else set.delete(mode);
+      if (mode === 'k') this.keyChanged(buffer, adding ? arg : undefined);
     }
     buffer.modes.value = set;
+  }
+
+  /** The member `nick` gets (or loses) the status `mode`. */
+  private setPrefix(buffer: Buffer, nick: string | undefined, mode: string, on: boolean): void {
+    const folded = this.client.fold(nick ?? '');
+    const member = buffer.members.peek().get(folded);
+    if (!member) return;
+    const [modes, chars] = this.memberModes();
+    const char = chars[modes.indexOf(mode)] ?? '';
+    const prefix = on ? [...chars].filter((c) => c === char || member.prefix.includes(c)).join('') : member.prefix.replace(char, '');
+    buffer.setMembers((m) => m.set(folded, { ...member, prefix }));
   }
 
   /** The same for `+name=value -name`. A mode that has no letter is kept
@@ -1671,8 +1710,13 @@ export class Chat {
       for (const m of b.messages) this.handle(label && !m.tags.label ? { ...m, tags: { ...m.tags, label } } : m);
       return;
     }
+    this.historyPage(b);
+  }
+
+  /** A page of history that was asked for. */
+  private historyPage(b: Batch): void {
     const target = b.params[0] ?? '';
-    const buffer = this.find(target) ?? (this.client.isChannel(target) ? this.buffer(target, 'channel') : this.buffer(target, 'query'));
+    const buffer = this.find(target) ?? this.buffer(target, this.client.isChannel(target) ? 'channel' : 'query');
     const page = b.messages.filter((m) => !(HISTORY_CONTEXT in m.tags)).map(cursorOf);
     const ended = HISTORY_END in b.tags;
     const { gap } = buffer;
@@ -1694,47 +1738,53 @@ export class Chat {
       if (!buffer.request) buffer.setLoading(false);
       if (!buffer.newer.peek() && !this.visible(buffer)) this.recount(buffer);
     });
-    const sealed = new Set(b.messages.flatMap((m) => (m.tags[MESSAGE_TAG] && m.tags.msgid ? [m.tags.msgid] : [])));
-    if (sealed.size) {
-      // (What this page showed is not all that is kept decrypted.)
-      if (page[0]) this.encryption.forgetOthers(buffer, new Set(b.messages.flatMap((m) => m.tags.msgid ?? [])), page[0].time, until);
-      void this.openLoaded(buffer, [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])].filter((l) => l.crypt?.state === 'waiting' && sealed.has(l.msgid ?? '')));
-      void this.openReactions(buffer, b.messages.filter((m) => m.command === 'TAGMSG' && m.tags[MESSAGE_TAG] && !this.ignored.has(m.source?.name, m.tags.account)));
-    }
+    this.openPage(buffer, b.messages, page[0]?.time, until);
     // Shown already, the missed messages of a reconnect included.
     if (this.visible(buffer) && !buffer.gap) this.markRead(buffer);
   }
 
+  /** Decrypt what a page of history, from `from` to `until`, has brought. */
+  private openPage(buffer: Buffer, messages: Message[], from: number | undefined, until: number): void {
+    const sealed = new Set(messages.flatMap((m) => (m.tags[MESSAGE_TAG] && m.tags.msgid ? [m.tags.msgid] : [])));
+    if (!sealed.size) return;
+    // (What this page showed is not all that is kept decrypted.)
+    if (from !== undefined) this.encryption.forgetOthers(buffer, new Set(messages.flatMap((m) => m.tags.msgid ?? [])), from, until);
+    void this.openLoaded(buffer, [...buffer.lines.peek(), ...(buffer.newer.peek() ?? [])].filter((l) => l.crypt?.state === 'waiting' && sealed.has(l.msgid ?? '')));
+    void this.openReactions(buffer, messages.filter((m) => m.command === 'TAGMSG' && m.tags[MESSAGE_TAG] && !this.ignored.has(m.source?.name, m.tags.account)));
+  }
+
   /** Put a page of history where it belongs, and ask for the next one if
    * messages are still missing in between. */
-  private placePage(
-    buffer: Buffer,
-    { kind, lines, page, gap, full, lost }: { kind: HistoryRequest['kind']; lines: Line[]; page: readonly Cursor[]; gap: Gap | null; full: boolean; lost: boolean },
-  ): void {
-    const [oldest] = page;
+  private placePage(buffer: Buffer, placed: HistoryPage): void {
+    const { kind, lines, page, full, lost } = placed;
     if (kind === 'restart') {
       buffer.restart(lines);
-      buffer.start = oldest ?? null;
+      buffer.start = page[0] ?? null;
       buffer.historyDone.value = !full;
-    } else if (kind === 'after') {
-      if (lost) {
-        // The server no longer knows the message to go on from.
-        this.toLatest(buffer);
-        return;
-      }
+    } else if (kind !== 'after') {
+      this.placeOlder(buffer, placed);
+    } else if (lost) {
+      // The server no longer knows the message to go on from.
+      this.toLatest(buffer);
+    } else {
       buffer.add(lines, false, 'latest');
       buffer.end = page.at(-1) ?? buffer.end;
       if (!full) buffer.attach();
-    } else {
-      // After a reconnect: everything missed, not only the newest page.
-      const older = kind === 'before' && !gap;
-      buffer.add(lines, false, kind === 'latest' ? 'latest' : 'before', older ? 'oldest' : 'newest');
-      if (older) buffer.start = oldest ?? buffer.start;
-      if (gap && full && oldest && leavesOpen(gap, page)) {
-        if (gap.pages > 0) this.askHistory(buffer, { kind: 'before', from: oldest, gap: { ...gap, pages: gap.pages - 1 } });
-        // Too much was missed: go on from here, without a hole.
-        else buffer.dropBefore(oldest.time);
-      } else if (!full && !gap) buffer.historyDone.value = true;
+    }
+  }
+
+  /** After a reconnect: everything missed, not only the newest page. */
+  private placeOlder(buffer: Buffer, { kind, lines, page, gap, full }: HistoryPage): void {
+    const [oldest] = page;
+    const older = kind === 'before' && !gap;
+    buffer.add(lines, false, kind === 'latest' ? 'latest' : 'before', older ? 'oldest' : 'newest');
+    if (older) buffer.start = oldest ?? buffer.start;
+    if (!gap) {
+      if (!full) buffer.historyDone.value = true;
+    } else if (full && oldest && leavesOpen(gap, page)) {
+      if (gap.pages > 0) this.askHistory(buffer, { kind: 'before', from: oldest, gap: { ...gap, pages: gap.pages - 1 } });
+      // Too much was missed: go on from here, without a hole.
+      else buffer.dropBefore(oldest.time);
     }
   }
 
@@ -1884,7 +1934,7 @@ export class Chat {
     // Restored from the last visit: its messages are loaded when needed.
     if (buffer.kind === 'query' && !buffer.lines.peek().length && !buffer.historyDone.peek() && !buffer.loadingHistory.peek()) this.requestHistory(buffer);
     this.markRead(buffer);
-    this.presence.look(buffer);
+    this.look(buffer);
   }
 
   join(channel: string, key?: string): void {
@@ -1921,7 +1971,8 @@ export class Chat {
    * send bucket. The caller then has the text back, unless it returns
    * false: it stays with the outgoing messages, to be tried again.
    *
-   * In an encrypted conversation (or `sealed`: it was one when the message
+   * It also stays there if the server does not say whether the conversation
+   * is encrypted. In an encrypted conversation (or `sealed`: it was one when the message
    * was written) it goes out encrypted, or not at all.
    */
   say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => boolean | void, action = isAction(text), sealed = false): void {
@@ -1936,7 +1987,7 @@ export class Chat {
         this.discard(buffer, id);
         this.say(buffer, text, replyTo, extraTags, unsent, action);
       };
-      void this.encryption.decided(buffer).then(goOn, goOn);
+      void this.encryption.decided(buffer).then(goOn, (err: Error) => this.outgoingFailed(buffer, id, err.message));
       return;
     }
     const seal = how === 'seal';
@@ -2067,21 +2118,37 @@ export class Chat {
     }
   }
 
+  /** Whether `line` shows a reaction of mine: by my nick (an ordinary echo), or
+   * acknowledged as mine. That only stands in for one that names no one (an
+   * anonymous channel's). */
+  private reactedByMe(line: Line, emoji: string, key: string): boolean {
+    const nicks = Object.hasOwn(line.reactions, emoji) ? (line.reactions[emoji] ?? []) : [];
+    const has = (nick: string) => nicks.some((n) => this.client.fold(n) === nick);
+    return has(this.client.fold(this.client.nick.peek())) || (has('anonymous') && this.ownReacts.has(key));
+  }
+
+  /** A reaction whose echo is to come. */
+  private noteSent(key: string, reaction: { want: boolean; id: number }): void {
+    const sent = this.sentReacts.get(key) ?? [];
+    // Bounded: echoes that never came (a refusal) are not kept forever.
+    sent.push(reaction);
+    if (sent.length > 16) sent.shift();
+    this.sentReacts.set(key, sent);
+  }
+
   /** React with `emoji`, or take my reaction back when I already gave it. */
   react(buffer: Buffer, msgid: string, emoji: string): void {
-    if (this.encryption.undecided(buffer)) {
-      void this.encryption.decided(buffer).then(() => this.react(buffer, msgid, emoji));
+    if (this.encryption.decide(buffer) === 'ask') {
+      void this.encryption.decided(buffer).then(
+        () => this.react(buffer, msgid, emoji),
+        (err: Error) => this.toast(err.message, 'error'),
+      );
       return;
     }
     const me = this.client.nick.peek();
     const line = buffer.lines.peek().find((l) => l.msgid === msgid);
     const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;
-    // Mine by nick (an ordinary echo), or acknowledged as mine (an
-    // anonymous channel's echo names no one).
-    const listed = line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined;
-    // Acknowledged ownership only stands in for a reaction that names no
-    // one (an anonymous channel's); an ordinary one is mine by my nick.
-    const shown = (listed?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false) || (!!listed?.some((n) => this.client.fold(n) === 'anonymous') && this.ownReacts.has(key));
+    const shown = !!line && this.reactedByMe(line, emoji, key);
     // A toggle whose result shows already was answered.
     if (this.pendingReacts.get(key)?.want === shown) this.clearPendingReact(key);
     const mine = this.pendingReacts.get(key)?.want ?? shown;
@@ -2116,11 +2183,7 @@ export class Chat {
       // The echo shows the change once the server has taken it.
       if (send()) {
         expect();
-        const sent = this.sentReacts.get(key) ?? [];
-        // Bounded: echoes that never came (a refusal) are not kept forever.
-        sent.push({ want: !mine, id });
-        if (sent.length > 16) sent.shift();
-        this.sentReacts.set(key, sent);
+        this.noteSent(key, { want: !mine, id });
       }
       return;
     }

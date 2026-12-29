@@ -295,7 +295,7 @@ export class Bots {
   keep(here: (nick: string) => boolean): void {
     // (The server says who is out of sight, and who is to be known all the same.)
     if (this.client.has(BOT_LISTS)) return;
-    for (const nick of [...this.known.peek().keys()]) if (!here(nick)) this.forget(nick);
+    for (const nick of this.known.peek().keys()) if (!here(nick)) this.forget(nick);
   }
 
   /** A bot came to `channel`: ask it, if the channel was asked before. */

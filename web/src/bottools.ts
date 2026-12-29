@@ -214,18 +214,19 @@ function withStep(flow: Workflow, raw: Record<string, unknown>): Workflow {
   const at = flow.steps.findIndex((s) => s.id === raw.sid);
   if (!state || !type || (at < 0 && flow.steps.length >= MAX_STEPS)) return flow;
   const old = flow.steps[at];
+  const { tool = '', label = '', content = '', truncated = false, by = '' }: Partial<Step> = old ?? {};
   const more = text(raw.content);
   // A text goes on where it was; the input of a tool is a whole.
-  const whole = typeof raw.content === 'string' ? (old?.content ?? '') + more : more || (old?.content ?? '');
+  const whole = typeof raw.content === 'string' ? content + more : more || content;
   const step: Step = {
     id: id(raw.sid),
     type,
     state,
-    tool: plain(raw.tool) || (old?.tool ?? ''),
-    label: plain(raw.label) || (old?.label ?? ''),
+    tool: plain(raw.tool) || tool,
+    label: plain(raw.label) || label,
     content: whole.slice(0, MAX_CONTENT),
-    truncated: raw.truncated === true || (old?.truncated ?? false) || whole.length > MAX_CONTENT,
-    by: plain(raw['cancelled-by']) || (old?.by ?? ''),
+    truncated: raw.truncated === true || truncated || whole.length > MAX_CONTENT,
+    by: plain(raw['cancelled-by']) || by,
   };
   return { ...flow, steps: old ? flow.steps.with(at, step) : [...flow.steps, step] };
 }

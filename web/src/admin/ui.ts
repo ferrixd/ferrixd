@@ -361,22 +361,28 @@ export function download(filename: string, text: string, type = 'text/csv'): voi
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** A searchable, sortable table with optional filter, row actions, bulk actions and CSV export. */
-export function dataTable<T>(options: TableOptions<T>): HTMLElement {
-  const state = tableStates.get(options.id) ?? {
+/** What the user chose in this table before. */
+function tableState<T>({ id, query, filter, defaultSort, freshSelection }: TableOptions<T>): TableState {
+  const state = tableStates.get(id) ?? {
     query: '',
-    filter: options.filter?.options[0]?.[0] ?? '',
+    filter: filter?.options[0]?.[0] ?? '',
     selected: new Set<string>(),
-    ...(options.defaultSort ? { sort: { key: options.defaultSort.key, desc: options.defaultSort.desc ?? false } } : {}),
+    ...(defaultSort ? { sort: { key: defaultSort.key, desc: defaultSort.desc ?? false } } : {}),
   };
-  if (options.query !== undefined && options.query !== '') state.query = options.query;
-  tableStates.set(options.id, state);
+  if (query) state.query = query;
+  tableStates.set(id, state);
   // A refresh keeps the selection, minus rows that are gone (or all of it,
   // where a key may now name another row).
-  if (options.freshSelection) state.selected.clear();
-  const selected = state.selected;
+  if (freshSelection) state.selected.clear();
+  return state;
+}
+
+/** A searchable, sortable table with optional filter, row actions, bulk actions and CSV export. */
+export function dataTable<T>(options: TableOptions<T>): HTMLElement {
+  const state = tableState(options);
+  const { selected } = state;
   const present = new Set(options.rows.map(options.rowKey));
-  for (const key of [...selected]) if (!present.has(key)) selected.delete(key);
+  for (const key of selected) if (!present.has(key)) selected.delete(key);
 
   const search = h('input', { type: 'search', class: 'table-search', placeholder: 'Search…', 'aria-label': 'Search table', 'data-admin-search': '', spellcheck: 'false' });
   search.value = state.query;

@@ -28,6 +28,26 @@ function marked(text: string, words: string[]): Node[] {
   return text.split(new RegExp(`(${wanted.join('|')})`, 'gi')).map((part, i) => (i % 2 ? h('mark', {}, part) : document.createTextNode(part)));
 }
 
+/** The readable messages in the server's `answer`, with the conversation each
+ * belongs to. */
+function plainFinds(chat: Chat, answer: readonly Message[]): { name: string; line: Line }[] {
+  const found = answer.filter((m) => m.command === 'PRIVMSG' || m.command === 'NOTICE').reverse();
+  return found.flatMap((m) => {
+    const [line] = chat.historyLines([m]);
+    // (Of an encrypted one the server only knows the stand-in.)
+    if (!line || line.crypt) return [];
+    // The conversation a private message belongs to is its other side.
+    const target = m.params[0] ?? '';
+    return [{ name: chat.client.isChannel(target) || line.self ? target : line.nick, line }];
+  });
+}
+
+function foundText(count: number): string {
+  if (!count) return t('search.none');
+  if (count >= SEARCH_LIMIT) return t('search.many', { count });
+  return t(count === 1 ? 'search.one' : 'search.count', { count });
+}
+
 export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = ''): void {
   const { client } = chat;
   const input = h('input', { type: 'search', id: 'search-text', autocomplete: 'off', spellcheck: 'false', value: initial, 'aria-describedby': 'search-help', autofocus: true });
@@ -89,24 +109,35 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       list.querySelector('.found')?.scrollIntoView({ block: 'center' });
     };
 
+    /** Get ready for a new search. Returns whether there is one to do. */
+    const begin = (nothing: boolean): boolean => {
+      context.hidden = more.hidden = true;
+      results.hidden = false;
+      if (nothing) results.replaceChildren();
+      const offline = client.state.peek() !== 'connected';
+      status.textContent = nothing ? '' : t(offline ? 'upgrade.offline' : 'search.loading');
+      return !nothing && !offline;
+    };
+
+    const show = (found: readonly { name: string; line: Line }[], words: string[]) => {
+      const rows = found.map(({ name, line }) => {
+        const item = row(name, line, words, () => {
+          if (!jump(chat.find(name), line)) void showContext(name, line);
+        });
+        item.dataset.msgid = line.msgid ?? '';
+        return item;
+      });
+      results.replaceChildren(...rows);
+      status.textContent = foundText(rows.length);
+    };
+
     /** `remote`: ask the server also for words that may stand in encrypted
      * messages. */
     const search = async (remote = false) => {
       const query = parseSearch(input.value);
       const mine = ++run;
-      context.hidden = more.hidden = true;
-      results.hidden = false;
-      if (!query.text && !query.from) {
-        results.replaceChildren();
-        status.textContent = '';
-        return;
-      }
-      if (client.state.peek() !== 'connected') {
-        status.textContent = t('upgrade.offline');
-        return;
-      }
+      if (!begin(!query.text && !query.from)) return;
       if (!query.in && here.peek()) query.in = active.name.peek();
-      status.textContent = t('search.loading');
       const where = query.in ? chat.conversation(query.in) : undefined;
       // What one looks for tells what encrypted messages are about.
       const spared = !remote && !!query.text && searchAvailable(client) && chat.encryption.secrets(where);
@@ -124,27 +155,9 @@ export function openSearch(chat: Chat, active: Buffer, owner: Scope, initial = '
       // What was encrypted is only found here.
       const secret = await chat.encryption.search(words, query.from, where, SEARCH_LIMIT);
       if (mine !== run || !scope.alive) return;
-      const found = answer.filter((m) => m.command === 'PRIVMSG' || m.command === 'NOTICE').reverse();
-      const show = (name: string, line: Line) => {
-        const item = row(name, line, words, () => {
-          if (!jump(chat.find(name), line)) void showContext(name, line);
-        });
-        item.dataset.msgid = line.msgid ?? '';
-        return { time: line.time, item };
-      };
-      const plain = found.flatMap((m) => {
-        const [line] = chat.historyLines([m]);
-        // (Of an encrypted one the server only knows the stand-in.)
-        if (!line || line.crypt) return [];
-        // The conversation a private message belongs to is its other side.
-        const target = m.params[0] ?? '';
-        const name = client.isChannel(target) || line.self ? target : line.nick;
-        return [show(name, line)];
-      });
-      const rows = [...plain, ...secret.map(({ name, kept }) => show(name, chat.keptLine(kept)))].sort((a, b) => b.time - a.time).slice(0, SEARCH_LIMIT).map(({ item }) => item);
-      results.replaceChildren(...rows);
+      const all = [...plainFinds(chat, answer), ...secret.map(({ name, kept }) => ({ name, line: chat.keptLine(kept) }))];
+      show(all.sort((a, b) => b.line.time - a.line.time).slice(0, SEARCH_LIMIT), words);
       more.hidden = !spared;
-      status.textContent = !rows.length ? t('search.none') : rows.length >= SEARCH_LIMIT ? t('search.many', { count: rows.length }) : t(rows.length === 1 ? 'search.one' : 'search.count', { count: rows.length });
     };
 
     const form = h(

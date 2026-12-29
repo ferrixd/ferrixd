@@ -25,6 +25,24 @@ export function readableOn(color: string): string {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#000000' : '#ffffff';
 }
 
+/** Put the picture at `url` in the place of `letters`, which stay if there is
+ * none, or it is not the `current` one any more once it is decrypted. */
+function showPicture(el: HTMLElement, letters: HTMLElement, url: string, current: () => boolean): void {
+  const show = (attrs: { src: string; loading?: 'lazy'; referrerpolicy?: string }) => {
+    const img = h('img', { ...attrs, alt: '', decoding: 'async' });
+    img.addEventListener('error', () => img.replaceWith(letters));
+    el.replaceChildren(img);
+  };
+  const encrypted = parseEncryptedLink(url);
+  if (!encrypted) return show({ src: url, loading: 'lazy', referrerpolicy: 'no-referrer' });
+  // An end-to-end encrypted upload: initials until it is decrypted.
+  openEncrypted(encrypted)
+    .then((file) => {
+      if (current() && file.blob.type.startsWith('image/')) show({ src: file.objectUrl });
+    })
+    .catch(() => undefined);
+}
+
 /** An avatar for `nick`: its picture, or initials on its colour. */
 export function avatar(scope: Scope, chat: Chat, nick: string | (() => string), size: 'xs' | 'sm' | 'md' | 'lg' | 'xl' = 'md'): HTMLElement {
   const nickOf = typeof nick === 'function' ? nick : () => nick;
@@ -49,25 +67,8 @@ export function avatar(scope: Scope, chat: Chat, nick: string | (() => string), 
       el.style.setProperty('--on-avatar', readableOn(profile.color));
     }
     const letters = h('span', { class: 'initials' }, initials(profile['display-name'] || name));
-    const encrypted = url ? parseEncryptedLink(url) : null;
-    if (encrypted) {
-      // An end-to-end encrypted upload: initials until it is decrypted.
-      el.replaceChildren(letters);
-      openEncrypted(encrypted)
-        .then((file) => {
-          if (shown !== key || !file.blob.type.startsWith('image/')) return;
-          const img = h('img', { src: file.objectUrl, alt: '', decoding: 'async' });
-          img.addEventListener('error', () => img.replaceWith(letters));
-          el.replaceChildren(img);
-        })
-        .catch(() => undefined);
-    } else if (url) {
-      const img = h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer', decoding: 'async' });
-      img.addEventListener('error', () => img.replaceWith(letters));
-      el.replaceChildren(img);
-    } else {
-      el.replaceChildren(letters);
-    }
+    el.replaceChildren(letters);
+    if (url) showPicture(el, letters, url, () => shown === key);
   });
   return el;
 }
@@ -243,6 +244,37 @@ function saveToast(chat: Chat, results: SaveResult[]): void {
   else chat.toast(t('profile.saved'));
 }
 
+/** The field for `key` with its `value`. */
+function profileField(key: Exclude<ProfileKey, 'avatar'>, id: string, value: string | undefined): HTMLInputElement | HTMLTextAreaElement {
+  const maxlength = PROFILE_LIMITS[key];
+  if (key === 'bio') {
+    const input = h('textarea', { id, rows: 3, maxlength });
+    input.value = value ?? '';
+    return input;
+  }
+  if (key === 'color') return h('input', { id, type: 'color', value: value ?? '#6d5dfc' });
+  const more: Partial<Record<ProfileKey, Record<string, string>>> = {
+    'display-name': { autocomplete: 'name' },
+    timezone: { list: 'tz-list', placeholder: Intl.DateTimeFormat().resolvedOptions().timeZone },
+    homepage: { placeholder: 'https://' },
+    pronouns: { placeholder: t('profile.pronounsHint') },
+  };
+  const input = h('input', { id, value: value ?? '', maxlength, autocomplete: 'off' });
+  for (const [name, text] of Object.entries(more[key] ?? {})) input.setAttribute(name, text);
+  return input;
+}
+
+function timezones(): HTMLElement {
+  const zones = h('datalist', { id: 'tz-list' });
+  try {
+    const list = (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.('timeZone') ?? [];
+    for (const zone of list) zones.append(h('option', { value: zone }));
+  } catch {
+    /* older browsers */
+  }
+  return zones;
+}
+
 /** The profile editor (settings). */
 export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => UploadTarget | null): HTMLElement {
   const profiles = chat.profiles;
@@ -315,21 +347,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
   const grid = h('div', { class: 'profile-grid' });
   for (const key of PROFILE_KEYS) {
     if (key === 'avatar') continue;
-    let input: HTMLInputElement | HTMLTextAreaElement;
-    if (key === 'bio') {
-      input = h('textarea', { id: id(key), rows: 3, maxlength: PROFILE_LIMITS[key] });
-      input.value = current[key] ?? '';
-    } else if (key === 'color') {
-      input = h('input', { id: id(key), type: 'color', value: current.color ?? '#6d5dfc' });
-    } else {
-      input = h('input', { id: id(key), value: current[key] ?? '', maxlength: PROFILE_LIMITS[key], autocomplete: key === 'display-name' ? 'name' : 'off' });
-    }
-    if (key === 'timezone') {
-      input.setAttribute('list', 'tz-list');
-      input.setAttribute('placeholder', Intl.DateTimeFormat().resolvedOptions().timeZone);
-    }
-    if (key === 'homepage') input.setAttribute('placeholder', 'https://');
-    if (key === 'pronouns') input.setAttribute('placeholder', t('profile.pronounsHint'));
+    const input = profileField(key, id(key), current[key]);
     inputs.set(key, input);
     input.addEventListener('input', () => {
       // Picking a colour replaces a pending reset.
@@ -354,13 +372,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
       ),
     );
   }
-  const zones = h('datalist', { id: 'tz-list' });
-  try {
-    const list = (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.('timeZone') ?? [];
-    for (const zone of list) zones.append(h('option', { value: zone }));
-  } catch {
-    /* older browsers */
-  }
+  const zones = timezones();
   section.append(grid, zones);
 
   const save = h('button', {

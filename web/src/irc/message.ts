@@ -73,45 +73,51 @@ export function parseSource(raw: string): Source {
   return source;
 }
 
-/** Parse one line (without CRLF). Returns `null` for an empty line. */
-export function parse(line: string): Message | null {
-  let rest = line.replace(/[\r\n]+$/, '');
+function parseTags(raw: string): Tags {
   const tags: Tags = {};
-  if (rest.startsWith('@')) {
-    const space = rest.indexOf(' ');
-    if (space === -1) return null;
-    for (const part of rest.slice(1, space).split(';')) {
-      if (!part) continue;
-      const eq = part.indexOf('=');
-      if (eq === -1) tags[part] = '';
-      else tags[part.slice(0, eq)] = unescapeTagValue(part.slice(eq + 1));
-    }
-    rest = rest.slice(space + 1).trimStart();
+  for (const part of raw.split(';')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    if (eq === -1) tags[part] = '';
+    else tags[part.slice(0, eq)] = unescapeTagValue(part.slice(eq + 1));
   }
-  let source: Source | undefined;
-  if (rest.startsWith(':')) {
-    const space = rest.indexOf(' ');
-    if (space === -1) return null;
-    source = parseSource(rest.slice(1, space));
-    rest = rest.slice(space + 1).trimStart();
-  }
-  const params: string[] = [];
-  let command = '';
+  return tags;
+}
+
+/** The command and its parameters. */
+function parseWords(line: string): string[] {
+  const words: string[] = [];
+  let rest = line.startsWith(' ') ? line.trimStart() : line;
   while (rest.length > 0) {
-    if (rest.startsWith(':') && command) {
-      params.push(rest.slice(1));
+    if (rest.startsWith(':') && words.length) {
+      words.push(rest.slice(1));
       break;
     }
     const space = rest.indexOf(' ');
-    const word = space === -1 ? rest : rest.slice(0, space);
-    if (!command) command = word.toUpperCase();
-    else params.push(word);
+    words.push(space === -1 ? rest : rest.slice(0, space));
     rest = space === -1 ? '' : rest.slice(space + 1).trimStart();
   }
+  return words;
+}
+
+/** Parse one line (without CRLF). Returns `null` for an empty line. */
+export function parse(line: string): Message | null {
+  let rest = line.replace(/[\r\n]+$/, '');
+  /** The first word, without the character that marks it. */
+  const prefix = (mark: string): string | null | undefined => {
+    if (!rest.startsWith(mark)) return undefined;
+    const space = rest.indexOf(' ');
+    if (space === -1) return null;
+    const word = rest.slice(1, space);
+    rest = rest.slice(space + 1).trimStart();
+    return word;
+  };
+  const tags = prefix('@');
+  const source = tags === null ? null : prefix(':');
+  if (source === null) return null;
+  const [command = '', ...params] = parseWords(rest);
   if (!command) return null;
-  const message: Message = { tags, command, params };
-  if (source) message.source = source;
-  return message;
+  return { tags: parseTags(tags ?? ''), command: command.toUpperCase(), params, ...(source === undefined ? {} : { source: parseSource(source) }) };
 }
 
 /** Serialise a message. The last parameter becomes a trailing one when it

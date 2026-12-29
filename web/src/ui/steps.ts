@@ -24,7 +24,7 @@ export function stepsOf(scope: Scope, chat: Chat, buffer: Buffer, line: Line): H
     }
     // Only the newest workflows are kept.
     const keys = new Set(flows.map((f) => f.peek().key));
-    for (const [key, { own }] of [...shown]) {
+    for (const [key, { own }] of shown) {
       if (keys.has(key)) continue;
       own.dispose();
       shown.delete(key);
@@ -33,6 +33,14 @@ export function stepsOf(scope: Scope, chat: Chat, buffer: Buffer, line: Line): H
     all.hidden = !flows.length;
   });
   return all;
+}
+
+/** The name of a workflow, how many steps it has, and how far it is. */
+function aboutText(w: Workflow, waits: boolean): string {
+  const count = w.steps.length;
+  const steps = count ? t(count === 1 ? 'steps.one' : 'steps.count', { count }) : '';
+  const state = w.by ? t('steps.cancelledBy', { nick: w.by }) : t(`steps.state.${w.state}`);
+  return [w.name, steps, waits ? t('steps.waits') : state].filter(Boolean).join(' · ');
 }
 
 function workflow(scope: Scope, chat: Chat, buffer: Buffer, line: Line, flow: Signal<Workflow>): HTMLElement {
@@ -84,8 +92,7 @@ function workflow(scope: Scope, chat: Chat, buffer: Buffer, line: Line, flow: Si
     const asker = buffer.kind === 'query' || (line.self && !line.work);
     const mayTell = !over && (asker || chat.operates(buffer));
     const waits = !over && w.steps.some((s) => s.state === 'pending-approval');
-    const state = waits ? t('steps.waits') : w.by ? t('steps.cancelledBy', { nick: w.by }) : t(`steps.state.${w.state}`);
-    about.textContent = [w.name, w.steps.length ? t(w.steps.length === 1 ? 'steps.one' : 'steps.count', { count: w.steps.length }) : '', state].filter(Boolean).join(' · ');
+    about.textContent = aboutText(w, waits);
     details.className = `workflow ${waits ? 'waits' : w.state}`;
     list.replaceChildren(...w.steps.map((s) => row(s, mayTell)));
     stop.hidden = !mayTell || !interactive;
