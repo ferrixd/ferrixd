@@ -614,6 +614,21 @@ describe('what is encrypted stays so', () => {
     expect(out()).toEqual([]);
   });
 
+  test('the echo of the last message does not open a channel again', async () => {
+    const network = new Network();
+    const { chat, feed } = await setup(network);
+    feed(':me!u@h JOIN #open');
+    chat.part(chat.find('#open')!);
+    feed('@msgid=late;account=me :me!u@h PRIVMSG #open :bye all', ':bob!u@h PRIVMSG #open :bye', '@+typing=active :bob!u@h TAGMSG #open');
+    expect(chat.find('#open')).toBeUndefined();
+    feed(':me!u@h PART #open', ':me!u@h JOIN #open', ':bob!u@h PRIVMSG #open :back?');
+    expect(chat.find('#open')!.lines.value.map((l) => l.text)).toContain('back?');
+    // Also if it is joined again before that is confirmed.
+    chat.part(chat.find('#open')!);
+    feed(':me!u@h JOIN #open', ':bob!u@h PRIVMSG #open :again?');
+    expect(chat.find('#open')!.lines.value.map((l) => l.text)).toContain('again?');
+  });
+
   test('leaving does not wait for ever', async () => {
     const network = new Network();
     const { chat, feed, out } = await setup(network);

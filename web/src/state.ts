@@ -451,6 +451,10 @@ export class Chat {
   private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
   /** Until nothing said there waits any more (see `onceDecided`). */
   private readonly deciding = new WeakMap<Buffer, Promise<void>>();
+  /** Closed channels until the server confirms that I left them: what still
+   * comes from there, like the echo of my last message, does not open them
+   * again. */
+  private readonly parting = new Map<string, Buffer>();
   /** Channels to leave once what was written there has gone out. */
   private readonly leaving = new WeakMap<Buffer, object>();
   /** Reactions that wait until it is known whether they are encrypted. */
@@ -626,6 +630,7 @@ export class Chat {
     if (!buf) {
       buf = new Buffer(name, kind);
       this.byKey.set(key, buf);
+      this.parting.delete(key);
       this.buffers.value = sortBuffers([...this.buffers.peek(), buf]);
       if (kind === 'query' && this.queries) {
         this.queries.closed.delete(key);
@@ -714,7 +719,7 @@ export class Chat {
   private targetBuffer(msg: Message): Buffer {
     const target = this.wholeChannel(msg.params[0] ?? '*');
     const from = msg.source?.name ?? '*';
-    if (this.client.isChannel(target)) return this.buffer(target, 'channel');
+    if (this.client.isChannel(target)) return this.parting.get(this.key(target)) ?? this.buffer(target, 'channel');
     if (target.startsWith('$') || !msg.source?.user || target === '*') return this.server;
     return this.me(from) ? this.buffer(target, 'query') : this.buffer(from, 'query');
   }
@@ -1360,6 +1365,7 @@ export class Chat {
   /** Somebody left a channel or was removed from it, maybe me. */
   private left(msg: Message): void {
     const [channel = '', ...more] = msg.params;
+    if (this.me(msg.command === 'KICK' ? more[0] : msg.source?.name)) this.parting.delete(this.key(channel));
     const buffer = this.find(channel);
     if (!buffer) return;
     const by = msg.source?.name ?? '';
@@ -1998,7 +2004,8 @@ export class Chat {
 
   private leave(buffer: Buffer, reason: string): void {
     if (buffer.kind === 'channel' && buffer.joined.peek()) {
-      this.client.send('PART', reason ? [buffer.name.peek(), reason] : [buffer.name.peek()]);
+      const sent = this.client.send('PART', reason ? [buffer.name.peek(), reason] : [buffer.name.peek()]);
+      if (sent) this.parting.set(this.key(buffer.name.peek()), buffer);
     }
     this.remove(buffer.name.peek());
     this.joining.delete(this.key(buffer.name.peek()));
