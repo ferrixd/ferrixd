@@ -1943,6 +1943,7 @@ export class Chat {
     // Restored from the last visit: its messages are loaded when needed.
     if (buffer.kind === 'query' && !buffer.lines.peek().length && !buffer.historyDone.peek() && !buffer.loadingHistory.peek()) this.requestHistory(buffer);
     this.markRead(buffer);
+    this.leaving.delete(buffer);
     this.look(buffer);
   }
 
@@ -2041,6 +2042,11 @@ export class Chat {
       buffer.outgoing.value = [...buffer.outgoing.peek(), message];
       const goOn = () => {
         if (!waits()) return;
+        // (Nothing more is learnt about a channel that was closed.)
+        if (buffer.kind === 'channel' && !this.buffers.peek().includes(buffer) && this.encryption.decide(buffer) !== 'seal') {
+          this.outgoingFailed(buffer, id, t('crypt.undecided'));
+          return;
+        }
         this.discard(buffer, id);
         const last = this.nextOutgoing;
         try {

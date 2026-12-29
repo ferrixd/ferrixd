@@ -527,19 +527,34 @@ describe('what is encrypted stays so', () => {
   test('who comes back or writes before a channel is left stays there', async () => {
     const network = new Network();
     const { chat, feed, sent } = await setup(network);
-    const names = ['#join', '#write'];
+    const names = ['#join', '#write', '#open'];
     feed(...names.map((name) => `:me!u@h JOIN ${name}`));
     for (const name of names) {
       const buffer = chat.find(name)!;
       chat.say(buffer, 'one');
       chat.part(buffer);
       if (name === '#join') chat.join(name);
+      else if (name === '#open') chat.select(name);
       else chat.say(buffer, 'two');
     }
-    await vi.waitFor(() => expect(sent.filter((l) => l.includes('PRIVMSG'))).toHaveLength(3));
+    await vi.waitFor(() => expect(sent.filter((l) => l.includes('PRIVMSG'))).toHaveLength(4));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(sent.filter((l) => l.includes('PART'))).toEqual([]);
     expect(names.every((name) => chat.find(name))).toBe(true);
+  });
+
+  test('nor does anything go out readable once a channel is closed', async () => {
+    const network = new Network();
+    const { chat, feed, out } = await setup(network, { modes: { '#secret': 'hidden' } });
+    feed(':me!u@h JOIN #secret');
+    const secret = chat.find('#secret')!;
+    chat.toasts.value = [];
+    chat.say(secret, 'top secret');
+    feed(':op!u@h KICK #secret me');
+    chat.part(secret);
+    expect(chat.find('#secret')).toBeUndefined();
+    await vi.waitFor(() => expect(chat.toasts.value.at(-1)?.text).toContain('did not say'));
+    expect(out()).toEqual([]);
   });
 
   test('leaving does not wait for ever', async () => {
