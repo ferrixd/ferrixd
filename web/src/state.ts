@@ -1987,7 +1987,10 @@ export class Chat {
         this.discard(buffer, id);
         this.say(buffer, text, replyTo, extraTags, unsent, action);
       };
-      void this.encryption.decided(buffer).then(goOn, (err: Error) => this.outgoingFailed(buffer, id, err.message));
+      void this.encryption.decided(buffer).then(goOn, (err: Error) => {
+        if (this.client.state.peek() === 'connected') this.outgoingFailed(buffer, id, err.message);
+        else if (buffer.outgoing.peek().some((o) => o.id === id)) this.notSent(buffer, message, unsent);
+      });
       return;
     }
     const seal = how === 'seal';
@@ -2006,8 +2009,7 @@ export class Chat {
         this.outgoingUnconfirmed(buffer, id);
         return;
       }
-      this.discard(buffer, id);
-      if (unsent?.() === false) buffer.outgoing.value = [...buffer.outgoing.peek(), { ...message, missing: parts, state: 'failed', reason: t('chat.notSent') }];
+      this.notSent(buffer, { ...message, missing: parts }, unsent);
     };
     // The wait for the answer starts when the last line has gone out, not
     // while it waits for the send bucket.
@@ -2046,6 +2048,12 @@ export class Chat {
     if (this.typingIn === buffer) this.sendTyping(buffer, 'done');
     this.typingIn = null;
     if (!this.client.has('echo-message')) this.deliver(buffer, this.ownLine(text, action, replyTo, decodeVoice(extraTags[VOICE_TAG])));
+  }
+
+  /** Nothing of `message` could go out: `unsent` takes it back, or it stays. */
+  private notSent(buffer: Buffer, message: Outgoing, unsent?: () => boolean | void): void {
+    this.discard(buffer, message.id);
+    if (unsent?.() === false) buffer.outgoing.value = [...buffer.outgoing.peek(), { ...message, state: 'failed', reason: t('chat.notSent') }];
   }
 
   /** Encrypt `message` piece by piece, and `send` each. */
@@ -2141,7 +2149,7 @@ export class Chat {
     if (this.encryption.decide(buffer) === 'ask') {
       void this.encryption.decided(buffer).then(
         () => this.react(buffer, msgid, emoji),
-        (err: Error) => this.toast(err.message, 'error'),
+        (err: Error) => this.toast(this.client.state.peek() === 'connected' ? err.message : t('chat.notSent'), 'error'),
       );
       return;
     }

@@ -400,7 +400,8 @@ export class Encryption {
 
   /** `buffer` is shown: find out whether it is encrypted. */
   look(buffer: Buffer): void {
-    if (this.modesMissing(buffer)) void this.learnModes(buffer).catch(() => undefined);
+    // (Of a channel one is not in, there may be no answer but an error.)
+    if (buffer.joined.peek() && this.modesMissing(buffer)) void this.learnModes(buffer).catch(() => undefined);
   }
 
   private modesMissing(buffer: Buffer): boolean {

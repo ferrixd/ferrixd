@@ -5061,6 +5061,30 @@ async fn a_bot_killed_from_outside_comes_back_to_all_of_its_channels() {
     }
 }
 
+/// It was brought into a channel that ended while it was away. It does not
+/// make a new one of that name, nor go to the one somebody else made.
+#[tokio::test]
+async fn a_killed_bot_does_not_come_back_to_a_channel_that_ended() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13546, "op", BOT_LISTS, &["#pub", "#public"]).await;
+    for name in ["#pub", "#public"] {
+        op.send(&format!("CHANNEL {name} BOT ADD helper")).await;
+        op.expect("BOT_ADDED").await;
+    }
+    let bot = ctx.server.find_client("helper").unwrap();
+    let uid = ctx.server.local_uid(bot.id);
+    ctx.server.kill_by_uid(&uid, "from far away");
+    reply(&mut op, "PART #pub,#public").await;
+    assert!(ctx.server.find_channel("#pub").is_none());
+    reply(&mut op, "JOIN #public").await;
+    helper_is_back(&ctx, Some(bot.id)).await;
+    // (It joins `#help` last.)
+    let bot = ctx.server.find_client("helper").unwrap();
+    assert_eq!(bot.data.lock().channels.len(), 1);
+    assert!(ctx.server.find_channel("#pub").is_none());
+}
+
 #[tokio::test]
 async fn a_bot_is_fetched_only_for_who_still_may() {
     let ctx = test_context_with_oper("admin", pw("secret"));

@@ -273,7 +273,8 @@ struct End {
     registered: bool,
     nick: String,
     reason: String,
-    /// The channels it was in.
+    /// The channels it was in by itself. (Those it was brought into are
+    /// known, as long as they are the same: see [`crate::botlist`].)
     channels: Vec<String>,
 }
 
@@ -418,18 +419,30 @@ async fn bot_task(
         registered: true,
         nick,
         reason,
-        channels: channels.into_values().collect(),
+        channels: channels
+            .into_values()
+            .filter(|c| !c.brought)
+            .map(|c| c.name)
+            .collect(),
     }
 }
 
-/// Note the `channels` the bot is in (folded, with their names), or was in when
+/// A channel the bot is in.
+struct Joined {
+    name: String,
+    /// It was brought there. If the channel ends while the bot is away, that
+    /// is over: the bot does not make a new one of that name.
+    brought: bool,
+}
+
+/// Note the `channels` the bot is in (by folded name), or was in when
 /// it was disconnected. Where it left or was kicked since the last time, it
 /// does not go again by itself.
 fn note_channels(
     server: &Server,
     plugin: &str,
     entry: &ClientEntry,
-    channels: &mut HashMap<String, String>,
+    channels: &mut HashMap<String, Joined>,
 ) {
     let now = {
         let d = entry.data.lock();
@@ -443,11 +456,14 @@ fn note_channels(
         there
     });
     for folded in now {
-        channels.entry(folded).or_insert_with_key(|folded| {
-            server
+        let brought = server.bot_lists.was_brought_into(plugin, &folded);
+        let channel = channels.entry(folded).or_insert_with_key(|folded| Joined {
+            name: server
                 .find_channel(folded)
-                .map_or_else(|| folded.clone(), |c| c.data.lock().name.clone())
+                .map_or_else(|| folded.clone(), |c| c.data.lock().name.clone()),
+            brought,
         });
+        channel.brought |= brought;
     }
 }
 

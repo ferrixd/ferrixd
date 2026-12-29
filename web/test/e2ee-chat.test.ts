@@ -363,6 +363,36 @@ describe('what is encrypted stays so', () => {
     expect(out()[4]).toContain(`${MESSAGE_TAG}=1:`);
   });
 
+  test('but without a connection, the text is given back as always', async () => {
+    const network = new Network();
+    const { chat, feed, out, sent, server } = await setup(network, { modes: { '#open': '+nt' } });
+    feed(':me!u@h JOIN #open', ':srv 353 me = #open :@me', ':srv 366 me #open :End');
+    const open = chat.find('#open')!;
+    await chat.encryption.decided(open);
+    const client = chat.client as unknown as { ws: { readyState: number } | null; closeListeners: Set<() => void> };
+    const socket = client.ws;
+    client.ws = null;
+    chat.client.state.value = 'connecting';
+    for (const fn of client.closeListeners) fn();
+    const unsent = vi.fn();
+    chat.say(open, 'hello', undefined, {}, unsent);
+    await vi.waitFor(() => expect(unsent).toHaveBeenCalledOnce());
+    expect(open.outgoing.value).toEqual([]);
+    chat.say(open, 'again', undefined, {}, () => false);
+    await vi.waitFor(() => expect(open.outgoing.value).toMatchObject([{ text: 'again', state: 'failed', reason: 'Not sent: the connection to the server is gone.' }]));
+    expect(out()).toEqual([]);
+
+    // Nor is the server asked about channels one is not in.
+    client.ws = socket;
+    chat.client.state.value = 'connected';
+    server.modes['#open'] = null;
+    feed(':op!u@h KICK #open me');
+    sent.length = 0;
+    chat.select(open.name.value);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(sent.filter((l) => l.includes('MODE'))).toEqual([]);
+  });
+
   test('when the server does not say who somebody is', async () => {
     const network = new Network();
     await device(network, 'alice2');
