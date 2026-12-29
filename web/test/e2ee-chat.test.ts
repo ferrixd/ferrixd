@@ -450,9 +450,59 @@ describe('what is encrypted stays so', () => {
     chat.toasts.value = [];
     chat.say(query(chat, 'bob'), 'hello');
     chat.part(chat.find('bob')!);
-    await vi.waitFor(() => expect(chat.find('bob')).toBeUndefined());
-    expect(chat.toasts.value.map((toast) => toast.text)).toEqual([expect.stringContaining('did not say')]);
+    // It closes at once, and what bob writes then opens it anew.
+    expect(chat.find('bob')).toBeUndefined();
+    await vi.waitFor(() => expect(chat.toasts.value.map((toast) => toast.text)).toEqual([expect.stringContaining('did not say')]));
     expect(out()).toEqual([]);
+  });
+
+  test('what was written as an encrypted message is not sent as another one later', async () => {
+    const network = new Network();
+    const { chat, feed, out } = await setup(network);
+    feed(':me!u@h JOIN #room', '@msgid=x :bob!u@h PRIVMSG #room :hello');
+    const room = chat.find('#room')!;
+    await chat.encryption.decided(room);
+    let read = (): void => undefined;
+    void chat.encryption.whileReading(room, new Promise<void>((resolve) => (read = resolve)));
+    chat.say(room, 'open');
+    await chat.encryption.turn(room, true);
+    chat.say(room, 'top secret');
+    chat.react(room, 'x', '👍');
+    await chat.encryption.turn(room, false);
+    read();
+    await vi.waitFor(() => expect(out()).toHaveLength(3));
+    expect(out()[0]).toMatch(/PRIVMSG #room :?open$/);
+    for (const line of out().slice(1)) expect(line).toContain(`${MESSAGE_TAG}=1:`);
+  });
+
+  test('one that cannot be sent at all does not hold up the others, or the channel', async () => {
+    const network = new Network();
+    const { chat, feed, out } = await setup(network);
+    feed(':me!u@h JOIN #room');
+    const room = chat.find('#room')!;
+    chat.say(room, 'a\0b');
+    chat.say(room, 'fine');
+    await vi.waitFor(() => expect(out()).toEqual([expect.stringMatching(/PRIVMSG #room :?fine$/)]));
+    expect(room.outgoing.value.filter((o) => o.state === 'failed').map((o) => o.text)).toEqual(['a\0b']);
+    chat.part(room);
+    await vi.waitFor(() => expect(chat.find('#room')).toBeUndefined());
+  });
+
+  test('a question that got lost with the connection is asked again', async () => {
+    const network = new Network();
+    const { chat, out, server } = await setup(network, { silent: true });
+    const client = chat.client as unknown as { closeListeners: Set<() => void> };
+    const request = chat.client.request.bind(chat.client);
+    vi.spyOn(chat.client, 'request').mockImplementationOnce(async () => {
+      await Promise.resolve();
+      for (const fn of client.closeListeners) fn();
+      server.silent = false;
+      return [];
+    }).mockImplementation(request);
+    const bob = query(chat, 'bob');
+    chat.say(bob, 'hello');
+    await vi.waitFor(() => expect(out()).toHaveLength(1));
+    expect(bob.outgoing.value.some((o) => o.state === 'failed')).toBe(false);
   });
 
   test('what waits goes out in its order, reactions too, and before one leaves', async () => {

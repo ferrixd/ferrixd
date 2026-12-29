@@ -490,6 +490,8 @@ export class Encryption {
     let lookup = this.lookups.get(nick);
     if (!lookup) {
       lookup = this.client.request('WHOIS', [buffer.name.peek()], {}, { quiet: true, timeoutMs: 8000 }).then(async (answer) => {
+        // (Asked on a connection that is gone.)
+        if (this.lookups.get(nick) !== lookup) return this.settle(buffer);
         let account = answer.find((m) => m.command === '330')?.params[2];
         // (No answer is not the same as nobody.)
         if (!answer.some((m) => ['311', '318', '401'].includes(m.command))) throw new Unsendable(t('crypt.undecided'));
