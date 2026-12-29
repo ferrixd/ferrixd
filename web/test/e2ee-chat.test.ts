@@ -586,6 +586,34 @@ describe('what is encrypted stays so', () => {
     expect(out().join()).not.toContain('top secret');
   });
 
+  test('who was looked up without encryption is looked up again with it', async () => {
+    const network = new Network();
+    await device(network, 'carol');
+    const { chat, feed, out } = await setup(network);
+    const memory = chat.encryption as unknown as { memory(): { places: Record<string, true> }; remember(m: unknown): void };
+    memory.remember({ ...memory.memory(), places: { [placeKey(dmPlace('me', 'alice'))]: true } });
+    const carol = query(chat, 'carol');
+    feed(':srv 005 me ferrix.chat/E2EE=off :are supported');
+    chat.say(carol, 'open');
+    await vi.waitFor(() => expect(out()).toHaveLength(1));
+    feed(':srv 005 me ferrix.chat/E2EE=optional :are supported');
+    await vi.waitFor(() => expect(chat.encryption.available(carol)).toBe(true));
+    expect(chat.encryption.decide(carol)).toBe('ask');
+    await chat.encryption.decided(carol);
+    expect(chat.encryption.peerOf(carol)).toBe('carol');
+  });
+
+  test('an engine that has not started yet does not mean that somebody has no keys', async () => {
+    const network = new Network();
+    await device(network, 'carol');
+    const { chat, out } = await setup(network);
+    (chat.encryption as unknown as { running: () => Promise<null> }).running = () => Promise.resolve(null);
+    const carol = query(chat, 'carol');
+    chat.say(carol, 'hello');
+    await vi.waitFor(() => expect(carol.outgoing.value[0]?.state).toBe('failed'));
+    expect(out()).toEqual([]);
+  });
+
   test('leaving does not wait for ever', async () => {
     const network = new Network();
     const { chat, feed, out } = await setup(network);

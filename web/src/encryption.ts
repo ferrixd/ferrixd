@@ -118,6 +118,9 @@ export class Encryption {
   private account = '';
   private readonly lookups = new Map<string, Promise<string | undefined>>();
   private readonly looked = new Map<string, string | undefined>();
+  /** Who was looked up while there was no encryption here: whether they have
+   * keys was not asked. */
+  private readonly keysUnasked = new Set<string>();
   /** Channels whose modes are known on this connection. A JOIN does not tell
    * them, and one says that the server takes nothing but encrypted messages. */
   private modesKnown = new WeakMap<Buffer, { at: number; outside: boolean }>();
@@ -149,6 +152,7 @@ export class Encryption {
     client.onClose(() => {
       this.lookups.clear();
       this.looked.clear();
+      this.keysUnasked.clear();
       this.modesKnown = new WeakMap();
       this.modesAsked = new WeakMap();
     });
@@ -472,8 +476,13 @@ export class Encryption {
   decide(buffer: Buffer): 'plain' | 'seal' | 'ask' {
     if (this.encrypts(buffer)) return 'seal';
     if (this.undecided(buffer) || this.modesMissing(buffer)) return 'ask';
-    const unknown = buffer.kind === 'query' && this.mayBeSecret(buffer) && !this.peerOf(buffer) && !this.looked.has(this.client.fold(buffer.name.peek()));
+    const unknown = buffer.kind === 'query' && this.mayBeSecret(buffer) && !this.peerOf(buffer) && !this.lookedUp(buffer);
     return unknown ? 'ask' : 'plain';
+  }
+
+  private lookedUp(buffer: Buffer): boolean {
+    const nick = this.client.fold(buffer.name.peek());
+    return this.looked.has(nick) && !(this.keysUnasked.has(nick) && this.available(buffer));
   }
 
   /** Whether a direct conversation can be an encrypted one: here, or because
@@ -500,6 +509,8 @@ export class Encryption {
         if (!answer.some((m) => m.command === '311') && (await this.isAccount(buffer, nick))) account = nick;
         if (this.lookups.get(nick) !== lookup) return this.settle(buffer);
         this.looked.set(nick, account && this.client.fold(account));
+        if (this.available(buffer)) this.keysUnasked.delete(nick);
+        else this.keysUnasked.add(nick);
         this.version.value++;
         return this.peerOf(buffer);
       });
@@ -516,7 +527,12 @@ export class Encryption {
   private async isAccount(buffer: Buffer, nick: string): Promise<boolean> {
     if (this.memory().places[placeKey(dmPlace(this.owner(), nick))] !== undefined) return true;
     // (Turned off since, the server does not know the question.)
-    if (!this.available(buffer) || !(await this.running())) return false;
+    if (!this.available(buffer)) return false;
+    if (!(await this.running())) {
+      // (It is still starting: that says nothing about the other one.)
+      if (this.available(buffer)) throw new Unsendable(t('crypt.undecided'));
+      return false;
+    }
     return !!(await this.loaded?.directory.devices([nick]))?.get(nick)?.length;
   }
 
