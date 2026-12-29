@@ -125,7 +125,8 @@ export async function loadModes(chat: Chat, buffer: Buffer): Promise<boolean> {
   if (!chat.client.has('labeled-response')) return false;
   const answer = await chat.client.request('MODE', [buffer.name.peek()], {}, { quiet: true });
   const [, , letters = '', ...args] = answer.find((m) => m.command === '324')?.params ?? [];
-  if (!letters) return false;
+  // (Who is not in a hidden channel is told nothing else.)
+  if (!letters) return !buffer.joined.peek() && answer.some((m) => /^[45]\d\d$/.test(m.command));
   const valued = (chat.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',').slice(1, 3).join('');
   buffer.modes.value = new Map([...letters.replace('+', '')].map((c) => [c, valued.includes(c) ? (args.shift() ?? '') : ''] as const));
   // Modes that have a name only.

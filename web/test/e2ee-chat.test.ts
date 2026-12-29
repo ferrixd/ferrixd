@@ -56,14 +56,18 @@ async function setup(network: Network, { policy = 'optional', online = { bob: 'b
   let ids = 0;
   // (What a test changes while it runs counts, too.)
   const server = { modes, silent };
-  const timedOut = (msg: Message) => (chat.client as unknown as { pendingLabels: Map<string, (m: Message[]) => void> }).pendingLabels.get(msg.tags.label ?? '')?.([]);
+  const timedOut = (msg: Message): undefined => {
+    (chat.client as unknown as { pendingLabels: Map<string, (m: Message[]) => void> }).pendingLabels.get(msg.tags.label ?? '')?.([]);
+  };
+  const modesOf = (msg: Message, channel: string) => {
+    const set = server.modes[channel];
+    if (set === null) return timedOut(msg);
+    return [set === 'hidden' ? `:srv 403 me ${channel} :No such channel` : `:srv 324 me ${channel} ${set ?? '+nt'}`];
+  };
   serve(fake, (msg: Message) => {
     const [target = '', text = ''] = msg.params;
-    if ((msg.command === 'MODE' && server.modes[target] === null) || (msg.command === 'WHOIS' && server.silent)) {
-      timedOut(msg);
-      return undefined;
-    }
-    if (msg.command === 'MODE' && msg.params.length === 1) return [`:srv 324 me ${target} ${server.modes[target] ?? '+nt'}`];
+    if (msg.command === 'MODE' && msg.params.length === 1) return modesOf(msg, target);
+    if (msg.command === 'WHOIS' && server.silent) return timedOut(msg);
     if (msg.command === 'WHOIS') return [...(online[target] === undefined ? [`:srv 401 me ${target} :No such nick`] : [`:srv 311 me ${target} u h * :x`, ...(online[target] ? [`:srv 330 me ${target} ${online[target]} :is logged in as`] : [])]), `:srv 318 me ${target} :End`];
     if (msg.command === 'PRIVMSG' || msg.command === 'TAGMSG') {
       const tags = Object.entries(msg.tags).filter(([k]) => k !== 'label').map(([k, v]) => `;${k}=${v}`).join('');
@@ -391,6 +395,13 @@ describe('what is encrypted stays so', () => {
     chat.select(open.name.value);
     await new Promise((resolve) => setTimeout(resolve));
     expect(sent.filter((l) => l.includes('MODE'))).toEqual([]);
+    // Nothing is hidden from who writes there from outside: the server is the
+    // one to refuse that.
+    server.modes['#open'] = 'hidden';
+    chat.toasts.value = [];
+    chat.say(open, 'from outside');
+    await vi.waitFor(() => expect(out()).toEqual([expect.stringMatching(/PRIVMSG #open :from outside$/)]));
+    expect(chat.toasts.value).toEqual([]);
   });
 
   test('when the server does not say who somebody is', async () => {

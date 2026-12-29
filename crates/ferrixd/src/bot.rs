@@ -221,6 +221,7 @@ pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
     let plugin = plugin.to_owned();
     let mut config = config.clone();
     let home = config.channels.clone();
+    let mut was_in = HashMap::new();
     tokio::spawn(async move {
         let mut pause = FIRST_RETURN;
         loop {
@@ -232,12 +233,7 @@ pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
                 known.1 = None;
             }
             if end.registered {
-                config.channels.clone_from(&home);
-                for channel in end.channels {
-                    if !config.channels.contains(&channel) {
-                        config.channels.push(channel);
-                    }
-                }
+                was_in = end.channels;
                 tell(&server, &plugin, &end.nick, Some(&end.reason));
             }
             if !config.reconnect || server.is_draining() {
@@ -250,6 +246,15 @@ pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
             pause = (pause * 2).min(LAST_RETURN);
             if server.is_draining() {
                 return;
+            }
+            config.channels.clone_from(&home);
+            for (folded, channel) in &was_in {
+                // If a channel it was brought into has ended meanwhile, that
+                // is over: it does not make a new one of that name.
+                let over = channel.brought && !server.bot_lists.was_brought_into(&plugin, folded);
+                if !over && !home.contains(&channel.name) {
+                    config.channels.push(channel.name.clone());
+                }
             }
             let (tx, rx) = mpsc::channel(64);
             server.bots.handles.insert(plugin.clone(), tx);
@@ -273,9 +278,8 @@ struct End {
     registered: bool,
     nick: String,
     reason: String,
-    /// The channels it was in by itself. (Those it was brought into are
-    /// known, as long as they are the same: see [`crate::botlist`].)
-    channels: Vec<String>,
+    /// The channels it was in, by folded name.
+    channels: HashMap<String, Joined>,
 }
 
 async fn bot_task(
@@ -324,7 +328,7 @@ async fn bot_task(
             registered: false,
             nick: config.nick.clone(),
             reason,
-            channels: Vec::new(),
+            channels: HashMap::new(),
         };
     }
     let nick = entry.nick();
@@ -419,19 +423,14 @@ async fn bot_task(
         registered: true,
         nick,
         reason,
-        channels: channels
-            .into_values()
-            .filter(|c| !c.brought)
-            .map(|c| c.name)
-            .collect(),
+        channels,
     }
 }
 
 /// A channel the bot is in.
 struct Joined {
     name: String,
-    /// It was brought there. If the channel ends while the bot is away, that
-    /// is over: the bot does not make a new one of that name.
+    /// It was brought there (see [`crate::botlist`]).
     brought: bool,
 }
 

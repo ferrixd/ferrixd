@@ -5048,15 +5048,19 @@ async fn a_bot_killed_from_outside_comes_back_to_all_of_its_channels() {
     let mut op = client(&ctx, 13545, "op", BOT_LISTS, &["#Pub"]).await;
     op.send("CHANNEL #pub BOT ADD helper").await;
     op.expect("BOT_ADDED").await;
-    for _ in 0..2 {
+    // Also where it is not offered, by the channel's new name.
+    for name in ["#pub", "#lounge"] {
+        if name == "#lounge" {
+            reply(&mut op, "RENAME #pub #lounge").await;
+        }
         let bot = ctx.server.find_client("helper").unwrap();
         let uid = ctx.server.local_uid(bot.id);
         ctx.server.kill_by_uid(&uid, "from far away");
         assert!(bot.data.lock().channels.is_empty());
         helper_is_back(&ctx, Some(bot.id)).await;
-        assert_eq!(ctx.server.bot_lists.brought_into("weather"), ["#pub"]);
+        assert_eq!(ctx.server.bot_lists.brought_into("weather"), [name]);
         let bot = ctx.server.find_client("helper").unwrap();
-        assert!(bot.data.lock().channels.contains("#pub"));
+        assert!(bot.data.lock().channels.contains(name));
         op.expect("helper!~bot@bot.irc").await;
     }
 }

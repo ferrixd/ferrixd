@@ -852,6 +852,9 @@ export class IrcClient {
     this.noteLiveMetadata(msg);
     this.answerLabel(msg.tags.label, [msg]);
     this.learnUserHost(msg);
+    // (An error is for the caller alone, too.)
+    const quiet = !!msg.tags.label && this.quietLabels.delete(msg.tags.label);
+    if (quiet && /^[45]\d\d$/.test(msg.command)) return;
     switch (msg.command) {
       case 'PING':
         this.send('PONG', msg.params);

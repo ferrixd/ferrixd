@@ -10,6 +10,7 @@
 //! `SKACK`), because an account may log in anywhere. The server cannot read
 //! an entry; it knows who sent it, for which devices, when, and its size.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -194,17 +195,22 @@ impl State {
     }
 
     /// The entry to drop so that `new` has room: the oldest of the sender whose
-    /// entries take the most, with `new` counted.
+    /// entries take the most, with `new` counted (of several, the one with the
+    /// oldest entry, so that linked servers drop the same).
     fn oldest_of_the_biggest(&self, new: &Mail) -> Option<String> {
-        let (_, sent) = self.senders.iter().max_by_key(|(sender, sent)| {
-            let more = if **sender == new.sender {
-                new.content.len()
-            } else {
-                0
-            };
-            sent.bytes + more
-        })?;
-        sent.order.first().map(|(_, id)| id.clone())
+        let (_, Reverse((_, id))) = self
+            .senders
+            .iter()
+            .filter_map(|(sender, sent)| {
+                let more = if *sender == new.sender {
+                    new.content.len()
+                } else {
+                    0
+                };
+                Some((sent.bytes + more, Reverse(sent.order.first()?)))
+            })
+            .max()?;
+        Some(id.clone())
     }
 
     fn store(&mut self, mail: Mail, recipients: Vec<Device>) -> Stored {
@@ -572,6 +578,18 @@ mod tests {
         assert_eq!(state.bytes, 3 * big.len());
         assert_eq!(state.senders.len(), 1);
         assert_eq!(state.senders["mallory"].bytes, state.bytes);
+    }
+
+    #[test]
+    fn of_senders_with_as_much_the_oldest_entry_goes() {
+        let mailbox = Mailbox::default();
+        let part = "A".repeat(MAX_TOTAL / 8);
+        for i in 0..12 {
+            let to = vec![device(&format!("bob/d{i}"))];
+            let stored = mailbox.store(mail(&format!("m{i}"), &format!("u{i}"), i, &part), to);
+            let gone = i.checked_sub(8).map(|old| (format!("m{old}"), None));
+            assert_eq!(stored.dropped, Vec::from_iter(gone));
+        }
     }
 
     #[test]
