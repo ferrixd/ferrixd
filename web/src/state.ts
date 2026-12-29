@@ -1049,7 +1049,7 @@ export class Chat {
     return this.presence.ask(buffer);
   }
 
-  learnModes(buffer: Buffer): Promise<boolean> {
+  learnModes(buffer: Buffer): Promise<boolean | 'outside'> {
     return loadModes(this, buffer, 'errors');
   }
 

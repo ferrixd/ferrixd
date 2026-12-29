@@ -557,6 +557,23 @@ describe('what is encrypted stays so', () => {
     expect(out()).toEqual([]);
   });
 
+  test('who was not let in again after a new connection is told why', async () => {
+    const network = new Network();
+    const { chat, feed, out, sent } = await setup(network, { modes: { '#ops': 'hidden' } });
+    (chat.client as unknown as { caps: Set<string> }).caps.add('soju.im/search');
+    feed(':me!u@h JOIN #ops', ':srv 474 me #ops :Cannot join channel (+b)');
+    const ops = chat.find('#ops')!;
+    // (It is for the server to refuse.)
+    chat.say(ops, 'hello');
+    await vi.waitFor(() => expect(out()).toEqual([expect.stringMatching(/PRIVMSG #ops :?hello$/)]));
+    expect(await chat.encryption.maybeSecrets()).toBe(false);
+    // That does not hold for long.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    expect(chat.encryption.decide(ops)).toBe('ask');
+    vi.restoreAllMocks();
+    expect(sent.filter((l) => l.includes('MODE #ops'))).toHaveLength(1);
+  });
+
   test('leaving does not wait for ever', async () => {
     const network = new Network();
     const { chat, feed, out } = await setup(network);

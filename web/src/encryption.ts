@@ -94,7 +94,7 @@ export interface Host {
   /** Find out the accounts of the members of a channel. */
   learnAccounts(buffer: Buffer): Promise<void>;
   /** Find out the modes of a channel. Says whether the server told them. */
-  learnModes(buffer: Buffer): Promise<boolean>;
+  learnModes(buffer: Buffer): Promise<boolean | 'outside'>;
 }
 
 export type Loader = (client: IrcClient, name: string, options: Parameters<typeof import('./e2ee/load').loadEngine>[2]) => Promise<Loaded>;
@@ -120,7 +120,7 @@ export class Encryption {
   private readonly looked = new Map<string, string | undefined>();
   /** Channels whose modes are known on this connection. A JOIN does not tell
    * them, and one says that the server takes nothing but encrypted messages. */
-  private modesKnown = new WeakMap<Buffer, number>();
+  private modesKnown = new WeakMap<Buffer, { at: number; outside: boolean }>();
   private modesAsked = new WeakMap<Buffer, Promise<void>>();
   /** All channels are being asked for their modes. */
   private learningAll: Promise<boolean> | null = null;
@@ -446,7 +446,7 @@ export class Encryption {
     if (buffer.kind !== 'channel' || this.policy.peek() === 'off' || !this.client.has('labeled-response')) return false;
     const known = this.modesKnown.get(buffer);
     // (Of a channel one is not in, the server does not say when they change.)
-    if (known !== undefined && (buffer.joined.peek() || Date.now() - known < OUTSIDE_MS)) return false;
+    if (known && ((buffer.joined.peek() && !known.outside) || Date.now() - known.at < OUTSIDE_MS)) return false;
     return this.host.buffers.peek().includes(buffer);
   }
 
@@ -458,7 +458,7 @@ export class Encryption {
       if (this.modesAsked.get(buffer) !== asked) return this.modesMissing(buffer) ? this.learnModes(buffer) : undefined;
       this.modesAsked.delete(buffer);
       if (!told) throw new Unsendable(t('crypt.undecided'));
-      this.modesKnown.set(buffer, Date.now());
+      this.modesKnown.set(buffer, { at: Date.now(), outside: told === 'outside' });
       this.version.value++;
       return undefined;
     });

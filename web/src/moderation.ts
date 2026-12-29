@@ -121,12 +121,13 @@ function change(chat: Chat, buffer: Buffer, sign: '+' | '-', mode: string, value
 
 /** Ask for the modes of a channel, so `buffer.modes` holds them. Says whether
  * the server told them. */
-export async function loadModes(chat: Chat, buffer: Buffer, quiet: true | 'errors' = true): Promise<boolean> {
+export async function loadModes(chat: Chat, buffer: Buffer, quiet: true | 'errors' = true): Promise<boolean | 'outside'> {
   if (!chat.client.has('labeled-response')) return false;
   const answer = await chat.client.request('MODE', [buffer.name.peek()], {}, { quiet });
   const [, , letters = '', ...args] = answer.find((m) => m.command === '324')?.params ?? [];
-  // (Who is not in a hidden channel is told nothing else.)
-  if (!letters) return !buffer.joined.peek() && answer.some((m) => /^[45]\d\d$/.test(m.command));
+  // (Who is not in a hidden channel is told nothing else. It may look as if
+  // one were in it, after a new connection that was not let in again.)
+  if (!letters) return answer.some((m) => m.command === '403' || m.command === '442') && 'outside';
   const valued = (chat.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',').slice(1, 3).join('');
   buffer.modes.value = new Map([...letters.replace('+', '')].map((c) => [c, valued.includes(c) ? (args.shift() ?? '') : ''] as const));
   // Modes that have a name only.
