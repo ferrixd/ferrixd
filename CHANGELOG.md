@@ -6,6 +6,75 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.17.0] — 2026-12-29
+
+End-to-end encrypted messages as an experiment, bots with commands that work in
+channels, servers only for people with an account, bans that end by themselves,
+and linked servers that agree on their users and channels. Six security fixes
+concern accounts, above all names that are deleted and registered again.
+
+### Upgrading from 1.16
+
+- **Replace the binary and restart**, and replace the web client (`[web] root`).
+  The database gets new tables and columns by itself. All new
+  [settings](https://ferrixd.github.io/ferrixd/reference/config#keys-by-version) are optional,
+  and encrypted messages, link previews and required accounts are off until you
+  switch them on.
+- **In a network, update every server.** An older one passes the channel modes
+  `+M` and `+c` and bans with an end (`~t:`) on, but does not hold its users to
+  them, and the fixes for linked servers need the new version on both sides.
+  Details:
+  [Server Compatibility](https://ferrixd.github.io/ferrixd/reference/server-compatibility).
+- **`REHASH` logs out whoever uses an account that you took out of `[[accounts]]`.**
+- **`[e2ee] fetches_per_minute` is 120 by default** and counts more than before. If
+  you use the key directory and have set the value, look whether it is still enough.
+- **A ban, exception or invite entry longer than 278 bytes is refused** with `696`.
+  Entries that are there already stay.
+- **Some words are new for clients and bots**: `CHANMODES` has `E`, `M`, `W` and `c`,
+  the user modes have `R`, and `EXTBAN` is `~,amt`.
+- **Reactions** come right after their message in `CHATHISTORY`, also to clients
+  without `draft/event-playback`.
+- **Plugins**: the ABI is 6, and all plugins that worked keep working. A plugin that
+  uses the new functions needs this version.
+- **Rolling back** to 1.16 needs no conversion, but the older server refuses the new
+  settings and ignores the new modes, bans with an end and the bots of channels.
+  Details:
+  [Rolling back](https://ferrixd.github.io/ferrixd/guide/deployment#rolling-back).
+
+### Security
+
+- **A new account no longer joins the channels of a deleted one.** With `[multiclient]
+  rejoin = true`, whoever registered the name of a deleted account was put into the
+  channels that one had been in, secret ones included. The channels are now deleted
+  with the account, and noted for that one account instead of for its name. The
+  database gets a new column by itself, and an older server can go on with it. What an
+  older version stored counts once more, as it does not say which account it is of.
+- **A login is to the account whose credentials were checked.** Whoever began a SCRAM
+  login and finished it only after the account was deleted and its name registered again
+  was logged in to the new account with the old password. The old password also still
+  worked for a login begun before it was changed. Such a login now fails. And a session
+  that is to be logged out, as its account is gone, stays logged in if it has logged in
+  to another one by then.
+- **A SASL login no longer ends up in another account of the same name.** If an account was
+  dropped, or replaced by one of the same name, while a login to it was under way, that
+  login could still succeed.
+- **`REGISTER` and `VERIFY` only log in to the account that was registered or verified.**
+  If it was deleted and registered again by somebody else at that moment, they logged in
+  to the other one, and `VERIFY` confirmed that one's e-mail address.
+- **Two accounts of one name are never taken for the same one.** Servers told them apart
+  by the time they were registered. If two servers that were not linked registered a name
+  in the same millisecond, both accounts lived on, each server with its own password, and
+  a login to one counted as a login to the other. A new account now gets a random number
+  as well, and once the servers are linked, all of them keep the same one of the two.
+  Whoever is logged in to the other one is logged out; until now such a login went on,
+  with the rights of the account that took its place.
+  Nor does the deletion of one, arriving late from another server, delete the other.
+  Accounts from before 1.17 have no such number, and an older server in the network does
+  not pass it on when it is linked: for those, the time decides as before.
+- **A device joins a user only if both are logged in to the very same account.** With
+  `[multiclient]`, an account that was registered again under the name of a deleted one
+  counted as the same.
+
 ### Added
 
 - **End-to-end encrypted messages** (#259, experimental). With `[e2ee] enabled = true`,
@@ -137,19 +206,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   person's account and `bot` mark, and a direct message went into the history of the
   conversation with them. If the sender is gone by then and the nick is taken, the message
   is now dropped, like a single one.
-- **A SASL login no longer ends up in another account of the same name.** If an account was
-  dropped, or replaced by one of the same name, while a login to it was under way, that
-  login could still succeed.
-- **`REGISTER` and `VERIFY` only log in to the account that was registered or verified.**
-  If it was deleted and registered again by somebody else at that moment, they logged in
-  to the other one, and `VERIFY` confirmed that one's e-mail address.
 - **A login counts only while its account is there.** Whoever logged in before connecting
   stayed logged in if the account was deleted before the connection was registered.
 - **The end of an account does not log out who has just logged in to another one.** The
   logout was carried out on whatever login the connection had by then.
-- **A device joins a user only if both are logged in to the very same account.** With
-  `[multiclient]`, an account that was registered again under the name of a deleted one
-  counted as the same.
 - **A user kept online by `always_on` ends with the account.** Without a connection, the
   user stayed after the account was deleted.
 - **The `bot` tag was missing on multiline messages** (#293): the lines had it,
@@ -177,28 +237,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verified all the same. The same went for registrations that nobody completed in time.
 - **Nobody is told that they are logged in to an account that was deleted a moment ago.**
   The login fails now. Before, they were logged in and out again.
-- **A new account no longer joins the channels of a deleted one.** With `[multiclient]
-  rejoin = true`, whoever registered the name of a deleted account was put into the
-  channels that one had been in, secret ones included. The channels are now deleted
-  with the account, and noted for that one account instead of for its name. The
-  database gets a new column by itself, and an older server can go on with it. What an
-  older version stored counts once more, as it does not say which account it is of.
-- **Two accounts of one name are never taken for the same one.** Servers told them apart
-  by the time they were registered. If two servers that were not linked registered a name
-  in the same millisecond, both accounts lived on, each server with its own password, and
-  a login to one counted as a login to the other. A new account now gets a random number
-  as well, and once the servers are linked, all of them keep the same one of the two.
-  Whoever is logged in to the other one is logged out; until now such a login went on,
-  with the rights of the account that took its place.
-  Nor does the deletion of one, arriving late from another server, delete the other.
-  Accounts from before 1.17 have no such number, and an older server in the network does
-  not pass it on when it is linked: for those, the time decides as before.
-- **A login is to the account whose credentials were checked.** Whoever began a SCRAM
-  login and finished it only after the account was deleted and its name registered again
-  was logged in to the new account with the old password. The old password also still
-  worked for a login begun before it was changed. Such a login now fails. And a session
-  that is to be logged out, as its account is gone, stays logged in if it has logged in
-  to another one by then.
 - **`REHASH` no longer takes accounts away for a moment.** While the configuration was
   read again, no account existed until the passwords in it were hashed: logins failed
   then, and with `[multiclient] rejoin` a user who left lost its channels. If the
@@ -2556,7 +2594,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.16.1...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.17.0...HEAD
+[1.17.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.17.0
 [1.16.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.1
 [1.16.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.0
 [1.15.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.15.0

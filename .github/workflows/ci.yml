@@ -101,15 +101,14 @@ jobs:
             .
             examples/plugins/llm-assistant
             examples/plugins/greeter
-      - name: Set up the template
-        run: examples/plugins/template/setup.sh
+            examples/plugins/template
       - name: Lint and unit-test the plugins
         run: python3 ci/plugins/plugins.py lint
       - name: Download the demo plugins of the SDK
         run: |
           curl -fsSL --retry 3 -o /tmp/demo-plugins.tar.gz \
-            https://github.com/ferrixd/ferrixd-plugin-sdk/releases/download/v1.0.0/demo-plugins.tar.gz
-          echo "5ab85851ee5ea4c46a7b54a14bdb70ff36b5382b685018b48a78d7bdf8090b2a  /tmp/demo-plugins.tar.gz" | sha256sum -c
+            https://github.com/ferrixd/ferrixd-plugin-sdk/releases/download/v1.2.0/demo-plugins.tar.gz
+          echo "c5fc2f147d0f9a3f352e492e78ec13653fa57ec7bc754acf68037acc3d4e6d6e  /tmp/demo-plugins.tar.gz" | sha256sum -c
           tar xzf /tmp/demo-plugins.tar.gz -C /tmp
       - name: Use all of them in a running server
         run: |
@@ -280,7 +279,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [v1.0.0, v1.9.1, v1.10.0, v1.11.0, v1.12.0, v1.13.0, v1.14.0, v1.15.0]
+        from: [v1.0.0, v1.9.1, v1.10.0, v1.11.0, v1.12.0, v1.13.0, v1.14.0, v1.15.0, v1.16.1]
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -318,7 +317,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for tag in v1.0.0 v1.9.1 v1.10.0 v1.11.0 v1.12.0 v1.13.0 v1.14.0 v1.15.0; do
+          for tag in v1.0.0 v1.9.1 v1.10.0 v1.11.0 v1.12.0 v1.13.0 v1.14.0 v1.15.0 v1.16.1; do
             ci/upgrade/fetch-release.sh "$tag" "old/$tag"
           done
       - name: Link them with this build

@@ -7,12 +7,9 @@ publish = false
 
 # Keeps the crate independent of a workspace in a directory above it.
 [workspace]
-exclude = ["vendor"]
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-# Put there by setup.sh. GPL-3.0-or-later: see the README about what that
-# means for your plugin.
-ferrixd-plugin = { path = "vendor/ferrixd-plugin-1.0.0" }
+ferrixd-plugin = "1.1"

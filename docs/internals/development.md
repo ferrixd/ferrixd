@@ -60,8 +60,7 @@ python3 ci/plugins/plugins.py lint                          # fmt, clippy, tests
 python3 ci/plugins/plugins.py run --binary target/release/ferrixd
 ```
 
-`examples/plugins/template/setup.sh` has to have run once. A change to the ABI
-follows [Plugin Compatibility](/reference/plugin-compatibility) and
+A change to the ABI follows [Plugin Compatibility](/reference/plugin-compatibility) and
 [ADR 0009](/adr/0009-plugin-abi-policy). The [plugin catalog](/reference/plugin-catalog)
 is in the [ferrixd-plugins](https://github.com/ferrixd/ferrixd-plugins)
 repository, with a copy of `docs/public/plugin-abi.json`.

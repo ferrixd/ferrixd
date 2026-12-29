@@ -2,7 +2,7 @@
 
 The technical limits and known gaps of ferrixd, collected in one place.
 Each entry links to the page with the details and, where work is planned,
-to the GitHub issue that tracks it. This page describes **1.16.0**; it is
+to the GitHub issue that tracks it. This page describes **1.17.0**; it is
 reviewed with every minor release.
 
 For the maturity of each feature see [Feature Maturity](/reference/maturity);
@@ -88,7 +88,7 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 
 ## Clients and compatibility
 
-- **Drafts change.** Thirteen negotiated capabilities follow IRCv3 drafts or
+- **Drafts change.** Fourteen negotiated capabilities follow IRCv3 drafts or
   an unmerged proposal; their behaviour follows upstream and may change.
   [Capability matrix](/reference/capabilities#capability-matrix)
 - **Vendor features need ferrixd-aware clients.** Calls (`ferrix.chat/calls`)
@@ -195,8 +195,8 @@ The published numbers are narrow measurements, not capacity guarantees:
   through; a broken moderation plugin does not block spam.
 - **A restart to load or update** a plugin; `REHASH` only applies changed
   grants.
-- **SDK 1.0.0 is GPL-3.0-or-later** and not on crates.io or npm. From 1.1.0 on
-  the SDK has ferrixd's license.
+- **SDK 1.0.0 is GPL-3.0-or-later.** From 1.1.0 on the SDK has ferrixd's
+  license.
   [What that means](/guide/plugin-development#the-sdk)
 - **Catalog plugins are not audited.** Most have to be built from source, and an
   entry says only that the plugin was tried with the version it names.

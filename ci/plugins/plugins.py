@@ -108,14 +108,7 @@ def command(args: list[str], cwd: Path) -> str:
     return done.stdout
 
 
-def prepare(crate: Path) -> None:
-    """Fetch what the crate needs that cargo cannot (the template's SDK)."""
-    if (crate / "setup.sh").exists():
-        command(["./setup.sh"], crate)
-
-
 def lint(crate: Path) -> str:
-    prepare(crate)
     command(["cargo", "fmt", "--check"], crate)
     command(["cargo", "clippy", "--all-targets", "--", "-D", "warnings"], crate)
     command(["cargo", "clippy", "--target", WASM, "--", "-D", "warnings"], crate)
@@ -125,7 +118,6 @@ def lint(crate: Path) -> str:
 
 def build(crate: Path, dest: Path) -> str:
     """Build `crate` and install it into `dest`; return the plugin's name."""
-    prepare(crate)
     command(["cargo", "build", "--release", "--target", WASM], crate)
     [manifest] = crate.glob("*.plugin.toml")
     name = manifest.name.removesuffix(".plugin.toml")

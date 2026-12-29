@@ -26,7 +26,6 @@ You need [Rust](https://rustup.rs) and a copy of the
 git clone --depth 1 https://github.com/ferrixd/ferrixd
 cp -r ferrixd/examples/plugins/template my-plugin
 cd my-plugin
-./setup.sh                                               # fetches the SDK
 cargo test
 cargo build --release --target wasm32-unknown-unknown
 ```
@@ -48,7 +47,6 @@ fx::hook!(ferrix_on_message_v2, |ev| {
 | --- | --- |
 | `src/lib.rs` | the plugin, with a unit test |
 | `my-plugin.plugin.toml` | the [manifest](#the-manifest) |
-| `setup.sh` | fetches the SDK and checks its checksum |
 | `rust-toolchain.toml` | installs the `wasm32-unknown-unknown` target |
 | `.github/workflows/ci.yml` | tests and builds the plugin in your repository |
 
@@ -64,12 +62,17 @@ function a proper type. Each language has the same demo plugin, and CI runs all
 ten in this version of ferrixd. The SDK's README has the build command for
 each language.
 
-- **Get it from the [releases](https://github.com/ferrixd/ferrixd-plugin-sdk/releases)**,
-  one archive per language. SDK 1.0.0 is not on crates.io or npm, and cargo
-  cannot use the repository as a `git` dependency, because it does not support
-  the repository's SHA-256 object format. That is why the template has a
-  `setup.sh`. Later versions can come from the registries too: the SDK's README
-  says which do.
+- **For Rust, it is on [crates.io](https://crates.io/crates/ferrixd-plugin)**
+  (`cargo add ferrixd-plugin`), and for AssemblyScript on
+  [npm](https://www.npmjs.com/package/ferrixd-plugin). The
+  [releases](https://github.com/ferrixd/ferrixd-plugin-sdk/releases) have one
+  archive per language. A registry can be behind them. Cargo cannot use the
+  repository as a `git` dependency, because it does not support the
+  repository's SHA-256 object format.
+- **Use a version that knows the ABI you need**: the SDK's
+  [changelog](https://github.com/ferrixd/ferrixd-plugin-sdk/blob/main/CHANGELOG.md)
+  says which one brought what. Plugins built with an older SDK run on this
+  server, too.
 - **Its license is MIT OR Apache-2.0**, like ferrixd's, from version 1.1.0 on.
   Version 1.0.0 is GPL-3.0-or-later. The SDK becomes part of your module, so a
   module built with 1.0.0 comes under the GPL's terms when you give it to
@@ -149,7 +152,7 @@ such as a misspelled hook:
 
 ```text
   hooks      ferrix_on_mesage
-  uses       plugin ABI 3 (server provides 5)
+  uses       plugin ABI 3 (server provides 6)
   note       ferrix_on_mesage is not a hook of plugin ABI 6 and is never called
 ```
 

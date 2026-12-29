@@ -87,7 +87,7 @@ features:
       locally or in S3) — plus a loopback admin
       dashboard — with passkey login, profiles and voice messages.
       Voice/video calls with optional post-quantum E2EE media are opt-in;
-      chat messages are not end-to-end encrypted.
+      end-to-end encrypted chat messages are an experiment.
   - title: History that survives restarts
     details: >-
       Server-side chathistory with msgid continuity and full-text search,
