@@ -160,7 +160,7 @@ All of these are off by default; values are the defaults when enabled.
 | One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
 | Key-bundle fetches and handshakes sent | 120 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
 | Size of a key or handshake upload | 384 KiB | fixed | `FAIL KEYS INVALID_DATA` |
-| Handshakes waiting for a device | 256, for 30 days; 128 MiB in total | fixed | the oldest are deleted |
+| Handshakes waiting for a device | 256, for 30 days; 128 MiB in total | fixed | the oldest of the sender with the most are deleted |
 | Devices in an encrypted conversation | 80 | fixed in the web client | the message is not sent |
 | Push subscriptions | 10 per account | `[webpush] max_subscriptions` | `FAIL WEBPUSH MAX_REGISTRATIONS` |
 | Pushes | 30 triggering messages per account per minute | `[webpush] pushes_per_minute` | further messages are not pushed; each admitted message goes to every subscription of the account |

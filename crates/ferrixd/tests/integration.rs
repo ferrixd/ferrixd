@@ -5039,6 +5039,28 @@ async fn a_bot_kicked_right_before_it_is_killed_stays_out() {
     assert!(!bot.data.lock().channels.contains("#pub"));
 }
 
+/// Killed from outside (a linked server, say), it is torn down before it hears
+/// of that itself: that is no kick.
+#[tokio::test]
+async fn a_bot_killed_from_outside_comes_back_to_all_of_its_channels() {
+    let ctx = test_context();
+    weather_bot_on(&ctx, WEATHER, &["#pub*"]).await;
+    let mut op = client(&ctx, 13545, "op", BOT_LISTS, &["#Pub"]).await;
+    op.send("CHANNEL #pub BOT ADD helper").await;
+    op.expect("BOT_ADDED").await;
+    for _ in 0..2 {
+        let bot = ctx.server.find_client("helper").unwrap();
+        let uid = ctx.server.local_uid(bot.id);
+        ctx.server.kill_by_uid(&uid, "from far away");
+        assert!(bot.data.lock().channels.is_empty());
+        helper_is_back(&ctx, Some(bot.id)).await;
+        assert_eq!(ctx.server.bot_lists.brought_into("weather"), ["#pub"]);
+        let bot = ctx.server.find_client("helper").unwrap();
+        assert!(bot.data.lock().channels.contains("#pub"));
+        op.expect("helper!~bot@bot.irc").await;
+    }
+}
+
 #[tokio::test]
 async fn a_bot_is_fetched_only_for_who_still_may() {
     let ctx = test_context_with_oper("admin", pw("secret"));

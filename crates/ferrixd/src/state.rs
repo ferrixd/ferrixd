@@ -5956,8 +5956,8 @@ impl Server {
     /// The topic or mode `changes` of peer `sid` have been applied (`merged`:
     /// from a burst). If one crossed a change of ours on the link, the two
     /// servers have each other's now. One of them tells the other what it has
-    /// (see [`Self::settler_is_behind`]). Call in the ordered step that applied the change, or one made here
-    /// meanwhile is missed (see [`Self::relay_ordered`]).
+    /// (see [`Self::settler_is_behind`]). Call in the ordered step that applied
+    /// the change, or one made here meanwhile is missed (see [`Self::relay_ordered`]).
     pub fn settle_crossed(
         &self,
         sid: &str,
@@ -6032,8 +6032,9 @@ impl Server {
                             'e' => &d.exceptions,
                             _ => &d.invex,
                         };
-                        accum.push(list.iter().any(|entry| entry.mask == mask), c);
-                        args.push(mask);
+                        let ours = list.iter().find(|b| b.mask.eq_ignore_ascii_case(&mask));
+                        accum.push(ours.is_some(), c);
+                        args.push(ours.map_or(mask, |b| b.mask.clone()));
                     }
                 }
             }
@@ -12552,7 +12553,15 @@ impl Server {
                 d.user.clone(),
                 d.host.clone(),
                 d.account.clone(),
-                std::mem::take(&mut d.channels),
+                {
+                    let channels = std::mem::take(&mut d.channels);
+                    if d.of_server {
+                        d.gone_from
+                            .get_or_insert_default()
+                            .extend(channels.iter().cloned());
+                    }
+                    channels
+                },
                 d.registered,
             )
         };
@@ -13307,6 +13316,8 @@ pub struct ClientData {
     pub registered: bool,
     /// Folded names of channels this client is in.
     pub channels: HashSet<String>,
+    /// Of a plugin's bot that was disconnected: the channels it was in then.
+    pub gone_from: Option<HashSet<String>>,
     /// Away message, if the client is away.
     pub away: Option<String>,
     /// Logged-in account name, if authenticated via SASL.
@@ -13413,6 +13424,7 @@ impl ClientData {
             realname: String::new(),
             registered: false,
             channels: HashSet::new(),
+            gone_from: None,
             away: None,
             account: None,
             oper: false,

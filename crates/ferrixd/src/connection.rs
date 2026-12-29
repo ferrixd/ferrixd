@@ -845,17 +845,18 @@ mod token_bucket_tests {
 #[allow(clippy::unwrap_used)]
 mod race_tests {
     use super::*;
+    use crate::test_secret::pw;
     use base64::Engine as _;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
-    /// The hash of the password `bob`, made once: it takes long.
+    /// The hash of their password, made once: it takes long.
     fn hash() -> &'static str {
         static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        HASH.get_or_init(|| crate::account::AccountStore::hash_password_random("bob").unwrap())
+        HASH.get_or_init(|| crate::account::AccountStore::hash_password_random(pw("bob")).unwrap())
     }
 
-    /// A server with the configured accounts `names` (password: `bob`).
+    /// A server with the configured accounts `names` (password: `pw("bob")`).
     fn server(names: &[&str], more: &str) -> Arc<Server> {
         let server = Server::new(crate::state::ServerInfo {
             name: "irc.a".to_owned(),
@@ -966,7 +967,7 @@ mod race_tests {
         async fn login(server: &Arc<Server>, account: &str, caps: &str, nick_first: bool) -> Self {
             let mut client = Self::new(server);
             let plain = base64::engine::general_purpose::STANDARD
-                .encode(format!("{account}\0{account}\0bob"));
+                .encode(format!("{account}\0{account}\0{}", pw("bob")));
             client.send(&[&format!("CAP REQ :sasl {caps}")]).await;
             client.until(" ACK ").await;
             let nick = [&*format!("NICK {account}"), "USER u 0 * :r"];
@@ -1003,7 +1004,7 @@ mod race_tests {
                     let server = server(if registered { &[] } else { &["bob"] }, &config);
                     if registered {
                         let accounts = &server.accounts;
-                        accounts.register("bob", "bob", None, None).unwrap();
+                        accounts.register("bob", pw("bob"), None, None).unwrap();
                     }
                     let mut bob = Client::login(&server, "bob", "", nick_first).await;
                     let came = at(&server, "register", move |server| {
@@ -1106,7 +1107,7 @@ mod race_tests {
         let config = format!("{}[multiclient]\nenabled = true\n", required(false));
         let register = |server: &Arc<Server>| {
             let accounts = &server.accounts;
-            accounts.register("bob", "bob", None, None).unwrap();
+            accounts.register("bob", pw("bob"), None, None).unwrap();
         };
         // The old owner's device comes while the new owner is there: they
         // are by the time it chooses, or once it has.
@@ -1171,7 +1172,7 @@ mod race_tests {
             );
             if !from_config {
                 let accounts = &server.accounts;
-                accounts.register("bob", "bob", None, None).unwrap();
+                accounts.register("bob", pw("bob"), None, None).unwrap();
             }
             let mut bob = Client::connected(&server, "bob", "").await;
             let user = server.find_client("bob").unwrap();
@@ -1186,7 +1187,8 @@ mod race_tests {
             });
             bob.send(&["AUTHENTICATE PLAIN"]).await;
             bob.until("AUTHENTICATE +").await;
-            let plain = base64::engine::general_purpose::STANDARD.encode("eve\0eve\0bob");
+            let plain = base64::engine::general_purpose::STANDARD
+                .encode(format!("eve\0eve\0{}", pw("bob")));
             bob.send(&[&format!("AUTHENTICATE {plain}"), "PING :there"])
                 .await;
             let got = bob.until("PONG").await;
@@ -1210,7 +1212,7 @@ mod race_tests {
             let mail = Some("bob@example.org".to_owned());
             let accounts = &server.accounts;
             accounts
-                .register("bob", "bob", mail, code.map(pending))
+                .register("bob", pw("bob"), mail, code.map(pending))
                 .unwrap();
         };
         for (point, verify) in [("login", false), ("login", true), ("code", true)] {
@@ -1280,7 +1282,7 @@ mod race_tests {
                 let server = server(&["eve"], &required(false));
                 let register = |server: &Arc<Server>| {
                     let accounts = &server.accounts;
-                    accounts.register("bob", "bob", None, None).unwrap();
+                    accounts.register("bob", pw("bob"), None, None).unwrap();
                 };
                 register(&server);
                 let mut client = if before {
@@ -1305,7 +1307,8 @@ mod race_tests {
                 });
                 client.send(&["AUTHENTICATE PLAIN"]).await;
                 client.until("AUTHENTICATE +").await;
-                let plain = base64::engine::general_purpose::STANDARD.encode("bob\0bob\0bob");
+                let plain = base64::engine::general_purpose::STANDARD
+                    .encode(format!("bob\0bob\0{}", pw("bob")));
                 client
                     .send(&[&format!("AUTHENTICATE {plain}"), "PING :there"])
                     .await;
@@ -1335,7 +1338,7 @@ mod race_tests {
             };
             let mail = Some("x@example.org".to_owned());
             let accounts = &server.accounts;
-            accounts.register(name, "bob", mail, None).unwrap();
+            accounts.register(name, pw("bob"), mail, None).unwrap();
             accounts.update_managed(name, |r| {
                 r.verified = false;
                 r.pending = Some(pending.clone());
@@ -1364,7 +1367,7 @@ mod race_tests {
         let server = server(&[], &required(true));
         let register = |server: &Arc<Server>, name: &str| {
             let accounts = &server.accounts;
-            accounts.register(name, "bob", None, None).unwrap();
+            accounts.register(name, pw("bob"), None, None).unwrap();
         };
         register(&server, "bob");
         let mut old = Client::connected(&server, "bob", "").await;

@@ -15,7 +15,7 @@
 //! It can also show the steps of its work (`bot_workflow`, `draft/bot-tools`).
 //! What users want of that work comes to `ferrix_on_bot_action`, if they may.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -349,7 +349,8 @@ async fn bot_task(
     for channel in &config.channels {
         run(&mut session, &format!("JOIN {channel}"));
     }
-    let mut channels = entry.data.lock().channels.clone();
+    let mut channels = HashMap::new();
+    note_channels(server, plugin, &entry, &mut channels);
     info!(event = "plugin.bot_up", %plugin, %nick, "plugin bot connected");
     tell(server, plugin, &nick, None);
     let mut asked = HashMap::new();
@@ -406,39 +407,47 @@ async fn bot_task(
         if let Some(reason) = session.quit.take() {
             break reason;
         }
-        note_departures(server, plugin, &entry, &mut channels);
+        note_channels(server, plugin, &entry, &mut channels);
     };
     // It may have been kicked right before the end.
-    note_departures(server, plugin, &entry, &mut channels);
+    note_channels(server, plugin, &entry, &mut channels);
     info!(event = "plugin.bot_down", %plugin, %reason, "plugin bot disconnected");
     let nick = entry.nick();
-    let channels = channels
-        .iter()
-        .filter_map(|folded| Some(server.find_channel(folded)?.data.lock().name.clone()))
-        .collect();
     server.teardown_user(&entry, &reason);
     End {
         registered: true,
         nick,
         reason,
-        channels,
+        channels: channels.into_values().collect(),
     }
 }
 
-/// Where the bot left or was kicked since `before`, it does not go again by
-/// itself.
-fn note_departures(
+/// Note the `channels` the bot is in (folded, with their names), or was in when
+/// it was disconnected. Where it left or was kicked since the last time, it
+/// does not go again by itself.
+fn note_channels(
     server: &Server,
     plugin: &str,
     entry: &ClientEntry,
-    before: &mut HashSet<String>,
+    channels: &mut HashMap<String, String>,
 ) {
-    let now = entry.data.lock().channels.clone();
-    if now != *before {
-        for folded in before.difference(&now) {
+    let now = {
+        let d = entry.data.lock();
+        d.gone_from.as_ref().unwrap_or(&d.channels).clone()
+    };
+    channels.retain(|folded, _| {
+        let there = now.contains(folded);
+        if !there {
             server.bot_lists.left(server, plugin, folded);
         }
-        *before = now;
+        there
+    });
+    for folded in now {
+        channels.entry(folded).or_insert_with_key(|folded| {
+            server
+                .find_channel(folded)
+                .map_or_else(|| folded.clone(), |c| c.data.lock().name.clone())
+        });
     }
 }
 

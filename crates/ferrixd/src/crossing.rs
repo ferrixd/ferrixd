@@ -30,6 +30,20 @@ pub enum Setting {
     Entry(char, String),
 }
 
+impl Setting {
+    /// Whether the two are one setting. Masks match without regard to case,
+    /// so each server may have its own spelling of an entry.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Entry(list, mask), Self::Entry(other_list, other_mask)) => {
+                list == other_list && mask.eq_ignore_ascii_case(other_mask)
+            }
+            _ => self == other,
+        }
+    }
+}
+
 /// A setting and what a change made of it.
 pub type Change = (Setting, String);
 
@@ -203,12 +217,12 @@ impl Unseen {
         let crossed = |(setting, value): &Change| {
             (!merged && !self.burst_seen)
                 || self.changes.iter().any(|(_, channel, (ours, made))| {
-                    ours == setting && made != value && is_it(channel)
+                    ours.is(setting) && made != value && is_it(channel)
                 })
         };
         let mut settings: Vec<Setting> = Vec::new();
         for change in changes.into_iter().filter(crossed) {
-            if !settings.contains(&change.0) {
+            if !settings.iter().any(|s| s.is(&change.0)) {
                 settings.push(change.0);
             }
         }
@@ -317,6 +331,11 @@ mod tests {
         assert_eq!(
             crossed("#a", "-b", &["x"]),
             vec![Setting::Entry('b', "x".to_owned())]
+        );
+        assert_eq!(
+            crossed("#a", "-bb", &["X", "x"]),
+            vec![Setting::Entry('b', "X".to_owned())],
+            "another spelling"
         );
         assert!(crossed("#a", "+l", &["5"]).is_empty(), "the same value");
         assert!(crossed("#a", "+k", &["6"]).is_empty(), "another mode");
