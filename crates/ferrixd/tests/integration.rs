@@ -15274,12 +15274,18 @@ async fn until_closed(conn: &mut Conn) -> String {
     conn.expect("ERROR ").await
 }
 
-const REQUIRED: &str = "[[accounts]]\nname = \"alice\"\npassword = \"alice-secret\"\n\
-    [account_registration]\nmin_password_length = 1\nrequired = ";
+/// `alice`, and whether an account is `required`.
+fn alice_and_required(required: bool) -> String {
+    format!(
+        "[[accounts]]\nname = \"alice\"\npassword = \"{}\"\n\
+         [account_registration]\nmin_password_length = 1\nrequired = {required}\n",
+        pw("alice-secret")
+    )
+}
 
 #[tokio::test]
 async fn a_required_account_keeps_guests_out() {
-    let ctx = context_with_config(&format!("{REQUIRED}true\n"));
+    let ctx = context_with_config(&alice_and_required(true));
 
     // Without capability negotiation, and with it, whatever was negotiated.
     let mut old = Conn::spawn(ctx.clone(), 13500);
@@ -15305,7 +15311,7 @@ async fn a_required_account_keeps_guests_out() {
 
     // With an account one gets in, also a new one.
     let mut alice = Conn::spawn(ctx.clone(), 13502);
-    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    sasl_register_caps(&mut alice, "alice", pw("alice-secret"), "").await;
     assert!(alice.sync().await.contains(" draft/ACCOUNTREQUIRED "));
     let mut carol = Conn::spawn(ctx.clone(), 13503);
     carol.send("CAP LS 302").await;
@@ -15693,7 +15699,7 @@ async fn a_failed_mail_is_reported_to_the_device_that_asked() {
 
 #[tokio::test]
 async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() {
-    let ctx = context_with_config(&format!("{REQUIRED}false\n"));
+    let ctx = context_with_config(&alice_and_required(false));
     let caps = "batch message-tags draft/extended-isupport";
     let mut guest = client(&ctx, 13520, "guest", caps, &[]).await;
     let mut plain = client(&ctx, 13521, "plain", "", &[]).await;
@@ -15701,7 +15707,7 @@ async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() 
     let burst = third.register("third").await + &third.sync().await;
     assert!(!burst.contains("ACCOUNTREQUIRED"), "{burst}");
     let set = |on: bool| {
-        let config = parse_config(&format!("{REQUIRED}{on}\n")).unwrap();
+        let config = parse_config(&alice_and_required(on)).unwrap();
         ctx.server.apply_config(&config).unwrap();
     };
     set(true);
@@ -15722,11 +15728,12 @@ async fn requiring_an_account_is_announced_by_rehash_and_spares_the_connected() 
     late.register("late").await;
 }
 
-/// `[[accounts]]` with these names, each with the password `<name>-secret`.
+/// `[[accounts]]` with these names, each with the password
+/// `pw("<name>-secret")`.
 fn accounts_in_config(required: bool, names: &[&str]) -> ferrixd::config::Config {
     let mut text = String::new();
     for name in names {
-        let password = format!("{}-secret", name.to_ascii_lowercase());
+        let password = pw(&format!("{}-secret", name.to_ascii_lowercase()));
         text.push_str(&format!(
             "[[accounts]]\nname = \"{name}\"\npassword = \"{password}\"\n"
         ));
@@ -15741,23 +15748,26 @@ fn accounts_in_config(required: bool, names: &[&str]) -> ferrixd::config::Config
 /// has to leave like with a deleted one; nobody else notices.
 #[tokio::test]
 async fn an_account_taken_out_of_the_configuration_ends_its_logins() {
-    let ctx = test_context();
+    let mut ctx = test_context();
+    // `early` waits unregistered while passwords are hashed, which takes long
+    // on a busy machine.
+    ctx.registration_timeout = Duration::from_secs(60);
     let set = |required: bool, names: &[&str]| {
         let config = accounts_in_config(required, names);
         ctx.server.apply_config(&config).unwrap();
     };
     set(true, &["alice", "bob"]);
     let mut alice = Conn::spawn(ctx.clone(), 13530);
-    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    sasl_register_caps(&mut alice, "alice", pw("alice-secret"), "").await;
     let mut bob = Conn::spawn(ctx.clone(), 13531);
-    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    sasl_register_caps(&mut bob, "bob", pw("bob-secret"), "").await;
     // Logged in, but not connected yet.
     let mut early = Conn::spawn(ctx.clone(), 13532);
     early.send("CAP REQ :sasl").await;
     early.expect("ACK").await;
     early.send("AUTHENTICATE PLAIN").await;
     early.expect("AUTHENTICATE +").await;
-    let login = plain_payload("bob", "bob-secret");
+    let login = plain_payload("bob", pw("bob-secret"));
     early.send(&format!("AUTHENTICATE {login}")).await;
     early.expect(" 903 ").await;
 
@@ -15783,7 +15793,7 @@ async fn an_account_taken_out_of_the_configuration_ends_its_logins() {
     // It can come back, and stays then.
     set(true, &["alice", "bob"]);
     let mut bob = Conn::spawn(ctx.clone(), 13533);
-    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    sasl_register_caps(&mut bob, "bob", pw("bob-secret"), "").await;
     set(true, &["alice", "bob"]);
     assert!(!bob.sync().await.contains(" 901 "));
 
@@ -15824,7 +15834,7 @@ async fn an_account_of_the_configuration_ends_logins_to_a_registered_one_of_its_
                 assert!(ctx.server.persist_account(name));
             }
             let mut carol = Conn::spawn(ctx.clone(), 13550);
-            sasl_register_caps(&mut carol, "carol", "carol-secret", "").await;
+            sasl_register_caps(&mut carol, "carol", pw("carol-secret"), "").await;
             let mut alice = Conn::spawn(ctx.clone(), 13551);
             sasl_register_caps(&mut alice, "alice", pw("pw"), "").await;
             let mut bob = Conn::spawn(ctx.clone(), 13552);
@@ -15939,7 +15949,10 @@ fn scram_final(bare: &str, server_first: &str, password: &str) -> String {
 /// one, or was about to, does not get in with that.
 #[tokio::test]
 async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is_back() {
-    let ctx = test_context();
+    let mut ctx = test_context();
+    // The connections wait unregistered while passwords are hashed, which takes long
+    // on a busy machine.
+    ctx.registration_timeout = Duration::from_secs(60);
     let set = |names: &[&str], secret: &str| {
         let mut config = accounts_in_config(true, names);
         for account in &mut config.accounts {
@@ -15947,7 +15960,7 @@ async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is
         }
         ctx.server.apply_config(&config).unwrap();
     };
-    set(&["bob"], "old-secret");
+    set(&["bob"], pw("old-secret"));
     let mut conns = Vec::new();
     for port in 13550..13554 {
         let mut conn = Conn::spawn(ctx.clone(), port);
@@ -15960,7 +15973,7 @@ async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is
     // Logged in, ...
     done.send("AUTHENTICATE PLAIN").await;
     done.expect("AUTHENTICATE +").await;
-    let old = plain_payload("bob", "old-secret");
+    let old = plain_payload("bob", pw("old-secret"));
     done.send(&format!("AUTHENTICATE {old}")).await;
     done.expect(" 903 ").await;
     // ... or only a word away from it, once with the password proven.
@@ -15978,7 +15991,7 @@ async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is
         let first = conn.expect("AUTHENTICATE ").await;
         let first = first.trim().rsplit(' ').next().unwrap().to_owned();
         let first = String::from_utf8(engine.decode(first).unwrap()).unwrap();
-        finals.push(scram_final(bare, &first, "old-secret"));
+        finals.push(scram_final(bare, &first, pw("old-secret")));
     }
     proven.send(&format!("AUTHENTICATE {}", finals[1])).await;
     proven.expect("AUTHENTICATE ").await;
@@ -15986,7 +15999,7 @@ async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is
     fresh.expect("AUTHENTICATE +").await;
 
     set(&[], "");
-    set(&["bob"], "new-secret");
+    set(&["bob"], pw("new-secret"));
     late.send(&format!("AUTHENTICATE {}", finals[0])).await;
     late.expect("AUTHENTICATE ").await;
     for conn in [&mut late, &mut proven] {
@@ -16005,7 +16018,7 @@ async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is
         );
     }
     // With the new password, also if the exchange was opened before.
-    let new = plain_payload("bob", "new-secret");
+    let new = plain_payload("bob", pw("new-secret"));
     fresh.send(&format!("AUTHENTICATE {new}")).await;
     fresh.expect(" 903 ").await;
     fresh.send("NICK fresh").await;
@@ -16032,7 +16045,9 @@ async fn a_login_to_an_account_deleted_before_registering_does_not_count() {
         set(required);
         let register = || {
             let accounts = &ctx.server.accounts;
-            accounts.register("bob", "bob-secret", None, None).unwrap();
+            accounts
+                .register("bob", pw("bob-secret"), None, None)
+                .unwrap();
         };
         register();
         let mut conn = Conn::spawn(ctx.clone(), 13580 + u16::try_from(i).unwrap());
@@ -16042,7 +16057,7 @@ async fn a_login_to_an_account_deleted_before_registering_does_not_count() {
         conn.expect("AUTHENTICATE +").await;
         conn.send(&format!(
             "AUTHENTICATE {}",
-            plain_payload("bob", "bob-secret")
+            plain_payload("bob", pw("bob-secret"))
         ))
         .await;
         conn.expect(" 903 ").await;
@@ -16086,16 +16101,16 @@ async fn a_login_does_not_end_up_in_another_account_of_the_same_name() {
         ctx.server.apply_config(&config).unwrap();
     };
     for name in ["bob", "carol", "dave"] {
-        register(name, "registered-secret");
+        register(name, pw("registered-secret"));
     }
     set(&["bob"]);
     // Each up to the proof (`false`) or past it (`true`).
     let engine = base64::engine::general_purpose::STANDARD;
     let mut logins = Vec::new();
     for (i, (name, secret)) in [
-        ("bob", "bob-secret"),
-        ("carol", "registered-secret"),
-        ("dave", "registered-secret"),
+        ("bob", pw("bob-secret")),
+        ("carol", pw("registered-secret")),
+        ("dave", pw("registered-secret")),
     ]
     .into_iter()
     .enumerate()
@@ -16128,7 +16143,7 @@ async fn a_login_does_not_end_up_in_another_account_of_the_same_name() {
     assert!(ctx.server.accounts.info("bob").unwrap().managed);
     assert!(ctx.server.drop_account("carol", None, true));
     tokio::time::sleep(Duration::from_millis(5)).await;
-    register("carol", "another-secret");
+    register("carol", pw("another-secret"));
     assert!(ctx.server.drop_account("dave", None, true));
     for (name, proven, last, mut conn) in logins {
         if !proven {
@@ -16149,8 +16164,8 @@ async fn a_login_does_not_end_up_in_another_account_of_the_same_name() {
     }
     // Their own passwords let them in.
     for (port, name, secret) in [
-        (13570, "bob", "registered-secret"),
-        (13571, "carol", "another-secret"),
+        (13570, "bob", pw("registered-secret")),
+        (13571, "carol", pw("another-secret")),
     ] {
         let mut conn = Conn::spawn(ctx.clone(), port);
         sasl_register_caps(&mut conn, name, secret, "").await;
@@ -16173,18 +16188,20 @@ async fn an_account_that_ends_takes_all_devices_and_always_on_users_along() {
                 ..Default::default()
             });
         let mut alice = Conn::spawn(ctx.clone(), 13540);
-        sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+        sasl_register_caps(&mut alice, "alice", pw("alice-secret"), "").await;
         alice.send("JOIN #room").await;
         alice.expect(" 366 ").await;
         let name = if from_config { "bob" } else { "carol" };
         let mut phone = Conn::spawn(ctx.clone(), 13541);
         if from_config {
-            sasl_register_caps(&mut phone, "bob", "bob-secret", "").await;
+            sasl_register_caps(&mut phone, "bob", pw("bob-secret"), "").await;
         } else {
             phone.send("CAP LS 302").await;
             phone.send("NICK carol").await;
             phone.send("USER carol 0 * :Carol").await;
-            phone.send("REGISTER carol * carol-secret").await;
+            phone
+                .send(&format!("REGISTER carol * {}", pw("carol-secret")))
+                .await;
             phone.expect("REGISTER SUCCESS carol").await;
             phone.send("CAP END").await;
             phone.expect(" 001 carol ").await;
@@ -16192,7 +16209,7 @@ async fn an_account_that_ends_takes_all_devices_and_always_on_users_along() {
         phone.send("JOIN #room").await;
         phone.expect(" 366 ").await;
         let mut laptop = Conn::spawn(ctx.clone(), 13542);
-        sasl_register_caps(&mut laptop, name, &format!("{name}-secret"), "").await;
+        sasl_register_caps(&mut laptop, name, pw(&format!("{name}-secret")), "").await;
         laptop.expect(" 366 ").await;
         if always_on {
             for conn in [&mut phone, &mut laptop] {
@@ -16227,9 +16244,9 @@ async fn an_account_that_ends_takes_all_devices_and_always_on_users_along() {
 /// connected, but what changed in between.
 #[tokio::test]
 async fn requiring_an_account_is_also_news_while_connecting() {
-    let ctx = context_with_config(&format!("{REQUIRED}false\n"));
+    let ctx = context_with_config(&alice_and_required(false));
     let set = |on: bool| {
-        let config = parse_config(&format!("{REQUIRED}{on}\n")).unwrap();
+        let config = parse_config(&alice_and_required(on)).unwrap();
         ctx.server.apply_config(&config).unwrap();
     };
     for (port, before, token) in [
@@ -16244,7 +16261,7 @@ async fn requiring_an_account_is_also_news_while_connecting() {
         alice.expect("ACK").await;
         alice.send("AUTHENTICATE PLAIN").await;
         alice.expect("AUTHENTICATE +").await;
-        let login = plain_payload("alice", "alice-secret");
+        let login = plain_payload("alice", pw("alice-secret"));
         alice.send(&format!("AUTHENTICATE {login}")).await;
         alice.expect(" 903 ").await;
         alice.send("ISUPPORT").await;
@@ -16268,7 +16285,8 @@ async fn services_and_plugin_bots_need_no_account() {
     let wat = r#"(module (memory (export "memory") 1)
       (func (export "alloc") (param i32) (result i32) (i32.const 1024)))"#;
     let ctx = context_with_config(&format!(
-        "{REQUIRED}true\n[[services]]\nname = \"stats\"\npassword = \"svc-secret\"\n"
+        "{}[[services]]\nname = \"stats\"\npassword = \"svc-secret\"\n",
+        alice_and_required(true)
     ));
     ctx.server.attach_plugins(plugin_host("guard", wat));
     ferrixd::bot::spawn(
@@ -16289,7 +16307,7 @@ async fn services_and_plugin_bots_need_no_account() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut alice = Conn::spawn(ctx.clone(), 13530);
-    sasl_register_caps(&mut alice, "alice", "alice-secret", "").await;
+    sasl_register_caps(&mut alice, "alice", pw("alice-secret"), "").await;
     let whois = reply(&mut alice, "WHOIS warden").await;
     assert!(whois.contains("#help"), "{whois}");
     let mut stats = Conn::spawn(ctx.clone(), 13531);
@@ -16312,11 +16330,11 @@ async fn users_of_linked_servers_need_no_account_here() {
     leaf_ctx
         .server
         .accounts
-        .set_password("bob", "bob-secret")
+        .set_password("bob", pw("bob-secret"))
         .unwrap();
     let mut guest = client(&hub_ctx, 13540, "guest", "", &["#t"]).await;
     let mut bob = Conn::spawn(leaf_ctx.clone(), 13541);
-    sasl_register_caps(&mut bob, "bob", "bob-secret", "").await;
+    sasl_register_caps(&mut bob, "bob", pw("bob-secret"), "").await;
     bob.send("JOIN #t").await;
     guest.expect("bob!").await;
     guest.send("PRIVMSG #t :hello").await;
@@ -16579,16 +16597,17 @@ async fn a_client_learns_which_commands_it_can_use() {
 
 #[tokio::test]
 async fn every_device_learns_about_an_operator_status() {
-    let ctx = context_with_config(
-        "[multiclient]\nenabled = true\n[[accounts]]\nname = \"ann\"\npassword = \"pw\"\n\
+    let ctx = context_with_config(&format!(
+        "[multiclient]\nenabled = true\n[[accounts]]\nname = \"ann\"\npassword = \"{}\"\n\
          [[operators]]\nname = \"root\"\npassword = \"pw\"\n",
-    );
+        pw("pw")
+    ));
     let caps = "batch obsidianirc/cmdslist";
     let mut one = Conn::spawn(ctx.clone(), 13503);
-    sasl_register_caps(&mut one, "ann", "pw", caps).await;
+    sasl_register_caps(&mut one, "ann", pw("pw"), caps).await;
     command_changes(&mut one).await;
     let mut two = Conn::spawn(ctx.clone(), 13504);
-    sasl_register_caps(&mut two, "ann", "pw", caps).await;
+    sasl_register_caps(&mut two, "ann", pw("pw"), caps).await;
     let all = command_changes(&mut two).await;
     assert!(all.contains(&"+join".to_owned()), "{all:?}");
     one.send("OPER root pw").await;
@@ -16598,14 +16617,18 @@ async fn every_device_learns_about_an_operator_status() {
     }
 }
 
-const TWO_DEVICES: &str =
-    "[multiclient]\nenabled = true\n[[accounts]]\nname = \"alice\"\npassword = \"pw\"\n";
+fn two_devices() -> String {
+    format!(
+        "[multiclient]\nenabled = true\n[[accounts]]\nname = \"alice\"\npassword = \"{}\"\n",
+        pw("pw")
+    )
+}
 
 /// `alice` on two connections: one in the clear, one over TLS with a client
 /// certificate.
 async fn alice_on_two_devices(ctx: &ConnContext, caps: &str) -> (Conn, Conn) {
     let mut one = Conn::spawn_from(ctx.clone(), "192.0.2.10:1", false);
-    sasl_register_caps(&mut one, "alice", "pw", caps).await;
+    sasl_register_caps(&mut one, "alice", pw("pw"), caps).await;
     let mut two = Conn::spawn_tls(
         ctx.clone(),
         "192.0.2.20:1",
@@ -16613,7 +16636,7 @@ async fn alice_on_two_devices(ctx: &ConnContext, caps: &str) -> (Conn, Conn) {
         true,
         Some("X25519MLKEM768"),
     );
-    sasl_register_caps(&mut two, "alice", "pw", caps).await;
+    sasl_register_caps(&mut two, "alice", pw("pw"), caps).await;
     one.sync().await;
     two.sync().await;
     (one, two)
@@ -16659,7 +16682,7 @@ fn named_batches(reply: &str) -> Vec<String> {
 #[tokio::test]
 async fn keepalives_do_not_end_the_idle_time() {
     use std::sync::atomic::Ordering::Relaxed;
-    let ctx = context_with_config(TWO_DEVICES);
+    let ctx = context_with_config(&two_devices());
     let caps = "batch message-tags labeled-response obby.world/whois";
     let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
     let alice = ctx.server.find_client("alice").unwrap();
@@ -16684,7 +16707,7 @@ async fn keepalives_do_not_end_the_idle_time() {
 #[tokio::test]
 async fn whois_shows_each_connection_in_its_own_batch() {
     let caps = "batch message-tags labeled-response obby.world/whois";
-    let ctx = context_with_config(TWO_DEVICES);
+    let ctx = context_with_config(&two_devices());
     let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
     let own = named_batches(&reply(&mut one, "WHOIS alice").await);
     let line = |text: &str| {
@@ -16739,7 +16762,7 @@ async fn whois_shows_each_connection_in_its_own_batch() {
 #[tokio::test]
 async fn whois_keeps_the_connections_of_others_private() {
     let caps = "batch message-tags obby.world/whois";
-    let ctx = context_with_config(&format!("{TWO_DEVICES}{ROOT}"));
+    let ctx = context_with_config(&format!("{}{ROOT}", two_devices()));
     let (mut one, _two) = alice_on_two_devices(&ctx, caps).await;
     let mut bob = client(&ctx, 13601, "bob", caps, &[]).await;
     let seen = named_batches(&reply(&mut bob, "WHOIS alice").await);
@@ -16748,7 +16771,7 @@ async fn whois_keeps_the_connections_of_others_private() {
         seen.contains(&"@batch=B1 320 bob alice :is connected from 2 sessions".to_owned()),
         "{text}"
     );
-    for secret in [
+    for hidden in [
         "whois-session",
         " 378 ",
         " 338 ",
@@ -16757,7 +16780,7 @@ async fn whois_keeps_the_connections_of_others_private() {
         "since",
         "192.0.2.20",
     ] {
-        assert!(!text.contains(secret), "{secret} in {text}");
+        assert!(!text.contains(hidden), "{hidden} in {text}");
     }
     assert_eq!(text.matches(" 317 ").count(), 1, "{text}");
     // The number is not shown for one connection, nor when it is switched off.

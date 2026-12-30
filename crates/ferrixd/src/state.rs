@@ -14679,7 +14679,7 @@ mod tests {
         let server = test_server();
         server
             .accounts
-            .register("bob", "a-password", None, None)
+            .register("bob", pw("a-password"), None, None)
             .unwrap();
         let sealed = format!("1:AAEAAh{}", "A".repeat(60));
         let take = |msgid: &str, target: &str, account: Option<&str>, sealed: &str| {
@@ -14732,7 +14732,7 @@ mod tests {
         let server = test_server();
         server
             .accounts
-            .register("bob", "a-password", None, None)
+            .register("bob", pw("a-password"), None, None)
             .unwrap();
         let (link, mut rx) = link_handle("3CC", "irc.c");
         server.register_link(link);
@@ -14769,7 +14769,7 @@ mod tests {
         let server = test_server();
         server
             .accounts
-            .register("bob", "a-password", None, None)
+            .register("bob", pw("a-password"), None, None)
             .unwrap();
         let (robert, mut rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
         {
@@ -14807,7 +14807,7 @@ mod tests {
         let server = test_server();
         server
             .accounts
-            .register("bob", "a-password", None, None)
+            .register("bob", pw("a-password"), None, None)
             .unwrap();
         let login = |id: u64, nick: &str, account: &str| {
             let (user, rx) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
@@ -16191,7 +16191,7 @@ mod tests {
         server.attach_chanreg(store, records).unwrap();
         server
             .accounts
-            .register("Bob", "registered", None, None)
+            .register("Bob", pw("registered"), None, None)
             .unwrap();
         assert!(server.persist_account("bob"));
         let registered = server.accounts.info("bob").unwrap().key;
@@ -18220,7 +18220,7 @@ mod tests {
             (server.local_uid(2), "+S"),
         ] {
             let line = format!("SUMODE {uid} {modes}");
-            assert!(burst.contains(&line), "{line}: {burst:?}");
+            assert!(burst.contains(&line), "{modes}: {burst:?}");
         }
         server.remote_umode("2BBzed", "-RS");
         let user = server.find_remote_user("zed").unwrap();
@@ -18278,16 +18278,16 @@ mod tests {
     /// go into their conversations.
     #[test]
     fn a_relayed_batch_is_from_who_began_it_not_from_who_has_the_nick_by_its_end() {
-        for accounts in [[None, Some("acc")], [Some("acc"), None]] {
+        for (began, other) in [(None, Some("acc")), (Some("acc"), None)] {
             for target in ["#a", "bob", "carl"] {
-                let (server, mut got, mut links) = with_a_batch_of_n(target, accounts);
+                let (server, mut got, mut links) = with_a_batch_of_n(target, [began, other]);
                 assert!(server.remote_nick_change("2BBn", "gone"));
                 assert!(server.remote_nick_change("2BBother", "n"));
                 unread(&mut got, &mut links);
                 server.remote_batch_close("2BB", "B", "n!u@h", target);
 
                 let [seen, origin, onward] = unread(&mut got, &mut links);
-                let at = format!("{accounts:?} {target}: {seen}{origin}{onward}");
+                let at = format!("{began:?} {target}: {seen}{origin}{onward}");
                 assert_eq!(origin, "", "{at}");
                 // Here.
                 let lines: Vec<&str> = seen.lines().collect();
@@ -18300,7 +18300,7 @@ mod tests {
                     let tags = line.split(' ').next().unwrap_or_default();
                     for tag in ["account=acc", "bot", "draft/oper"] {
                         let has = tags.trim_start_matches('@').split(';').any(|t| t == tag);
-                        assert_eq!(has, accounts[0].is_some(), "{tag} {at}");
+                        assert_eq!(has, began.is_some(), "{tag} {at}");
                     }
                 }
                 // Further on, where the new nick is known by then.
@@ -18314,7 +18314,7 @@ mod tests {
                 let stored = server.history.find(&key, "B");
                 assert_eq!(stored.is_some(), target != "carl", "{at}");
                 if let Some(stored) = stored {
-                    assert_eq!(stored.account.as_deref(), accounts[0], "{at}");
+                    assert_eq!(stored.account.as_deref(), began, "{at}");
                     assert_eq!(stored.source, "gone!u@h", "{at}");
                 }
                 let not_theirs = server.dm_key("n", "bob");
@@ -18428,7 +18428,7 @@ mod tests {
         let seen = drain_mailbox(&mut got);
         assert_eq!(seen.matches("account=acc").count(), 2, "{seen}");
         let key = server.dm_key("n", "bob");
-        assert!(key.contains("a:acc"), "{key:?}");
+        assert!(key.contains("a:acc"));
         assert!(server.history.find(&key, "B").is_some());
     }
 
