@@ -15748,7 +15748,10 @@ fn accounts_in_config(required: bool, names: &[&str]) -> ferrixd::config::Config
 /// has to leave like with a deleted one; nobody else notices.
 #[tokio::test]
 async fn an_account_taken_out_of_the_configuration_ends_its_logins() {
-    let ctx = test_context();
+    let mut ctx = test_context();
+    // `early` waits unregistered while passwords are hashed, which takes long
+    // on a busy machine.
+    ctx.registration_timeout = Duration::from_secs(60);
     let set = |required: bool, names: &[&str]| {
         let config = accounts_in_config(required, names);
         ctx.server.apply_config(&config).unwrap();
@@ -15946,7 +15949,10 @@ fn scram_final(bare: &str, server_first: &str, password: &str) -> String {
 /// one, or was about to, does not get in with that.
 #[tokio::test]
 async fn a_login_from_before_an_account_was_taken_out_is_none_to_the_one_that_is_back() {
-    let ctx = test_context();
+    let mut ctx = test_context();
+    // The connections wait unregistered while passwords are hashed, which takes long
+    // on a busy machine.
+    ctx.registration_timeout = Duration::from_secs(60);
     let set = |names: &[&str], secret: &str| {
         let mut config = accounts_in_config(true, names);
         for account in &mut config.accounts {
