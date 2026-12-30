@@ -35,8 +35,8 @@ IRCv3 specifications, and documentation that says what is and is not
 guaranteed — for example
 [when a message is durable](https://ferrixd.github.io/ferrixd/guide/persistence).
 
-**Version 1.16.1** is the current release of the 1.x line, which has been
-stable since 1.0 (July 2026). 1.17 brings
+**Version 1.17.0** is the current release of the 1.x line, which has been
+stable since 1.0 (July 2026). It brings
 [end-to-end encrypted messages](https://ferrixd.github.io/ferrixd/guide/encryption#end-to-end-encryption-of-messages)
 as an experiment, [commands](https://ferrixd.github.io/ferrixd/guide/bot-commands) and
 [steps](https://ferrixd.github.io/ferrixd/guide/bot-steps) of bots,
