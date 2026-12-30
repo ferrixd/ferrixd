@@ -398,6 +398,7 @@ pub async fn serve<S>(
             // it runs through this session's ordinary NICK path.
             () = user.nudge.notified() => {
                 session.apply_forced_logout();
+                session.apply_services_login();
                 if let Some(forced) = user.take_forced_nick() {
                     session.apply_forced_nick(forced);
                 }
@@ -489,6 +490,7 @@ pub async fn serve<S>(
                 #[cfg(test)]
                 ctx.server.race_hook.call_outer("command");
                 session.apply_forced_logout();
+                session.apply_services_login();
                 // It may have to leave, and does so without.
                 if let Some(reason) = session.quit.take() {
                     break reason;

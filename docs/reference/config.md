@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.18 | `[[links]] services` |
 | 1.17 | `[account_registration] required`; `[e2ee] policy`; `[link_previews]`; `[multiclient] whois_sessions`; `[plugins.bots.*] offered_in` |
 | 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
@@ -638,6 +639,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 | `rotation_ends` | UTC timestamp | *unset* | end of the transition, e.g. `2026-12-31T00:00:00Z` (TOML datetime or string; must be UTC). Requires `next_fingerprint` |
 | `password` | string | **required** | shared link secret, compared in constant time |
 | `protocol` | string | `"ferrix"` | wire protocol on this link: `"ferrix"` (native) or `"ts6"` (charybdis-family bridge, e.g. solanum) |
+| `services` | list of strings | `[]` | names of the services servers behind this link that may [log users in and out](/guide/federation#services-on-the-ts6-side). Their accounts are called `<account>@<first name in the list>` here. Without it, no server can log our users in |
 
 ## What `REHASH` reloads
 
@@ -645,7 +647,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[operator_classes]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dns]`, `[dnsbl]`, `[proxy]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[link_previews]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `server.admin_*`, `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]`, `[updates]`, `[reporting]`, `nick_changes` and its window, `[[links]]` definitions | listener bind addresses, the rest of `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[operator_classes]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dns]`, `[dnsbl]`, `[proxy]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[link_previews]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `server.admin_*`, `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]`, `[updates]`, `[reporting]`, `nick_changes` and its window, `[[links]]` definitions | listener bind addresses, the rest of `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` ([settings of single plugins](/guide/plugins#without-a-restart) apply when the plugin is loaded or replaced), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). A changed

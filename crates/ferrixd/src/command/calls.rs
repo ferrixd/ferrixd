@@ -1797,14 +1797,14 @@ impl Session {
 
     /// The caller's folded account, or a `FAIL KEYS ACCOUNT_REQUIRED`.
     fn keys_account(&self, sub: &str) -> Option<String> {
-        match self.account() {
+        match self.own_account() {
             Some(account) => Some(self.server.fold(&account)),
             None => {
                 self.fail(
                     "KEYS",
                     "ACCOUNT_REQUIRED",
                     &[sub],
-                    "You must be logged in to publish keys",
+                    self.needs_own_account("You must be logged in to publish keys"),
                 );
                 None
             }

@@ -1649,6 +1649,11 @@ pub struct LinkConfig {
     /// (default), or `ts6` to bridge a charybdis-family IRCd (solanum, …).
     #[serde(default)]
     pub protocol: LinkProtocol,
+    /// Names of the services servers (Atheme, …) reached over this link that
+    /// may log our users in and out. Their accounts are named
+    /// `<account>@<first name>` here, so that none is taken for one of ours.
+    #[serde(default)]
+    pub services: Vec<String>,
 }
 
 /// A host and a port: `192.0.2.1:6666`, `[2001:db8::1]:6666` or
@@ -2838,6 +2843,11 @@ impl Config {
             }
             if link.password.is_empty() {
                 return Err(format!("{at}: password must not be empty"));
+            }
+            for name in &link.services {
+                if !word(name) || name.contains('@') || !name.contains('.') {
+                    return Err(format!("{at}: services: {name:?} is not a server name"));
+                }
             }
         }
         if let Some(ban) = self.bans.iter().find(|b| !word(&b.mask)) {

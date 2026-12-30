@@ -69,7 +69,8 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   messages cross it as single lines (`SMULTI` is dropped); messages lose their origin `msgid` and `server-time`. The
   local `sid` must be TS6-shaped. Channel modes only one side knows are not
   enforced on the other, and a nick collision may disconnect both users.
-  Only solanum is tested.
+  Only solanum is tested. Services there can log users of this side in
+  (since 1.18), but not with SASL, and their accounts have no profile here.
   [Server Compatibility → TS6 servers](/reference/server-compatibility#ts6-servers)
 - **Mixed versions** link with each other within 1.x, but releases before
   1.12 can disagree about a channel after a netsplit, and a feature works

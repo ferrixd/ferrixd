@@ -3304,12 +3304,12 @@ impl Session {
     /// `REGISTER <#channel>` — register the channel to the caller's account.
     /// The caller must be logged in and a channel operator.
     fn register_channel_cmd(&mut self, name: &str) {
-        let Some(account) = self.account() else {
+        let Some(account) = self.own_account() else {
             self.fail(
                 "REGISTER",
                 "ACCOUNT_REQUIRED",
                 &[name],
-                "You must be logged in to register a channel",
+                self.needs_own_account("You must be logged in to register a channel"),
             );
             return;
         };
@@ -8637,7 +8637,7 @@ impl Session {
     /// other local sessions.
     /// The caller holds the profile save lock.
     fn clear_profile_locked(&self) -> bool {
-        let Some(account) = self.account() else {
+        let Some(account) = self.own_account() else {
             return true;
         };
         let stored = self.server.accounts.profile(&account);
@@ -8660,7 +8660,7 @@ impl Session {
     /// baseline, and no other save lands between this connection's own
     /// change and the account's.
     fn store_profile_keys_locked(&self, changes: &[(&str, Option<&str>)]) -> bool {
-        let Some(account) = self.account() else {
+        let Some(account) = self.own_account() else {
             return true;
         };
         // Only on the registration this connection logged in to: a later
@@ -10199,6 +10199,7 @@ impl Session {
             return false;
         }
         self.account_key = key;
+        self.load_profile(&account);
         self.announce_account(Some(&account));
         true
     }
@@ -10210,10 +10211,6 @@ impl Session {
         // does what it uploaded for others.
         self.passkey_reg = None;
         self.key_upload = crate::session::KeyUpload::default();
-        match account {
-            Some(account) => self.load_profile(account),
-            None => self.unload_profile(),
-        }
         let (nick, user, host) = self.identity();
         let body = Line::user(&nick, &user, &host)
             .command("ACCOUNT")

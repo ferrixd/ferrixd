@@ -1289,6 +1289,24 @@ impl Session {
         self.entry.data.lock().account.clone()
     }
 
+    /// The same if it is an account of this network, and not one that services
+    /// on a linked server logged the client in to: there is no record of such
+    /// an account here.
+    #[must_use]
+    pub fn own_account(&self) -> Option<String> {
+        let data = self.entry.data.lock();
+        data.account.clone().filter(|_| !data.services_account)
+    }
+
+    /// `text`, or why a login to an account of services is not enough.
+    pub(crate) fn needs_own_account<'a>(&self, text: &'a str) -> &'a str {
+        if self.entry.data.lock().services_account {
+            "Your account belongs to services on a linked server; this needs an account of this network"
+        } else {
+            text
+        }
+    }
+
     /// A fresh `server-time` timestamp for the current instant.
     #[must_use]
     pub fn now_time(&self) -> String {

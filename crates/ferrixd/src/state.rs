@@ -2189,8 +2189,10 @@ impl Server {
         if !d.registered || d.account.is_none() || d.service {
             return false;
         }
+        // Nobody could come back to such a session: that takes a login here.
+        let services = d.services_account;
         drop(d);
-        user.live_connections() > 1 || policy.always_on
+        user.live_connections() > 1 || (policy.always_on && !services)
     }
 
     /// A connection of `user` closed and `remaining` are left: with none
@@ -2201,7 +2203,10 @@ impl Server {
             return;
         }
         let policy = self.multiclient.read().clone();
-        let has_account = user.data.lock().account.is_some();
+        let has_account = {
+            let d = user.data.lock();
+            d.account.is_some() && !d.services_account
+        };
         // (With a logout on its way, the account is as good as gone.)
         if policy.always_on && has_account && !user.was_killed() && !user.logout_pending() {
             #[cfg(test)]
@@ -2244,7 +2249,7 @@ impl Server {
             let (account, key, channels) = {
                 let d = user.data.lock();
                 (
-                    d.account.clone(),
+                    d.account.clone().filter(|_| !d.services_account),
                     d.account_key.unwrap_or_default(),
                     d.channels.clone(),
                 )
@@ -5124,6 +5129,84 @@ impl Server {
                 .get(&user.server_sid)
                 .is_some_and(|owner| owner.as_str() == peer_sid),
             None => false,
+        }
+    }
+
+    /// Whether the server `sid` is the peer `peer_sid` or behind it.
+    #[must_use]
+    pub(crate) fn is_behind_link(&self, peer_sid: &str, sid: &str) -> bool {
+        sid == peer_sid || self.route_owner(sid).as_deref() == Some(peer_sid)
+    }
+
+    /// The `services` in the `[[links]]` block of the direct link `peer_sid`.
+    #[must_use]
+    pub(crate) fn services_of_link(&self, peer_sid: &str) -> Vec<String> {
+        self.links
+            .get(peer_sid)
+            .map(|link| link.name.clone())
+            .and_then(|name| self.link_config_by_name(&name))
+            .map(|config| config.services)
+            .unwrap_or_default()
+    }
+
+    /// Whether the operator lets the server `sid` behind the link `peer_sid`
+    /// log our users in and out.
+    #[must_use]
+    pub(crate) fn trusts_services(&self, peer_sid: &str, sid: &str) -> bool {
+        self.is_behind_link(peer_sid, sid)
+            && self.server_name_of_sid(sid).is_some_and(|name| {
+                self.services_of_link(peer_sid)
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&name))
+            })
+    }
+
+    /// The services server `sid` behind the link `peer_sid` logs the user
+    /// `uid` in to `account` (as [`crate::ts6::account_here`] names it) or out.
+    /// The server of that user decides; for one of another server, this one
+    /// passes it on.
+    pub(crate) fn services_login(
+        &self,
+        peer_sid: &str,
+        sid: &str,
+        uid: &str,
+        account: Option<&str>,
+    ) {
+        if !self.owns_local_uid(uid) {
+            let Some(user) = self.remote_user_by_uid(uid) else {
+                return;
+            };
+            // Never back to where it came from.
+            if !self.is_behind_link(peer_sid, &user.server_sid) {
+                let msg = crate::s2s::LinkMessage::Ssu {
+                    sid: sid.to_owned(),
+                    uid: uid.to_owned(),
+                    account: account.unwrap_or("*").to_owned(),
+                };
+                self.send_towards(&user.server_sid, msg.to_line());
+            }
+            return;
+        }
+        // The name has to say that it is one of these services.
+        let named = account.is_none_or(|account| {
+            account.rsplit_once('@').is_some_and(|(name, server)| {
+                !name.is_empty()
+                    && self
+                        .services_of_link(peer_sid)
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(server))
+            }) && !self.accounts.exists(&self.fold(account))
+        });
+        if !named || !self.trusts_services(peer_sid, sid) {
+            tracing::warn!(event = "services.refused", %peer_sid, %sid, %uid, "a server that is not in `services` tried to change the login of a user");
+            return;
+        }
+        let client = uid
+            .strip_prefix(&self.info.sid)
+            .and_then(|id| id.parse().ok())
+            .and_then(|id: u64| self.by_id.get(&id).map(|c| c.clone()));
+        if let Some(client) = client.filter(|c| c.data.lock().registered) {
+            client.request_services_login(account.map(str::to_owned));
         }
     }
 
@@ -12738,6 +12821,8 @@ pub struct ClientEntry {
     /// NICK path — see [`ClientEntry::force_nick`].
     pub nudge: Notify,
     forced_nick: Mutex<Option<ForcedNick>>,
+    /// What services want of this client's login (`Some(None)`: a logout).
+    services_login: Mutex<Option<Option<String>>>,
     forced_logout: AtomicBool,
     /// Which commands this connection was told it can use (see
     /// [`Server::sync_commands`]); `None` before the first list.
@@ -12795,6 +12880,7 @@ impl ClientEntry {
             kill_reason: Mutex::new(None),
             nudge: Notify::new(),
             forced_nick: Mutex::new(None),
+            services_login: Mutex::new(None),
             forced_logout: AtomicBool::new(false),
             bots_shown: Mutex::default(),
             commands_told: Mutex::new(None),
@@ -12887,9 +12973,33 @@ impl ClientEntry {
         }
         data.account = Some(login.account);
         data.account_key = login.key;
+        data.services_account = false;
         data.login_began = login.began;
         self.forced_logout.store(false, Ordering::SeqCst);
         true
+    }
+
+    /// Ask the connection's task to log this client in to an account of
+    /// services, or out of it. The latest request wins.
+    pub(crate) fn request_services_login(&self, account: Option<String>) {
+        *self.services_login.lock() = Some(account);
+        self.nudge.notify_one();
+    }
+
+    /// Do what services asked for last. Returns the account the client has
+    /// now if that changed. A login to an account of this network is the
+    /// user's own doing, and stays.
+    pub(crate) fn take_services_login(&self) -> Option<Option<String>> {
+        let account = self.services_login.lock().take()?;
+        let mut data = self.data.lock();
+        let own = data.account.is_some() && !data.services_account;
+        if own || data.account == account {
+            return None;
+        }
+        data.services_account = account.is_some();
+        data.account.clone_from(&account);
+        data.account_key = None;
+        Some(account)
     }
 
     /// Take a pending forced logout: whether there was one, and the client is
@@ -12900,6 +13010,7 @@ impl ClientEntry {
         if due {
             data.account = None;
             data.account_key = None;
+            data.services_account = false;
         }
         due
     }
@@ -13386,6 +13497,9 @@ pub struct ClientData {
     /// the same registration, not to a login to an earlier account of the
     /// same name.
     pub account_key: Option<crate::account::AccountKey>,
+    /// `account` is one of trusted services on a linked server
+    /// (`[[links]] services`): this network knows no more of it than its name.
+    pub services_account: bool,
     /// When that login began ([`Server::config_removals`]).
     pub(crate) login_began: u64,
     /// `SILENCE` list: `nick!user@host` globs whose private messages this
@@ -13465,6 +13579,7 @@ impl ClientData {
             metadata_subs: HashSet::new(),
             profile_account: None,
             account_key: None,
+            services_account: false,
             login_began: 0,
             silence: HashSet::new(),
             service: false,

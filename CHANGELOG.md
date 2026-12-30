@@ -15,6 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   leaves the old one at work. `REHASH` now also reads the settings, hosts and bots
   of plugins, for the next time they are loaded.
   [Guide](https://ferrixd.github.io/ferrixd/guide/plugins#without-a-restart)
+- **Services behind a TS6 link can log users of ferrixd in**
+  ([#343](https://github.com/ferrixd/ferrixd/issues/343)), if the link names them:
+  `[[links]] services = ["services.example.org"]`. Their account `alice` is
+  `alice@services.example.org` here, so it is never taken for a local `alice`.
+  Tested with Atheme 7.2.12 behind solanum.
+  [Guide](https://ferrixd.github.io/ferrixd/guide/federation#services-on-the-ts6-side)
 
 ### Fixed
 

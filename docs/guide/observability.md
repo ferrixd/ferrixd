@@ -154,6 +154,7 @@ instead of on the human-readable `message` (which may be reworded):
 | `link.tls` | info | `peer`, `kx` (the key exchange group) |
 | `link.pin_rotation` | info | `peer` — it presented the certificate of `next_fingerprint` |
 | `link.sendq_exceeded` / `link.backpressure_timeout` | warn | `peer` — it reads too slowly; the first one closes the link |
+| `services.refused` | warn | `peer_sid`, `sid`, `uid` — a server that is not in the link's `services` tried to log a user in or out, or used a name that is not its own |
 | `link.line_too_long` | warn | `peer`, `bytes` — the line was dropped |
 | `link.writer_stalled` | warn | — a closed link did not finish writing within 5 s |
 | `calls.group_started` / `calls.group_ended` | info | `call`, `mode` / `call`, `reason` |

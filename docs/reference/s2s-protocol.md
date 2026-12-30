@@ -90,6 +90,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `QUIT <uid> :<reason>` | user left |
 | `SAWAY <uid> [:<reason>]` | away set/cleared |
 | `SACCOUNT <uid> <account\|*>` | login/logout |
+| `SSU <sid> <uid> <account\|*>` | the services server `sid` logs a user of another server in or out (since 1.18). It goes only towards the server of that user. That server acts on it if `sid` is in the [`services`](/reference/config#links-optional-repeatable) of the link it came over and the account ends in `@` and one of these names; then it sends `SACCOUNT` itself. Older servers ignore it |
 | `SSETNAME <uid> :<realname>` | realname change (`setname`) |
 | `SCHGHOST <uid> <host> [<user>]` | displayed-host change (`chghost`), with a new user name if one is given (since 1.12, from a TS6 `SIGNON`; older servers ignore it) |
 | `KILL <uid> :<reason>` | forced disconnect (routed toward the user's server) |

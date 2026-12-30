@@ -43,7 +43,7 @@ impl Session {
             );
             return;
         }
-        if self.account().is_some() {
+        if self.own_account().is_some() {
             self.fail(
                 "REGISTER",
                 "ALREADY_AUTHENTICATED",
@@ -359,7 +359,7 @@ impl Session {
             .map_or_else(|| account.to_owned(), |i| i.display);
         self.server.sync_account(&shown);
         tracing::info!(event = "account.verified", account = %shown, "account verified");
-        if registration && self.account().is_none() {
+        if registration && self.own_account().is_none() {
             if !self.log_in_registered("VERIFY", &shown, key) {
                 return;
             }
@@ -532,6 +532,7 @@ impl Session {
             return;
         }
         self.account_key = None;
+        self.unload_profile();
         self.announce_account(None);
         let (nick, user, host) = self.identity();
         self.numeric(
@@ -540,6 +541,31 @@ impl Session {
             Some("You are now logged out"),
         );
         self.leave_without_account();
+    }
+
+    /// Log in to an account of trusted services on a linked server, or out of
+    /// it, if they asked for that.
+    pub(crate) fn apply_services_login(&mut self) {
+        let Some(account) = self.entry.take_services_login() else {
+            return;
+        };
+        self.account_key = None;
+        // This network keeps no profile for such an account: what the client
+        // set as a guest stays.
+        self.announce_account(account.as_deref());
+        let (nick, user, host) = self.identity();
+        let hostmask = format!("{nick}!{user}@{host}");
+        match account {
+            Some(account) => self.numeric(
+                RPL_LOGGEDIN,
+                &[&hostmask, &account],
+                Some(&format!("You are now logged in as {account}")),
+            ),
+            None => {
+                self.numeric(RPL_LOGGEDOUT, &[&hostmask], Some("You are now logged out"));
+                self.leave_without_account();
+            }
+        }
     }
 
     /// `ACCOUNT <subcommand> …` — self-service account management.
@@ -555,12 +581,12 @@ impl Session {
         if sub == "INFO" {
             return self.account_info(params.get(1).copied());
         }
-        let Some(account) = self.account() else {
+        let Some(account) = self.own_account() else {
             self.fail(
                 "ACCOUNT",
                 "ACCOUNT_REQUIRED",
                 &[&sub],
-                "You must be logged in",
+                self.needs_own_account("You must be logged in"),
             );
             return;
         };

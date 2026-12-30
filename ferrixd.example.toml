@@ -489,6 +489,8 @@ enabled = true
 # password = "shared-link-secret"
 # protocol = "ferrix"             # or "ts6" to bridge a charybdis-family
 #                                 # IRCd (solanum, …) into the network
+# services = ["services.peer.test"]  # servers behind this link (Atheme, …) that
+#                                 # may log our users in and out
 
 # ---------------------------------------------------------------------------
 # Passkeys (WebAuthn): passwordless login with SASL WEBAUTHN, enrolled with
