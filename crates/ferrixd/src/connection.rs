@@ -507,8 +507,7 @@ pub async fn serve<S>(
                 // there, which takes `[external_auth] timeout_secs` at most.
                 if let Some(check) = session.take_external_check() {
                     let answer = {
-                        let run = check.run(&ctx.server);
-                        tokio::pin!(run);
+                        let mut run = check.run(&ctx.server);
                         tokio::select! {
                             biased;
                             () = entry.kill.notified() => {
@@ -950,23 +949,27 @@ mod race_tests {
         came
     }
 
+    fn context(server: &Arc<Server>) -> ConnContext {
+        ConnContext {
+            server: server.clone(),
+            limits: Limits::default(),
+            max_line: 16 * 1024,
+            registration_timeout: Duration::from_secs(60),
+            max_clients_per_ip: 100,
+            sendq_lines: 1024,
+            recv_burst: 100,
+            recv_rate: 100,
+            recv_queue: 100,
+            ping_interval: Duration::from_secs(60),
+        }
+    }
+
     struct Client(DuplexStream);
 
     impl Client {
         fn new(server: &Arc<Server>) -> Self {
             let (client, stream) = tokio::io::duplex(64 * 1024);
-            let ctx = ConnContext {
-                server: server.clone(),
-                limits: Limits::default(),
-                max_line: 16 * 1024,
-                registration_timeout: Duration::from_secs(60),
-                max_clients_per_ip: 100,
-                sendq_lines: 1024,
-                recv_burst: 100,
-                recv_rate: 100,
-                recv_queue: 100,
-                ping_interval: Duration::from_secs(60),
-            };
+            let ctx = context(server);
             let peer = SocketAddr::from(([127, 0, 0, 1], 1));
             tokio::spawn(serve(stream, peer, ctx, None, false, None));
             Self(client)
@@ -1024,6 +1027,19 @@ mod race_tests {
             assert!(got.contains(" 001 "), "{got}");
             client
         }
+    }
+
+    /// What a connection needs at times (a request to a login service, TLS
+    /// included) is not part of the task that each one has as long as it
+    /// lasts.
+    #[tokio::test]
+    async fn the_task_of_a_connection_stays_small() {
+        let server = server(&[], "");
+        let (_client, stream) = tokio::io::duplex(1024);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        let task = serve(stream, peer, context(&server), None, false, None);
+        let size = std::mem::size_of_val(&task);
+        assert!(size < 8 * 1024, "{size} bytes");
     }
 
     /// An account that goes while a connection registers with it lets nobody

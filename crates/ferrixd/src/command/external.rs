@@ -23,9 +23,14 @@ impl std::fmt::Debug for ExternalCheck {
 }
 
 impl ExternalCheck {
-    /// Ask the service.
-    pub(crate) async fn run(&self, server: &state::Server) -> Result<String, Refusal> {
-        server.external.check(&self.secret).await
+    /// Ask the service. Boxed: TLS and HTTP need several kilobytes, which
+    /// would otherwise be part of the task of every connection, for as long
+    /// as it lasts.
+    pub(crate) fn run<'a>(
+        &'a self,
+        server: &'a state::Server,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, Refusal>> + Send + 'a>> {
+        Box::pin(server.external.check(&self.secret))
     }
 }
 
