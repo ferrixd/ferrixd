@@ -716,6 +716,7 @@ where
                 };
                 let message = crate::history::StoredMessage {
                     withheld_from: None,
+                    tags: None,
                     bot,
                     msgid,
                     time_ms: time_ms.min(crate::state::now_millis()),

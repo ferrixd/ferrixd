@@ -231,6 +231,9 @@ pub struct StoredMessage {
     /// delivered to, because it had silenced the sender: it stays out of that
     /// user's history, and in the sender's.
     pub withheld_from: Option<String>,
+    /// The client-only tags of a message that are replayed with it, in wire
+    /// form (see [`kept_tags`]).
+    pub tags: Option<String>,
     /// Whether the sender was a bot (`+B`) at send time, for the `bot` tag.
     pub bot: bool,
 }
@@ -1139,6 +1142,36 @@ pub fn tags_are_kept(tags: &str) -> bool {
         })
 }
 
+/// The longest client-only tag kept with a message: a msgid or a waveform is
+/// far shorter.
+const MAX_KEPT_TAG: usize = 512;
+
+/// Those of a message's client-only tags (in wire form) the history keeps:
+/// the message it replies to, and what makes a link a voice message. Without
+/// them a client would show it differently once it reads it from the history.
+/// Nothing of an encrypted message: what it answers is in its ciphertext.
+#[must_use]
+pub fn kept_tags(tags: Option<&str>) -> Option<String> {
+    let tags = tags.filter(|tags| crate::e2ee::sealed_value(tags).is_none())?;
+    let kept: Vec<&str> = tags
+        .split(';')
+        .filter(|tag| {
+            tag.len() <= MAX_KEPT_TAG
+                && tag.split_once('=').is_some_and(|(key, value)| {
+                    !value.is_empty()
+                        && matches!(
+                            key,
+                            "+reply"
+                                | "+draft/reply"
+                                | "+obby.world/invoked-by"
+                                | "+ferrix.chat/voice"
+                        )
+                })
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(";"))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1147,6 +1180,7 @@ mod tests {
     fn msg(id: u64, t: u64) -> Arc<StoredMessage> {
         Arc::new(StoredMessage {
             withheld_from: None,
+            tags: None,
             bot: false,
             msgid: format!("{id:016x}"),
             time_ms: t,
@@ -1156,6 +1190,20 @@ mod tests {
             target: "#c".to_owned(),
             text: format!("m{id}"),
         })
+    }
+
+    #[test]
+    fn a_message_keeps_what_it_replies_to() {
+        let kept = |tags: &str| kept_tags(Some(tags));
+        let reply = "+reply=a;+draft/reply=a";
+        assert_eq!(kept(reply).as_deref(), Some(reply));
+        assert_eq!(
+            kept("+typing=done;+ferrix.chat/voice=900.abc;+x=1;+reply").as_deref(),
+            Some("+ferrix.chat/voice=900.abc")
+        );
+        assert_eq!(kept("+x=1"), None);
+        assert_eq!(kept(&format!("+reply={}", "a".repeat(600))), None);
+        assert_eq!(kept_tags(None), None);
     }
 
     fn reaction(id: u64, tags: &str) -> Arc<StoredMessage> {
