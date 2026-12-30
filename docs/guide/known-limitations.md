@@ -64,12 +64,18 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
   every server; with an SFU, every server must use the same deployment.
 - **Server-local state.** Upload tokens and `ACCOUNT TOKEN REVOKE` apply to
   one server only; `&` channels never cross links.
+- **Central login.** The bundled web client cannot get a token for
+  `OAUTHBEARER`. The directory is asked by a simple bind over `ldaps://`: no
+  search, no groups, no StartTLS. Sessions stay open when somebody is disabled
+  centrally. `REGISTER` cannot be switched off, so somebody else can take a name
+  first. [Central login](/guide/accounts#central-login)
 - **TS6 bridge scope.** `TAGMSG` (client tags, reactions), `REDACT`,
   `RENAME`, `SETNAME` and `GLINE` are dropped at the bridge, multi-line
   messages cross it as single lines (`SMULTI` is dropped); messages lose their origin `msgid` and `server-time`. The
   local `sid` must be TS6-shaped. Channel modes only one side knows are not
   enforced on the other, and a nick collision may disconnect both users.
-  Only solanum is tested.
+  Only solanum is tested. Services there can log users of this side in
+  (since 1.18), but not with SASL, and their accounts have no profile here.
   [Server Compatibility → TS6 servers](/reference/server-compatibility#ts6-servers)
 - **Mixed versions** link with each other within 1.x, but releases before
   1.12 can disagree about a channel after a netsplit, and a feature works
@@ -193,8 +199,11 @@ The published numbers are narrow measurements, not capacity guarantees:
 
 - **Fail-open.** A plugin that traps or runs out of fuel lets the event
   through; a broken moderation plugin does not block spam.
-- **A restart to load or update** a plugin; `REHASH` only applies changed
-  grants.
+- **Memory is lost when a plugin is replaced** at runtime; only its key-value
+  store goes on, and no hook tells the plugin beforehand.
+  [What stays](/guide/plugins#without-a-restart)
+- **Some settings need a restart**: the directory, the fuel, the timer and
+  what is exposed to plugins.
 - **SDK 1.0.0 is GPL-3.0-or-later.** From 1.1.0 on the SDK has ferrixd's
   license.
   [What that means](/guide/plugin-development#the-sdk)

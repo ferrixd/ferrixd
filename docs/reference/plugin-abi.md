@@ -411,6 +411,15 @@ each revocation is logged (`plugin.revoked`) and announced to operators.
 spot (until the next REHASH re-reads the file); `ferrixd ctl plugins` lists
 every plugin with its live grants and counters.
 
+## Replacement at runtime
+
+`ferrixd ctl plugin reload` starts the new module, with the key-value store of
+the old one, and calls its `ferrix_on_load` before it takes over. If that traps,
+the old module goes on, and what the new one changed in the store is dropped. If
+its bot is connected, `ferrix_on_bot_status` follows. HTTP request ids go on from
+those of the old module, and answers to its requests are not delivered.
+[For operators](/guide/plugins#without-a-restart)
+
 ## Call sequence
 
 For each event, per plugin, the host:

@@ -398,6 +398,7 @@ pub async fn serve<S>(
             // it runs through this session's ordinary NICK path.
             () = user.nudge.notified() => {
                 session.apply_forced_logout();
+                session.apply_services_login();
                 if let Some(forced) = user.take_forced_nick() {
                     session.apply_forced_nick(forced);
                 }
@@ -489,6 +490,7 @@ pub async fn serve<S>(
                 #[cfg(test)]
                 ctx.server.race_hook.call_outer("command");
                 session.apply_forced_logout();
+                session.apply_services_login();
                 // It may have to leave, and does so without.
                 if let Some(reason) = session.quit.take() {
                     break reason;
@@ -500,6 +502,36 @@ pub async fn serve<S>(
                 drop(room);
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 ctx.server.metrics.commands.observe(label, micros);
+                // A login that a central service checks: the answer belongs to
+                // the command. This connection reads nothing until it is
+                // there, which takes `[external_auth] timeout_secs` at most.
+                if let Some(check) = session.take_external_check() {
+                    let answer = {
+                        let mut run = check.run(&ctx.server);
+                        tokio::select! {
+                            biased;
+                            () = entry.kill.notified() => {
+                                break entry
+                                    .take_kill_reason()
+                                    .unwrap_or_else(|| "Killed".to_owned());
+                            }
+                            reason = closing.wait_for(Option::is_some) => {
+                                break reason
+                                    .ok()
+                                    .and_then(|r| r.clone())
+                                    .unwrap_or_else(|| "Server shutting down".to_owned());
+                            }
+                            () = &mut reg_deadline, if !session.registered => {
+                                break "Registration timeout".to_owned();
+                            }
+                            answer = &mut run => answer,
+                        }
+                    };
+                    session.finish_external(check, answer);
+                    // A `PONG` may be waiting to be read.
+                    ping.reset();
+                    awaiting_pong = false;
+                }
                 session.finish_label();
                 session.sync_commands();
                 // A reply larger than the SendQ goes out as the
@@ -917,23 +949,27 @@ mod race_tests {
         came
     }
 
+    fn context(server: &Arc<Server>) -> ConnContext {
+        ConnContext {
+            server: server.clone(),
+            limits: Limits::default(),
+            max_line: 16 * 1024,
+            registration_timeout: Duration::from_secs(60),
+            max_clients_per_ip: 100,
+            sendq_lines: 1024,
+            recv_burst: 100,
+            recv_rate: 100,
+            recv_queue: 100,
+            ping_interval: Duration::from_secs(60),
+        }
+    }
+
     struct Client(DuplexStream);
 
     impl Client {
         fn new(server: &Arc<Server>) -> Self {
             let (client, stream) = tokio::io::duplex(64 * 1024);
-            let ctx = ConnContext {
-                server: server.clone(),
-                limits: Limits::default(),
-                max_line: 16 * 1024,
-                registration_timeout: Duration::from_secs(60),
-                max_clients_per_ip: 100,
-                sendq_lines: 1024,
-                recv_burst: 100,
-                recv_rate: 100,
-                recv_queue: 100,
-                ping_interval: Duration::from_secs(60),
-            };
+            let ctx = context(server);
             let peer = SocketAddr::from(([127, 0, 0, 1], 1));
             tokio::spawn(serve(stream, peer, ctx, None, false, None));
             Self(client)
@@ -991,6 +1027,19 @@ mod race_tests {
             assert!(got.contains(" 001 "), "{got}");
             client
         }
+    }
+
+    /// What a connection needs at times (a request to a login service, TLS
+    /// included) is not part of the task that each one has as long as it
+    /// lasts.
+    #[tokio::test]
+    async fn the_task_of_a_connection_stays_small() {
+        let server = server(&[], "");
+        let (_client, stream) = tokio::io::duplex(1024);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        let task = serve(stream, peer, context(&server), None, false, None);
+        let size = std::mem::size_of_val(&task);
+        assert!(size < 8 * 1024, "{size} bytes");
     }
 
     /// An account that goes while a connection registers with it lets nobody

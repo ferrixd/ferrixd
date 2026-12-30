@@ -2,7 +2,7 @@
 """Interoperability check: servers that differ must form one network.
 
     interop.py versions --new BINARY --old BINARY… [--out REPORT.json]
-    interop.py ts6 --new BINARY --solanum PREFIX   [--out REPORT.json]
+    interop.py ts6 --new BINARY --solanum PREFIX --atheme PREFIX [--out REPORT.json]
 
 `versions` links this build with each older release, `ts6` with solanum. For
 each partner P it runs two chains of three servers, `new – P – new` and
@@ -16,6 +16,9 @@ each partner P it runs two chains of three servers, `new – P – new` and
 - cuts a link, changes the same channel differently on both sides, restores
   the link and compares again;
 - uses the features only some servers know, and checks who sees what.
+
+`ts6` also runs `new – new – solanum` with Atheme services behind solanum, and
+lets NickServ log users of all three servers in and out.
 
 It prints a table and exits 0 only if every check passed. `--out` writes the
 results as JSON; the documentation's compatibility tables come from it.
@@ -442,6 +445,66 @@ def run_chain(servers: list, dialled_by: list[int]) -> dict:
     return out
 
 
+def run_services(new: str, solanum: str, atheme: str, workdir: Path) -> dict:
+    """Atheme behind solanum logs users in who are on ferrixd servers that
+    name it in `services`, one and two links away. Their own accounts stay."""
+    here = workdir / "services"
+    first, second = (net.Ferrixd(f"s{i}.test", SIDS[i], here, new) for i in range(2))
+    hub = net.Solanum("s2.test", SIDS[2], here, solanum)
+    services = net.Atheme("services.test", "00S", here, atheme, hub)
+    first.trusted[second.name] = second.trusted[hub.name] = services.name
+    n = Network([first, second, hub], [0, 1])
+    out: dict = {"chain": f"{first.label()} – {second.label()} – solanum – Atheme", "checks": {}, "ok": True}
+
+    def account(i: int, nick: str) -> str | None:
+        return n.view(i, [], [nick])[nick].get("account")
+
+    def shows(nick: str, here: str | None, there: str | None) -> None:
+        for i, wanted in enumerate((here, here, there)):
+            n.until(f"{nick} as {wanted} on server {i}", lambda i=i, w=wanted: account(i, nick) == w)
+
+    try:
+        n.start()
+        services.start()
+        n.restore([0, 1])
+        n.until("three linked servers and the services", lambda: len(n.linked()) == 4, 45)
+        password = net.secrets.token_hex(8)
+        # Atheme keeps its accounts under its prefix: new names in every run.
+        names = [f"serv{i}{net.secrets.token_hex(3)}" for i in range(3)]
+        for i in range(3):
+            nick = names[i]
+            c = n.client(i, nick)
+            shown = f"{nick}@{services.name}" if i < 2 else nick
+            for command, numeric in (
+                (f"REGISTER {password} {nick}@example.org", "900"),
+                ("LOGOUT", "901"),
+                (f"IDENTIFY {nick} {password}", "900"),
+            ):
+                c.send(f"PRIVMSG NickServ :{command}")
+                got = parse(c.wait_numeric(numeric)[-1])[3]
+                require(numeric == "901" or got[2] == shown, got)
+                logged_in = numeric == "900"
+                shows(nick, f"{nick}@{services.name}" if logged_in else None, nick if logged_in else None)
+        # An account of ferrixd is none of theirs, whatever its name: they do
+        # not know it, and have solanum log the user out. Here they stay.
+        own = n.client(0, "own", sasl=net.ACCOUNT)
+        shows("own", net.ACCOUNT[0], None)
+        own.send(f"PRIVMSG NickServ :IDENTIFY {names[0]} {password}")
+        own.wait(lambda t, s, c, p: c == "NOTICE" and s.startswith("NickServ!"), "NickServ's answer")
+        sync(own)
+        require(account(0, "own") == net.ACCOUNT[0], account(0, "own"))
+        require(all(s.alive() for s in n.servers), "a server exited")
+        out["checks"]["services"] = "passed"
+    except (IrcError, OSError) as exc:
+        out["checks"]["services"] = f"failed: {exc}"
+        out["ok"] = False
+        print(f"{out['chain']}: services failed: {exc}", flush=True)
+    finally:
+        services.stop()
+        n.stop()
+    return out
+
+
 def chains(new: str, partner, workdir: Path, pool: ThreadPoolExecutor) -> list[Future]:
     """Both chains with `partner(name, sid, dir)` against this build."""
     results = []
@@ -472,6 +535,7 @@ def main() -> int:
             p.add_argument("--old", required=True, nargs="+", type=executable, help="older ferrixd binaries")
         else:
             p.add_argument("--solanum", required=True, help="prefix solanum is installed under")
+            p.add_argument("--atheme", required=True, help="prefix Atheme is installed under")
     args = ap.parse_args()
 
     # The checks mostly wait, for the servers and their dial loops.
@@ -494,17 +558,25 @@ def main() -> int:
                 return net.Solanum(name, sid, here, args.solanum)
 
             running[0] = chains(args.new, solanum, workdir, pool)
+            services = pool.submit(run_services, args.new, args.solanum, args.atheme, workdir)
         # The partner is the outer server of the second chain.
         results = {}
         for futures in running.values():
             runs = [f.result() for f in futures]
             results[runs[1]["chain"].split(" – ")[0]] = runs
+        if args.mode == "ts6":
+            results["Atheme"] = [services.result()]
 
     table = [f"| Partner | Chain | {' | '.join(CHECKS)} |", "|" + " --- |" * (len(CHECKS) + 2)]
     for partner_label, runs in results.items():
         for r in runs:
+            if "services" in r["checks"]:
+                continue  # below: another set of checks
             cells = [r["checks"].get(c, "not run").split(":")[0] for c in CHECKS]
             table.append(f"| {partner_label} | {r['chain']} | {' | '.join(cells)} |")
+    if args.mode == "ts6":
+        r = results["Atheme"][0]
+        table += ["", f"Services, {r['chain']}: {r['checks']['services'].split(':')[0]}"]
     print("\n" + "\n".join(table))
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as out:

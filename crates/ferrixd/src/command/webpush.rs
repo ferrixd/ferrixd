@@ -62,11 +62,11 @@ impl Session {
             );
             return;
         }
-        let Some(account) = self.account().map(|a| self.server.fold(&a)) else {
+        let Some(account) = self.own_account().map(|a| self.server.fold(&a)) else {
             self.webpush_fail(
                 "ACCOUNT_REQUIRED",
                 &[&sub, endpoint],
-                "You must be logged in to receive push notifications",
+                self.needs_own_account("You must be logged in to receive push notifications"),
             );
             return;
         };

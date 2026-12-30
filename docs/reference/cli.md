@@ -165,11 +165,13 @@ ferrixd ctl drain --wait --timeout 120
 | `account create <name> <password> [email]` | create a self-managed account |
 | `account delete <name>` | delete it with its registrations, read markers and DMs |
 | `account set-password <name> <password>` | set its password |
+| `account external <name> on\|off` | let only the [central login](/guide/accounts#central-login) into the account, or not any more; `on` makes the account if there is none (<Maturity since="1.18" />) |
 | `channel register <#chan> <founder>` / `channel drop <#chan>` / `channel list` | channel registrations |
 | `channel set-modes <#chan> <modes> [args…]` | change modes as the server (propagated) |
 | `bans list` / `bans add kline\|gline\|dline [-force] [<duration>] <mask> [reason]` / `bans del …` | server bans, [with an end](/guide/operators#how-long-and-how-wide) such as `1d12h` if you like |
 | `bans purge <set-by>` | remove every K/G-Line set by one source, e.g. `plugin:netguard` (G-Line removals propagate) |
 | `plugins` | loaded plugins with their live grants and call/block/trap counters |
+| `plugin load <plugin>` / `plugin reload <plugin>` / `plugin unload <plugin>` | load a plugin from `[plugins] dir`, replace a running one with the file as it is now, or stop it, [without a restart](/guide/plugins#without-a-restart) (<Maturity since="1.18" />) |
 | `plugin revoke <plugin> <capability>` | revoke a grant from a running plugin until the next `REHASH` |
 | `update-status` / `update-check` | what the last [update check](/guide/updates#update-check) found / check now (also with `[updates]` off: you asked for this request) |
 | `reporting status` | which [reports](/guide/reporting) are on, last success, last error |

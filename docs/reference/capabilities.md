@@ -49,7 +49,7 @@ experimental) is a separate question, answered in
 
 | Capability | Spec status | Specification | Offered | Implementation scope & limitations |
 | --- | --- | --- | --- | --- |
-| `sasl` | stable | [ircv3.net](https://ircv3.net/specs/extensions/sasl-3.2) | always | authentication during registration and re-authentication later (SASL 3.2); mechanisms `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, and `WEBAUTHN` (passkeys) while `[passkeys]` is enabled; an unknown mechanism gets `908 RPL_SASLMECHS` with the list — [guide](/guide/accounts#passkeys-webauthn) |
+| `sasl` | stable | [ircv3.net](https://ircv3.net/specs/extensions/sasl-3.2) | always | authentication during registration and re-authentication later (SASL 3.2); mechanisms `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, `WEBAUTHN` (passkeys) while `[passkeys]` is enabled, and `OAUTHBEARER` with a [central login](/guide/accounts#central-login); an unknown mechanism gets `908 RPL_SASLMECHS` with the list — [guide](/guide/accounts#passkeys-webauthn) |
 | `message-tags` | stable | [ircv3.net](https://ircv3.net/specs/extensions/message-tags) | always | send/receive message tags, incl. client-only `+tags` and `TAGMSG` |
 | `server-time` | stable | [ircv3.net](https://ircv3.net/specs/extensions/server-time) | always | `time=` tag (millisecond UTC) on all relayed messages — essential for history |
 | `echo-message` | stable | [ircv3.net](https://ircv3.net/specs/extensions/echo-message) | always | your own messages echoed back with their final tags (`msgid`, `time`) |

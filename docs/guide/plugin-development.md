@@ -210,7 +210,8 @@ my-plugin = ["send_message"]
 ```
 
 ```sh
-ferrixd -c dev.toml                 # restart it to load a new build
+ferrixd -c dev.toml
+ferrixd -c dev.toml ctl plugin reload my-plugin   # after each build
 ferrixd -c dev.toml ctl plugins     # calls, blocks and traps so far
 ```
 
@@ -269,8 +270,10 @@ over every byte are what adds up. While your hook runs, that message waits.
 each event and never gives it back, so reuse one buffer. The SDK does; a
 plugin that allocates each time fills its memory in time and then does nothing.
 
-What has to survive a restart belongs in the **key-value store**, not in
-memory. It is written to disk only if the operator sets `state_dir`.
+What has to survive a restart or a
+[replacement](/guide/plugins#without-a-restart) belongs in the **key-value
+store**, not in memory. No hook announces either: write what matters when it
+changes. It is written to disk only if the operator sets `state_dir`.
 
 ## Publishing
 

@@ -333,9 +333,9 @@ jobs:
             federation-run/**/server.log
 
   # The TS6 bridge against a real solanum, at the commit pinned in
-  # ci/ts6/build-solanum.sh.
+  # ci/ts6/build-solanum.sh, and Atheme services behind it.
   ts6:
-    name: TS6 interoperability (solanum)
+    name: TS6 interoperability (solanum, Atheme)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -351,10 +351,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build flex bison libltdl-dev libsqlite3-dev libssl-dev
           ci/ts6/build-solanum.sh "$PWD/solanum"
+      - name: Build Atheme
+        run: |
+          sudo apt-get install -y --no-install-recommends gettext pkg-config
+          ci/ts6/build-atheme.sh "$PWD/atheme"
       - name: Link it with this build
         run: |
           python3 ci/federation/interop.py ts6 --new target/release/ferrixd \
-            --solanum "$PWD/solanum" --workdir ts6-run --out ts6-report.json
+            --solanum "$PWD/solanum" --atheme "$PWD/atheme" --workdir ts6-run --out ts6-report.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:
