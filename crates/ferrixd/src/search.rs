@@ -83,7 +83,8 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let mut sql = String::from(
-            "SELECT h.msgid, h.time_ms, h.source, h.account, h.kind, h.target, h.body, h.bot \
+            "SELECT h.msgid, h.time_ms, h.source, h.account, h.kind, h.target, h.body, h.bot, \
+             h.tags \
              FROM history h",
         );
         let mut args: Vec<Value> = Vec::new();
@@ -168,6 +169,7 @@ impl SearchIndex {
         let rows = stmt.query_map(params_from_iter(args), |row| {
             Ok(StoredMessage {
                 withheld_from: None,
+                tags: row.get(8)?,
                 bot: row.get::<_, Option<bool>>(7)?.unwrap_or_default(),
                 msgid: row.get(0)?,
                 time_ms: row.get::<_, i64>(1)? as u64,
@@ -231,6 +233,7 @@ mod tests {
         let msg = |n: u64, src: &str, target: &str, text: &str| {
             Arc::new(StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: format!("m{n}"),
                 time_ms: n,
@@ -371,6 +374,7 @@ mod tests {
             };
             let m = Arc::new(StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: format!("m{n}"),
                 time_ms: n,

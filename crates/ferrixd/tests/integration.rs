@@ -2275,6 +2275,7 @@ async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
         "#private",
         std::sync::Arc::new(ferrixd::history::StoredMessage {
             withheld_from: None,
+            tags: None,
             bot: false,
             msgid: "reloaded".to_owned(),
             time_ms: 1,
@@ -9678,6 +9679,125 @@ async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_i
         !replay.contains("first") && !replay.contains("last"),
         "{replay}"
     );
+}
+
+/// A reply is one in the history too, as are its other lines and a voice
+/// message: from memory, from the database after a restart, and in a search.
+#[tokio::test]
+async fn a_reply_is_still_a_reply_in_the_history_and_after_a_restart() {
+    let dir = empty_dir("reply-restart");
+    let db = dir.path().join("ferrixd.db");
+    let caps = "batch draft/multiline message-tags draft/chathistory";
+    let start = || {
+        let ctx = persistent_context(&db);
+        for account in ["alice", "bob"] {
+            ctx.server.accounts.set_password(account, pw("pw")).unwrap();
+        }
+        ctx
+    };
+    let ctx = start();
+    let mut alice = Conn::spawn(ctx.clone(), 12380);
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12381);
+    sasl_register_caps(&mut bob, "bob", pw("pw"), caps).await;
+    alice
+        .send("@+reply=m1;+draft/reply=m1;+x=1 PRIVMSG bob :answer")
+        .await;
+    alice
+        .send("@+ferrix.chat/voice=900.abc PRIVMSG bob :https://a.example/v")
+        .await;
+    alice.send("@+reply=m2 BATCH +m draft/multiline bob").await;
+    alice.send("@batch=m PRIVMSG bob :one").await;
+    alice.send("@batch=m PRIVMSG bob :two").await;
+    alice.send("BATCH -m").await;
+    bob.expect("BATCH -").await;
+
+    async fn check(conn: &mut Conn, with: &str) {
+        conn.sync().await;
+        conn.send(&format!("CHATHISTORY LATEST {with} * 10")).await;
+        let replay = conn.expect(" :two").await + &conn.sync().await;
+        let line = |end: &str| {
+            replay
+                .lines()
+                .find(|l| l.trim_end().ends_with(end))
+                .unwrap_or_else(|| panic!("no {end}: {replay}"))
+        };
+        let answer = line(":answer");
+        assert!(answer.contains(";+reply=m1;+draft/reply=m1 "), "{answer}");
+        let voice = line(":https://a.example/v");
+        assert!(voice.contains("+ferrix.chat/voice=900.abc "), "{voice}");
+        // On the start of the batch, as live, and not on its lines.
+        assert!(
+            line("draft/multiline bob").contains("+reply=m2 "),
+            "{replay}"
+        );
+        assert!(!line(":one").contains("+reply"), "{replay}");
+    }
+    check(&mut bob, "alice").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    let restarted = start();
+    let mut alice = Conn::spawn(restarted.clone(), 12382);
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
+    check(&mut alice, "bob").await;
+    alice.send("CAP REQ :soju.im/search").await;
+    alice.send("SEARCH text=answer").await;
+    let found = alice.expect(" :answer").await;
+    assert!(found.contains(";+reply=m1;+draft/reply=m1 "), "{found}");
+
+    // Without multiline each line says it, as live; without tags none does.
+    let mut plain = Conn::spawn(restarted.clone(), 12383);
+    sasl_register_caps(&mut plain, "bob", pw("pw"), "batch message-tags").await;
+    plain.send("CHATHISTORY LATEST alice * 10").await;
+    let replay = plain.expect(" :two").await;
+    assert_eq!(replay.matches("+reply=m2 ").count(), 2, "{replay}");
+    plain.send("QUIT").await;
+    plain.expect("ERROR").await;
+    let mut bare = Conn::spawn(restarted, 12384);
+    sasl_register_caps(&mut bare, "bob", pw("pw"), "batch").await;
+    bare.send("CHATHISTORY LATEST alice * 10").await;
+    let replay = bare.expect(" :two").await;
+    assert!(!replay.contains("+reply"), "{replay}");
+}
+
+/// The server of whoever is answered keeps it as the author's does.
+#[tokio::test]
+async fn a_reply_from_a_linked_server_is_one_in_the_history() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("replies").await;
+    let caps = "draft/multiline batch message-tags draft/chathistory";
+    let mut alice = Conn::spawn(hub_ctx, 12390);
+    alice.register_caps("alice", caps).await;
+    let mut bob = Conn::spawn(leaf_ctx, 12391);
+    bob.register_caps("bob", caps).await;
+    alice.send("JOIN #re").await;
+    alice.expect("End of /NAMES").await;
+    bob.send("JOIN #re").await;
+    bob.expect("End of /NAMES").await;
+    alice.expect("bob!").await;
+
+    for (to, with) in [("#re", "#re"), ("bob", "alice")] {
+        alice
+            .send(&format!("@+reply=m1;+x=1 PRIVMSG {to} :answer"))
+            .await;
+        alice
+            .send(&format!("@+reply=m2 BATCH +m draft/multiline {to}"))
+            .await;
+        alice.send(&format!("@batch=m PRIVMSG {to} :one")).await;
+        alice.send(&format!("@batch=m PRIVMSG {to} :two")).await;
+        alice.send("BATCH -m").await;
+        bob.expect("BATCH -").await;
+        bob.sync().await;
+        bob.send(&format!("CHATHISTORY LATEST {with} * 10")).await;
+        let replay = bob.expect(" :two").await + &bob.sync().await;
+        for (end, tag) in [
+            (" :answer".to_owned(), "+reply=m1 "),
+            (format!("draft/multiline {to}"), "+reply=m2 "),
+        ] {
+            let line = replay.lines().find(|l| l.trim_end().ends_with(&end));
+            assert!(line.is_some_and(|l| l.contains(tag)), "{end}: {replay}");
+        }
+        assert!(!replay.contains("+x=1"), "{replay}");
+    }
 }
 
 #[tokio::test]
