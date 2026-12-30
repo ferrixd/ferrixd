@@ -582,7 +582,11 @@ routes work:
   1.18 wrote opens in those versions with accounts, channels, history and search intact.
   They ignore what they do not know. Before 1.18, that is the mark of an account that
   belongs to the [central login](/guide/accounts#central-login): nobody can log in to it,
-  or, if it was handed over and still has a password, that password counts again. Before 1.17, it is also the modes `+M` and `+c`, the
+  or, if it was handed over, its old password, certificates, passkeys and login tokens
+  count again. If such an account is changed there, the mark is lost, also for 1.18. So
+  note the accounts with `"external": true` in `ferrixd ctl accounts` before you roll
+  back, and after the return run `ferrixd ctl account external <name> on` for those that
+  no longer have it. Before 1.17, it is also the modes `+M` and `+c`, the
   bots that belong to a registered channel, and the end of a ban (`~t:`): such an entry
   matches nobody there. Before 1.16, stored bans, and the ban and access lists of registered
   channels, have no effect either. Bans in the configuration do.

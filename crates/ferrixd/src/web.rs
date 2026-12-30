@@ -723,8 +723,10 @@ fn held_credential(request: &Request, stamp: &str) -> Option<HeldCredential> {
 }
 
 /// Whether a credential checked earlier for `account`, the one `key` of that
-/// name, still holds: the same registration is still there and verified, and the credential is not revoked (a token) or replaced (a
-/// password). Nothing here hashes a password.
+/// name, still holds: the same registration is still there and verified, and
+/// the credential is not revoked (a token), replaced (a password), or one that
+/// no longer counts because the account went to the central login. Nothing here
+/// hashes a password.
 fn credential_holds(
     server: &Server,
     account: &str,
@@ -747,9 +749,12 @@ fn credential_holds(
         HeldCredential::LoginToken { user, secret } => accounts
             .login_token_holder(user, secret)
             .is_some_and(|holder| server.fold(&holder) == account),
-        HeldCredential::Password(stamp) => accounts
-            .password_hash(account)
-            .is_some_and(|hash| password_stamp(&hash) == *stamp),
+        HeldCredential::Password(stamp) => {
+            accounts.external_account(account).is_none()
+                && accounts
+                    .password_hash(account)
+                    .is_some_and(|hash| password_stamp(&hash) == *stamp)
+        }
     }
 }
 

@@ -115,6 +115,13 @@ impl Oauth {
         if !url.tls {
             return Err("introspection_url must start with https://".to_owned());
         }
+        // A blank one would be met by every token.
+        let blank = |limit: &Option<String>| limit.as_ref().is_some_and(|l| l.trim().is_empty());
+        if blank(&config.audience) || blank(&config.scope) {
+            return Err(
+                "audience and scope must not be empty; leave out what you do not use".to_owned(),
+            );
+        }
         if config.audience.is_none() && config.scope.is_none() {
             return Err(
                 "set `audience` or `scope`: otherwise a token that somebody gave to any other \
@@ -215,7 +222,7 @@ impl Oauth {
         if let Some(wanted) = &self.config.scope {
             let scopes = answer.get("scope").and_then(serde_json::Value::as_str);
             let scopes: Vec<&str> = scopes.unwrap_or_default().split(' ').collect();
-            if !wanted.split(' ').all(|one| scopes.contains(&one)) {
+            if !wanted.split_whitespace().all(|one| scopes.contains(&one)) {
                 return Err(Refusal::Denied("the token does not have the scope"));
             }
         }
@@ -536,6 +543,24 @@ mod tests {
         .unwrap();
         change(&mut config);
         Oauth::new(&config)
+    }
+
+    /// An empty limit would let in the tokens of every other application.
+    #[test]
+    fn a_blank_audience_or_scope_is_refused() {
+        for blank in ["", " ", "\t "] {
+            let blank = || Some(blank.to_owned());
+            assert!(oauth(|c| c.audience = blank()).is_err());
+            assert!(oauth(|c| c.scope = blank()).is_err());
+            assert!(oauth(|c| (c.audience, c.scope) = (None, blank())).is_err());
+        }
+        // More than one space is no name of a scope either.
+        let provider = oauth(|c| c.scope = Some(" chat  irc ".to_owned())).unwrap();
+        let mut token = json!({"active": true, "aud": "irc", "scope": "irc chat",
+            "preferred_username": "alice"});
+        assert_eq!(provider.read(&token, 0).ok().as_deref(), Some("alice"));
+        token["scope"] = json!("irc");
+        assert!(provider.read(&token, 0).is_err());
     }
 
     #[test]

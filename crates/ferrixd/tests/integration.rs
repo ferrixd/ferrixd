@@ -4319,6 +4319,9 @@ fn b64(json: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(json)
 }
 
+/// Instance of a plugin that no real one comes after.
+const LATEST: u64 = u64::MAX;
+
 /// A server whose bot `helper` in #help knows the command `weather`. The
 /// plugin sends alice what it is called with, and answers "sunny".
 async fn weather_bot() -> ConnContext {
@@ -4426,14 +4429,14 @@ async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
     // Who asked a moment ago may ask again when there are other commands.
     let other = r#"{"commands":[{"name":"other","description":"d","contexts":["pm"]}]}"#;
     let parse = |json: &str| ferrixd::botcmds::List::parse(json).unwrap();
-    ctx.server.bots.describe("weather", parse(other));
+    ctx.server.bots.describe("weather", LATEST, parse(other));
     alice.expect("+draft/bot-cmds-changed").await;
     alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
     let list = alice.expect("+draft/bot-cmds=").await;
     assert!(!list.contains(value), "{list}");
     ctx.server
         .bots
-        .describe("weather", parse(&json.to_string()));
+        .describe("weather", LATEST, parse(&json.to_string()));
     alice.expect("+draft/bot-cmds-changed").await;
 
     // A call that fits reaches the plugin, with what the server knows.
@@ -4529,7 +4532,6 @@ async fn a_plugin_is_loaded_replaced_and_unloaded_without_a_restart() {
         wat::parse_str(wat).unwrap()
     };
     let dir = empty_dir("plugin-live");
-    let file = dir.path().join("dice.wasm");
     let mut config: ferrixd::config::PluginsConfig = toml::from_str(
         r##"
         dir = "/unused"
@@ -4551,7 +4553,11 @@ async fn a_plugin_is_loaded_replaced_and_unloaded_without_a_restart() {
 
     let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
     host.configure(&config);
-    assert_eq!(host.load_dir(dir.path()).unwrap(), 0);
+    // The directory comes later: that is no reason to restart either.
+    let plugins = dir.path().join("plugins");
+    assert!(host.load_dir(&plugins).is_err());
+    std::fs::create_dir(&plugins).unwrap();
+    let file = plugins.join("dice.wasm");
     let world: std::sync::Weak<dyn ferrixd::plugin::WorldView> = Arc::downgrade(&ctx.server) as _;
     host.set_world(world);
     ctx.server.attach_plugins(host);
@@ -4583,8 +4589,16 @@ async fn a_plugin_is_loaded_replaced_and_unloaded_without_a_restart() {
     alice.expect(":first").await;
 
     // A module that is refused leaves the old one at work.
-    std::fs::write(&file, b"broken").unwrap();
-    assert!(run(&["reload", "dice"]).await.is_err());
+    let no_memory = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 65536))
+          (func (export "ferrix_on_load") (param i32 i32) (result i32) (i32.const 0)))"#,
+    )
+    .unwrap();
+    for refused in [&b"broken"[..], &no_memory] {
+        std::fs::write(&file, refused).unwrap();
+        assert!(run(&["reload", "dice"]).await.is_err());
+    }
     tick();
     alice.expect(":first").await;
 
@@ -4964,9 +4978,11 @@ async fn a_client_is_told_which_bots_a_channel_has() {
     there.send("QUIT").await;
     news("remove there").await;
     let list = WEATHER.replace("purge", "clean");
-    ctx.server
-        .bots
-        .describe("weather", ferrixd::botcmds::List::parse(&list).unwrap());
+    ctx.server.bots.describe(
+        "weather",
+        LATEST,
+        ferrixd::botcmds::List::parse(&list).unwrap(),
+    );
     news("update helper #help weather,clean").await;
 
     // Who leaves a channel is told which bots are out of sight.
@@ -5414,7 +5430,7 @@ async fn a_long_description_of_commands_is_not_in_the_lists() {
         .collect();
     let long = format!(r#"{{"commands":[{}]}}"#, many.join(","));
     let long = ferrixd::botcmds::List::parse(&long).unwrap();
-    ctx.server.bots.describe("weather", long);
+    ctx.server.bots.describe("weather", LATEST, long);
     let got = alice.expect("BATCH -").await;
     assert!(
         got.contains("draft/bot-cmds=c0,c1,") && !got.contains("bot-info"),
@@ -8154,6 +8170,34 @@ async fn filehost_uploads_over_http() {
     .await
     .unwrap();
     assert_eq!(big.status, 413);
+
+    // An account that goes to the central login while the body of an upload
+    // arrives: the password it began with no longer counts.
+    let accounts = &ctx.server.accounts;
+    accounts.register("dora", pw("dora"), None, None).unwrap();
+    for (external, status) in [(false, "201"), (true, "401")] {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let addr = upload
+            .trim_start_matches("http://")
+            .trim_end_matches("/upload");
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("dora:{}", pw("dora")));
+        let mut http = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {auth}\r\n\
+             Content-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab"
+        );
+        http.write_all(head.as_bytes()).await.unwrap();
+        // (Time to check the password.)
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(accounts.update_managed("dora", |r| r.external = Some(external)));
+        http.write_all(b"cd").await.unwrap();
+        let mut answer = String::new();
+        http.read_to_string(&mut answer).await.unwrap();
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+    }
 
     // A bearer token is good only for the account it was issued to: one
     // for a missing account, or for an earlier account of the same name

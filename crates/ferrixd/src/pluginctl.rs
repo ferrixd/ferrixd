@@ -86,12 +86,16 @@ async fn load(server: &Arc<Server>, name: &str) -> Result<Value, String> {
 }
 
 async fn reload(server: &Arc<Server>, name: &str) -> Result<Value, String> {
-    let commands = server.bots.list(name);
     let mut plugin = blocking(server, name, PluginHost::reload_live).await?;
     server.apply_plugin_actions(std::mem::take(&mut plugin.described));
+    // Commands that only the old module knew.
+    server.bots.retire(name, plugin.instance);
     let wanted = host(server)?.bot_config(name);
     if server.bots.config(name) == wanted {
-        server.bots.send(name, BotCommand::Replaced);
+        let replaced = BotCommand::Replaced(plugin.instance);
+        if !server.bots.deliver(name, replaced).await {
+            warn!(plugin = %name, "the bot is busy: steps of the old module end later");
+        }
         // The new instance has not heard yet that its bot is there.
         if let Some(nick) = server.bots.nick(server, name) {
             crate::bot::tell(server, name, &nick, None);
@@ -102,19 +106,13 @@ async fn reload(server: &Arc<Server>, name: &str) -> Result<Value, String> {
             crate::bot::spawn(server, name, config);
         }
     }
-    // Commands that only the old module knew.
-    if let Some(commands) = commands {
-        server.bots.forget_list(name, &commands);
-    }
     Ok(loaded("reloaded", name, &plugin, server))
 }
 
 async fn unload(server: &Arc<Server>, name: &str) -> Result<Value, String> {
     let saved = blocking(server, name, PluginHost::unload_live).await?;
     server.bots.stop(name).await;
-    if let Some(commands) = server.bots.list(name) {
-        server.bots.forget_list(name, &commands);
-    }
+    server.bots.retire(name, crate::plugin::next_instance());
     server.bot_lists.touch();
     if !saved {
         warn!(plugin = %name, "the plugin's last changes to its store are not on disk");

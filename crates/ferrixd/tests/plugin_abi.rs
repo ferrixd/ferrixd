@@ -474,6 +474,7 @@ fn actions_work_for_plugins_of_every_level() {
             "bot_commands",
             Action::BotCommands {
                 plugin: s("frozen"),
+                instance: 0,
                 list: ferrixd::botcmds::List::parse(
                     r#"{"commands":[{"name":"hi","description":"Say hi","contexts":["pm"]}]}"#,
                 )
@@ -493,8 +494,16 @@ fn actions_work_for_plugins_of_every_level() {
         let (host, _world) = load(level);
         for (name, action) in &expected {
             if import_since(name).unwrap() <= level {
-                let outcome = call(&host, level, name);
+                let mut outcome = call(&host, level, name);
                 assert_eq!(outcome.verdict, Verdict::Allow, "ABI {level}: {name}");
+                // Another number each time the plugin is loaded.
+                for action in &mut outcome.actions {
+                    match action {
+                        Action::BotCommands { instance, .. } => *instance = 0,
+                        Action::BotWorkflow { report, .. } => report.instance = 0,
+                        _ => {}
+                    }
+                }
                 assert_eq!(
                     outcome.actions,
                     std::slice::from_ref(action),

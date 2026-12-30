@@ -4047,12 +4047,14 @@ impl Server {
                         },
                     );
                 }
-                Action::BotCommands { plugin, list } => {
+                Action::BotCommands {
+                    plugin,
+                    instance,
+                    list,
+                } => {
                     self.audit_plugin_action(&plugin, "bot_commands", "", "queued", false);
-                    // It may have been unloaded since it said so.
-                    if self.plugin_host().is_some_and(|h| h.is_loaded(&plugin)) {
-                        self.bots.describe(&plugin, list);
-                    }
+                    // (Not if it was replaced or unloaded since it said so.)
+                    self.bots.describe(&plugin, instance, list);
                 }
                 Action::BotWorkflow { plugin, report } => {
                     let target = report.target().unwrap_or_default();
@@ -8338,6 +8340,8 @@ impl Server {
     ///
     /// Returns a message if a password fails to hash or an operator lacks one.
     pub fn apply_config(&self, config: &Config) -> Result<(), String> {
+        // First, as this reads a file: if that fails, nothing has changed.
+        let providers = config.external_providers().map_err(|e| e.to_string())?;
         for warning in config.warnings() {
             tracing::warn!(event = "config.warning", "{warning}");
         }
@@ -8442,8 +8446,7 @@ impl Server {
         }
         let sasl_before = self.sasl_mechanisms();
         self.passkeys.set(config.relying_party().ok().flatten());
-        self.external
-            .set(config.external_providers().map_err(|e| e.to_string())?);
+        self.external.set(providers);
         let sasl = self.sasl_mechanisms();
         if sasl != sasl_before {
             self.send_cap_changes(Some(&format!("sasl={sasl}")), None);
@@ -8767,13 +8770,18 @@ impl Server {
         let key_before = current.as_ref().map(|r| r.key());
         let gen_before = current.as_ref().map(|r| r.tokens_gen);
         let reset_before = current.as_ref().map(|r| r.reset_ms);
+        // It went to the central login or came back: what was issued to whoever
+        // logged in the other way ends here as well.
+        let external_before = current.as_ref().map(|r| r.external == Some(true));
         let after = self.accounts.record(account);
+        let external_after = after.as_ref().map(|r| r.external == Some(true));
+        let handed_over = external_before.is_some() && external_before != external_after;
         let gen_after = after.as_ref().map(|r| r.tokens_gen);
         let reset_after = after.as_ref().map(|r| r.reset_ms);
         let after = after.map(|r| Credentials::of(&r));
         let lost = matches!((&before, &after), (Some(b), Some(a)) if b.lost_any(a));
         let invalidated = matches!((gen_before, gen_after), (Some(b), Some(a)) if a > b);
-        if lost || invalidated {
+        if lost || invalidated || handed_over {
             self.revoke_web_tokens(account);
         }
         self.announce_remote_profile(account, &profile_before);

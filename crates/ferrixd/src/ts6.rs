@@ -1469,6 +1469,22 @@ impl Ts6In {
         {
             *account = account.take().and_then(|a| account_here(&a, services));
         }
+        if services.is_empty() {
+            return self;
+        }
+        match &mut self {
+            Ts6In::Bmask { masks, .. } => {
+                for mask in masks {
+                    account_mask_here(mask, services);
+                }
+            }
+            Ts6In::Sjoin { flags, args, .. } | Ts6In::Tmode { flags, args, .. } => {
+                for mask in list_masks(flags, args, ts6_takes_arg) {
+                    account_mask_here(mask, services);
+                }
+            }
+            _ => {}
+        }
         self
     }
 }
@@ -1481,7 +1497,67 @@ pub fn with_accounts_there(mut msg: LinkMessage, services: &[String]) -> LinkMes
     {
         *account = account_there(account, services);
     }
+    if let LinkMessage::Smode { flags, args, .. } = &mut msg
+        && !services.is_empty()
+    {
+        for mask in list_masks(flags, args, ferrix_takes_arg) {
+            account_mask_there(mask, services);
+        }
+    }
     msg
+}
+
+/// Those of the `args` of the modes `flags` that are masks of a list.
+fn list_masks<'a>(
+    flags: &str,
+    args: &'a mut [String],
+    takes_arg: fn(bool, char) -> bool,
+) -> Vec<&'a mut String> {
+    let mut letters = Vec::new();
+    let mut adding = true;
+    for c in flags.chars() {
+        match c {
+            '+' | '-' => adding = c == '+',
+            c if takes_arg(adding, c) => letters.push(c),
+            _ => {}
+        }
+    }
+    args.iter_mut()
+        .zip(letters)
+        .filter(|(_, letter)| matches!(letter, 'b' | 'e' | 'I' | 'q'))
+        .map(|(arg, _)| arg)
+        .collect()
+}
+
+/// `$a:<account>` as it is written there, with the account named as here. The
+/// name can have wildcards; `*` alone is everybody with an account.
+fn account_mask_here(mask: &mut String, services: &[String]) {
+    let (Some(account), Some(first)) = (mask.strip_prefix("$a:"), services.first()) else {
+        return;
+    };
+    // What follows a `$` is no part of it, see `mask_to_ferrix`.
+    let account = account.split('$').next().unwrap_or(account);
+    *mask = match account.strip_prefix('~') {
+        Some(ours) => format!("$a:{ours}"),
+        None if matches!(account, "" | "*") => return,
+        None => format!("$a:{account}@{}", first.to_ascii_lowercase()),
+    };
+}
+
+/// The inverse, for `~a:<account>` as we write it, also in a mute or with an
+/// end.
+fn account_mask_there(mask: &mut String, services: &[String]) {
+    let inner = crate::timedban::mask(mask);
+    let inner = inner.strip_prefix(MUTE_PREFIX).unwrap_or(inner);
+    let Some(account) = inner
+        .strip_prefix("~a:")
+        .filter(|a| !matches!(*a, "" | "*"))
+    else {
+        return;
+    };
+    let there = account_there(account, services);
+    mask.truncate(mask.len() - account.len());
+    mask.push_str(&there);
 }
 
 /// `:<uid> ENCAP * LOGIN <account>`, which any server may relay for its user.
@@ -1666,6 +1742,61 @@ mod tests {
             account: "*".into(),
         };
         assert_eq!(with_accounts_there(out.clone(), &services), out);
+    }
+
+    /// A ban on an account means the same account on both sides.
+    #[test]
+    fn account_masks_have_the_names_of_their_side() {
+        let services = ["Services.Test".to_owned()];
+        let tmode = |flags: &str, args: &[&str]| Ts6In::Tmode {
+            source: "00S".into(),
+            ts: 1,
+            channel: "#c".into(),
+            flags: flags.into(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        };
+        // (A key that looks like a mask is a key.)
+        let there = ["$a:k", "$a:ali", "$a:~ali", "$a:*", "$a:al*", "*!*@h"];
+        let here = [
+            "$a:k",
+            "$a:ali@services.test",
+            "$a:ali",
+            "$a:*",
+            "$a:al*@services.test",
+            "*!*@h",
+        ];
+        assert_eq!(
+            tmode("+kbq-e+Ib", &there).with_accounts_here(&services),
+            tmode("+kbq-e+Ib", &here)
+        );
+        assert_eq!(
+            tmode("+b", &["$a:ali$#over"]).with_accounts_here(&services),
+            tmode("+b", &["$a:ali@services.test"])
+        );
+        assert_eq!(
+            tmode("+b", &["$a:ali"]).with_accounts_here(&[]),
+            tmode("+b", &["$a:ali"])
+        );
+        for (ours, theirs) in [
+            ("~a:ali@services.test", "~a:ali"),
+            ("~a:ali", "~a:~ali"),
+            ("~a:al*", "~a:~al*"),
+            ("~a:*", "~a:*"),
+            ("~m:~a:ali", "~m:~a:~ali"),
+            (
+                "~t:2027-01-31T18:00:00Z:~a:ali@services.test",
+                "~t:2027-01-31T18:00:00Z:~a:ali",
+            ),
+            (
+                "~t:2027-01-31T18:00:00Z:~m:~a:ali",
+                "~t:2027-01-31T18:00:00Z:~m:~a:~ali",
+            ),
+            ("*!*@h", "*!*@h"),
+        ] {
+            let mut mask = ours.to_owned();
+            account_mask_there(&mut mask, &services);
+            assert_eq!(mask, theirs);
+        }
     }
 
     #[test]
