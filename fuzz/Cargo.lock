@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "ferrix-protocol"
-version = "1.17.1"
+version = "1.18.0"
 dependencies = [
  "memchr",
  "smallvec",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "ferrixd"
-version = "1.17.1"
+version = "1.18.0"
 dependencies = [
  "anyhow",
  "argon2",

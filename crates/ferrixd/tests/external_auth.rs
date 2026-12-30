@@ -425,11 +425,12 @@ async fn the_directory_checks_passwords_of_accounts_without_one_here() {
     // The password stays there.
     assert_eq!(world.server.accounts.password_hash("alice"), None);
 
+    let no_password = String::new();
     for (user, password) in [
         ("alice", pw("wrong")),
         // A bind without a password succeeds in the directory.
-        ("alice", ""),
-        ("bob", ""),
+        ("alice", no_password.as_str()),
+        ("bob", no_password.as_str()),
         ("bob", pw("wrong")),
         // The same person for the directory, another account for us.
         ("\u{ff41}lice", pw("directory")),

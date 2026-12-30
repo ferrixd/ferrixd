@@ -397,7 +397,7 @@ routing and loop prevention included.
 
 ### Services on the TS6 side {#services-on-the-ts6-side}
 
-<Maturity status="beta" since="1.18" />
+<Maturity level="beta" since="1.18" />
 
 Services such as Atheme can log your users in to their accounts, as they do on
 their own network. You have to name them on the link:
