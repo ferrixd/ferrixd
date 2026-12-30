@@ -1270,7 +1270,7 @@ async fn accounts_registered_at_the_same_time_become_one_on_every_server() {
     // What was noted for the other one is gone, and not for this one.
     let server = &net.nodes[loser].server;
     let old = server.take_account_channels("zoe", made[loser].key());
-    assert!(old.is_empty(), "{old:?}");
+    assert!(old.is_empty());
     let left = |node: usize| {
         let server = &net.nodes[node].server;
         let key = server.accounts.info("zoe").unwrap().key;
