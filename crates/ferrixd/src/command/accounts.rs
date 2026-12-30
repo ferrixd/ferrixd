@@ -447,7 +447,7 @@ impl Session {
             return;
         }
         let record = self.server.accounts.record(account);
-        if let Some(record) = record.filter(|r| r.verified)
+        if let Some(record) = record.filter(|r| r.verified && r.external != Some(true))
             && let Some(email) = record.email.clone()
         {
             let policy = self.server.registration.config();
@@ -590,6 +590,17 @@ impl Session {
             );
             return;
         };
+        // An upload token is for a running session. Everything else would be
+        // a way in that the central login does not know of.
+        if sub != "TOKEN" && self.server.accounts.external_account(&account).is_some() {
+            self.fail(
+                "ACCOUNT",
+                "ACCOUNT_READONLY",
+                &[&account],
+                "This account belongs to the central login; change it there",
+            );
+            return;
+        }
         if sub == "LOGINTOKEN" {
             return self.account_login_token(&account, params.get(1..).unwrap_or_default());
         }
@@ -1051,6 +1062,19 @@ impl Session {
             );
             return;
         }
+        if info.external
+            && ["PASSWORD", "EMAIL", "CERT"]
+                .iter()
+                .any(|w| what.eq_ignore_ascii_case(w))
+        {
+            self.fail(
+                "ACCOUNT",
+                "ACCOUNT_READONLY",
+                &[&info.display],
+                "This account belongs to the central login (see `ferrixd ctl account external`)",
+            );
+            return;
+        }
         let rest = &args[2..];
         let oper = self.entry.nick();
         tracing::info!(event = "account.oper_change", %oper, account = %info.display, change = %what, "operator account change");
@@ -1119,7 +1143,9 @@ impl Session {
             self.fail("ACCOUNT", "NO_SUCH_ACCOUNT", &[&name], "No such account");
             return;
         };
-        let kind = if info.managed {
+        let kind = if info.external {
+            "central login"
+        } else if info.managed {
             "self-registered"
         } else {
             "configured"
@@ -1158,7 +1184,7 @@ impl Session {
             }
             PasswordProof::Reset { key } => {
                 accounts.change_password_where(account, new, |r| {
-                    let ours = r.verified && r.key() == key;
+                    let ours = r.verified && r.external != Some(true) && r.key() == key;
                     if ours {
                         // Later than any other, whatever the clocks say.
                         r.reset_ms = state::now_millis().max(r.reset_ms + 1);

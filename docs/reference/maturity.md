@@ -65,6 +65,7 @@ behaviour is solid, but the name and details follow upstream.
 | E-mail verification (`VERIFY`, SMTP) | Beta | 1.4 | |
 | [Password reset by e-mail](/guide/accounts#forgotten-password) (`ACCOUNT RESET`) | Beta | 1.16 | ends all sessions only on servers from 1.16 on |
 | Passkeys (SASL `WEBAUTHN`) and login tokens | Beta | 1.6 / 1.8 | |
+| [Central login](/guide/accounts#central-login) with OAuth 2.0 (SASL `OAUTHBEARER`) or LDAP | Beta | 1.18 | tested with a simulated provider and directory |
 | Mutes (`+b ~m:`), no CTCP (`+C`) | Beta | 1.15 | needs 1.15 on [every server](/reference/server-compatibility) of a network |
 | Speaking with an account only (`+M`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |
 | No color codes (`+c`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |

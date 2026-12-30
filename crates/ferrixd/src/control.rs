@@ -86,6 +86,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "set a self-managed account's password",
     ),
     (
+        "account external <name> on|off",
+        "let only the central login ([external_auth]) into an account, or not any more; makes the account if there is none",
+    ),
+    (
         "channel register <#chan> <founder>",
         "register a channel to an account",
     ),
@@ -210,7 +214,7 @@ fn loggable(cmd: &str, args: &[String]) -> String {
         // second word there.
         ("account", Some("create")) => Some((2, true)),
         ("account", Some("set-password")) => Some((2, true)),
-        ("account", Some("delete")) => None,
+        ("account", Some("delete" | "external")) => None,
         // A mistyped subcommand (`set-pasword`) may carry a password too.
         ("account", _) => Some((2, true)),
         _ => None,
@@ -573,6 +577,7 @@ fn accounts(server: &Server) -> Value {
                     "managed": info.managed,
                     "email": info.email,
                     "verified": info.verified,
+                    "external": info.external,
                     "certificates": info.fingerprints.len(),
                 })
             })
@@ -581,7 +586,7 @@ fn accounts(server: &Server) -> Value {
 }
 
 fn user_command(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
-    match arg(args, 0, "account create|delete|set-password …")? {
+    match arg(args, 0, "account create|delete|set-password|external …")? {
         "create" => {
             let name = arg(args, 1, "account create <name> <password> [email]")?;
             let password = arg(args, 2, "account create <name> <password> [email]")?;
@@ -634,6 +639,11 @@ fn user_command(server: &Arc<Server>, args: &[String]) -> Result<Value, String> 
                         .to_owned(),
                 );
             }
+            if server.accounts.external_account(name).is_some() {
+                return Err(format!(
+                    "{name} belongs to the central login; `account external {name} off` first"
+                ));
+            }
             server
                 .accounts
                 .change_password(name, password)
@@ -646,6 +656,37 @@ fn user_command(server: &Arc<Server>, args: &[String]) -> Result<Value, String> 
                 ));
             }
             Ok(json!({"password_changed": name}))
+        }
+        "external" => {
+            let usage = "account external <name> on|off";
+            let name = arg(args, 1, usage)?;
+            let on = match arg(args, 2, usage)? {
+                "on" => true,
+                "off" => false,
+                _ => return Err(usage.to_owned()),
+            };
+            if on && !server.accounts.exists(name) {
+                if !crate::command::external_name(name) {
+                    return Err(format!("{name} is not a name for the central login"));
+                }
+                server.accounts.register_external(name)?;
+            } else if !server
+                .accounts
+                .update_managed(name, |r| r.external = Some(on))
+            {
+                return Err(format!(
+                    "{name} is not a self-managed account (config accounts are edited in the file)"
+                ));
+            }
+            let saved = server.sync_account(name);
+            // What was issued to whoever logged in the other way.
+            server.revoke_web_tokens(name);
+            if !saved {
+                return Err(format!(
+                    "the change of {name} is active but could not be saved; repeat it"
+                ));
+            }
+            Ok(json!({"account": name, "external": on}))
         }
         other => Err(format!("unknown account subcommand {other:?}")),
     }
@@ -1200,6 +1241,25 @@ mod tests {
         .await
         .unwrap();
         assert!(server.accounts.verify_password("bob", pw("pw2")).is_ok());
+        for (name, on) in [("bob", "on"), ("new", "on"), ("bob", "off")] {
+            execute(&server, "account", &args(&["external", name, on]), opts)
+                .await
+                .unwrap();
+            let external = server.accounts.external_account(name).is_some();
+            assert_eq!(external, on == "on", "{name}");
+            // Its password waits until it counts again.
+            let login = server.accounts.verify_password("bob", pw("pw2"));
+            assert_eq!(login.is_ok(), on == "off");
+        }
+        let refused = [
+            args(&["set-password", "new", pw("pw3")]),
+            args(&["external", "no name", "on"]),
+            args(&["external", "nobody", "off"]),
+            args(&["external", "bob", "maybe"]),
+        ];
+        for bad in refused {
+            assert!(execute(&server, "account", &bad, opts).await.is_err());
+        }
         server.accounts.set_password("cfg", pw("seed")).unwrap();
         let err = execute(&server, "account", &args(&["delete", "cfg"]), opts)
             .await

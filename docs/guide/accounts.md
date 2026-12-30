@@ -61,7 +61,9 @@ password is never kept. See [Security Model](/internals/security).
 
 ## SASL mechanisms
 
-ferrixd advertises `sasl=PLAIN,EXTERNAL,SCRAM-SHA-256` in `CAP LS 302`.
+ferrixd advertises `sasl=PLAIN,EXTERNAL,SCRAM-SHA-256` in `CAP LS 302`, with
+`WEBAUTHN` while [passkeys](#passkeys-webauthn) are on, and with `OAUTHBEARER`
+while a [provider for a central login](#central-login) is configured.
 
 ### PLAIN
 
@@ -469,6 +471,125 @@ best effort: a logout while offline only forgets the token in the browser,
 and it stays valid on the server until it expires or is revoked with
 `REVOKE *`.
 
+## Central login: OAuth 2.0 and LDAP {#central-login}
+
+<Maturity status="beta" since="1.18" />
+
+An organisation can let its own login service decide who gets in. ferrixd knows
+two kinds, and you can use one or both:
+
+- **A provider of OAuth 2.0 or OpenID Connect** (Keycloak, Authentik and others).
+  The client sends an access token with SASL `OAUTHBEARER`
+  ([RFC 7628](https://www.rfc-editor.org/rfc/rfc7628)). ferrixd asks the provider
+  whether the token is good, by token introspection
+  ([RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)).
+- **An LDAP directory** (OpenLDAP, Active Directory and others). The client sends
+  name and password with SASL `PLAIN`. ferrixd tries to log in to the directory
+  with them (a simple bind).
+
+Both are off until you configure them. ferrixd reaches them only over TLS and
+checks their certificate.
+
+```toml
+[external_auth]
+create_accounts = true      # make an account at the first login
+
+[external_auth.oauth]
+introspection_url = "https://id.example.org/realms/main/protocol/openid-connect/token/introspect"
+client_id = "ferrixd"
+client_secret_env = "FERRIXD_OAUTH_SECRET"
+audience = "irc"            # only tokens that were issued for this
+
+[external_auth.ldap]
+url = "ldaps://ldap.example.org"
+bind_dn = "uid={user},ou=people,dc=example,dc=org"
+```
+
+All settings are in the
+[configuration reference](/reference/config#external-auth-optional).
+
+### Which account it is
+
+The name in the central login is the name of the account: the claim
+`preferred_username` of a token (another one with `claim`), or the name that the
+directory accepted. It has to be a valid nick in ASCII.
+
+::: warning Names must be unique and stay with one person
+Whoever has the name has the account. Do not use a claim that people can change
+themselves, and do not give a name to somebody else while the account exists.
+:::
+
+An account belongs either to the central login or to this network, never to
+both:
+
+| The account | What happens |
+| --- | --- |
+| does not exist | it is made, if `create_accounts = true`; otherwise the login fails |
+| belongs to the central login | the login works |
+| was registered here, or has a password in the configuration | the central login **does not get in**; its owner logs in as before |
+
+An account of the central login has no password here. `ACCOUNT PASSWORD`,
+`EMAIL`, `CERT`, `PASSKEY`, `LOGINTOKEN` and `DROP` answer
+`FAIL ACCOUNT ACCOUNT_READONLY`: each of them would be a way in that the central
+login does not know of. `ACCOUNT INFO` shows `central login`.
+
+Operators of the server decide about single accounts:
+
+```bash
+ferrixd ctl account external alice on    # makes the account if there is none
+ferrixd ctl account external alice off   # a local account again
+```
+
+Check that both are the same person before you hand an existing account over. Its
+password, certificates and passkeys do not count while it is on. They count again
+after `off`; an account without a password then needs
+`ferrixd ctl account set-password`. In the configuration file, write
+`external = true` in `[[accounts]]`.
+
+::: warning Self-registration stays possible
+[`REGISTER`](#self-registration-register) cannot be switched off. Somebody can
+register the name of a person who has not been here yet, and that person cannot
+log in then. To prevent it, make the accounts first with `account external <name>
+on`. If it has happened, delete the account with `ferrixd ctl account delete`:
+handing it over would also hand over its channels and messages.
+:::
+
+### What clients see
+
+- **`OAUTHBEARER`** is in `CAP LS` while a provider is configured. The client gets
+  the token itself. The bundled web client cannot do that yet.
+- A token can be up to 12 kB long. The client sends it in several `AUTHENTICATE`
+  lines, as SASL requires.
+- If the token is refused, the client gets the reason as JSON
+  (`{"status":"invalid_token"}`), and `904` after its answer.
+- **`SCRAM-SHA-256` cannot work with a directory**, which has to see the password.
+  For an account without a password here, the server answers
+  `908 … PLAIN` and `904 … use PLAIN`. The web client and many others then try
+  `PLAIN` by themselves. It also means that anybody can tell such an account, or a
+  name without account, from a local one.
+
+### When something goes wrong
+
+- **Wrong tokens and passwords** count like every failed login: three close the
+  connection, and too many from one address are
+  [refused for a while](/reference/limits).
+- **A slow or unreachable service** holds up only the connection that asked, for
+  `timeout_secs` at most. The client gets
+  `904 … The login service is not available, try again later`, which does not count
+  as a failure. The log has `external.unavailable` with the reason. Accounts with
+  a password here can log in all the time.
+- **Somebody is disabled in the central login:** their next login fails. Sessions
+  that are open stay open. End them with `KILL`, or `ferrixd ctl kill`.
+- **Tokens and passwords** are never stored or logged.
+
+### On linked servers
+
+The account goes to all servers of the network, with the note that it belongs to
+the central login. Every server on which people shall log in needs its own
+`[external_auth]`. Servers before 1.18 do not know the note, but without a password
+nobody can log in there. An account that was handed over still has one: update all
+servers before you use `account external` on it.
+
 ## Profiles
 
 Users describe themselves with metadata keys (`draft/metadata-3`,
@@ -626,6 +747,7 @@ reservation_grace_secs = 30
 | Symptom | Likely cause |
 | --- | --- |
 | `904 ERR_SASLFAIL` on PLAIN | wrong password, or account only exists in a config that hasn't been `REHASH`ed |
+| `904 … use PLAIN` | the password is in a directory ([central login](#central-login)): choose `PLAIN` in the client |
 | `904` on EXTERNAL | client didn't present a certificate, or fingerprint not in `fingerprints` (must be lowercase hex) |
 | `905 ERR_SASLTOOLONG` | client sent >8 KiB of SASL data — misbehaving client |
 | `906 ERR_SASLABORTED` | client sent `AUTHENTICATE *` — usually a client-side timeout |

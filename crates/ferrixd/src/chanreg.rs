@@ -1125,6 +1125,7 @@ impl ChanRegStore {
                 scram,
                 email: row.get(6)?,
                 verified: row.get::<_, i64>(7)? != 0,
+                external: None,
                 fingerprints: fingerprints
                     .split(',')
                     .filter(|f| !f.is_empty())
@@ -1268,6 +1269,7 @@ mod tests {
             fingerprints: vec!["ab12".to_owned(), "cd34".to_owned()],
             email: Some("alice@example.test".to_owned()),
             verified: false,
+            external: None,
             pending: Some(crate::account::PendingVerification {
                 code_hash: "c0de".to_owned(),
                 expires_ms: 99,

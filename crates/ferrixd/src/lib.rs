@@ -31,6 +31,7 @@ pub mod crossing;
 pub mod deliver;
 pub mod dnsbl;
 pub mod e2ee;
+pub mod external;
 pub mod filehost;
 pub mod history;
 pub mod httpd;

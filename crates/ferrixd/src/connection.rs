@@ -502,6 +502,37 @@ pub async fn serve<S>(
                 drop(room);
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 ctx.server.metrics.commands.observe(label, micros);
+                // A login that a central service checks: the answer belongs to
+                // the command. This connection reads nothing until it is
+                // there, which takes `[external_auth] timeout_secs` at most.
+                if let Some(check) = session.take_external_check() {
+                    let answer = {
+                        let run = check.run(&ctx.server);
+                        tokio::pin!(run);
+                        tokio::select! {
+                            biased;
+                            () = entry.kill.notified() => {
+                                break entry
+                                    .take_kill_reason()
+                                    .unwrap_or_else(|| "Killed".to_owned());
+                            }
+                            reason = closing.wait_for(Option::is_some) => {
+                                break reason
+                                    .ok()
+                                    .and_then(|r| r.clone())
+                                    .unwrap_or_else(|| "Server shutting down".to_owned());
+                            }
+                            () = &mut reg_deadline, if !session.registered => {
+                                break "Registration timeout".to_owned();
+                            }
+                            answer = &mut run => answer,
+                        }
+                    };
+                    session.finish_external(check, answer);
+                    // A `PONG` may be waiting to be read.
+                    ping.reset();
+                    awaiting_pong = false;
+                }
                 session.finish_label();
                 session.sync_commands();
                 // A reply larger than the SendQ goes out as the

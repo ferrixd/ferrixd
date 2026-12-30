@@ -75,6 +75,8 @@ pub struct Session {
     /// The place this connection holds in its source's failure window while
     /// a secret is being checked (see [`Session::with_auth_slot`]).
     pub auth_slot: Option<crate::authlimit::Reservation>,
+    /// A login that a central service has to check, begun by this command.
+    pub(crate) external_check: Option<crate::command::ExternalCheck>,
     /// The last nick refused as in use before registration: `REGISTER *`
     /// then means that name (and is refused, since someone holds it).
     pub attempted_nick: Option<String>,
@@ -441,6 +443,7 @@ impl Session {
             deliveries: Some(deliveries),
             auth_failures: 0,
             auth_slot: None,
+            external_check: None,
             attempted_nick: None,
             password_failures: 0,
             passkey_reg: None,

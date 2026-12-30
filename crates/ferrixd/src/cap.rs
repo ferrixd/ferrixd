@@ -11,6 +11,8 @@ pub const SASL_MECHANISMS: &[&str] = &["PLAIN", "EXTERNAL", "SCRAM-SHA-256"];
 /// The passkey mechanism, appended to the `sasl` value while `[passkeys]`
 /// is enabled.
 pub const SASL_PASSKEY: &str = "WEBAUTHN";
+/// Offered in addition while `[external_auth.oauth]` is configured.
+pub const SASL_BEARER: &str = "OAUTHBEARER";
 
 /// The longest password `REGISTER` accepts, in bytes (advertised as the
 /// `draft/account-registration` key `max-password-length`). Small enough

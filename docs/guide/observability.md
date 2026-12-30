@@ -121,13 +121,16 @@ instead of on the human-readable `message` (which may be reworded):
 | `admin.command` | info | `admin`, `cmd` |
 | `web.auth_failed` | warn | `peer` — a wrong password for an upload |
 | `multiclient.attach` / `multiclient.detached` / `multiclient.expired` | info | `peer`, `nick`, `connections` / `nick` / `count` |
-| `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
+| `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration; `service` if a central login made it) |
 | `account.removed` | info | `account` (taken out of `[[accounts]]`, noticed by `REHASH`) |
 | `account.load_failed` | error | `err`, `loaded` (how many stored accounts could be read; the others are missing) |
 | `account.verification_failed` | warn | `account`, `err` |
 | `account.expired` | info | `count` |
 | `account.drop_pending` | warn | `count` — dropped accounts whose rows could not be deleted from the database yet; it is retried |
 | `account.reset_requested` / `account.password_reset` / `account.reset_failed` | info / info / warn | `account`, `peer` / `account` / `account`, `err` (the mail was not sent) |
+| `external.denied` | debug | `service` (`oauth`, `ldap`), `peer`, `why` — a wrong token or password |
+| `external.no_account` | info | `service`, `account`, `peer`, `why` — the [central login](/guide/accounts#central-login) vouches for somebody who gets no account here |
+| `external.unavailable` | warn | `service`, `err` — a login could not be checked |
 | `account.oper_change` | info | `oper`, `account`, `change` |
 | `service.up` / `service.rejected` | info / warn | `peer`, `service`, `distribution` |
 | `connection.accepted` | debug | `peer` |

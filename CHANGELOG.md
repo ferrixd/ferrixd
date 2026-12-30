@@ -21,6 +21,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `alice@services.example.org` here, so it is never taken for a local `alice`.
   Tested with Atheme 7.2.12 behind solanum.
   [Guide](https://ferrixd.github.io/ferrixd/guide/federation#services-on-the-ts6-side)
+- **A central login service can check who gets in**
+  ([#344](https://github.com/ferrixd/ferrixd/issues/344)): access tokens with SASL
+  `OAUTHBEARER` (checked by token introspection), and passwords of an LDAP
+  directory with SASL `PLAIN`. Set up in `[external_auth]`, off by default. An
+  account belongs to the central login or has a password here, never both;
+  `ferrixd ctl account external <name> on|off` changes that.
+  [Guide](https://ferrixd.github.io/ferrixd/guide/accounts#central-login)
 
 ### Fixed
 

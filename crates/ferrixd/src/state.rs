@@ -1667,6 +1667,8 @@ pub struct Server {
     pub reporting: crate::reporting::Reporting,
     /// The passkey relying party (`[passkeys]`).
     pub passkeys: crate::passkey::Passkeys,
+    /// The services that check central logins (`[external_auth]`).
+    pub external: crate::external::ExternalAuth,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
     pub web_tokens: crate::passkey::WebTokens,
     /// Failed-authentication throttle per source network (SASL, OPER,
@@ -1946,6 +1948,7 @@ impl Server {
             updates: crate::update::Updates::default(),
             reporting: crate::reporting::Reporting::default(),
             passkeys: crate::passkey::Passkeys::default(),
+            external: crate::external::ExternalAuth::default(),
             web_tokens: crate::passkey::WebTokens::default(),
             auth_throttle: crate::authlimit::AuthThrottle::default(),
             web_auth_throttle: crate::authlimit::AuthThrottle::default(),
@@ -2370,6 +2373,29 @@ impl Server {
                     caps.remove(*cap);
                 }
                 conn.set_caps(caps);
+            }
+            user.recompute_caps();
+        }
+        self.send_cap_changes(new.as_deref(), del.as_deref());
+    }
+
+    /// The SASL mechanisms on offer right now: the `sasl` capability's value.
+    #[must_use]
+    pub fn sasl_mechanisms(&self) -> String {
+        let mut mechs = crate::cap::SASL_MECHANISMS.to_vec();
+        if self.passkeys.rp().is_some() {
+            mechs.push(crate::cap::SASL_PASSKEY);
+        }
+        if self.external.providers().oauth.is_some() {
+            mechs.push(crate::cap::SASL_BEARER);
+        }
+        mechs.join(",")
+    }
+
+    /// `CAP NEW` and `CAP DEL` with these lists, to all who want to know.
+    fn send_cap_changes(&self, new: Option<&str>, del: Option<&str>) {
+        for user in self.clients_snapshot() {
+            for conn in user.connections() {
                 if !conn.cap_notify.load(Ordering::Relaxed)
                     && !conn.own_caps().has(crate::cap::Cap::CapNotify)
                 {
@@ -2381,7 +2407,7 @@ impl Server {
                 } else {
                     nick
                 };
-                for (sub, list) in [("NEW", &new), ("DEL", &del)] {
+                for (sub, list) in [("NEW", new), ("DEL", del)] {
                     if let Some(list) = list {
                         conn.send_direct(
                             Line::server(&self.info.name)
@@ -2394,7 +2420,6 @@ impl Server {
                     }
                 }
             }
-            user.recompute_caps();
         }
     }
 
@@ -8344,6 +8369,9 @@ impl Server {
                 })?;
                 seeds.upsert_scram(&account.name, creds);
             }
+            if account.external {
+                seeds.seed_external(&account.name);
+            }
             for fingerprint in &account.fingerprints {
                 seeds.add_fingerprint(&account.name, fingerprint.to_lowercase());
             }
@@ -8412,7 +8440,14 @@ impl Server {
         if config.persistence.is_none() || self.chanreg.get().is_some() {
             self.ensure_vapid();
         }
+        let sasl_before = self.sasl_mechanisms();
         self.passkeys.set(config.relying_party().ok().flatten());
+        self.external
+            .set(config.external_providers().map_err(|e| e.to_string())?);
+        let sasl = self.sasl_mechanisms();
+        if sasl != sasl_before {
+            self.send_cap_changes(Some(&format!("sasl={sasl}")), None);
+        }
         if let Some(host) = self.filehost.get() {
             host.set_config(config.filehost.clone());
         }

@@ -1242,6 +1242,28 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
     there.expect(" 901 ").await;
 }
 
+/// An account of the central login is one on every server, and nowhere has
+/// another way in.
+#[tokio::test]
+async fn an_account_of_the_central_login_is_one_everywhere() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let first = net.nodes[0].server.clone();
+    first.accounts.register_external("zoe").unwrap();
+    first.sync_account("zoe");
+    // A server that comes later learns of it, too.
+    net.link(1, 2).await;
+    net.converged().await;
+    let key = first.accounts.external_account("zoe").unwrap().1;
+    for node in &net.nodes {
+        let accounts = &node.server.accounts;
+        let (_, there) = accounts.external_account("zoe").expect("external");
+        assert!(there == key, "{}", node.server.info.name);
+        assert!(accounts.record("zoe").unwrap().password_hash.is_none());
+        assert!(accounts.verify_password("zoe", pw("any")).is_err());
+    }
+}
+
 /// Two servers that are not linked have the same name registered at the very
 /// same time. Once they are linked, one of the two accounts has the name, the
 /// same one everywhere, and the other one is gone.
