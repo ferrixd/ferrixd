@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Replies and voice messages stay what they are.** Whoever opened the client again
+  saw a reply as an ordinary message and a voice message as a link: the server did not
+  keep the tags that say so in the history. It now does (`+reply`, `+draft/reply`,
+  `+obby.world/invoked-by` and `+ferrix.chat/voice`), also in the database, which gets
+  a new column by itself. Messages from before the update stay as they are stored.
+
 ## [1.17.1] — 2026-12-30
 
 Maintenance of the tests. The server and the web client do the same as in 1.17.0.

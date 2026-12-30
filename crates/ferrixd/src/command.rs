@@ -862,12 +862,13 @@ fn parse_selector(token: &str) -> Option<Selector> {
 /// Render a stored history message for a recipient, with `@batch`/`@time`/
 /// `@msgid`/`@account` tags per capability.
 fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>) -> Bytes {
-    render_stored_line(message, caps, batch_ref, &message.text, true, false)
+    render_stored_line(message, caps, batch_ref, &message.text, true, false, true)
 }
 
 /// [`render_stored`] for one line of a stored message: `text` in place of
 /// its text (a PRIVMSG/NOTICE line of a multiline message), with or without
-/// its msgid, and with `draft/multiline-concat` when `concat`.
+/// its msgid, with `draft/multiline-concat` when `concat`, and with the
+/// client-only tags kept with the message when `client_tags`.
 fn render_stored_line(
     message: &StoredMessage,
     caps: CapSet,
@@ -875,6 +876,7 @@ fn render_stored_line(
     text: &str,
     with_msgid: bool,
     concat: bool,
+    client_tags: bool,
 ) -> Bytes {
     // An encrypted message is replayed as it was sent: the ciphertext in its
     // tag, and a text that says so.
@@ -925,6 +927,13 @@ fn render_stored_line(
     if message.bot && caps.has(Cap::MessageTags) {
         sep(&mut out, &mut wrote);
         out.push_str("bot");
+    }
+    if client_tags
+        && let Some(tags) = &message.tags
+        && caps.has(Cap::MessageTags)
+    {
+        sep(&mut out, &mut wrote);
+        out.push_str(tags);
     }
     // A stored TAGMSG keeps its client-only tags (they are the message).
     if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) {
@@ -2438,6 +2447,8 @@ impl Session {
                 let message = StoredMessage {
                     msgid: ml.msgid.clone(),
                     time_ms: ml.time_ms,
+                    // On the batch, not on its lines.
+                    tags: crate::history::kept_tags(ml.client_tags.as_deref()),
                     ..message
                 };
                 self.multiline_history = Some(PendingHistory {
@@ -4688,6 +4699,7 @@ impl Session {
                     HistoryDestination::Channel(channel.clone()),
                     StoredMessage {
                         withheld_from: None,
+                        tags: crate::history::kept_tags(client_tags.as_deref()),
                         bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -4877,6 +4889,7 @@ impl Session {
                         HistoryDestination::Private,
                         StoredMessage {
                             withheld_from: None,
+                            tags: crate::history::kept_tags(client_tags.as_deref()),
                             bot: is_bot,
                             msgid: msgid.clone(),
                             time_ms: now_ms,
@@ -4950,6 +4963,7 @@ impl Session {
                     let sealed = sealed.unwrap_or_default();
                     let message = StoredMessage {
                         withheld_from: None,
+                        tags: None,
                         bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -5013,6 +5027,7 @@ impl Session {
                 HistoryDestination::Private,
                 StoredMessage {
                     withheld_from,
+                    tags: crate::history::kept_tags(client_tags.as_deref()),
                     bot: is_bot,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -5267,6 +5282,7 @@ impl Session {
                     Some(&channel),
                     Arc::new(StoredMessage {
                         withheld_from: None,
+                        tags: None,
                         bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -5318,6 +5334,7 @@ impl Session {
                             &self.server.dm_key(&nick, &folded),
                             Arc::new(StoredMessage {
                                 withheld_from: None,
+                                tags: None,
                                 bot: is_bot,
                                 msgid: msgid.clone(),
                                 time_ms: now_ms,
@@ -5366,6 +5383,7 @@ impl Session {
                     &self.server.dm_key(&nick, &dest.nick()),
                     Arc::new(StoredMessage {
                         withheld_from,
+                        tags: None,
                         bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -7857,6 +7875,11 @@ impl Session {
             if message.bot && caps.has(Cap::MessageTags) {
                 tags.push("bot".to_owned());
             }
+            if let Some(kept) = &message.tags
+                && caps.has(Cap::MessageTags)
+            {
+                tags.push(kept.clone());
+            }
             if !tags.is_empty() {
                 start.push('@');
                 start.push_str(&tags.join(";"));
@@ -7878,6 +7901,7 @@ impl Session {
                     text,
                     false,
                     concat,
+                    false,
                 ));
             }
             let mut end = String::with_capacity(64);
@@ -7899,7 +7923,7 @@ impl Session {
                     continue;
                 }
                 out.push(render_stored_line(
-                    message, caps, batch_ref, text, with_msgid, false,
+                    message, caps, batch_ref, text, with_msgid, false, true,
                 ));
                 with_msgid = false;
             }
@@ -10301,6 +10325,7 @@ mod stored_lines_tests {
     fn stored(text: &str) -> StoredMessage {
         StoredMessage {
             withheld_from: None,
+            tags: None,
             bot: false,
             msgid: "m1".to_owned(),
             time_ms: 0,

@@ -54,6 +54,11 @@ Replayed messages carry the **same `msgid`** they had live, and their
 original `time=`. `account=` tags are replayed for clients with
 `account-tag`. Without `batch`, messages are sent unwrapped.
 
+Of a message's client-only tags the history keeps those that say what it replies
+to (`+reply`, `+draft/reply`, `+obby.world/invoked-by`) and what makes a link a
+voice message (`+ferrix.chat/voice`), and replays them to clients with
+`message-tags`. All others are only sent live.
+
 Clients that negotiated `draft/event-playback` additionally receive the
 stored channel events (`JOIN`, `PART`, `QUIT`, `NICK`, `KICK`, `TOPIC`,
 `MODE`) and, with `message-tags`, kept `TAGMSG`s in their original position;
@@ -222,7 +227,10 @@ CREATE TABLE history (
    account TEXT,               -- sender's account, if logged in
    kind    INTEGER NOT NULL,   -- see below
    target  TEXT    NOT NULL,   -- display form of the target
-   body    TEXT    NOT NULL    -- text, event detail, or a TAGMSG's client tags
+   body    TEXT    NOT NULL,   -- text, event detail, or a TAGMSG's client tags
+   withheld_from TEXT,         -- recipient who had silenced the sender
+   bot     INTEGER,            -- whether a bot sent it
+   tags    TEXT                -- client-only tags replayed with a message
 );
 CREATE INDEX idx_history_folded ON history(folded, id);
 CREATE INDEX idx_history_time   ON history(time_ms);
