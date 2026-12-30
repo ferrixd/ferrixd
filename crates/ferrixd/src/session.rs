@@ -75,6 +75,8 @@ pub struct Session {
     /// The place this connection holds in its source's failure window while
     /// a secret is being checked (see [`Session::with_auth_slot`]).
     pub auth_slot: Option<crate::authlimit::Reservation>,
+    /// A login that a central service has to check, begun by this command.
+    pub(crate) external_check: Option<crate::command::ExternalCheck>,
     /// The last nick refused as in use before registration: `REGISTER *`
     /// then means that name (and is refused, since someone holds it).
     pub attempted_nick: Option<String>,
@@ -441,6 +443,7 @@ impl Session {
             deliveries: Some(deliveries),
             auth_failures: 0,
             auth_slot: None,
+            external_check: None,
             attempted_nick: None,
             password_failures: 0,
             passkey_reg: None,
@@ -1287,6 +1290,24 @@ impl Session {
     #[must_use]
     pub fn account(&self) -> Option<String> {
         self.entry.data.lock().account.clone()
+    }
+
+    /// The same if it is an account of this network, and not one that services
+    /// on a linked server logged the client in to: there is no record of such
+    /// an account here.
+    #[must_use]
+    pub fn own_account(&self) -> Option<String> {
+        let data = self.entry.data.lock();
+        data.account.clone().filter(|_| !data.services_account)
+    }
+
+    /// `text`, or why a login to an account of services is not enough.
+    pub(crate) fn needs_own_account<'a>(&self, text: &'a str) -> &'a str {
+        if self.entry.data.lock().services_account {
+            "Your account belongs to services on a linked server; this needs an account of this network"
+        } else {
+            text
+        }
     }
 
     /// A fresh `server-time` timestamp for the current instant.

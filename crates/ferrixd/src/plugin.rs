@@ -1,6 +1,7 @@
 //! WebAssembly plugin host.
 //!
-//! Plugins are sandboxed `.wasm` modules loaded at startup. They observe
+//! Plugins are sandboxed `.wasm` modules, loaded at startup or later on request
+//! (see [`crate::pluginctl`]). They observe
 //! server events, may veto or rewrite them, keep bounded per-plugin state,
 //! query a read-only view of the world, run on a timer, and — when the operator
 //! grants the capability — act on the server: notices, messages, kicks, channel
@@ -51,7 +52,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 use wasmi::{
     Caller, Config, Engine, Extern, Linker, Memory, Module, ResourceLimiter, Store, StoreLimits,
@@ -565,7 +566,7 @@ struct CallScratch {
 }
 
 /// The plugin's bounded key-value store (its only persistence channel).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct KvStore {
     map: HashMap<String, Vec<u8>>,
     /// Sum of key + value byte lengths, kept in lockstep with `map`.
@@ -704,6 +705,8 @@ struct HostState {
     /// Next HTTP request id, and how many are in flight.
     next_http_id: u32,
     http_inflight: u32,
+    /// Requests with a lower id are those of an earlier instance.
+    first_http_id: u32,
     /// Per-hook-call scratch (reset before, harvested after each call).
     call: CallScratch,
 }
@@ -933,21 +936,119 @@ fn parse_mode_string(raw: &str) -> Option<(String, Vec<String>)> {
 pub struct PluginHost {
     engine: Engine,
     fuel: u64,
-    max_memory: usize,
     expose_private_messages: bool,
     /// Whether typing notices reach the tag hook.
     expose_typing: bool,
-    grants: HashMap<String, Vec<Capability>>,
-    plugin_config: HashMap<String, HashMap<String, String>>,
+    settings: RwLock<Settings>,
+    /// Where [`PluginHost::load_dir`] found the plugins.
+    dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     world: Arc<WorldSlot>,
-    plugins: Vec<Mutex<PluginInstance>>,
+    /// In load order. An event goes through the list as it was when it began.
+    slots: RwLock<Arc<Vec<Arc<Slot>>>>,
+    /// Commands of bots described in `ferrix_on_load`, until there is a server.
+    described: Vec<Action>,
+    /// The next HTTP request id of plugins that were unloaded, so that a late
+    /// answer is not taken for one to a request of their next instance.
+    http_ids: Mutex<HashMap<String, u32>>,
+    /// Held while plugins are loaded, replaced or unloaded.
+    pub(crate) changing: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The place of one plugin. Its instance is replaced under the lock that an
+/// event holds while the plugin looks at it: each event is seen by the old or
+/// the new instance, never by both.
+#[derive(Debug)]
+struct Slot {
+    name: String,
+    /// `None` once the plugin is unloaded.
+    instance: Mutex<Option<PluginInstance>>,
+}
+
+/// What the operator configured for the plugins that are loaded next.
+#[derive(Debug)]
+struct Settings {
+    max_memory: usize,
+    grants: HashMap<String, Vec<Capability>>,
+    plugin_config: HashMap<String, HashMap<String, String>>,
     /// Hosts each plugin may reach with `ferrix.http_request`.
     http_allow: HashMap<String, Vec<String>>,
     /// What to do when a manifest requests more than is granted.
     missing_grants: MissingGrants,
-    /// Commands of bots described in `ferrix_on_load`, until there is a server.
-    described: Vec<Action>,
+    bots: HashMap<String, crate::config::BotConfig>,
+}
+
+/// A module that passed every check that does not need to run it.
+#[derive(Debug)]
+struct Checked {
+    module: Module,
+    version: Option<String>,
+    caps: Vec<Capability>,
+    config: HashMap<String, String>,
+    http_allow: Vec<String>,
+    max_memory: usize,
+}
+
+/// A plugin that was loaded or replaced while the server runs.
+#[derive(Debug)]
+pub(crate) struct Loaded {
+    /// The version its manifest names.
+    pub(crate) version: Option<String>,
+    /// What it holds.
+    pub(crate) grants: Vec<&'static str>,
+    /// What it said about its bot.
+    pub(crate) described: Vec<Action>,
+}
+
+/// The capabilities named in `[plugins.grants]`.
+fn parse_grants(grants: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<Capability>> {
+    let mut all = HashMap::new();
+    for (plugin, caps) in grants {
+        let mut parsed = Vec::new();
+        for cap in caps {
+            match Capability::parse(cap) {
+                Some(c) if !parsed.contains(&c) => parsed.push(c),
+                Some(_) => {}
+                None => warn!(plugin, capability = %cap, "unknown plugin capability in grants"),
+            }
+        }
+        all.insert(plugin.clone(), parsed);
+    }
+    all
+}
+
+/// Host names in lower case.
+fn lower_hosts(allow: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
+    allow
+        .iter()
+        .map(|(plugin, hosts)| {
+            let hosts = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+            (plugin.clone(), hosts)
+        })
+        .collect()
+}
+
+/// The settings of plugins, with `$env:NAME` read from the environment.
+fn resolve_secrets(
+    config: &HashMap<String, HashMap<String, String>>,
+) -> HashMap<String, HashMap<String, String>> {
+    let resolve = |plugin: &str, key: &str, value: &str| match value.strip_prefix("$env:") {
+        Some(var) => std::env::var(var).unwrap_or_else(|_| {
+            warn!(%plugin, %key, %var, "plugin setting refers to an unset environment variable");
+            String::new()
+        }),
+        None => value.to_owned(),
+    };
+    config
+        .iter()
+        .map(|(plugin, settings)| {
+            let resolved = settings
+                .iter()
+                .map(|(key, value)| (key.clone(), resolve(plugin, key, value)))
+                .collect();
+            (plugin.clone(), resolved)
+        })
+        .collect()
 }
 
 /// What the host does with a plugin whose manifest requests capabilities the
@@ -971,18 +1072,57 @@ impl PluginHost {
         PluginHost {
             engine: Engine::new(&config),
             fuel,
-            max_memory: DEFAULT_MAX_MEMORY,
             expose_private_messages: false,
             expose_typing: false,
-            grants: HashMap::new(),
-            plugin_config: HashMap::new(),
+            settings: RwLock::new(Settings {
+                max_memory: DEFAULT_MAX_MEMORY,
+                grants: HashMap::new(),
+                plugin_config: HashMap::new(),
+                http_allow: HashMap::new(),
+                missing_grants: MissingGrants::Refuse,
+                bots: HashMap::new(),
+            }),
+            dir: None,
             state_dir: None,
             world: Arc::new(OnceLock::new()),
-            plugins: Vec::new(),
-            http_allow: HashMap::new(),
-            missing_grants: MissingGrants::Refuse,
+            slots: RwLock::new(Arc::default()),
             described: Vec::new(),
+            http_ids: Mutex::new(HashMap::new()),
+            changing: Arc::default(),
         }
+    }
+
+    /// The plugins, in load order.
+    fn slots(&self) -> Arc<Vec<Arc<Slot>>> {
+        self.slots.read().clone()
+    }
+
+    fn slot(&self, name: &str) -> Option<Arc<Slot>> {
+        self.slots.read().iter().find(|s| s.name == name).cloned()
+    }
+
+    /// Take the settings of plugins loaded from now on from `[plugins]`: at
+    /// startup, and again on every `REHASH`.
+    pub fn configure(&self, config: &crate::config::PluginsConfig) {
+        let settings = Settings {
+            max_memory: config.max_memory.max(64 * 1024),
+            grants: parse_grants(&config.grants),
+            plugin_config: resolve_secrets(&config.config),
+            http_allow: lower_hosts(&config.http),
+            missing_grants: match config.on_missing_grants {
+                crate::config::MissingGrantsPolicy::Refuse => MissingGrants::Refuse,
+                crate::config::MissingGrantsPolicy::Degrade => MissingGrants::Degrade,
+            },
+            bots: config.bots.clone(),
+        };
+        *self.settings.write() = settings;
+    }
+
+    /// The bot configured for `plugin`, if the plugin runs and may have one.
+    pub(crate) fn bot_config(&self, plugin: &str) -> Option<crate::config::BotConfig> {
+        let config = self.settings.read().bots.get(plugin).cloned()?;
+        self.has_capability(plugin, Capability::Bot)
+            .then_some(config)
     }
 
     /// What plugins said about their bots while they were loaded.
@@ -993,7 +1133,7 @@ impl PluginHost {
     /// Cap each plugin instance's linear memory (bytes). Applies to plugins
     /// loaded after this call.
     pub fn set_max_memory(&mut self, bytes: usize) {
-        self.max_memory = bytes.max(64 * 1024);
+        self.settings.get_mut().max_memory = bytes.max(64 * 1024);
     }
 
     /// Feed private messages (user-to-user PRIVMSG/NOTICE) to the
@@ -1019,63 +1159,43 @@ impl PluginHost {
     /// server config. Unknown capability names are logged and ignored.
     /// Applies to plugins loaded after this call.
     pub fn set_grants(&mut self, grants: &HashMap<String, Vec<String>>) {
-        for (plugin, caps) in grants {
-            let mut parsed = Vec::new();
-            for cap in caps {
-                match Capability::parse(cap) {
-                    Some(c) if !parsed.contains(&c) => parsed.push(c),
-                    Some(_) => {}
-                    None => warn!(plugin, capability = %cap, "unknown plugin capability in grants"),
-                }
-            }
-            self.grants.insert(plugin.clone(), parsed);
-        }
+        self.settings.get_mut().grants.extend(parse_grants(grants));
     }
 
     /// Set the per-plugin operator settings (`[plugins.config.<name>]`),
     /// readable by a plugin through `ferrix.config_get`. Applies to plugins
     /// loaded after this call.
     pub fn set_plugin_config(&mut self, config: &HashMap<String, HashMap<String, String>>) {
-        for (plugin, settings) in config {
-            self.plugin_config.insert(plugin.clone(), settings.clone());
-        }
+        self.settings.get_mut().plugin_config.extend(config.clone());
     }
 
     /// Hosts each plugin may reach with `ferrix.http_request`
     /// (`[plugins.http]`, plugin → host names). Applies to plugins loaded
     /// after this call.
     pub fn set_http_allow(&mut self, allow: &HashMap<String, Vec<String>>) {
-        self.http_allow = allow
-            .iter()
-            .map(|(plugin, hosts)| {
-                (
-                    plugin.clone(),
-                    hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
-                )
-            })
-            .collect();
+        self.settings.get_mut().http_allow = lower_hosts(allow);
     }
 
     /// What to do with a plugin whose manifest requests ungranted
     /// capabilities.
     pub fn set_missing_grants(&mut self, policy: MissingGrants) {
-        self.missing_grants = policy;
+        self.settings.get_mut().missing_grants = policy;
     }
 
     /// Re-apply the grant table to the *running* plugins (`REHASH`): a
     /// capability removed from `[plugins.grants]` stops working at once.
     /// Returns `(plugin, capability)` pairs that were revoked.
     pub fn update_grants(&self, grants: &HashMap<String, Vec<String>>) -> Vec<(String, String)> {
-        let mut parsed: HashMap<String, Vec<Capability>> = HashMap::new();
-        for (plugin, caps) in grants {
-            parsed.insert(
-                plugin.clone(),
-                caps.iter().filter_map(|c| Capability::parse(c)).collect(),
-            );
-        }
+        let parsed = parse_grants(grants);
+        // First for those that are being loaded: they take their grants from
+        // here under the lock of their slot.
+        self.settings.write().grants.clone_from(&parsed);
         let mut revoked = Vec::new();
-        for plugin in &self.plugins {
-            let mut plugin = plugin.lock();
+        for slot in self.slots().iter() {
+            let mut plugin = slot.instance.lock();
+            let Some(plugin) = plugin.as_mut() else {
+                continue;
+            };
             let name = plugin.name.clone();
             let new = parsed.get(&name).cloned().unwrap_or_default();
             let state = plugin.store.data_mut();
@@ -1095,28 +1215,32 @@ impl PluginHost {
         let Some(cap) = Capability::parse(capability) else {
             return false;
         };
-        for instance in &self.plugins {
-            let mut instance = instance.lock();
-            if instance.name == plugin {
-                let state = instance.store.data_mut();
-                let before = state.caps.len();
-                state.caps.retain(|c| *c != cap);
-                return state.caps.len() != before;
-            }
+        // Loading it anew does not give it back.
+        if let Some(caps) = self.settings.write().grants.get_mut(plugin) {
+            caps.retain(|c| *c != cap);
         }
-        false
+        let Some(slot) = self.slot(plugin) else {
+            return false;
+        };
+        let mut instance = slot.instance.lock();
+        let Some(instance) = instance.as_mut() else {
+            return false;
+        };
+        let state = instance.store.data_mut();
+        let before = state.caps.len();
+        state.caps.retain(|c| *c != cap);
+        state.caps.len() != before
     }
 
     /// Every loaded plugin with its current grants, in load order.
     #[must_use]
     pub fn grants_snapshot(&self) -> Vec<(String, Vec<&'static str>)> {
-        self.plugins
+        self.slots()
             .iter()
-            .map(|p| {
-                let mut p = p.lock();
-                let name = p.name.clone();
-                let caps = p.store.data_mut().caps.iter().map(|c| c.name()).collect();
-                (name, caps)
+            .filter_map(|slot| {
+                let p = slot.instance.lock();
+                let caps = &p.as_ref()?.store.data().caps;
+                Some((slot.name.clone(), caps.iter().map(|c| c.name()).collect()))
             })
             .collect()
     }
@@ -1124,35 +1248,44 @@ impl PluginHost {
     /// Whether `plugin` currently holds `cap`.
     #[must_use]
     pub fn has_capability(&self, plugin: &str, cap: Capability) -> bool {
-        self.plugins.iter().any(|p| {
-            let mut p = p.lock();
-            p.name == plugin && p.store.data_mut().caps.contains(&cap)
+        self.slot(plugin).is_some_and(|slot| {
+            let instance = slot.instance.lock();
+            instance
+                .as_ref()
+                .is_some_and(|p| p.store.data().has_cap(cap))
         })
     }
 
-    /// Deliver an HTTP response (or failure) to the plugin that asked.
-    pub fn on_http_response(&self, plugin: &str, payload: &str) -> Outcome {
-        self.deliver(plugin, Hook::HttpResponse, payload, true)
+    /// Whether a plugin of that name is loaded.
+    #[must_use]
+    pub fn is_loaded(&self, plugin: &str) -> bool {
+        self.slot(plugin).is_some()
+    }
+
+    /// Deliver the response (or failure) of the HTTP request `id` to the
+    /// plugin that asked. Its successor did not ask, and hears nothing.
+    pub fn on_http_response(&self, plugin: &str, id: u32, payload: &str) -> Outcome {
+        self.deliver(plugin, Hook::HttpResponse, payload, Some(id))
     }
 
     /// Tell a plugin its bot was addressed (mention or private message).
     pub fn on_bot_message(&self, plugin: &str, payload: &str) -> Outcome {
-        self.deliver(plugin, Hook::BotMessage, payload, false)
+        self.deliver(plugin, Hook::BotMessage, payload, None)
     }
 
     /// Hand a plugin a call of one of its bot's commands.
     pub fn on_bot_command(&self, plugin: &str, payload: &str) -> Outcome {
-        self.deliver(plugin, Hook::BotCommand, payload, false)
+        self.deliver(plugin, Hook::BotCommand, payload, None)
     }
 
     /// Hand a plugin what a user wants of its bot's work.
     pub fn on_bot_action(&self, plugin: &str, payload: &str) -> Outcome {
-        self.deliver(plugin, Hook::BotAction, payload, false)
+        self.deliver(plugin, Hook::BotAction, payload, None)
     }
 
     /// Tell a plugin its bot connected or disconnected.
     pub fn on_bot_status(&self, plugin: &str, payload: &str) -> Outcome {
-        self.deliver(plugin, Hook::BotStatus, payload, false)
+        self.deliver(plugin, Hook::BotStatus, payload, None)
     }
 
     /// Run the `on_tagmsg` hook of every plugin on a `TAGMSG` to `target`
@@ -1162,7 +1295,7 @@ impl PluginHost {
     #[must_use]
     pub fn on_tagmsg(&self, source: &str, target: &str, tags: &str, private: bool) -> Outcome {
         let hidden = private && !self.expose_private_messages;
-        if self.plugins.is_empty() || hidden || !self.wants(Hook::Tagmsg) {
+        if self.is_empty() || hidden || !self.wants(Hook::Tagmsg) {
             return Outcome::default();
         }
         let line = format!("@{tags} TAGMSG");
@@ -1184,16 +1317,22 @@ impl PluginHost {
 
     /// Whether a loaded plugin has `hook`.
     fn wants(&self, hook: Hook) -> bool {
-        self.plugins
-            .iter()
-            .any(|plugin| plugin.lock().hooks.contains_key(&hook))
+        self.slots().iter().any(|slot| {
+            let instance = slot.instance.lock();
+            instance
+                .as_ref()
+                .is_some_and(|p| p.hooks.contains_key(&hook))
+        })
     }
 
     /// Write the changed stores to disk: those not written for
     /// [`KV_FLUSH_INTERVAL_MS`], or `all`.
     pub fn flush_stores(&self, all: bool) {
-        for plugin in &self.plugins {
-            let mut plugin = plugin.lock();
+        for slot in self.slots().iter() {
+            let mut plugin = slot.instance.lock();
+            let Some(plugin) = plugin.as_mut() else {
+                continue;
+            };
             let state = plugin.store.data_mut();
             if all {
                 state.kv.last_flush_ms = 0;
@@ -1202,22 +1341,26 @@ impl PluginHost {
         }
     }
 
-    /// Run one hook on one named plugin. With `http_done`, first release one
-    /// of its in-flight HTTP slots.
-    fn deliver(&self, plugin: &str, hook: Hook, payload: &str, http_done: bool) -> Outcome {
+    /// Run one hook on one named plugin. With `answered`, first release the
+    /// slot of that HTTP request.
+    fn deliver(&self, plugin: &str, hook: Hook, payload: &str, answered: Option<u32>) -> Outcome {
         let mut out = Outcome::default();
-        for instance in &self.plugins {
-            let mut instance = instance.lock();
-            if instance.name != plugin {
-                continue;
+        let Some(slot) = self.slot(plugin) else {
+            return out;
+        };
+        let mut instance = slot.instance.lock();
+        let Some(instance) = instance.as_mut() else {
+            return out;
+        };
+        if let Some(id) = answered {
+            let state = instance.store.data_mut();
+            if id < state.first_http_id {
+                return out;
             }
-            if http_done {
-                let state = instance.store.data_mut();
-                state.http_inflight = state.http_inflight.saturating_sub(1);
-            }
-            let (_, scratch) = instance.call(hook, payload, self.fuel, false);
-            out.actions = scratch.actions;
+            state.http_inflight = state.http_inflight.saturating_sub(1);
         }
+        let (_, scratch) = instance.call(hook, payload, self.fuel, false);
+        out.actions = scratch.actions;
         out
     }
 
@@ -1236,28 +1379,29 @@ impl PluginHost {
     /// Number of loaded plugins.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.plugins.len()
+        self.slots.read().len()
     }
 
     /// Whether no plugins are loaded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty()
+        self.slots.read().is_empty()
     }
 
     /// Per-plugin observability counters, in load order.
     #[must_use]
     pub fn stats(&self) -> Vec<PluginStats> {
-        self.plugins
+        self.slots()
             .iter()
-            .map(|plugin| {
-                let plugin = plugin.lock();
-                PluginStats {
+            .filter_map(|slot| {
+                let plugin = slot.instance.lock();
+                let plugin = plugin.as_ref()?;
+                Some(PluginStats {
                     name: plugin.name.clone(),
                     calls: plugin.calls,
                     blocks: plugin.blocks,
                     traps: plugin.traps,
-                }
+                })
             })
             .collect()
     }
@@ -1275,6 +1419,7 @@ impl PluginHost {
             .filter(|path| path.extension().is_some_and(|ext| ext == "wasm"))
             .collect();
         files.sort();
+        self.dir = Some(dir.to_owned());
 
         let mut loaded = 0;
         for path in files {
@@ -1308,20 +1453,30 @@ impl PluginHost {
     /// not match the module's checksum, or — with `on_missing_grants =
     /// "refuse"` — requests capabilities the operator has not granted.
     pub fn load_package(&mut self, path: &Path, name: &str, wasm: &[u8]) -> Result<()> {
+        let checked = self.check_package(path, name, wasm)?;
+        self.load_checked(name, &checked)
+    }
+
+    /// Check a module and its manifest without running anything of it.
+    fn check_package(&self, path: &Path, name: &str, wasm: &[u8]) -> Result<Checked> {
         let (manifest, source) = crate::pluginpkg::load(path, wasm)?;
+        let mut version = None;
+        let mut defaults = HashMap::new();
         if let Some(manifest) = &manifest {
             if manifest.name != name {
                 warn!(plugin = %name, manifest_name = %manifest.name, "manifest name differs from the file name; grants and settings use the file name");
             }
             let imports = crate::pluginpkg::host_imports(&self.engine, wasm);
-            let granted = self.grants.get(name).cloned().unwrap_or_default();
+            let granted = self.settings.read().grants.get(name).cloned();
+            let granted = granted.unwrap_or_default();
             let check = crate::pluginpkg::check(manifest, wasm, &imports, &granted)?;
             if !check.undeclared.is_empty() {
                 warn!(plugin = %name, capabilities = %check.undeclared.join(","), "the module uses capabilities its manifest does not request");
             }
             if !check.missing.is_empty() {
                 let missing = check.missing.join(", ");
-                match self.missing_grants {
+                let policy = self.settings.read().missing_grants;
+                match policy {
                     MissingGrants::Refuse => anyhow::bail!(
                         "{name} {} requests capabilities that are not granted: {missing} \
                          (add them to [plugins.grants], or set on_missing_grants = \"degrade\")",
@@ -1334,14 +1489,17 @@ impl PluginHost {
                     ),
                 }
             }
-            // Manifest defaults sit under the operator's settings.
-            let settings = self.plugin_config.entry(name.to_owned()).or_default();
-            for (key, value) in &manifest.config {
-                settings.entry(key.clone()).or_insert_with(|| value.clone());
-            }
+            version = Some(manifest.version.clone());
+            defaults.extend(manifest.config.clone());
             info!(plugin = %name, version = %manifest.version, abi = manifest.abi, source = ?source, "plugin manifest accepted");
         }
-        self.load_bytes(name, wasm)
+        let mut checked = self.check_module(name, wasm)?;
+        // Manifest defaults sit under the operator's settings.
+        for (key, value) in defaults {
+            checked.config.entry(key).or_insert(value);
+        }
+        checked.version = version;
+        Ok(checked)
     }
 
     /// Compile and instantiate a single plugin from WASM bytes.
@@ -1350,15 +1508,130 @@ impl PluginHost {
     ///
     /// Returns an error if the module is invalid or lacks the required exports.
     pub fn load_bytes(&mut self, name: &str, wasm: &[u8]) -> Result<()> {
-        let module = Module::new(&self.engine, wasm).context("compiling module")?;
-        let unknown = crate::pluginpkg::unknown_imports(&module);
-        if !unknown.is_empty() {
-            anyhow::bail!(
-                "the module imports {}, which plugin ABI {ABI_VERSION} does not provide",
-                unknown.join(", ")
-            );
+        let checked = self.check_module(name, wasm)?;
+        self.load_checked(name, &checked)
+    }
+
+    /// Load a checked plugin at startup.
+    fn load_checked(&mut self, name: &str, checked: &Checked) -> Result<()> {
+        let (mut plugin, described) = self.start(name, checked, self.stored(name), 1)?;
+        plugin.store.data_mut().kv.flush_if_due(name);
+        self.described.extend(described);
+        Arc::make_mut(self.slots.get_mut()).push(Arc::new(Slot {
+            name: name.to_owned(),
+            instance: Mutex::new(Some(plugin)),
+        }));
+        Ok(())
+    }
+
+    /// Read the module of `name` from the plugin directory and check it.
+    fn check_file(&self, name: &str) -> Result<Checked> {
+        // The name is also that of a file.
+        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':']) {
+            anyhow::bail!("{name:?} is not a plugin name (the file name without .wasm)");
         }
-        let caps = self.grants.get(name).cloned().unwrap_or_default();
+        let dir = self.dir.as_ref().context("there is no plugin directory")?;
+        let path = dir.join(format!("{name}.wasm"));
+        let wasm = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        self.check_package(&path, name, &wasm)
+    }
+
+    /// Load `name` from the plugin directory while the server runs. It takes
+    /// the place in the order that it would have after a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the plugin is not loaded.
+    pub(crate) fn load_live(&self, name: &str) -> Result<Loaded> {
+        if self.is_loaded(name) {
+            anyhow::bail!("{name} is loaded already (`plugin reload {name}` replaces it)");
+        }
+        let checked = self.check_file(name)?;
+        let first_id = self.http_ids.lock().get(name).copied().unwrap_or(1);
+        let (mut plugin, described) = self.start(name, &checked, self.stored(name), first_id)?;
+        if plugin.traps > 0 {
+            anyhow::bail!("its ferrix_on_load failed (see the log)");
+        }
+        let mut slots = self.slots.write();
+        // A grant may have been revoked since the check. From here on, that
+        // finds the plugin in the list.
+        plugin.store.data_mut().caps = self.granted(name);
+        let loaded = Loaded::of(&plugin, &checked, described);
+        let slot = Arc::new(Slot {
+            name: name.to_owned(),
+            instance: Mutex::new(Some(plugin)),
+        });
+        let file = |name: &str| format!("{name}.wasm");
+        let at = slots.iter().position(|s| file(&s.name) > file(name));
+        let at = at.unwrap_or(slots.len());
+        Arc::make_mut(&mut slots).insert(at, slot);
+        Ok(loaded)
+    }
+
+    /// Replace `name` with what is in the plugin directory now. If that is
+    /// refused, the running instance stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the plugin is not replaced.
+    pub(crate) fn reload_live(&self, name: &str) -> Result<Loaded> {
+        let slot = self
+            .slot(name)
+            .with_context(|| format!("{name} is not loaded"))?;
+        let mut checked = self.check_file(name)?;
+        // From here on, events wait for the new instance: it starts with the
+        // store as the last event left it.
+        let mut running = slot.instance.lock();
+        let old = running
+            .as_mut()
+            .with_context(|| format!("{name} is not loaded"))?;
+        // A grant may have been revoked since the check.
+        checked.caps = self.granted(name);
+        let state = old.store.data();
+        let (mut new, described) =
+            self.start(name, &checked, state.kv.clone(), state.next_http_id)?;
+        if new.traps > 0 {
+            anyhow::bail!("its ferrix_on_load failed (see the log)");
+        }
+        // The budgets go on: a new instance is no way around them.
+        let budgets = new.store.data_mut();
+        let state = old.store.data();
+        budgets.window_start_ms = state.window_start_ms;
+        budgets.window_actions = state.window_actions;
+        budgets.net_window_start_ms = state.net_window_start_ms;
+        budgets.net_window_actions = state.net_window_actions;
+        let loaded = Loaded::of(&new, &checked, described);
+        *old = new;
+        Ok(loaded)
+    }
+
+    /// Unload `name`, once the event it is looking at is through. Returns
+    /// whether its store is on disk (or there is no `state_dir` for it).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it is not loaded.
+    pub(crate) fn unload_live(&self, name: &str) -> Result<bool> {
+        let slot = self
+            .slot(name)
+            .with_context(|| format!("{name} is not loaded"))?;
+        let mut old = slot
+            .instance
+            .lock()
+            .take()
+            .with_context(|| format!("{name} is not loaded"))?;
+        Arc::make_mut(&mut self.slots.write()).retain(|s| !Arc::ptr_eq(s, &slot));
+        let state = old.store.data_mut();
+        self.http_ids
+            .lock()
+            .insert(name.to_owned(), state.next_http_id);
+        state.kv.last_flush_ms = 0;
+        state.kv.flush_if_due(name);
+        Ok(state.kv.path.is_none() || !state.kv.dirty)
+    }
+
+    /// The store of `name` as it is on disk.
+    fn stored(&self, name: &str) -> KvStore {
         let mut kv = KvStore {
             path: self
                 .state_dir
@@ -1367,23 +1640,75 @@ impl PluginHost {
             ..KvStore::default()
         };
         kv.load();
+        kv
+    }
+
+    /// What the operator grants `name`.
+    fn granted(&self, name: &str) -> Vec<Capability> {
+        let settings = self.settings.read();
+        settings.grants.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Compile a module and check what it imports.
+    fn check_module(&self, name: &str, wasm: &[u8]) -> Result<Checked> {
+        let module = Module::new(&self.engine, wasm).context("compiling module")?;
+        let unknown = crate::pluginpkg::unknown_imports(&module);
+        if !unknown.is_empty() {
+            anyhow::bail!(
+                "the module imports {}, which plugin ABI {ABI_VERSION} does not provide",
+                unknown.join(", ")
+            );
+        }
+        // A misspelled hook, or one with the wrong signature, is never called.
+        // Loading still succeeds, as it always has.
+        for problem in crate::pluginpkg::unusable_hooks(&module) {
+            warn!(event = "plugin.hook_ignored", plugin = %name, "{problem}");
+        }
+        let settings = self.settings.read();
+        Ok(Checked {
+            module,
+            version: None,
+            caps: settings.grants.get(name).cloned().unwrap_or_default(),
+            config: settings
+                .plugin_config
+                .get(name)
+                .cloned()
+                .unwrap_or_default(),
+            http_allow: settings.http_allow.get(name).cloned().unwrap_or_default(),
+            max_memory: settings.max_memory,
+        })
+    }
+
+    /// Create an instance with the store `kv` and tell it that it is loaded.
+    /// Also returns what it said about its bot. The file of the store is not
+    /// touched before that is done.
+    fn start(
+        &self,
+        name: &str,
+        checked: &Checked,
+        mut kv: KvStore,
+        first_http_id: u32,
+    ) -> Result<(PluginInstance, Vec<Action>)> {
+        let caps = &checked.caps;
+        let store_path = kv.path.take();
         let mut store = Store::new(
             &self.engine,
             HostState {
                 name: name.to_owned(),
                 caps: caps.clone(),
                 world: Arc::clone(&self.world),
-                config: self.plugin_config.get(name).cloned().unwrap_or_default(),
+                config: checked.config.clone(),
                 kv,
                 limits: StoreLimitsBuilder::new()
-                    .memory_size(self.max_memory)
+                    .memory_size(checked.max_memory)
                     .build(),
                 window_start_ms: wall_ms(),
                 window_actions: 0,
                 net_window_start_ms: wall_ms(),
                 net_window_actions: 0,
-                http_allow: self.http_allow.get(name).cloned().unwrap_or_default(),
-                next_http_id: 1,
+                http_allow: checked.http_allow.clone(),
+                next_http_id: first_http_id,
+                first_http_id,
                 http_inflight: 0,
                 call: CallScratch::default(),
             },
@@ -1395,7 +1720,7 @@ impl PluginHost {
         register_host_api(&mut linker).context("registering host API")?;
 
         let instance = linker
-            .instantiate_and_start(&mut store, &module)
+            .instantiate_and_start(&mut store, &checked.module)
             .context("instantiating module")?;
 
         let memory = instance
@@ -1410,12 +1735,6 @@ impl PluginHost {
                 hooks.insert(hook, func);
             }
         }
-        // A misspelled hook, or one with the wrong signature, is never called.
-        // Loading still succeeds, as it always has.
-        for problem in crate::pluginpkg::unusable_hooks(&module) {
-            warn!(event = "plugin.hook_ignored", plugin = %name, "{problem}");
-        }
-
         let mut plugin = PluginInstance {
             name: name.to_owned(),
             store,
@@ -1430,6 +1749,7 @@ impl PluginHost {
         // Lifecycle hook: tell the plugin what it was granted. Return value
         // and any queued state changes apply; actions are discarded (there is
         // no event to act on yet), but for what its bot can do.
+        let mut described = Vec::new();
         if plugin.hooks.contains_key(&Hook::Load) {
             let mut granted = String::from("{\"api\":");
             granted.push_str(&ABI_VERSION.to_string());
@@ -1444,7 +1764,7 @@ impl PluginHost {
             }
             granted.push_str("]}");
             let (_, scratch) = plugin.call(Hook::Load, &granted, self.fuel, false);
-            self.described.extend(
+            described.extend(
                 scratch
                     .actions
                     .into_iter()
@@ -1452,16 +1772,19 @@ impl PluginHost {
             );
         }
 
-        self.plugins.push(Mutex::new(plugin));
-        Ok(())
+        plugin.store.data_mut().kv.path = store_path;
+        Ok((plugin, described))
     }
 
     /// Run one veto-style hook over every plugin: first block short-circuits;
     /// actions accumulate across plugins.
     fn run_veto(&self, hook: Hook, event: &str) -> Outcome {
         let mut out = Outcome::default();
-        for plugin in &self.plugins {
-            let mut plugin = plugin.lock();
+        for slot in self.slots().iter() {
+            let mut plugin = slot.instance.lock();
+            let Some(plugin) = plugin.as_mut() else {
+                continue;
+            };
             let (verdict, scratch) = plugin.call(hook, event, self.fuel, false);
             out.actions.extend(scratch.actions);
             if verdict == Verdict::Block {
@@ -1477,8 +1800,11 @@ impl PluginHost {
     /// already happened), actions still accumulate.
     fn run_observe(&self, hook: Hook, event: &str) -> Outcome {
         let mut out = Outcome::default();
-        for plugin in &self.plugins {
-            let mut plugin = plugin.lock();
+        for slot in self.slots().iter() {
+            let mut plugin = slot.instance.lock();
+            let Some(plugin) = plugin.as_mut() else {
+                continue;
+            };
             let (_, scratch) = plugin.call(hook, event, self.fuel, false);
             out.actions.extend(scratch.actions);
         }
@@ -1489,9 +1815,12 @@ impl PluginHost {
     /// plugins before it; the first block short-circuits.
     fn run_message(&self, hook: Hook, source: &str, target: &str, text: &str) -> Outcome {
         let mut out = Outcome::default();
-        for plugin in &self.plugins {
+        for slot in self.slots().iter() {
             let current = out.replacement.as_deref().unwrap_or(text);
-            let mut plugin = plugin.lock();
+            let mut plugin = slot.instance.lock();
+            let Some(plugin) = plugin.as_mut() else {
+                continue;
+            };
             let (verdict, scratch) = match hook {
                 // Channel messages: prefer the v2 JSON hook, fall back to the
                 // v1 raw-text hook for old plugins.
@@ -1533,7 +1862,7 @@ impl PluginHost {
     /// (fail-open) so it cannot wedge delivery.
     #[must_use]
     pub fn on_message(&self, text: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_message(Hook::Message, "", "", text)
@@ -1545,7 +1874,7 @@ impl PluginHost {
     /// `ferrix.set_text`; later plugins see the rewritten text.
     #[must_use]
     pub fn on_channel_message(&self, source: &str, target: &str, text: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_message(Hook::MessageV2, source, target, text)
@@ -1555,7 +1884,7 @@ impl PluginHost {
     /// nothing unless the operator enabled `expose_private_messages`.
     #[must_use]
     pub fn on_private_message(&self, source: &str, target: &str, text: &str) -> Outcome {
-        if self.plugins.is_empty() || !self.expose_private_messages {
+        if self.is_empty() || !self.expose_private_messages {
             return Outcome::default();
         }
         self.run_message(Hook::PrivateMessage, source, target, text)
@@ -1564,7 +1893,7 @@ impl PluginHost {
     /// Run the `on_join` hook of every plugin. A block rejects the join.
     #[must_use]
     pub fn on_join(&self, nick: &str, channel: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_veto(
@@ -1576,7 +1905,7 @@ impl PluginHost {
     /// Run the `on_nick` hook of every plugin. A block rejects the nick change.
     #[must_use]
     pub fn on_nick(&self, old: &str, new: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_veto(Hook::Nick, &json_event(&[("old", old), ("new", new)]))
@@ -1585,7 +1914,7 @@ impl PluginHost {
     /// Run the `on_topic` hook of every plugin. A block rejects the topic change.
     #[must_use]
     pub fn on_topic(&self, nick: &str, channel: &str, topic: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_veto(
@@ -1598,7 +1927,7 @@ impl PluginHost {
     /// channel.
     #[must_use]
     pub fn on_part(&self, nick: &str, channel: &str, reason: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_veto(
@@ -1610,7 +1939,7 @@ impl PluginHost {
     /// Run the `on_kick` hook of every plugin. A block cancels the kick.
     #[must_use]
     pub fn on_kick(&self, nick: &str, channel: &str, target: &str, reason: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_veto(
@@ -1628,7 +1957,7 @@ impl PluginHost {
     /// raw mode string with arguments). A block cancels the whole change.
     #[must_use]
     pub fn on_mode(&self, nick: &str, channel: &str, modes: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_veto(
@@ -1640,7 +1969,7 @@ impl PluginHost {
     /// Run the `on_invite` hook of every plugin. A block cancels the invite.
     #[must_use]
     pub fn on_invite(&self, nick: &str, channel: &str, target: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_veto(
@@ -1652,7 +1981,7 @@ impl PluginHost {
     /// Observe-only: a client finished registration. Return values are ignored.
     #[must_use]
     pub fn on_connect(&self, nick: &str, user: &str, host: &str, account: Option<&str>) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         let mut event = String::from("{\"nick\":");
@@ -1671,7 +2000,7 @@ impl PluginHost {
     /// Return values are ignored.
     #[must_use]
     pub fn on_quit(&self, nick: &str, reason: &str) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         self.run_observe(
@@ -1683,7 +2012,7 @@ impl PluginHost {
     /// Observe-only: a client's away state changed (`None` = back).
     #[must_use]
     pub fn on_away(&self, nick: &str, message: Option<&str>) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         let mut event = String::from("{\"nick\":");
@@ -1697,7 +2026,7 @@ impl PluginHost {
     /// Observe-only: a client logged in or out of an account (`None` = out).
     #[must_use]
     pub fn on_account(&self, nick: &str, account: Option<&str>) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         let mut event = String::from("{\"nick\":");
@@ -1712,7 +2041,7 @@ impl PluginHost {
     /// from 1 and lets a plugin sub-divide the interval without its own clock.
     #[must_use]
     pub fn on_timer(&self, tick: u64) -> Outcome {
-        if self.plugins.is_empty() {
+        if self.is_empty() {
             return Outcome::default();
         }
         let event = format!("{{\"tick\":{tick},\"now_ms\":{}}}", wall_ms());
@@ -1724,6 +2053,17 @@ impl PluginHost {
     #[must_use]
     pub fn wants_timer(&self) -> bool {
         self.wants(Hook::Timer)
+    }
+}
+
+impl Loaded {
+    fn of(plugin: &PluginInstance, checked: &Checked, described: Vec<Action>) -> Self {
+        let caps = &plugin.store.data().caps;
+        Self {
+            version: checked.version.clone(),
+            grants: caps.iter().map(|c| c.name()).collect(),
+            described,
+        }
     }
 }
 
@@ -3258,6 +3598,206 @@ mod tests {
         assert_eq!(host.on_message("4").verdict, Verdict::Block);
     }
 
+    /// What `look` finds in the state of the first plugin.
+    fn state_of<T>(host: &PluginHost, look: impl Fn(&HostState) -> T) -> T {
+        let slots = host.slots();
+        let instance = slots[0].instance.lock();
+        look(instance.as_ref().unwrap().store.data())
+    }
+
+    /// Counts messages under the key `n`, four bytes, and says which build it
+    /// is by putting `text` in their place.
+    fn tally(text: &str) -> Vec<u8> {
+        let wat = format!(
+            r#"(module
+          (import "ferrix" "kv_get" (func $get (param i32 i32 i32 i32) (result i32)))
+          (import "ferrix" "kv_set" (func $set (param i32 i32 i32 i32) (result i32)))
+          (import "ferrix" "set_text" (func $text (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "n{text}")
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "ferrix_on_message") (param i32 i32) (result i32)
+            (i32.store (i32.const 64) (i32.const 0))
+            (drop (call $get (i32.const 0) (i32.const 1) (i32.const 64) (i32.const 4)))
+            (i32.store (i32.const 64) (i32.add (i32.load (i32.const 64)) (i32.const 1)))
+            (drop (call $set (i32.const 0) (i32.const 1) (i32.const 64) (i32.const 4)))
+            (call $text (i32.const 1) (i32.const {}))
+            (i32.const 0)))"#,
+            text.len()
+        );
+        wat::parse_str(wat).unwrap()
+    }
+
+    /// Every event is seen by the old or the new instance, never by both or
+    /// neither, and the store goes with it, with and without a file.
+    #[test]
+    fn a_reload_loses_and_doubles_no_event() {
+        const EACH: u32 = 400;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tally.wasm");
+        std::fs::write(&file, tally("old")).unwrap();
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        assert_eq!(host.load_dir(dir.path()).unwrap(), 1);
+        let said = |host: &PluginHost| host.on_message("x").replacement.unwrap();
+        assert_eq!(said(&host), "old");
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    for _ in 0..EACH {
+                        assert!(["old", "new"].contains(&said(&host).as_str()));
+                    }
+                });
+            }
+            for build in ["new", "old", "new", "old", "new"] {
+                std::fs::write(&file, tally(build)).unwrap();
+                host.reload_live("tally").unwrap();
+            }
+        });
+        assert_eq!(said(&host), "new");
+        let count = state_of(&host, |s| s.kv.map["n"].clone());
+        assert_eq!(count, (3 * EACH + 2).to_le_bytes());
+    }
+
+    #[test]
+    fn a_refused_reload_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tally.wasm");
+        std::fs::write(&file, tally("old")).unwrap();
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        host.set_state_dir(state.path().to_path_buf());
+        host.load_dir(dir.path()).unwrap();
+        let _ = host.on_message("x");
+        host.flush_stores(true);
+        let stored = || std::fs::read_to_string(state.path().join("tally.kv")).unwrap();
+        let before = stored();
+        // Changes its store, and fails.
+        let failing = r#"(module
+          (import "ferrix" "kv_set" (func $set (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "n")
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+          (func (export "ferrix_on_load") (param i32 i32) (result i32)
+            (drop (call $set (i32.const 0) (i32.const 1) (i32.const 0) (i32.const 1)))
+            unreachable))"#;
+        let unknown = r#"(module
+          (import "ferrix" "of_tomorrow" (func (param i32 i32)))
+          (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 1024)))"#;
+        for (module, why) in [
+            (wat::parse_str(failing).unwrap(), "ferrix_on_load"),
+            (wat::parse_str(unknown).unwrap(), "of_tomorrow"),
+            (b"no module".to_vec(), "compiling"),
+        ] {
+            std::fs::write(&file, module).unwrap();
+            let err = format!("{:#}", host.reload_live("tally").unwrap_err());
+            assert!(err.contains(why), "{err}");
+        }
+        // A manifest that asks for what is not granted.
+        std::fs::write(&file, tally("new")).unwrap();
+        let manifest = dir.path().join("tally.plugin.toml");
+        let text = "name = \"tally\"\nversion = \"2.0.0\"\nabi = 4\ncapabilities = [\"kick\"]\n";
+        std::fs::write(&manifest, text).unwrap();
+        let err = format!("{:#}", host.reload_live("tally").unwrap_err());
+        assert!(err.contains("not granted: kick"), "{err}");
+        host.flush_stores(true);
+        assert_eq!(stored(), before);
+        assert_eq!(host.on_message("x").replacement.as_deref(), Some("old"));
+
+        // With the grant of a REHASH it is. One revoked meanwhile stays so.
+        let kick = HashMap::from([("tally".to_owned(), vec!["kick".to_owned()])]);
+        host.update_grants(&kick);
+        let loaded = host.reload_live("tally").unwrap();
+        assert_eq!(loaded.version.as_deref(), Some("2.0.0"));
+        assert_eq!(loaded.grants, ["kick"]);
+        assert_eq!(host.on_message("x").replacement.as_deref(), Some("new"));
+        std::fs::remove_file(&manifest).unwrap();
+        assert!(host.revoke("tally", "kick"));
+        assert!(host.reload_live("tally").unwrap().grants.is_empty());
+    }
+
+    #[test]
+    fn plugins_come_and_go_in_the_order_of_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let put = |name: &str| {
+            std::fs::write(dir.path().join(format!("{name}.wasm")), tally(name)).unwrap();
+        };
+        put("20-b");
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        host.set_state_dir(state.path().to_path_buf());
+        host.load_dir(dir.path()).unwrap();
+        let _ = host.on_message("x");
+        put("10-a");
+        put("30-c");
+        host.load_live("30-c").unwrap();
+        host.load_live("10-a").unwrap();
+        let names = |host: &PluginHost| -> Vec<String> {
+            host.stats().into_iter().map(|s| s.name).collect()
+        };
+        assert_eq!(names(&host), ["10-a", "20-b", "30-c"]);
+        // The last one has the last word.
+        assert_eq!(host.on_message("x").replacement.as_deref(), Some("30-c"));
+        assert!(host.load_live("20-b").is_err(), "it is loaded already");
+        assert!(host.unload_live("20-b").unwrap(), "its store is saved");
+        assert!(host.unload_live("20-b").is_err());
+        assert!(host.reload_live("20-b").is_err());
+        assert_eq!(names(&host), ["10-a", "30-c"]);
+        // What it counted is there again.
+        host.load_live("20-b").unwrap();
+        let slot = host.slot("20-b").unwrap();
+        let count = slot.instance.lock().as_ref().unwrap().store.data().kv.map["n"].clone();
+        assert_eq!(count, 2u32.to_le_bytes());
+        for name in ["", "../x", "a/b", "a\\b", ".hidden", "c:x", "missing"] {
+            assert!(host.load_live(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_new_instance_gets_no_answer_to_an_old_request() {
+        let req = r#"{"url":"https://api.example.com/"}"#;
+        let dir = tempfile::tempdir().unwrap();
+        // Blocks nothing; its answers are counted as calls.
+        let wat = http_plugin(req).replace(
+            "(func (export \"ferrix_on_message\")",
+            "(func (export \"ferrix_on_http_response\") (param i32 i32) (result i32) (i32.const 0))\n(func (export \"ferrix_on_message\")",
+        );
+        std::fs::write(dir.path().join("llm.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        let one = |v: &str| HashMap::from([("llm".to_owned(), vec![v.to_owned()])]);
+        host.set_grants(&one("http"));
+        host.set_http_allow(&one("api.example.com"));
+        host.load_dir(dir.path()).unwrap();
+        let ask = |host: &PluginHost| {
+            let actions = host.on_message("x").actions;
+            assert_eq!(actions.len(), 1, "{actions:?}");
+            let id = actions.iter().find_map(|a| match a {
+                Action::Http { id, .. } => Some(*id),
+                _ => None,
+            });
+            id.unwrap()
+        };
+        let calls = |host: &PluginHost| host.stats()[0].calls;
+        let mut old = ask(&host);
+        for again in [false, true] {
+            if again {
+                host.unload_live("llm").unwrap();
+                host.load_live("llm").unwrap();
+            } else {
+                host.reload_live("llm").unwrap();
+            }
+            let new = ask(&host);
+            let before = calls(&host);
+            let _ = host.on_http_response("llm", old, "{}");
+            assert_eq!(calls(&host), before, "not its request");
+            assert_eq!(state_of(&host, |s| s.http_inflight), 1);
+            let _ = host.on_http_response("llm", new, "{}");
+            assert_eq!(calls(&host), before + 1);
+            assert_eq!(state_of(&host, |s| s.http_inflight), 0);
+            old = ask(&host);
+        }
+    }
+
     #[test]
     fn the_tag_hook_gets_decoded_tags_but_no_typing_notices() {
         // Blocks everything, with what it was given as the reason.
@@ -3310,8 +3850,7 @@ mod tests {
             host.load_bytes("p", &wat::parse_str(wat).unwrap()).unwrap();
             host
         };
-        let stored =
-            |host: &PluginHost| host.plugins[0].lock().store.data().kv.map.get("{").cloned();
+        let stored = |host: &PluginHost| state_of(host, |s| s.kv.map.get("{").cloned());
         let host = start();
         let _ = host.on_nick("a", "b");
         let _ = host.on_nick("a", "c");
@@ -3575,7 +4114,9 @@ mod tests {
         for _ in 0..(MAX_HTTP_INFLIGHT * 2) {
             assert!(host.on_message("x").actions.is_empty(), "trapped: dropped");
         }
-        let instance = host.plugins[0].lock();
+        let slots = host.slots();
+        let instance = slots[0].instance.lock();
+        let instance = instance.as_ref().unwrap();
         assert!(instance.traps > 0);
         assert_eq!(
             instance.store.data().http_inflight,
@@ -3608,7 +4149,7 @@ mod tests {
             let _ = host.on_message("x");
         }
         assert!(host.on_message("x").actions.is_empty());
-        let _ = host.on_http_response("llm", r#"{"id":1,"status":200}"#);
+        let _ = host.on_http_response("llm", 1, r#"{"id":1,"status":200}"#);
         assert_eq!(host.on_message("x").actions.len(), 1);
 
         // Not on the allowlist: refused.
@@ -3691,8 +4232,9 @@ mod tests {
         )]));
         assert_eq!(host.load_dir(dir).unwrap(), 1);
         assert_eq!(host.on_message("x").actions.len(), 1);
-        assert_eq!(host.plugin_config["netguard"]["zone"], "default");
-        assert_eq!(host.plugin_config["netguard"]["extra"], "1");
+        let config = state_of(&host, |s| s.config.clone());
+        assert_eq!(config["zone"], "default");
+        assert_eq!(config["extra"], "1");
     }
 
     #[test]

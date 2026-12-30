@@ -4498,6 +4498,143 @@ async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
     assert!(!got.contains("bot-cmd-error"), "{got}");
 }
 
+/// A plugin comes, is replaced and goes while a client is connected and its
+/// bot is in a channel.
+#[tokio::test]
+async fn a_plugin_is_loaded_replaced_and_unloaded_without_a_restart() {
+    use ferrixd::control::{Options, execute};
+    // Describes the command `name` when its bot is there, and announces `text`
+    // on every tick.
+    let module = |name: &str, text: &str| {
+        let list = format!(
+            r#"{{"commands":[{{"name":"{name}","description":"d","contexts":["public"]}}]}}"#
+        );
+        let wat = format!(
+            r##"(module
+              (import "ferrix" "bot_commands" (func $describe (param i32 i32) (result i32)))
+              (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "{}")
+              (data (i32.const 1024) "{}")
+              (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+              (func (export "ferrix_on_bot_status") (param i32 i32) (result i32)
+                (call $describe (i32.const 0) (i32.const {})))
+              (func (export "ferrix_on_timer") (param i32 i32) (result i32)
+                (call $say (i32.const 1024) (i32.const {}))))"##,
+            list.replace('"', "\\\""),
+            format!(r##"{{"target":"#help","text":"{text}"}}"##).replace('"', "\\\""),
+            list.len(),
+            r##"{"target":"#help","text":""}"##.len() + text.len(),
+        );
+        wat::parse_str(wat).unwrap()
+    };
+    let dir = empty_dir("plugin-live");
+    let file = dir.path().join("dice.wasm");
+    let mut config: ferrixd::config::PluginsConfig = toml::from_str(
+        r##"
+        dir = "/unused"
+        [grants]
+        dice = ["bot"]
+        [bots.dice]
+        nick = "dicer"
+        channels = ["#help"]
+        "##,
+    )
+    .unwrap();
+    let ctx = test_context_with_oper("root", pw("pw"));
+    let run = async |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        execute(&ctx.server, "plugin", &args, Options::default()).await
+    };
+    let err = run(&["load", "dice"]).await.unwrap_err();
+    assert!(err.contains("not configured"), "{err}");
+
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.configure(&config);
+    assert_eq!(host.load_dir(dir.path()).unwrap(), 0);
+    let world: std::sync::Weak<dyn ferrixd::plugin::WorldView> = Arc::downgrade(&ctx.server) as _;
+    host.set_world(world);
+    ctx.server.attach_plugins(host);
+    let tick = || {
+        if let Some(plugins) = ctx.server.plugins() {
+            ctx.server.apply_plugin_actions(plugins.on_timer(1).actions);
+        }
+    };
+    let mut alice = client(&ctx, 9973, "alice", BOT_CMDS, &["#help"]).await;
+    let mut op = client(&ctx, 9974, "op", "", &[]).await;
+    op.send(&format!("OPER root {}", pw("pw"))).await;
+    op.expect(" 381 ").await;
+
+    std::fs::write(&file, module("roll", "first")).unwrap();
+    let done = run(&["load", "dice"]).await.unwrap();
+    assert_eq!(done["result"], "loaded");
+    assert_eq!(done["bot"], true);
+    op.expect("Plugin dice: load by the administrator").await;
+    alice.expect(":dicer!").await;
+    let commands = || ctx.server.bots.list("dice").unwrap();
+    for _ in 0..50 {
+        if ctx.server.bots.list("dice").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(commands().has("roll"));
+    tick();
+    alice.expect(":first").await;
+
+    // A module that is refused leaves the old one at work.
+    std::fs::write(&file, b"broken").unwrap();
+    assert!(run(&["reload", "dice"]).await.is_err());
+    tick();
+    alice.expect(":first").await;
+
+    // The bot stays; its commands are those of the new module.
+    std::fs::write(&file, module("flip", "second")).unwrap();
+    assert_eq!(
+        run(&["reload", "dice"]).await.unwrap()["result"],
+        "reloaded"
+    );
+    assert!(commands().has("flip") && !commands().has("roll"));
+    tick();
+    let mut seen = Vec::new();
+    loop {
+        let line = alice.expect("").await;
+        let last = line.contains(":second");
+        seen.push(line);
+        if last {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|l| l.contains(" QUIT ") || l.contains(" JOIN ")),
+        "{seen:?}"
+    );
+
+    // With another entry in the configuration it is another bot.
+    config.bots.get_mut("dice").unwrap().nick = "croupier".to_owned();
+    ctx.server.plugin_host().unwrap().configure(&config);
+    run(&["reload", "dice"]).await.unwrap();
+    let line = alice.expect(" QUIT ").await;
+    assert!(line.contains(":dicer!"), "{line}");
+    alice.expect(":croupier!").await;
+
+    // Unloaded, nothing of it is left, and it may come again at once.
+    for _ in 0..2 {
+        let done = run(&["unload", "dice"]).await.unwrap();
+        assert_eq!(done["store_saved"], true);
+        let line = alice.expect(" QUIT ").await;
+        assert!(line.contains(":croupier!"), "{line}");
+        assert!(ctx.server.bots.list("dice").is_none());
+        assert!(ctx.server.bots.offers(&ctx.server).is_empty());
+        assert!(ctx.server.plugins().is_none(), "no timer finds it");
+        assert!(run(&["unload", "dice"]).await.is_err());
+        run(&["load", "dice"]).await.unwrap();
+        alice.expect(":croupier!").await;
+    }
+}
+
 /// Send `pieces` to `target` in a batch of `draft/bot-cmds`.
 async fn send_commands(bot: &mut Conn, target: &str, pieces: &[&str]) {
     bot.send(&format!("BATCH +l draft/bot-cmds {target}")).await;

@@ -41,6 +41,8 @@ struct Account {
     /// `ACCOUNT`) rather than seeded from the config, which stays read-only
     /// from IRC.
     managed: bool,
+    /// See [`AccountRecord::external`].
+    external: bool,
     /// Contact address, if one was given.
     email: Option<String>,
     /// Whether the account may log in. `false` only while a `REGISTER` waits
@@ -95,6 +97,7 @@ impl Account {
             scram: None,
             fingerprints: Vec::new(),
             managed: false,
+            external: false,
             email: None,
             verified: true,
             pending: None,
@@ -123,6 +126,7 @@ impl Account {
             fingerprints: self.fingerprints.clone(),
             email: self.email.clone(),
             verified: self.verified,
+            external: Some(self.external),
             pending: self.pending.clone(),
             id: self.id,
             local_key: self.local_key,
@@ -140,6 +144,12 @@ impl Account {
         }
     }
 
+    /// Whether a password, certificate, passkey or token of it lets anybody
+    /// in.
+    fn keys_count(&self) -> bool {
+        self.verified && !self.external
+    }
+
     fn account_key(&self) -> AccountKey {
         account_key(self.local_key, self.id, self.created_ms)
     }
@@ -151,6 +161,7 @@ impl Account {
             scram: record.scram,
             fingerprints: record.fingerprints,
             managed: true,
+            external: record.external.unwrap_or(false),
             email: record.email,
             verified: record.verified,
             pending: record.pending,
@@ -246,6 +257,11 @@ pub struct AccountRecord {
     pub email: Option<String>,
     /// Whether the account may log in.
     pub verified: bool,
+    /// Whether the account belongs to the central login (`[external_auth]`):
+    /// then only that lets anybody in, and no password, certificate, passkey
+    /// or token of this network does. `None` in a record of a server from
+    /// before 1.18, which does not know.
+    pub external: Option<bool>,
     /// Outstanding verification.
     pub pending: Option<PendingVerification>,
     /// A random number given to the account when it was registered, the same
@@ -753,6 +769,9 @@ impl AccountRecord {
             push("em", email);
         }
         push("v", if self.verified { "1" } else { "0" });
+        if let Some(external) = self.external {
+            push("ex", if external { "1" } else { "0" });
+        }
         if let Some(p) = &self.pending {
             push("pc", &p.code_hash);
             push("pe", &p.expires_ms.to_string());
@@ -830,7 +849,8 @@ impl AccountRecord {
         self.encode_fields()
             .split(';')
             .filter(|p| {
-                p.starts_with("id=")
+                *p == "ex=1"
+                    || p.starts_with("id=")
                     || p.starts_with("pk=")
                     || p.starts_with("uh=")
                     || p.starts_with("pf=")
@@ -859,6 +879,7 @@ impl AccountRecord {
             self.tokens_gen_seen = parsed.tokens_gen_seen;
             self.reset_ms = parsed.reset_ms;
             self.id = parsed.id;
+            self.external = Some(parsed.external == Some(true));
             // (Not one of the fields that a linked server can send.)
             self.local_key = extra
                 .split(';')
@@ -879,6 +900,7 @@ impl AccountRecord {
             fingerprints: Vec::new(),
             email: None,
             verified: true,
+            external: None,
             pending: None,
             id: None,
             local_key: None,
@@ -910,6 +932,7 @@ impl AccountRecord {
                 }
                 "em" => record.email = Some(value),
                 "v" => record.verified = value == "1",
+                "ex" => record.external = Some(value == "1"),
                 "pc" => code = Some(value),
                 "pe" => expires = value.parse().ok(),
                 "pn" => new_email = Some(value),
@@ -953,6 +976,8 @@ pub struct AccountInfo {
     pub email: Option<String>,
     /// Whether the account may log in.
     pub verified: bool,
+    /// Whether it belongs to the central login.
+    pub external: bool,
     /// Registered certificate fingerprints.
     pub fingerprints: Vec<String>,
     /// Which account of the name it is.
@@ -1120,7 +1145,7 @@ impl AccountStore {
     #[must_use]
     pub fn scram_lookup(&self, name: &str) -> Option<(String, ScramCreds, AccountKey)> {
         let key = self.casemapping.fold(name);
-        let account = self.accounts.get(&key).filter(|a| a.verified)?;
+        let account = self.accounts.get(&key).filter(|a| a.keys_count())?;
         account
             .scram
             .as_ref()
@@ -1188,6 +1213,50 @@ impl AccountStore {
         }
     }
 
+    /// Create an account of the central login, which nothing here lets
+    /// anybody in to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if there is an account of that name.
+    pub fn register_external(&self, name: &str) -> Result<AccountKey, String> {
+        let id = random_id()?;
+        let now = crate::state::now_millis();
+        match self.accounts.entry(self.casemapping.fold(name)) {
+            dashmap::mapref::entry::Entry::Occupied(_) => Err("account exists".to_owned()),
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                let made = v.insert(Account {
+                    managed: true,
+                    external: true,
+                    id: Some(id),
+                    created_ms: now,
+                    updated_ms: now,
+                    ..Account::seeded(name)
+                });
+                Ok(made.account_key())
+            }
+        }
+    }
+
+    /// The account `name`, and which one of the name it is, if it belongs to
+    /// the central login.
+    #[must_use]
+    pub fn external_account(&self, name: &str) -> Option<(String, AccountKey)> {
+        self.accounts
+            .get(&self.casemapping.fold(name))
+            .filter(|a| a.external && a.verified)
+            .map(|a| (a.display.clone(), a.account_key()))
+    }
+
+    /// An account of the configuration that belongs to the central login.
+    pub fn seed_external(&self, name: &str) {
+        let seed = Account {
+            external: true,
+            ..Account::seeded(name)
+        };
+        self.accounts.insert(self.casemapping.fold(name), seed);
+    }
+
     /// The stored password hash of `name`, if any (binds sessions to the
     /// credentials they were opened with).
     #[must_use]
@@ -1253,6 +1322,7 @@ impl AccountStore {
                 }
                 let same_account = record.is_of(current.id, current.created_ms);
                 if same_account {
+                    record.external = record.external.or(Some(current.external));
                     let key = current.account_key();
                     record.id = current.id.or(record.id);
                     record.local_key = None;
@@ -1472,6 +1542,7 @@ impl AccountStore {
             managed: a.managed,
             email: a.email.clone(),
             verified: a.verified,
+            external: a.external,
             fingerprints: a.fingerprints.clone(),
             key: a.account_key(),
             created_ms: a.created_ms,
@@ -1876,7 +1947,7 @@ impl AccountStore {
     pub fn password_current(&self, name: &str, checked: &CheckedPassword) -> bool {
         self.accounts
             .get(&self.casemapping.fold(name))
-            .is_some_and(|a| a.verified && checked.matches(&a))
+            .is_some_and(|a| a.keys_count() && checked.matches(&a))
     }
 
     /// The display name of `name` if `secret` is one of its live login
@@ -1895,7 +1966,7 @@ impl AccountStore {
         let now = crate::state::now_millis();
         self.accounts
             .get(&self.casemapping.fold(name))
-            .filter(|a| a.verified && a.managed)
+            .filter(|a| a.keys_count() && a.managed)
             .filter(|a| {
                 a.login_tokens.iter().any(|t| {
                     t.expires_ms > now
@@ -1922,7 +1993,7 @@ impl AccountStore {
     #[must_use]
     pub fn passkey_owner(&self, id: &[u8]) -> Option<(String, AccountKey, Credential)> {
         self.accounts.iter().find_map(|a| {
-            if !a.verified {
+            if !a.keys_count() {
                 return None;
             }
             a.passkeys
@@ -2200,7 +2271,7 @@ impl AccountStore {
         let found = self
             .accounts
             .get(&key)
-            .filter(|a| a.verified)
+            .filter(|a| a.keys_count())
             .and_then(|a| Some((a.display.clone(), a.password_hash.clone()?, a.account_key())));
         let Some((display, hash, key)) = found else {
             // An unknown account costs the same hashing work as a known one,
@@ -2230,7 +2301,7 @@ impl AccountStore {
         name: &str,
         fingerprint: &str,
     ) -> Result<(String, AccountKey), AuthError> {
-        for account in self.accounts.iter().filter(|a| a.verified) {
+        for account in self.accounts.iter().filter(|a| a.keys_count()) {
             let matches = account
                 .fingerprints
                 .iter()
@@ -2558,6 +2629,35 @@ mod tests {
                 assert_eq!((now.id, now.key()), (made.id, key), "{newer}");
             }
         }
+    }
+
+    /// A server from before 1.18 does not say to whom an account belongs: a
+    /// change from there leaves that as it is.
+    #[test]
+    fn an_account_of_the_central_login_stays_one_with_older_servers() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("zoe", pw("pw"), None, None).unwrap();
+        assert!(store.update_managed("zoe", |r| r.external = Some(true)));
+        assert!(store.verify_password("zoe", pw("pw")).is_err());
+        assert!(store.scram_lookup("zoe").is_none());
+        let sent = store.record("zoe").unwrap().encode_fields();
+        let next = AccountStore::new(CaseMapping::Ascii);
+        let record = AccountRecord::decode_fields("zoe", 1, &sent).unwrap();
+        assert!(next.apply_record(record, true));
+        assert!(next.external_account("zoe").is_some());
+
+        let without: Vec<&str> = sent.split(';').filter(|p| !p.starts_with("ex=")).collect();
+        assert_eq!(without.len() + 1, sent.split(';').count());
+        let now = crate::state::now_millis();
+        let older = AccountRecord::decode_fields("zoe", now + 5, &without.join(";")).unwrap();
+        assert!(store.apply_record(older, true));
+        assert_eq!(store.record("zoe").unwrap().updated_ms, now + 5);
+        assert!(store.external_account("zoe").is_some());
+        // One that knows can say that it is a local one again.
+        let off = format!("{};ex=0", without.join(";"));
+        let off = AccountRecord::decode_fields("zoe", now + 9, &off).unwrap();
+        assert!(store.apply_record(off, true));
+        assert!(store.verify_password("zoe", pw("pw")).is_ok());
     }
 
     #[test]

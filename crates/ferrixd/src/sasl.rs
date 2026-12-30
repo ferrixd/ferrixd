@@ -12,6 +12,10 @@ use base64::engine::general_purpose::STANDARD;
 /// Maximum accumulated SASL payload (a DoS guard on the base64 buffer).
 pub const MAX_SASL_LEN: usize = 8192;
 
+/// The same for `OAUTHBEARER`: a token that lists somebody's groups can take
+/// more than a password (12 kB here).
+const MAX_BEARER_LEN: usize = 16_384;
+
 /// One SASL response line is at most this many base64 bytes; an exactly-full
 /// line signals that more follow.
 const CHUNK_LEN: usize = 400;
@@ -28,6 +32,9 @@ pub enum Mechanism {
     /// `WEBAUTHN`: a passkey assertion over a server challenge (ferrixd;
     /// offered only with `[passkeys] enabled`, see [`crate::passkey`]).
     WebAuthn,
+    /// `OAUTHBEARER`: an access token (RFC 7628; offered only with
+    /// `[external_auth.oauth]`, see [`crate::external`]).
+    OauthBearer,
 }
 
 impl Mechanism {
@@ -39,6 +46,7 @@ impl Mechanism {
             "EXTERNAL" => Some(Mechanism::External),
             "SCRAM-SHA-256" => Some(Mechanism::Scram),
             "WEBAUTHN" => Some(Mechanism::WebAuthn),
+            "OAUTHBEARER" => Some(Mechanism::OauthBearer),
             _ => None,
         }
     }
@@ -104,6 +112,9 @@ pub struct SaslSession {
     pub scram: ScramPhase,
     /// WEBAUTHN sub-state (for `Mechanism::WebAuthn`).
     pub passkey: PasskeyPhase,
+    /// `OAUTHBEARER`: the client was told why its token is refused, and has
+    /// to answer before the exchange ends.
+    pub bearer_refused: bool,
     /// Accumulated base64 response chunks.
     buffer: String,
     /// The account name established on success (used to gate registration).
@@ -130,6 +141,7 @@ impl SaslSession {
         self.mechanism = None;
         self.scram = ScramPhase::Idle;
         self.passkey = PasskeyPhase::Idle;
+        self.bearer_refused = false;
         self.buffer.clear();
     }
 
@@ -142,7 +154,11 @@ impl SaslSession {
             return ChunkResult::TooLong;
         }
         if !empty_marker {
-            if self.buffer.len() + chunk.len() > MAX_SASL_LEN {
+            let max = match self.mechanism {
+                Some(Mechanism::OauthBearer) => MAX_BEARER_LEN,
+                _ => MAX_SASL_LEN,
+            };
+            if self.buffer.len() + chunk.len() > max {
                 return ChunkResult::Invalid;
             }
             self.buffer.push_str(chunk);

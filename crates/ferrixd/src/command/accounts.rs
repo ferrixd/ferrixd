@@ -43,7 +43,7 @@ impl Session {
             );
             return;
         }
-        if self.account().is_some() {
+        if self.own_account().is_some() {
             self.fail(
                 "REGISTER",
                 "ALREADY_AUTHENTICATED",
@@ -359,7 +359,7 @@ impl Session {
             .map_or_else(|| account.to_owned(), |i| i.display);
         self.server.sync_account(&shown);
         tracing::info!(event = "account.verified", account = %shown, "account verified");
-        if registration && self.account().is_none() {
+        if registration && self.own_account().is_none() {
             if !self.log_in_registered("VERIFY", &shown, key) {
                 return;
             }
@@ -447,7 +447,7 @@ impl Session {
             return;
         }
         let record = self.server.accounts.record(account);
-        if let Some(record) = record.filter(|r| r.verified)
+        if let Some(record) = record.filter(|r| r.verified && r.external != Some(true))
             && let Some(email) = record.email.clone()
         {
             let policy = self.server.registration.config();
@@ -532,6 +532,7 @@ impl Session {
             return;
         }
         self.account_key = None;
+        self.unload_profile();
         self.announce_account(None);
         let (nick, user, host) = self.identity();
         self.numeric(
@@ -540,6 +541,31 @@ impl Session {
             Some("You are now logged out"),
         );
         self.leave_without_account();
+    }
+
+    /// Log in to an account of trusted services on a linked server, or out of
+    /// it, if they asked for that.
+    pub(crate) fn apply_services_login(&mut self) {
+        let Some(account) = self.entry.take_services_login() else {
+            return;
+        };
+        self.account_key = None;
+        // This network keeps no profile for such an account: what the client
+        // set as a guest stays.
+        self.announce_account(account.as_deref());
+        let (nick, user, host) = self.identity();
+        let hostmask = format!("{nick}!{user}@{host}");
+        match account {
+            Some(account) => self.numeric(
+                RPL_LOGGEDIN,
+                &[&hostmask, &account],
+                Some(&format!("You are now logged in as {account}")),
+            ),
+            None => {
+                self.numeric(RPL_LOGGEDOUT, &[&hostmask], Some("You are now logged out"));
+                self.leave_without_account();
+            }
+        }
     }
 
     /// `ACCOUNT <subcommand> …` — self-service account management.
@@ -555,15 +581,26 @@ impl Session {
         if sub == "INFO" {
             return self.account_info(params.get(1).copied());
         }
-        let Some(account) = self.account() else {
+        let Some(account) = self.own_account() else {
             self.fail(
                 "ACCOUNT",
                 "ACCOUNT_REQUIRED",
                 &[&sub],
-                "You must be logged in",
+                self.needs_own_account("You must be logged in"),
             );
             return;
         };
+        // An upload token is for a running session. Everything else would be
+        // a way in that the central login does not know of.
+        if sub != "TOKEN" && self.server.accounts.external_account(&account).is_some() {
+            self.fail(
+                "ACCOUNT",
+                "ACCOUNT_READONLY",
+                &[&account],
+                "This account belongs to the central login; change it there",
+            );
+            return;
+        }
         if sub == "LOGINTOKEN" {
             return self.account_login_token(&account, params.get(1..).unwrap_or_default());
         }
@@ -1025,6 +1062,19 @@ impl Session {
             );
             return;
         }
+        if info.external
+            && ["PASSWORD", "EMAIL", "CERT"]
+                .iter()
+                .any(|w| what.eq_ignore_ascii_case(w))
+        {
+            self.fail(
+                "ACCOUNT",
+                "ACCOUNT_READONLY",
+                &[&info.display],
+                "This account belongs to the central login (see `ferrixd ctl account external`)",
+            );
+            return;
+        }
         let rest = &args[2..];
         let oper = self.entry.nick();
         tracing::info!(event = "account.oper_change", %oper, account = %info.display, change = %what, "operator account change");
@@ -1093,7 +1143,9 @@ impl Session {
             self.fail("ACCOUNT", "NO_SUCH_ACCOUNT", &[&name], "No such account");
             return;
         };
-        let kind = if info.managed {
+        let kind = if info.external {
+            "central login"
+        } else if info.managed {
             "self-registered"
         } else {
             "configured"
@@ -1132,7 +1184,7 @@ impl Session {
             }
             PasswordProof::Reset { key } => {
                 accounts.change_password_where(account, new, |r| {
-                    let ours = r.verified && r.key() == key;
+                    let ours = r.verified && r.external != Some(true) && r.key() == key;
                     if ours {
                         // Later than any other, whatever the clocks say.
                         r.reset_ms = state::now_millis().max(r.reset_ms + 1);

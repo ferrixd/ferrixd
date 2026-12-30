@@ -593,10 +593,21 @@ impl Workflows {
 
     /// End what was forgotten: each target with its value of [`TAG`].
     pub fn expire(&mut self, now: Instant, people: &dyn People) -> Vec<(String, String)> {
+        self.end_if(people, |w| now.saturating_duration_since(w.touched) >= IDLE)
+    }
+
+    /// End all of them: the plugin that knew them is gone.
+    pub fn abandon(&mut self, people: &dyn People) -> Vec<(String, String)> {
+        self.end_if(people, |_| true)
+    }
+
+    fn end_if(
+        &mut self,
+        people: &dyn People,
+        over: impl Fn(&Live) -> bool,
+    ) -> Vec<(String, String)> {
         self.follow(people);
-        let (old, live) = std::mem::take(&mut self.live)
-            .into_iter()
-            .partition(|w| now.saturating_duration_since(w.touched) >= IDLE);
+        let (old, live) = std::mem::take(&mut self.live).into_iter().partition(over);
         self.live = live;
         let old: Vec<Live> = old;
         for live in &old {

@@ -264,6 +264,15 @@ pub enum LinkMessage {
     /// `SACCOUNT <uid> <account|*>` — a user's login state changed (`*` means
     /// logged out).
     Saccount { uid: String, account: String },
+    /// `SSU <sid> <uid> <account|*>` — the services server `sid` logs a user
+    /// of another server in or out. It goes to that server only, which looks
+    /// whether it trusts these services, and then announces the change with
+    /// `SACCOUNT` itself. Added in 1.18; older servers ignore it.
+    Ssu {
+        sid: String,
+        uid: String,
+        account: String,
+    },
     /// `SSETNAME <uid> :<realname>` — a user changed their real name
     /// (IRCv3 `setname`).
     Ssetname { uid: String, realname: String },
@@ -633,6 +642,12 @@ impl LinkMessage {
             }
             LinkMessage::Saccount { uid, account } => Line::bare()
                 .command("SACCOUNT")
+                .param(uid)
+                .param(account)
+                .build(),
+            LinkMessage::Ssu { sid, uid, account } => Line::bare()
+                .command("SSU")
+                .param(sid)
                 .param(uid)
                 .param(account)
                 .build(),
@@ -1242,6 +1257,11 @@ impl LinkMessage {
             "SACCOUNT" => Some(LinkMessage::Saccount {
                 uid: s(0)?,
                 account: s(1)?,
+            }),
+            "SSU" => Some(LinkMessage::Ssu {
+                sid: s(0)?,
+                uid: s(1)?,
+                account: s(2)?,
             }),
             "SPART" => Some(LinkMessage::Spart {
                 channel: s(0)?,

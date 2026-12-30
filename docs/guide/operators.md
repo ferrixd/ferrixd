@@ -297,7 +297,7 @@ What it reloads:
 | `[[webirc]]`, `[[services]]`, `[proxy]`, `[dns]` | `[limits]`, except `nick_changes` and its window |
 | `server.motd`, `server.password`, `server.admin_*` | `[persistence]`, `[metrics]` |
 | `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]` | `[web]`, `[admin]`, `[control]`, `[filehost.storage]` |
-| `[account_registration]`, `[passkeys]`, `[nicks]`, `[dnsbl]`, `[multiclient]` | `[plugins]` — except `grants`, which are re-applied to the running plugins |
+| `[account_registration]`, `[passkeys]`, `[nicks]`, `[dnsbl]`, `[multiclient]` | `[plugins]` — except `grants`, which are re-applied to the running plugins, and the settings of single plugins, for the [next time they are loaded](/guide/plugins#without-a-restart) |
 | `[calls]`, `[e2ee]`, `[webpush]`, `[filehost]` limits and `encryption`, `[updates]`, `[reporting]` | `sid`, `cloak_key`, `casemapping` |
 | `[[links]]` definitions (for `CONNECT`, the existing dial loops and the peers the inbound link listener accepts — a newly added outbound peer gets no dial loop: `CONNECT` it, or restart) | |
 

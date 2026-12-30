@@ -330,8 +330,14 @@ pub enum Ts6In {
     Squit { sid: String, reason: String },
     /// `PING <origin> [<dest>]`
     Ping { origin: String },
-    /// `:<uid> ENCAP * LOGIN <account>` / `:<sid> ENCAP * SU <uid> [<account>]`
+    /// `:<uid> ENCAP * LOGIN <account>`
     Login {
+        uid: String,
+        account: Option<String>,
+    },
+    /// `:<sid> ENCAP * SU <uid> [<account>]`: services log a user in or out.
+    Su {
+        source: String,
         uid: String,
         account: Option<String>,
     },
@@ -656,7 +662,8 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
                 account: s(2),
             },
             Some("SU") => match s(2) {
-                Some(uid) => Ts6In::Login {
+                Some(uid) => Ts6In::Su {
+                    source: src(),
                     uid,
                     account: s(3).filter(|a| !a.is_empty() && a != "*"),
                 },
@@ -1402,6 +1409,9 @@ pub fn encode_outbound(
         | LinkMessage::AccountSync { .. }
         | LinkMessage::AccountDrop { .. }
         | LinkMessage::KeySync { .. }
+        // For the server of the user, which a TS6 server is not: there, `SU`
+        // itself has arrived.
+        | LinkMessage::Ssu { .. }
         | LinkMessage::KeyMail { .. }
         | LinkMessage::KeyMailData { .. }
         | LinkMessage::KeyMailAck { .. }
@@ -1412,6 +1422,66 @@ pub fn encode_outbound(
         | LinkMessage::CallModerate { .. }
         | LinkMessage::CallInvite { .. } => Vec::new(),
     }
+}
+
+/// Longest name of an account of services.
+const SERVICES_ACCOUNT_BYTES: usize = 64;
+
+/// The name here of the account `account` on a link to `services` (as in its
+/// `[[links]]` block): `<account>@<first of them>`. None of ours has such a
+/// name. `None` if it cannot be written that way. Without services, accounts
+/// have the same name on both sides.
+#[must_use]
+pub fn account_here(account: &str, services: &[String]) -> Option<String> {
+    let Some(first) = services.first() else {
+        return Some(account.to_owned());
+    };
+    let usable = !account.is_empty()
+        && account.len() <= SERVICES_ACCOUNT_BYTES
+        && !account
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "@,*?!:".contains(c));
+    usable.then(|| format!("{account}@{}", first.to_ascii_lowercase()))
+}
+
+/// The name of our `account` on such a link: that of the services without
+/// their server, and `~<account>` for every other one, which the services do
+/// not take for theirs. (In front: a TS6 server cuts a long name at its end.)
+#[must_use]
+pub fn account_there(account: &str, services: &[String]) -> String {
+    let Some(first) = services.first() else {
+        return account.to_owned();
+    };
+    match account.rsplit_once('@') {
+        Some((name, server)) if server.eq_ignore_ascii_case(first) => name.to_owned(),
+        _ => format!("~{account}"),
+    }
+}
+
+impl Ts6In {
+    /// The same with the accounts named as here ([`account_here`]).
+    #[must_use]
+    pub fn with_accounts_here(mut self, services: &[String]) -> Self {
+        if let Ts6In::Euid { account, .. }
+        | Ts6In::Login { account, .. }
+        | Ts6In::Su { account, .. }
+        | Ts6In::Signon { account, .. } = &mut self
+        {
+            *account = account.take().and_then(|a| account_here(&a, services));
+        }
+        self
+    }
+}
+
+/// `msg` with the accounts named as on the link ([`account_there`]).
+#[must_use]
+pub fn with_accounts_there(mut msg: LinkMessage, services: &[String]) -> LinkMessage {
+    if let LinkMessage::Uid { account, .. } | LinkMessage::Saccount { account, .. } = &mut msg
+        && account != "*"
+    {
+        *account = account_there(account, services);
+    }
+    msg
 }
 
 /// `:<uid> ENCAP * LOGIN <account>`, which any server may relay for its user.
@@ -1558,6 +1628,44 @@ mod tests {
 
     fn parse_line(line: &str) -> Ts6In {
         parse_ts6(&Message::parse(line.as_bytes()).unwrap())
+    }
+
+    /// What services call an account and what this network calls it differ on
+    /// a link with `services`, so that neither side's `alice` is the other's.
+    #[test]
+    fn accounts_of_services_have_names_of_their_own() {
+        let services = ["Services.Test".to_owned(), "other.test".to_owned()];
+        let here = |name: &str| account_here(name, &services);
+        let there = |name: &str| account_there(name, &services);
+        assert_eq!(here("Ali").as_deref(), Some("Ali@services.test"));
+        assert_eq!(there("Ali@services.test"), "Ali");
+        for ours in ["Ali", "~Ali", "Ali@elsewhere.test", "Ali@other.test"] {
+            assert_eq!(there(ours), format!("~{ours}"));
+        }
+        // Nothing that could be read as another name, a mask or a list.
+        for bad in ["", "a b", "a@b", "a,b", "*", "a?", "a!b", "a:b", "a\u{1}"] {
+            assert_eq!(here(bad), None, "{bad:?}");
+        }
+        assert_eq!(here(&"a".repeat(65)), None);
+        // Without services, both sides have the same names.
+        assert_eq!(account_here("Ali", &[]).as_deref(), Some("Ali"));
+        assert_eq!(account_there("Ali", &[]), "Ali");
+        // A login under a name that cannot be written is none.
+        let su = Ts6In::Su {
+            source: "00S".into(),
+            uid: "1AA000001".into(),
+            account: Some("a@b".into()),
+        };
+        assert!(matches!(
+            su.with_accounts_here(&services),
+            Ts6In::Su { account: None, .. }
+        ));
+        // A logout stays one.
+        let out = LinkMessage::Saccount {
+            uid: "1".into(),
+            account: "*".into(),
+        };
+        assert_eq!(with_accounts_there(out.clone(), &services), out);
     }
 
     #[test]
@@ -1756,7 +1864,8 @@ mod tests {
         );
         assert_eq!(
             parse_line(":42X ENCAP * SU 42XAAAAAB :"),
-            Ts6In::Login {
+            Ts6In::Su {
+                source: "42X".into(),
                 uid: "42XAAAAAB".into(),
                 account: None,
             }

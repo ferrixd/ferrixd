@@ -117,6 +117,9 @@ connects a ferrixd network to a TS6 one.
 
 solanum publishes no releases, so a commit is pinned
 ([`ci/ts6/build-solanum.sh`](https://github.com/ferrixd/ferrixd/blob/main/ci/ts6/build-solanum.sh)).
+Services are tested with **Atheme 7.2.12** behind that solanum
+([`ci/ts6/build-atheme.sh`](https://github.com/ferrixd/ferrixd/blob/main/ci/ts6/build-atheme.sh)):
+registering, logging in and logging out, by users one, two and three servers away.
 
 ### What crosses the bridge
 
@@ -124,7 +127,8 @@ solanum publishes no releases, so a commit is pinned
 | --- | --- | --- | --- |
 | Users: nick, user, host, realname | ✅ | ✅ | user names are cut to 10 characters and hosts to 63; characters TS6 refuses are replaced |
 | User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side. Our `+R` holds for TS6 users, too: they get a notice. solanum treats an operator of another server as one without a privilege set |
-| Accounts (login and logout) | ✅ | ✅ | |
+| Accounts (login and logout) | ✅ | ✅ | with [`services`](/guide/federation#services-on-the-ts6-side) on the link, their names differ on the two sides |
+| Services log users in and out | — | ✅ | since 1.18, for the servers in `services`: Atheme's NickServ, with a message to it. SASL is not passed on |
 | Away, nick changes, host changes, quits, kills | ✅ | ✅ | solanum tells who is away at link-up only with `burst_away = yes` |
 | Channels, `@`/`+` status, creation time | ✅ | ✅ | `#` channels only |
 | Channel modes `+imnpst`, `+k`, `+l` | ✅ | ✅ | keys of up to 23 characters |
@@ -148,7 +152,9 @@ solanum publishes no releases, so a commit is pinned
   collisions by UID, TS6 by nick timestamps; ferrixd has none to send.
 - **A renamed channel splits.** `RENAME` does not cross: members on the TS6
   side stay in the old channel.
-- **Services on the TS6 side** cannot log users of the ferrixd side in.
+- **Services on the TS6 side** log users of the ferrixd side in only if the
+  link [names them](/guide/federation#services-on-the-ts6-side). They cannot
+  change nicks, set host names or register channels on the ferrixd side.
 - **`casemapping` must be `rfc1459`** on the ferrixd network, as TS6 servers
   use it. With another one, two nicks or channels can be the same on one
   side only.

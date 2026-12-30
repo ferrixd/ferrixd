@@ -6,8 +6,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Plugins can be loaded, replaced and unloaded without a restart**
+  ([#342](https://github.com/ferrixd/ferrixd/issues/342)):
+  `ferrixd ctl plugin load|reload|unload <name>`. Clients, links and the plugin's
+  bot stay connected, the key-value store goes on, and a module that is refused
+  leaves the old one at work. `REHASH` now also reads the settings, hosts and bots
+  of plugins, for the next time they are loaded.
+  [Guide](https://ferrixd.github.io/ferrixd/guide/plugins#without-a-restart)
+- **Services behind a TS6 link can log users of ferrixd in**
+  ([#343](https://github.com/ferrixd/ferrixd/issues/343)), if the link names them:
+  `[[links]] services = ["services.example.org"]`. Their account `alice` is
+  `alice@services.example.org` here, so it is never taken for a local `alice`.
+  Tested with Atheme 7.2.12 behind solanum.
+  [Guide](https://ferrixd.github.io/ferrixd/guide/federation#services-on-the-ts6-side)
+- **A central login service can check who gets in**
+  ([#344](https://github.com/ferrixd/ferrixd/issues/344)): access tokens with SASL
+  `OAUTHBEARER` (checked by token introspection), and passwords of an LDAP
+  directory with SASL `PLAIN`. Set up in `[external_auth]`, off by default. An
+  account belongs to the central login or has a password here, never both;
+  `ferrixd ctl account external <name> on|off` changes that.
+  [Guide](https://ferrixd.github.io/ferrixd/guide/accounts#central-login)
+
 ### Fixed
 
+- **The documentation gives one number of capabilities (41)** and one status for
+  end-to-end encrypted messages
+  ([#345](https://github.com/ferrixd/ferrixd/issues/345)). A test compares the
+  numbers.
 - **Replies and voice messages stay what they are.** Whoever opened the client again
   saw a reply as an ordinary message and a voice message as a link: the server did not
   keep the tags that say so in the history. It now does (`+reply`, `+draft/reply`,
