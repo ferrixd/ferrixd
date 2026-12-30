@@ -472,7 +472,24 @@ async fn a_central_login_does_not_take_over_an_account() {
     assert!(world.binds.lock().unwrap().is_empty());
 
     // The operator hands it over: from now on only the central login counts.
-    assert!(accounts.update_managed("bob", |r| r.external = Some(true)));
+    let hand_over = async |name: &str| {
+        let args = ["external", name, "on"].map(str::to_owned);
+        let options = ferrixd::control::Options::default();
+        ferrixd::control::execute(&world.server, "account", &args, options).await
+    };
+    hand_over("bob").await.unwrap();
+    // Not one that whoever registered it could still confirm.
+    let pending = ferrixd::account::PendingVerification {
+        code_hash: "x".to_owned(),
+        expires_ms: u64::MAX,
+        new_email: None,
+    };
+    accounts
+        .register("carl", pw("carl"), None, Some(pending))
+        .unwrap();
+    let err = hand_over("carl").await.unwrap_err();
+    assert!(err.contains("account delete carl"), "{err}");
+    assert_eq!(accounts.record("carl").unwrap().external, Some(false));
     let mut old = world.begin("PLAIN").await;
     old.plain("bob", pw("bob")).await;
     old.expect(" 904 ").await;

@@ -262,7 +262,8 @@ and announced to operators.
   the new module gets `ferrix_on_bot_status` as if the bot had just come. Steps the
   bot was showing end as failed, and commands the new module does not describe are
   gone. If its entry in `[plugins.bots]` changed, the bot disconnects and comes
-  back with the new one. When a plugin is unloaded, its bot leaves.
+  back with the new one. If the plugin no longer has the grant `bot`, its bot
+  leaves. So it does when a plugin is unloaded.
 - **An answer to an HTTP request** of the old module is dropped.
 
 The rest of `[plugins]` (`dir`, `state_dir`, `fuel`, `tick_secs` and the two

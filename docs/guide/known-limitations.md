@@ -67,8 +67,8 @@ for every configurable bound see [Limits & Defaults](/reference/limits).
 - **Central login.** The bundled web client cannot get a token for
   `OAUTHBEARER`. The directory is asked by a simple bind over `ldaps://`: no
   search, no groups, no StartTLS. Sessions stay open when somebody is disabled
-  centrally. `REGISTER` cannot be switched off, so somebody else can take a name
-  first. [Central login](/guide/accounts#central-login)
+  centrally. `REGISTER` stays open beside it, so somebody else can take a name
+  first, unless you close it (`ferrixd ctl set registration off`). [Central login](/guide/accounts#central-login)
 - **TS6 bridge scope.** `TAGMSG` (client tags, reactions), `REDACT`,
   `RENAME`, `SETNAME` and `GLINE` are dropped at the bridge, multi-line
   messages cross it as single lines (`SMULTI` is dropped); messages lose their origin `msgid` and `server-time`. The

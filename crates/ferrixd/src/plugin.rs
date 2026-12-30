@@ -47,6 +47,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::{Context, Result};
@@ -276,6 +277,8 @@ pub enum Action {
     BotCommands {
         /// The plugin owning the bot.
         plugin: String,
+        /// The instance of it that says so.
+        instance: u64,
         /// The commands.
         list: crate::botcmds::List,
     },
@@ -684,6 +687,8 @@ impl KvStore {
 #[derive(Debug)]
 struct HostState {
     name: String,
+    /// See [`next_instance`].
+    instance: u64,
     /// Capabilities granted to this plugin in the server config.
     caps: Vec<Capability>,
     /// Late-bound read-only server view for the query host functions.
@@ -709,6 +714,13 @@ struct HostState {
     first_http_id: u32,
     /// Per-hook-call scratch (reset before, harvested after each call).
     call: CallScratch,
+}
+
+/// A number for an instance of a plugin, higher than all before. It tells what
+/// a plugin said from what an earlier instance of it had said.
+pub(crate) fn next_instance() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 impl HostState {
@@ -998,6 +1010,8 @@ pub(crate) struct Loaded {
     pub(crate) grants: Vec<&'static str>,
     /// What it said about its bot.
     pub(crate) described: Vec<Action>,
+    /// See [`next_instance`].
+    pub(crate) instance: u64,
 }
 
 /// The capabilities named in `[plugins.grants]`.
@@ -1413,13 +1427,14 @@ impl PluginHost {
     /// Returns an error if the directory cannot be read. Individual plugins that
     /// fail to load are logged and skipped.
     pub fn load_dir(&mut self, dir: &Path) -> Result<usize> {
+        // Also if it cannot be read yet: plugins can be loaded from it later.
+        self.dir = Some(dir.to_owned());
         let mut files: Vec<_> = std::fs::read_dir(dir)
             .with_context(|| format!("reading plugin directory {}", dir.display()))?
             .filter_map(|entry| entry.ok().map(|e| e.path()))
             .filter(|path| path.extension().is_some_and(|ext| ext == "wasm"))
             .collect();
         files.sort();
-        self.dir = Some(dir.to_owned());
 
         let mut loaded = 0;
         for path in files {
@@ -1695,6 +1710,7 @@ impl PluginHost {
             &self.engine,
             HostState {
                 name: name.to_owned(),
+                instance: next_instance(),
                 caps: caps.clone(),
                 world: Arc::clone(&self.world),
                 config: checked.config.clone(),
@@ -2063,6 +2079,7 @@ impl Loaded {
             version: checked.version.clone(),
             grants: caps.iter().map(|c| c.name()).collect(),
             described,
+            instance: plugin.store.data().instance,
         }
     }
 }
@@ -2104,6 +2121,7 @@ impl PluginInstance {
         };
         if let Err(err) = self.memory.write(&mut self.store, ptr as usize, bytes) {
             warn!(plugin = %self.name, %err, "writing event to plugin memory failed");
+            self.traps += 1;
             return (Verdict::Allow, CallScratch::default());
         }
         let result = match func.call(&mut self.store, (ptr, len)) {
@@ -3139,6 +3157,7 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                 }
                 state.call.actions.push(Action::BotCommands {
                     plugin: state.name.clone(),
+                    instance: state.instance,
                     list,
                 });
                 0
@@ -3158,13 +3177,14 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_bot("bot_workflow") {
                     return 1;
                 }
-                let report = match crate::bottools::Report::parse(&raw) {
+                let mut report = match crate::bottools::Report::parse(&raw) {
                     Ok(report) => Box::new(report),
                     Err(problem) => {
                         warn!(plugin = %state.name, "ferrix.bot_workflow: {problem}");
                         return 1;
                     }
                 };
+                report.instance = state.instance;
                 // The target goes into a line of the bot, as with `bot_say`.
                 if report.target().is_some_and(|t| !valid_target(t)) || !state.take_action_slot() {
                     return 1;

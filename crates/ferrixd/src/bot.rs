@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use ferrix_protocol::{Command, Message};
 use serde_json::json;
+use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -74,8 +75,9 @@ pub enum BotCommand {
     Workflow(Box<Report>),
     /// The description of its commands is a new one.
     CommandsChanged,
-    /// The plugin was replaced: its successor knows nothing of the workflows.
-    Replaced,
+    /// The plugin was replaced by this instance, which knows nothing of the
+    /// workflows of those before.
+    Replaced(u64),
     /// An operator of a channel wants it there, or no longer.
     Fetch {
         /// The channel; another one may have its name by then.
@@ -112,12 +114,21 @@ impl Offer {
     }
 }
 
+/// What a plugin said about the commands of its bot.
+#[derive(Debug, Default)]
+struct Described {
+    /// The instance of the plugin that counts. What an earlier one said comes
+    /// too late.
+    instance: u64,
+    list: Option<Arc<List>>,
+}
+
 /// The running bots, by owning plugin.
 #[derive(Debug, Default)]
 pub struct Bots {
     handles: DashMap<String, (u64, mpsc::Sender<BotCommand>)>,
     /// The commands each plugin described. They outlast the bot's connection.
-    lists: DashMap<String, Arc<List>>,
+    lists: DashMap<String, Described>,
     /// What the operator of the server wrote about each, and the connection.
     known: DashMap<String, Known>,
     /// The last number given to a [`Known::run`].
@@ -149,11 +160,32 @@ impl Bots {
             .is_some_and(|handle| handle.1.try_send(command).is_ok())
     }
 
-    /// `plugin` describes its bot's commands. Its channels hear of it if they
-    /// are other ones than before.
-    pub fn describe(&self, plugin: &str, list: List) {
-        let list = Arc::new(list);
-        if self.lists.insert(plugin.to_owned(), list.clone()) != Some(list) {
+    /// Queue a command for `plugin`'s bot, and wait a while if its queue is
+    /// full. `false` if it has a bot that did not take it.
+    pub(crate) async fn deliver(&self, plugin: &str, command: BotCommand) -> bool {
+        let Some(bot) = self.handles.get(plugin).map(|handle| handle.1.clone()) else {
+            return true;
+        };
+        // (A bot that ends meanwhile takes everything along that it had.)
+        bot.send_timeout(command, STOPPING)
+            .await
+            .map_or_else(|err| matches!(err, SendTimeoutError::Closed(_)), |()| true)
+    }
+
+    /// The `instance` of `plugin` describes its bot's commands. Its channels
+    /// hear of it if they are other ones than before. Nothing happens if there
+    /// is a later instance.
+    pub fn describe(&self, plugin: &str, instance: u64, list: List) {
+        let list = Some(Arc::new(list));
+        let changed = {
+            let mut known = self.lists.entry(plugin.to_owned()).or_default();
+            if instance < known.instance {
+                return;
+            }
+            known.instance = instance;
+            std::mem::replace(&mut known.list, list.clone()) != list
+        };
+        if changed {
             self.send(plugin, BotCommand::CommandsChanged);
         }
     }
@@ -161,14 +193,20 @@ impl Bots {
     /// The commands `plugin` described.
     #[must_use]
     pub fn list(&self, plugin: &str) -> Option<Arc<List>> {
-        self.lists.get(plugin).map(|l| l.value().clone())
+        self.lists.get(plugin).and_then(|known| known.list.clone())
     }
 
-    /// Forget the commands `plugin` described if they are still `old`.
-    pub(crate) fn forget_list(&self, plugin: &str, old: &Arc<List>) {
-        let gone = self
-            .lists
-            .remove_if(plugin, |_, list| Arc::ptr_eq(list, old));
+    /// Only `instance` of `plugin` and later ones count from here on: forget
+    /// the commands an earlier one described.
+    pub(crate) fn retire(&self, plugin: &str, instance: u64) {
+        let gone = {
+            let mut known = self.lists.entry(plugin.to_owned()).or_default();
+            if instance <= known.instance {
+                return;
+            }
+            known.instance = instance;
+            known.list.take()
+        };
         if gone.is_some() {
             self.send(plugin, BotCommand::CommandsChanged);
         }
@@ -634,9 +672,9 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
             asker,
             bring,
         } => crate::botlist::fetch(session, plugin, &channel, &asker, bring),
-        BotCommand::Replaced => {
+        BotCommand::Replaced(instance) => {
             let server = session.server.clone();
-            for (target, value) in workflows.abandon(&*server) {
+            for (target, value) in workflows.replaced(instance, &*server) {
                 run(
                     session,
                     &format!("@{}={value} TAGMSG {target}", bottools::TAG),
@@ -687,7 +725,7 @@ fn calls(
     workflows: &mut Workflows,
 ) -> Vec<String> {
     let server = session.server.clone();
-    let Some(list) = server.bots.lists.get(plugin).map(|l| l.value().clone()) else {
+    let Some(list) = server.bots.list(plugin) else {
         return Vec::new();
     };
     let mut events = Vec::new();
@@ -1148,6 +1186,28 @@ mod tests {
         assert!(may("w1", &person("1AB7", None)));
         assert!(may("w1", &person("1AB8", Some("alice"))));
         assert!(!may("w2", &person("1AB7", Some("alice"))));
+    }
+
+    /// Whatever the order in which they arrive, the commands are those of the
+    /// last instance of the plugin.
+    #[test]
+    fn commands_of_an_earlier_instance_do_not_come_back() {
+        let list = |name: &str| {
+            let json = json!({"commands":[{"name":name,"description":"d","contexts":["pm"]}]});
+            List::parse(&json.to_string()).unwrap()
+        };
+        let bots = Bots::default();
+        let has = |name: &str| bots.list("p").is_some_and(|l| l.has(name));
+        bots.describe("p", 1, list("old"));
+        assert!(has("old"));
+        bots.describe("p", 2, list("new"));
+        bots.describe("p", 1, list("late"));
+        bots.retire("p", 2);
+        assert!(has("new"));
+        // The next one describes none, and then it is unloaded.
+        bots.retire("p", 3);
+        bots.describe("p", 2, list("late"));
+        assert!(bots.list("p").is_none());
     }
 
     #[test]

@@ -670,13 +670,28 @@ fn user_command(server: &Arc<Server>, args: &[String]) -> Result<Value, String> 
                     return Err(format!("{name} is not a name for the central login"));
                 }
                 server.accounts.register_external(name)?;
-            } else if !server
-                .accounts
-                .update_managed(name, |r| r.external = Some(on))
-            {
-                return Err(format!(
-                    "{name} is not a self-managed account (config accounts are edited in the file)"
-                ));
+            } else {
+                let mut unverified = false;
+                let changed = server.accounts.try_update_managed(name, |r| {
+                    // Whoever registered it could still confirm it, and be in.
+                    unverified = on && !r.verified;
+                    if unverified {
+                        return false;
+                    }
+                    r.external = Some(on);
+                    true
+                });
+                if unverified {
+                    return Err(format!(
+                        "somebody registered {name} and has not confirmed it yet; \
+                         `account delete {name}` first"
+                    ));
+                }
+                if !changed {
+                    return Err(format!(
+                        "{name} is not a self-managed account (config accounts are edited in the file)"
+                    ));
+                }
             }
             let saved = server.sync_account(name);
             // What was issued to whoever logged in the other way.

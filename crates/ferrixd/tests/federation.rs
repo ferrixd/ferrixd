@@ -1264,6 +1264,41 @@ async fn an_account_of_the_central_login_is_one_everywhere() {
     }
 }
 
+/// Upload tokens from before an account went to the central login end on
+/// every server, not only where the operator said so.
+#[tokio::test]
+async fn a_handover_to_the_central_login_ends_tokens_everywhere() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let (first, other) = (net.nodes[0].server.clone(), net.nodes[1].server.clone());
+    first
+        .accounts
+        .register("zoe", pw("zoe"), None, None)
+        .unwrap();
+    first.sync_account("zoe");
+    net.converged().await;
+    let key = other.accounts.info("zoe").unwrap().key;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let upload = ferrixd::passkey::TokenScope::Upload;
+    for on in ["on", "off"] {
+        let (token, _) = other.web_tokens.issue("zoe", key, now).unwrap();
+        // Any other change leaves it alone.
+        first.sync_account("zoe");
+        net.converged().await;
+        assert!(other.web_tokens.check_for(&token, upload).is_some());
+        let args = ["external", "zoe", on].map(str::to_owned);
+        let options = ferrixd::control::Options::default();
+        ferrixd::control::execute(&first, "account", &args, options)
+            .await
+            .unwrap();
+        net.converged().await;
+        assert!(other.web_tokens.check_for(&token, upload).is_none(), "{on}");
+    }
+}
+
 /// Two servers that are not linked have the same name registered at the very
 /// same time. Once they are linked, one of the two accounts has the name, the
 /// same one everywhere, and the other one is gone.

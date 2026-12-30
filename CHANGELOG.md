@@ -25,17 +25,18 @@ restart, and the history keeps what a message replies to.
   plugin is loaded the next time (`ferrixd ctl plugin reload <name>`, or a restart).
 - **Plugins**: the ABI stays at 6. All plugins that worked keep working.
 - **Rolling back** to 1.17 needs no conversion, but the older server refuses the new
-  settings. Accounts of the central login have no password, so nobody can log in to them
-  there. Details:
+  settings, and does not know the central login. Nobody can log in there to an account
+  that was made by it. An account that was handed over has its old password, certificates
+  and passkeys again. Details:
   [Rolling back](https://ferrixd.github.io/ferrixd/guide/deployment#rolling-back).
 
 ### Added
 
 - **Plugins can be loaded, replaced and unloaded without a restart**
   ([#342](https://github.com/ferrixd/ferrixd/issues/342)):
-  `ferrixd ctl plugin load|reload|unload <name>`. Clients, links and the plugin's
-  bot stay connected, the key-value store goes on, and a module that is refused
-  leaves the old one at work. `REHASH` now also reads the settings, hosts and bots
+  `ferrixd ctl plugin load|reload|unload <name>`. Clients and links stay connected.
+  With `reload`, so does the plugin's bot, the key-value store goes on, and a module
+  that is refused leaves the old one at work. `REHASH` now also reads the settings, hosts and bots
   of plugins, for the next time they are loaded.
   [Guide](https://ferrixd.github.io/ferrixd/guide/plugins#without-a-restart)
 - **Services behind a TS6 link can log users of ferrixd in**

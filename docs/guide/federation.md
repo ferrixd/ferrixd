@@ -418,7 +418,9 @@ logged in, with everything an ordinary login brings: numerics 900 and 901,
 `alice@services.example.org` here. So nobody can register `alice` with the
 services to become your user `alice`. For the services, one of your accounts is
 `~alice`. As they do not know it, Atheme has the TS6 servers show that user as
-logged out; on your side the user stays logged in.
+logged out; on your side the user stays logged in. Bans on accounts (`~a:`) are
+translated the same way. One with wildcards is for the accounts of the side it was
+set on; `~a:*` is for everybody with an account.
 
 | Question | Answer |
 | --- | --- |
@@ -426,7 +428,7 @@ logged out; on your side the user stays logged in.
 | Somebody logged in to an account of yours | keeps that login. What the services say about them is ignored |
 | What a login of the services does not give | anything your network keeps for an account: channel registration, a profile, passkeys, upload tokens, push messages, keys for encryption, staying online with `always_on` |
 | When the services are away | the users stay logged in until they log out or disconnect |
-| Taking a server out of `services` | after a `REHASH` it can do no more. Who is logged in stays so |
+| Taking a server out of `services` | after a `REHASH` it can do no more to the users of this server. Who is logged in stays so. Other servers of your network decide for their own users: take it out there, too, or on the server with the TS6 link |
 | Putting one in | `REHASH`, then link again (`SQUIT` and `CONNECT`) |
 
 **If your network has several servers**, those without the bridge have to agree,
@@ -443,7 +445,8 @@ own users.
 
 ::: warning What you trust
 Everybody who controls a server in `services` can log your guests in and out. The
-TS6 servers between it and you pass its messages on, and could forge them. Set it
+servers between it and you, TS6 and ferrixd alike, pass its messages on, and could
+forge them. Set it
 only if you trust them all.
 :::
 

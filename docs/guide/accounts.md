@@ -540,17 +540,19 @@ ferrixd ctl account external alice on    # makes the account if there is none
 ferrixd ctl account external alice off   # a local account again
 ```
 
-Check that both are the same person before you hand an existing account over. Its
+An account that somebody registered and has not confirmed yet cannot be handed
+over; delete it instead. Check that both are the same person before you hand an
+existing account over. Its
 password, certificates and passkeys do not count while it is on. They count again
 after `off`; an account without a password then needs
 `ferrixd ctl account set-password`. In the configuration file, write
 `external = true` in `[[accounts]]`.
 
-::: warning Self-registration stays possible
-[`REGISTER`](#self-registration-register) cannot be switched off. Somebody can
-register the name of a person who has not been here yet, and that person cannot
-log in then. To prevent it, make the accounts first with `account external <name>
-on`. If it has happened, delete the account with `ferrixd ctl account delete`:
+::: warning Self-registration stays open
+[`REGISTER`](#self-registration-register) goes on beside the central login. Somebody
+can register the name of a person who has not been here yet, and that person cannot
+log in then. To prevent it, close it with `ferrixd ctl set registration off`, or make
+the accounts first with `account external <name> on`. If it has happened, delete the account with `ferrixd ctl account delete`:
 handing it over would also hand over its channels and messages.
 :::
 

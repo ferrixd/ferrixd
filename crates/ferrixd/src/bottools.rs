@@ -137,6 +137,9 @@ pub struct Report {
     label: Option<String>,
     #[serde(default)]
     content: Option<Value>,
+    /// The instance of the plugin that reports, set by the host.
+    #[serde(skip)]
+    pub instance: u64,
 }
 
 impl Report {
@@ -373,6 +376,8 @@ struct Step {
 struct Live {
     /// The ID the plugin uses.
     id: String,
+    /// The instance of the plugin that started it.
+    instance: u64,
     /// The one clients see, which never comes twice.
     wire: String,
     /// Where it happens, as the plugin calls it.
@@ -407,6 +412,8 @@ pub struct Workflows {
     live: Vec<Live>,
     asked: VecDeque<Asked>,
     ended: VecDeque<Ended>,
+    /// The instance of the plugin that counts, see [`Report::instance`].
+    instance: u64,
 }
 
 fn encode(value: &Value) -> String {
@@ -462,6 +469,9 @@ impl Workflows {
         people: &dyn People,
         wire: impl FnOnce() -> String,
     ) -> Result<(String, Vec<Out>), &'static str> {
+        if report.instance < self.instance {
+            return Err("the plugin was replaced since");
+        }
         let at = self.live.iter().position(|w| w.id == report.workflow);
         if report.step.is_none() && report.state == State::Start {
             if at.is_some() {
@@ -485,6 +495,7 @@ impl Workflows {
             }
             let live = Live {
                 id: report.workflow.clone(),
+                instance: report.instance,
                 wire: wire(),
                 target: given.clone(),
                 given,
@@ -596,9 +607,10 @@ impl Workflows {
         self.end_if(people, |w| now.saturating_duration_since(w.touched) >= IDLE)
     }
 
-    /// End all of them: the plugin that knew them is gone.
-    pub fn abandon(&mut self, people: &dyn People) -> Vec<(String, String)> {
-        self.end_if(people, |_| true)
+    /// The plugin was replaced by `instance`: end what those before started.
+    pub fn replaced(&mut self, instance: u64, people: &dyn People) -> Vec<(String, String)> {
+        self.instance = instance;
+        self.end_if(people, |w| w.instance < instance)
     }
 
     fn end_if(
@@ -853,6 +865,29 @@ mod tests {
     fn send(all: &mut Workflows, json: &str) -> Result<Vec<Out>, &'static str> {
         all.report(&Report::parse(json).unwrap(), &NOBODY, String::new)
             .map(|(_, out)| out)
+    }
+
+    /// A new instance of the plugin ends the workflows of the one before, not
+    /// its own, and what the old one still says comes too late.
+    #[test]
+    fn a_replaced_plugin_leaves_the_workflows_of_its_successor() {
+        let mut all = Workflows::default();
+        let start = |all: &mut Workflows, id: &str, instance| {
+            let json = format!(r##"{{"workflow":"{id}","state":"start","target":"#c"}}"##);
+            let report = Report {
+                instance,
+                ..Report::parse(&json).unwrap()
+            };
+            all.report(&report, &NOBODY, || id.to_owned()).map(|_| ())
+        };
+        start(&mut all, "old", 4).unwrap();
+        start(&mut all, "new", 5).unwrap();
+        let ended = all.replaced(5, &NOBODY);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(decode(&ended[0].1)["id"], "old");
+        assert_eq!(all.live.len(), 1);
+        assert!(start(&mut all, "late", 4).is_err());
+        start(&mut all, "next", 5).unwrap();
     }
 
     fn signal(json: &Value) -> Option<Signal> {
