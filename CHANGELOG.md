@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.17.1] — 2026-12-30
+
+Maintenance of the tests. The server and the web client do the same as in 1.17.0.
+
+### Upgrading from 1.17.0
+
+- **Nothing to do.** Configuration, database, server links and the plugin ABI are
+  unchanged. Servers with 1.17.0 and 1.17.1 can be linked.
+
+### Internal
+
+- **CodeQL findings in the tests are fixed.** The tests make up all the account
+  passwords that it named in every run, and their failure messages no longer print
+  account names, user ids or conversation keys that it takes for secrets. None of
+  the findings was in code that is part of a release.
+
 ## [1.17.0] — 2026-12-29
 
 End-to-end encrypted messages as an experiment, bots with commands that work in
@@ -2594,7 +2610,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.17.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.17.1...HEAD
+[1.17.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.17.1
 [1.17.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.17.0
 [1.16.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.1
 [1.16.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.0
