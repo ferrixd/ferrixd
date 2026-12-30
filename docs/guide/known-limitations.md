@@ -193,8 +193,11 @@ The published numbers are narrow measurements, not capacity guarantees:
 
 - **Fail-open.** A plugin that traps or runs out of fuel lets the event
   through; a broken moderation plugin does not block spam.
-- **A restart to load or update** a plugin; `REHASH` only applies changed
-  grants.
+- **Memory is lost when a plugin is replaced** at runtime; only its key-value
+  store goes on, and no hook tells the plugin beforehand.
+  [What stays](/guide/plugins#without-a-restart)
+- **Some settings need a restart**: the directory, the fuel, the timer and
+  what is exposed to plugins.
 - **SDK 1.0.0 is GPL-3.0-or-later.** From 1.1.0 on the SDK has ferrixd's
   license.
   [What that means](/guide/plugin-development#the-sdk)

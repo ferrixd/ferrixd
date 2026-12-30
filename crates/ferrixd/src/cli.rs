@@ -494,16 +494,9 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     // Optional WebAssembly plugin host.
     if let Some(plugins_cfg) = &config.plugins {
         let mut host = crate::plugin::PluginHost::new(plugins_cfg.fuel);
-        host.set_max_memory(plugins_cfg.max_memory);
+        host.configure(plugins_cfg);
         host.set_expose_private_messages(plugins_cfg.expose_private_messages);
         host.set_expose_typing(plugins_cfg.expose_typing);
-        host.set_grants(&plugins_cfg.grants);
-        host.set_plugin_config(&resolve_plugin_secrets(&plugins_cfg.config));
-        host.set_http_allow(&plugins_cfg.http);
-        host.set_missing_grants(match plugins_cfg.on_missing_grants {
-            crate::config::MissingGrantsPolicy::Refuse => crate::plugin::MissingGrants::Refuse,
-            crate::config::MissingGrantsPolicy::Degrade => crate::plugin::MissingGrants::Degrade,
-        });
         if let Some(state_dir) = &plugins_cfg.state_dir {
             if let Err(err) = std::fs::create_dir_all(state_dir) {
                 error!(dir = %state_dir.display(), %err, "failed to create plugin state dir");
@@ -518,7 +511,6 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         // Read-only world view for the query host functions (Weak: the host
         // lives inside the server, so a strong ref would be a cycle).
         host.set_world(Arc::downgrade(&server) as std::sync::Weak<dyn crate::plugin::WorldView>);
-        let ticking = plugins_cfg.tick_secs > 0 && host.wants_timer();
         server.attach_plugins(host);
         // A store changed by a plugin that is not called again soon is
         // written all the same.
@@ -544,8 +536,9 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         }
         // Periodic tick: lets plugins expire cooldowns, flush counters, or post
         // scheduled announcements without an event to ride on. Only spawned
-        // when the operator asked for it and a plugin actually exports the hook.
-        if ticking {
+        // when the operator asked for it. A plugin loaded later may be the first
+        // with that hook.
+        if plugins_cfg.tick_secs > 0 {
             let interval = Duration::from_secs(plugins_cfg.tick_secs);
             let ticker_server = server.clone();
             tokio::spawn(async move {
@@ -899,33 +892,6 @@ async fn drain_persistence(server: &Arc<state::Server>) {
             "history persistence queue did not drain within the grace period"
         ),
     }
-}
-
-/// Plugin settings may reference secrets in the environment (`"$env:NAME"`),
-/// so API keys need not sit in the config file. An unset variable becomes an
-/// empty value (logged).
-fn resolve_plugin_secrets(
-    config: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
-) -> std::collections::HashMap<String, std::collections::HashMap<String, String>> {
-    config
-        .iter()
-        .map(|(plugin, settings)| {
-            let resolved = settings
-                .iter()
-                .map(|(key, value)| match value.strip_prefix("$env:") {
-                    Some(var) => {
-                        let secret = std::env::var(var).unwrap_or_else(|_| {
-                            warn!(%plugin, %key, %var, "plugin setting refers to an unset environment variable");
-                            String::new()
-                        });
-                        (key.clone(), secret)
-                    }
-                    None => (key.clone(), value.clone()),
-                })
-                .collect();
-            (plugin.clone(), resolved)
-        })
-        .collect()
 }
 
 /// Resolve when the process receives SIGTERM — what `docker stop`, Kubernetes,

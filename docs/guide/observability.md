@@ -168,6 +168,7 @@ instead of on the human-readable `message` (which may be reworded):
 | `webpush.register` / `webpush.gone` | info | `account` — a subscription was added / has ended at the push service |
 | `plugin.trap` | warn | `plugin`, `err` |
 | `plugin.action` | warn | `plugin`, `action` (`gline`/`connect`/`squit`), `detail`, `outcome` |
+| `plugin.changed` | info | `plugin`, `op` (`load`, `reload`, `unload`) — without a restart |
 | `plugin.revoked` / `plugin.refused` | warn / error | `plugin`, `capability` / `err` |
 | `plugin.hook_ignored` | warn | `plugin` — an export with a hook's name that is not one, or has the wrong signature |
 | `plugin.bot_up` / `plugin.bot_down` | info | `plugin`, `nick` / `reason` |

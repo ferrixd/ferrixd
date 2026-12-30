@@ -3915,6 +3915,13 @@ impl Server {
         self.plugins.get().filter(|host| !host.is_empty())
     }
 
+    /// The plugin host, if `[plugins]` is configured: also one without any
+    /// plugin, into which some can be loaded.
+    #[must_use]
+    pub fn plugin_host(&self) -> Option<&crate::plugin::PluginHost> {
+        self.plugins.get()
+    }
+
     /// Execute the actions plugins queued during a hook call. This runs after
     /// the sandboxed call returned; server-originated output does not re-enter
     /// the plugin hooks, so plugins cannot feed themselves an event loop.
@@ -4012,7 +4019,10 @@ impl Server {
                 }
                 Action::BotCommands { plugin, list } => {
                     self.audit_plugin_action(&plugin, "bot_commands", "", "queued", false);
-                    self.bots.describe(&plugin, list);
+                    // It may have been unloaded since it said so.
+                    if self.plugin_host().is_some_and(|h| h.is_loaded(&plugin)) {
+                        self.bots.describe(&plugin, list);
+                    }
                 }
                 Action::BotWorkflow { plugin, report } => {
                     let target = report.target().unwrap_or_default();
@@ -4202,7 +4212,7 @@ impl Server {
                 Err(err) => serde_json::json!({"id": id, "error": err.to_string()}),
             };
             if let Some(plugins) = server.plugins() {
-                let outcome = plugins.on_http_response(&plugin, &payload.to_string());
+                let outcome = plugins.on_http_response(&plugin, id, &payload.to_string());
                 server.apply_plugin_actions(outcome.actions);
             }
         });
@@ -8157,7 +8167,9 @@ impl Server {
         self.apply_config(&config)?;
         // Plugin grants are re-applied to the running plugins: a capability
         // removed from the file stops working now, not at the next restart.
-        if let (Some(host), Some(plugins_cfg)) = (self.plugins(), &config.plugins) {
+        if let (Some(host), Some(plugins_cfg)) = (self.plugin_host(), &config.plugins) {
+            // For those that are loaded or replaced from now on.
+            host.configure(plugins_cfg);
             for (plugin, capability) in host.update_grants(&plugins_cfg.grants) {
                 tracing::warn!(event = "plugin.revoked", %plugin, %capability, "plugin grant revoked by REHASH");
                 self.notice_opers(&format!(

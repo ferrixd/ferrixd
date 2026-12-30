@@ -97,6 +97,18 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("plugins", "loaded plugins with grants and counters"),
     (
+        "plugin load <plugin>",
+        "load a plugin from the plugin directory",
+    ),
+    (
+        "plugin reload <plugin>",
+        "replace a running plugin with the file as it is now",
+    ),
+    (
+        "plugin unload <plugin>",
+        "stop a plugin and its bot until it is loaded again",
+    ),
+    (
         "plugin revoke <plugin> <capability>",
         "revoke a grant until the next REHASH",
     ),
@@ -348,8 +360,14 @@ pub async fn execute(
         "accounts" => Ok(accounts(server)),
         "plugins" => Ok(plugins(server)),
         "plugin" => {
-            let usage = "plugin revoke <plugin> <capability>";
+            let usage = "plugin load|reload|unload <plugin> | plugin revoke <plugin> <capability>";
             match arg(args, 0, usage)? {
+                op @ ("load" | "reload" | "unload") => {
+                    if args.len() > 2 {
+                        return Err(format!("usage: {usage}"));
+                    }
+                    crate::pluginctl::run(server, op, arg(args, 1, usage)?).await
+                }
                 "revoke" => {
                     let name = arg(args, 1, usage)?;
                     let capability = arg(args, 2, usage)?;

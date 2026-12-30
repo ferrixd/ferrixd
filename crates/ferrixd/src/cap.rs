@@ -788,6 +788,21 @@ mod tests {
                 readme,
                 format!("{count} negotiable capabilities"),
             ),
+            (
+                "docs/index.md",
+                include_str!("../../../docs/index.md"),
+                format!("{count} negotiable capabilities"),
+            ),
+            (
+                "docs/guide/what-is-ferrixd.md",
+                include_str!("../../../docs/guide/what-is-ferrixd.md"),
+                format!("{count} negotiable capabilities"),
+            ),
+            (
+                "docs/.vitepress/theme/components/FxStats.vue",
+                include_str!("../../../docs/.vitepress/theme/components/FxStats.vue"),
+                format!("value: {count},"),
+            ),
         ] {
             assert!(
                 text.contains(&phrase),

@@ -126,6 +126,7 @@ behaviour is solid, but the name and details follow upstream.
 | Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | [compatibility policy](/reference/plugin-compatibility) since 1.15 |
 | Plugin ABI v5: hooks for tag messages and the state of the bot | Beta | 1.16 | |
 | Plugin ABI v6: commands and steps of bots | Beta | 1.17 | |
+| [Loading, replacing and unloading plugins at runtime](/guide/plugins#without-a-restart) | Beta | 1.18 | |
 | [Commands](/guide/bot-commands) and [steps](/guide/bot-steps) of bots, [bots in channels](/guide/channel-bots) | Beta | 1.17 | follow extensions of the Obby project |
 | [Plugin development guide and template](/guide/plugin-development), [catalog](/reference/plugin-catalog) | Beta | 1.15 | the SDK is a separate project with its own releases |
 | Prometheus metrics, tracing, JSON logs | Stable / Beta | 1.0 / 1.4 | JSON logs: Beta |
@@ -144,7 +145,7 @@ None at 1.17.0.
 
 | Feature | Tracking |
 | --- | --- |
-| End-to-end encrypted messages in the web client | [roadmap](/internals/roadmap#horizon) |
+| For [end-to-end encrypted messages](/guide/encryption#end-to-end-encryption-of-messages): an independent review, older messages on new devices, the IRCv3 format | [roadmap](/internals/roadmap#horizon) |
 | Ratified IRCv3 names as drafts graduate | [capabilities](/reference/capabilities#draft-specifications-and-ratification) |
 
 Known limitations of each area are collected in

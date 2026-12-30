@@ -549,7 +549,7 @@ fn the_llm_assistant_of_1_4_0_works() {
         "id": id, "status": 200, "headers": {},
         "body": r#"{"choices":[{"message":{"content":"Because."}}]}"#,
     });
-    let said = host.on_http_response("llm-assistant-1.4.0", &answer.to_string());
+    let said = host.on_http_response("llm-assistant-1.4.0", *id, &answer.to_string());
     assert_eq!(
         said.actions,
         [Action::BotSay {

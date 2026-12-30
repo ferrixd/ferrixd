@@ -52,6 +52,7 @@ pub mod overrides;
 pub mod passkey;
 pub mod persist;
 pub mod plugin;
+pub mod pluginctl;
 pub mod pluginpkg;
 pub mod pqtls;
 pub mod preview;
