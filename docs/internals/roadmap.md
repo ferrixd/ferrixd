@@ -18,7 +18,7 @@ messages and screen-share audio in a redesigned web client. **1.7.0**
 makes file uploads zero-knowledge: attachments, voice messages and
 avatars are end-to-end encrypted in the browser, and the server stores
 only ciphertext. **1.8** to **1.10** hardened all of this and wrote down what
-it guarantees; **1.11** to **1.17** made it faster, easier to operate and
+it guarantees; **1.11** to **1.18** made it faster, easier to operate and
 safer to run in public (see
 [below](#since-1-0) and the
 [changelog](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md)).
@@ -227,6 +227,10 @@ holding the 1.x stability promise:
   [only for people with an account](/guide/accounts), bans that end by themselves, the modes
   `+M`, `+c` and `+R`, [link previews](/guide/link-previews), and linked servers that agree on
   users and channels whatever happens at the same moment.
+- **1.18 — one login for everything.** [A central login service](/guide/accounts#central-login)
+  (OAuth 2.0 or LDAP) can check who gets in,
+  [services behind a TS6 link](/guide/federation#services-on-the-ts6-side) can log users in,
+  and plugins are [changed without a restart](/guide/plugins#without-a-restart).
 
 ## Horizon
 

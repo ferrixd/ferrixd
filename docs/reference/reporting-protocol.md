@@ -59,7 +59,7 @@ JSON. A service must ignore fields it does not know.
 {
   "protocol": 1,
   "instance": "9f2c0d6b1e5a47c3b8d90a7e4f1c2b36",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "plugin_abi": 5,
   "os": "linux",
   "uptime": "7-29d",

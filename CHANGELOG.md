@@ -6,6 +6,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.18.0] — 2026-12-31
+
+One login for more places: a central service of your own can check who gets in, and
+services behind a TS6 link can log users of ferrixd in. Plugins are changed without a
+restart, and the history keeps what a message replies to.
+
+### Upgrading from 1.17
+
+- **Replace the binary and restart.** The database gets a new column by itself. The
+  web client works as before; replace it (`[web] root`) to keep both at one version.
+  All new [settings](https://ferrixd.github.io/ferrixd/reference/config#keys-by-version)
+  are optional, and nobody can log in from outside until you set that up.
+- **In a network, update every server before you use the new logins.** An older one does
+  not pass logins by services on to its other links. And it does not know that an account
+  belongs to the central login: if the account still has a password, that works there.
+- **`REHASH` also reads the settings, hosts and bots of plugins.** They count when the
+  plugin is loaded the next time (`ferrixd ctl plugin reload <name>`, or a restart).
+- **Plugins**: the ABI stays at 6. All plugins that worked keep working.
+- **Rolling back** to 1.17 needs no conversion, but the older server refuses the new
+  settings. Accounts of the central login have no password, so nobody can log in to them
+  there. Details:
+  [Rolling back](https://ferrixd.github.io/ferrixd/guide/deployment#rolling-back).
+
 ### Added
 
 - **Plugins can be loaded, replaced and unloaded without a restart**
@@ -2645,7 +2668,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.17.1...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.18.0...HEAD
+[1.18.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.18.0
 [1.17.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.17.1
 [1.17.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.17.0
 [1.16.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.1

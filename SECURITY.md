@@ -4,7 +4,8 @@
 
 | Version | Supported                                                   |
 | ------- | ----------------------------------------------------------- |
-| 1.17.x  | ✅ bug and security fixes (current minor line)               |
+| 1.18.x  | ✅ bug and security fixes (current minor line)               |
+| 1.17.x  | ✅ security and data-loss fixes until 2027-03-31             |
 | 1.16.x  | ✅ security and data-loss fixes until 2027-03-29             |
 | 1.15.x  | ✅ security and data-loss fixes until 2027-03-24             |
 | 1.14.x  | ✅ security and data-loss fixes until 2027-03-23             |
@@ -13,7 +14,7 @@
 | 1.11.x  | ✅ security and data-loss fixes until 2027-03-22             |
 | 1.10.x  | ✅ security and data-loss fixes until 2027-03-22             |
 | 1.9.x   | ✅ security and data-loss fixes until 2027-03-21             |
-| ≤ 1.8   | ❌ upgrade to 1.17 (drop-in within 1.x)                      |
+| ≤ 1.8   | ❌ upgrade to 1.18 (drop-in within 1.x)                      |
 | < 1.0   | ❌ pre-release, unsupported                                  |
 
 The current minor line gets bug and security fixes. Every superseded

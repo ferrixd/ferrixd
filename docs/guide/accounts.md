@@ -473,7 +473,7 @@ and it stays valid on the server until it expires or is revoked with
 
 ## Central login: OAuth 2.0 and LDAP {#central-login}
 
-<Maturity status="beta" since="1.18" />
+<Maturity level="beta" since="1.18" />
 
 An organisation can let its own login service decide who gets in. ferrixd knows
 two kinds, and you can use one or both:

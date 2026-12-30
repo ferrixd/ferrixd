@@ -35,14 +35,13 @@ IRCv3 specifications, and documentation that says what is and is not
 guaranteed — for example
 [when a message is durable](https://ferrixd.github.io/ferrixd/guide/persistence).
 
-**Version 1.17.1** is the current release of the 1.x line, which has been
-stable since 1.0 (July 2026). 1.17 brings
-[end-to-end encrypted messages](https://ferrixd.github.io/ferrixd/guide/encryption#end-to-end-encryption-of-messages)
-as an experiment, [commands](https://ferrixd.github.io/ferrixd/guide/bot-commands) and
-[steps](https://ferrixd.github.io/ferrixd/guide/bot-steps) of bots,
-[bots in channels](https://ferrixd.github.io/ferrixd/guide/channel-bots), servers only for
-people with an account, [link previews](https://ferrixd.github.io/ferrixd/guide/link-previews),
-bans that end by themselves, and [security fixes](CHANGELOG.md) for accounts.
+**Version 1.18.0** is the current release of the 1.x line, which has been
+stable since 1.0 (July 2026). 1.18 brings
+[logins checked by a central service](https://ferrixd.github.io/ferrixd/guide/accounts#central-login)
+(OAuth 2.0 or an LDAP directory),
+[plugins that are loaded and replaced without a restart](https://ferrixd.github.io/ferrixd/guide/plugins#without-a-restart),
+[logins by services behind a TS6 link](https://ferrixd.github.io/ferrixd/guide/federation#services-on-the-ts6-side),
+and a history that keeps what a message replies to.
 The 1.x line includes:
 
 - the IRC core with **41 negotiable IRCv3 capabilities**, server-side
@@ -178,7 +177,8 @@ to every device and linked server. Users can
 self-register with `REGISTER` (`draft/account-registration`), optionally
 confirmed by an e-mail code (`VERIFY`), and manage their account themselves
 (`ACCOUNT PASSWORD|CERT|EMAIL|DROP`, `ACCOUNT RESET` for a forgotten password). A server
-can be only for people with an account. Accounts are persisted in SQLite,
+can be only for people with an account, and a central service can check who gets in:
+tokens of an OAuth 2.0 provider (`OAUTHBEARER`), or passwords of an LDAP directory. Accounts are persisted in SQLite,
 synced across the network, and survive restarts and `REHASH`. With
 **multiclient**, several devices share one user — optionally always-on, like
 a bouncer — and account names can be reserved as nicks.
@@ -290,7 +290,8 @@ kick, set modes and topics, K-/G-line, `CONNECT`/`SQUIT`, call allowlisted
 HTTP APIs or run a bot pseudo-client with its own
 [commands](https://ferrixd.github.io/ferrixd/guide/bot-commands). Each call runs under a bounded *fuel*
 and memory budget, so a runaway plugin traps instead of wedging the server
-(a trapping plugin fails open). Plugins have no ambient authority — only the
+(a trapping plugin fails open). They can be loaded, replaced and unloaded while
+the server runs. Plugins have no ambient authority — only the
 host functions the operator grants. Manifests are checked at load, and network
 actions leave an audit trail. A plugin built for one 1.x release
 [works with every later one](https://ferrixd.github.io/ferrixd/reference/plugin-compatibility).
@@ -406,7 +407,7 @@ irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.17.1` (PowerShell: `... install v1.17.1`);
+`sh -s -- install --version v1.18.0` (PowerShell: `... install v1.18.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -470,7 +471,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/ferrixd/ferrixd:latest` (or a version tag such as
-`1.17.1`). Map `8443` as well when you enable the `[web]` listener.
+`1.18.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and
