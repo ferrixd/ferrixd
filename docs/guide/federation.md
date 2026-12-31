@@ -422,7 +422,9 @@ logged out; on your side the user stays logged in. Bans on accounts (`~a:`) are
 translated the same way; `~a:*` is for everybody with an account. Others with
 wildcards mean only the accounts of your network once they are on the TS6 side, and
 only those of the services if they were set there (`$a:al*`). One set there for
-yours (`$a:~al*`) is not taken over: ban the single accounts instead.
+yours (`$a:~al*`) is not taken over: ban the single accounts instead. In the same
+way, one of yours for the services that begins with a wildcard (`~a:*@services.example.org`)
+is not sent, as it would be for everybody there.
 
 | Question | Answer |
 | --- | --- |

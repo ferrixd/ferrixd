@@ -1293,9 +1293,12 @@ impl PluginHost {
         self.deliver(plugin, Hook::BotCommand, payload, None)
     }
 
-    /// Hand a plugin what a user wants of its bot's work.
-    pub fn on_bot_action(&self, plugin: &str, payload: &str) -> Outcome {
-        self.deliver(plugin, Hook::BotAction, payload, None)
+    /// Hand a plugin what a user wants of its bot's work, if it still is the
+    /// `instance` that does this work: a later one knows nothing of it.
+    pub fn on_bot_action(&self, plugin: &str, instance: u64, payload: &str) -> Outcome {
+        self.deliver_if(plugin, Hook::BotAction, payload, |state| {
+            state.instance == instance
+        })
     }
 
     /// Tell a plugin its bot connected or disconnected.
@@ -1359,6 +1362,26 @@ impl PluginHost {
     /// Run one hook on one named plugin. With `answered`, first release the
     /// slot of that HTTP request.
     fn deliver(&self, plugin: &str, hook: Hook, payload: &str, answered: Option<u32>) -> Outcome {
+        self.deliver_if(plugin, hook, payload, |state| {
+            if let Some(id) = answered {
+                if id < state.first_http_id {
+                    return false;
+                }
+                state.http_inflight = state.http_inflight.saturating_sub(1);
+            }
+            true
+        })
+    }
+
+    /// Run one hook on one named plugin, if it is `for_it`. It cannot be
+    /// replaced between the two.
+    fn deliver_if(
+        &self,
+        plugin: &str,
+        hook: Hook,
+        payload: &str,
+        for_it: impl FnOnce(&mut HostState) -> bool,
+    ) -> Outcome {
         let mut out = Outcome::default();
         let Some(slot) = self.slot(plugin) else {
             return out;
@@ -1367,12 +1390,8 @@ impl PluginHost {
         let Some(instance) = instance.as_mut() else {
             return out;
         };
-        if let Some(id) = answered {
-            let state = instance.store.data_mut();
-            if id < state.first_http_id {
-                return out;
-            }
-            state.http_inflight = state.http_inflight.saturating_sub(1);
+        if !for_it(instance.store.data_mut()) {
+            return out;
         }
         let (_, scratch) = instance.call(hook, payload, self.fuel, false);
         out.actions = scratch.actions;
