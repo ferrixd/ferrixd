@@ -419,8 +419,10 @@ logged in, with everything an ordinary login brings: numerics 900 and 901,
 services to become your user `alice`. For the services, one of your accounts is
 `~alice`. As they do not know it, Atheme has the TS6 servers show that user as
 logged out; on your side the user stays logged in. Bans on accounts (`~a:`) are
-translated the same way. One with wildcards is for the accounts of the side it was
-set on; `~a:*` is for everybody with an account.
+translated the same way; `~a:*` is for everybody with an account. Others with
+wildcards mean only the accounts of your network once they are on the TS6 side, and
+only those of the services if they were set there (`$a:al*`). One set there for
+yours (`$a:~al*`) is not taken over: ban the single accounts instead.
 
 | Question | Answer |
 | --- | --- |

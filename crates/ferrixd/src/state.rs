@@ -8357,6 +8357,12 @@ impl Server {
         let offered_before = self.offered_caps();
         // Aside first: hashing takes a while, and may fail.
         let seeds = AccountStore::new(self.info.casemapping);
+        let external = |name: &str| self.accounts.external_account(name).is_some();
+        let was_external: Vec<_> = config
+            .accounts
+            .iter()
+            .map(|account| (&account.name, external(&account.name)))
+            .collect();
         for account in &config.accounts {
             if let Some(hash) = &account.password_hash {
                 seeds.upsert_password(&account.name, hash.clone());
@@ -8386,6 +8392,13 @@ impl Server {
             self.accounts.reseed(seeds, stored);
             all_known
         };
+        // To the central login or back: what was issued to whoever logged in
+        // the other way.
+        for (account, was) in was_external {
+            if external(account) != was {
+                self.revoke_web_tokens_of(account, crate::account::AccountKey::default());
+            }
+        }
 
         self.opers.clear();
         {

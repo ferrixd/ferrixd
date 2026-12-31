@@ -1475,12 +1475,12 @@ impl Ts6In {
         match &mut self {
             Ts6In::Bmask { masks, .. } => {
                 for mask in masks {
-                    account_mask_here(mask, services);
+                    account_mask_here(mask, true, services);
                 }
             }
             Ts6In::Sjoin { flags, args, .. } | Ts6In::Tmode { flags, args, .. } => {
-                for mask in list_masks(flags, args, ts6_takes_arg) {
-                    account_mask_here(mask, services);
+                for (adding, mask) in list_masks(flags, args, ts6_takes_arg) {
+                    account_mask_here(mask, adding, services);
                 }
             }
             _ => {}
@@ -1500,44 +1500,50 @@ pub fn with_accounts_there(mut msg: LinkMessage, services: &[String]) -> LinkMes
     if let LinkMessage::Smode { flags, args, .. } = &mut msg
         && !services.is_empty()
     {
-        for mask in list_masks(flags, args, ferrix_takes_arg) {
+        for (_, mask) in list_masks(flags, args, ferrix_takes_arg) {
             account_mask_there(mask, services);
         }
     }
     msg
 }
 
-/// Those of the `args` of the modes `flags` that are masks of a list.
+/// Those of the `args` of the modes `flags` that are masks of a list, and
+/// whether each is added.
 fn list_masks<'a>(
     flags: &str,
     args: &'a mut [String],
     takes_arg: fn(bool, char) -> bool,
-) -> Vec<&'a mut String> {
+) -> Vec<(bool, &'a mut String)> {
     let mut letters = Vec::new();
     let mut adding = true;
     for c in flags.chars() {
         match c {
             '+' | '-' => adding = c == '+',
-            c if takes_arg(adding, c) => letters.push(c),
+            c if takes_arg(adding, c) => letters.push((adding, c)),
             _ => {}
         }
     }
     args.iter_mut()
         .zip(letters)
-        .filter(|(_, letter)| matches!(letter, 'b' | 'e' | 'I' | 'q'))
-        .map(|(arg, _)| arg)
+        .filter(|(_, (_, letter))| matches!(letter, 'b' | 'e' | 'I' | 'q'))
+        .map(|(arg, (adding, _))| (adding, arg))
         .collect()
 }
 
 /// `$a:<account>` as it is written there, with the account named as here. The
 /// name can have wildcards; `*` alone is everybody with an account.
-fn account_mask_here(mask: &mut String, services: &[String]) {
+///
+/// Wildcards for ours alone cannot be written here: `al*` is also for
+/// `alice@<services>`. So such a mask is not taken over, like those of a kind
+/// we do not have. It can be removed, as it may be one of ours.
+fn account_mask_here(mask: &mut String, adding: bool, services: &[String]) {
     let (Some(account), Some(first)) = (mask.strip_prefix("$a:"), services.first()) else {
         return;
     };
     // What follows a `$` is no part of it, see `mask_to_ferrix`.
     let account = account.split('$').next().unwrap_or(account);
     *mask = match account.strip_prefix('~') {
+        Some(ours) if adding && ours.contains(['*', '?']) => "$".to_owned(),
         Some(ours) => format!("$a:{ours}"),
         None if matches!(account, "" | "*") => return,
         None => format!("$a:{account}@{}", first.to_ascii_lowercase()),
@@ -1773,6 +1779,18 @@ mod tests {
             tmode("+b", &["$a:ali$#over"]).with_accounts_here(&services),
             tmode("+b", &["$a:ali@services.test"])
         );
+        // Wildcards for ours alone would match those of the services, too.
+        for letter in ['b', 'e', 'I', 'q'] {
+            let here = |sign: char| {
+                let modes = tmode(&format!("{sign}{letter}"), &["$a:~al*"]);
+                let Ts6In::Tmode { flags, args, .. } = modes.with_accounts_here(&services) else {
+                    unreachable!()
+                };
+                modes_to_ferrix(&flags, &args, &UidMapper::default()).1
+            };
+            assert!(here('+').is_empty());
+            assert!(here('-')[0].ends_with("~a:al*"));
+        }
         assert_eq!(
             tmode("+b", &["$a:ali"]).with_accounts_here(&[]),
             tmode("+b", &["$a:ali"])

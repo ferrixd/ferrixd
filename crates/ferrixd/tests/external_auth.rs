@@ -676,3 +676,32 @@ async fn an_account_of_the_configuration_can_be_a_central_one() {
     let got = carol.logged_in().await;
     assert!(got.contains(" Carol :You are now"), "{got}");
 }
+
+/// What was issued to whoever logged in the other way ends with the change, and
+/// only with that.
+#[tokio::test]
+async fn rehash_ends_upload_tokens_when_an_account_changes_hands() {
+    let world = World::new().await;
+    let set = |lines: &str| {
+        let oauth = &world.oauth;
+        world.configure(&format!("{oauth}[[accounts]]\nname = \"Carol\"\n{lines}"));
+    };
+    let tokens = &world.server.web_tokens;
+    let key = ferrixd::account::AccountKey::default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap())
+        .unwrap();
+    let (local, central) = ("fingerprints = [\"ab\"]\n", "external = true\n");
+    set(local);
+    let (token, _) = tokens.issue("carol", key, now).unwrap();
+    set(local);
+    assert!(tokens.check(&token).is_some());
+    set(central);
+    assert!(tokens.check(&token).is_none());
+    let (token, _) = tokens.issue("carol", key, now).unwrap();
+    set(central);
+    assert!(tokens.check(&token).is_some());
+    set(local);
+    assert!(tokens.check(&token).is_none());
+}
