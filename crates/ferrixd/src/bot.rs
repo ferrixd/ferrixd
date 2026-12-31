@@ -532,10 +532,7 @@ async fn bot_task(
                     };
                     match plugins.on_bot_command(plugin, call.instance, &call.payload) {
                         Some(outcome) => server.apply_plugin_actions(outcome.actions),
-                        None => refuse(&mut session, &call.from, &call.tags, &Refusal {
-                            code: "INVALID_COMMAND",
-                            text: "The bot's commands have just changed; try again".to_owned(),
-                        }),
+                        None => refuse_late(&mut session, &call.caller, &call.tags),
                     }
                 }
                 for payload in addressed_payloads(&bytes, &entry.nick(), &mut workflows) {
@@ -736,8 +733,8 @@ struct Called {
     instance: u64,
     /// The event for the plugin.
     payload: String,
-    /// The caller's nick, and the tags of an answer to them.
-    from: String,
+    /// The caller's UID, and the tags of an answer to them.
+    caller: String,
     tags: String,
 }
 
@@ -753,6 +750,23 @@ fn refuse(session: &mut Session, from: &str, tags: &str, refusal: &Refusal) {
             refusal.text
         ),
     );
+}
+
+/// Tell the `caller` of a command that it has changed since it was checked.
+/// The call may have waited for the new instance: the nick they had may be
+/// somebody else's by now, and they may be gone.
+fn refuse_late(session: &mut Session, caller: &str, tags: &str) {
+    if let Some(nick) = session.server.nick_of_uid(caller) {
+        refuse(
+            session,
+            &nick,
+            tags,
+            &Refusal {
+                code: "INVALID_COMMAND",
+                text: "The bot's commands have just changed; try again".to_owned(),
+            },
+        );
+    }
 }
 
 /// Look for `draft/bot-cmds` tags in a queue entry: answer who asks for the
@@ -853,7 +867,7 @@ fn calls(
                         "msgid": msgid,
                     })
                     .to_string(),
-                    from: from.clone(),
+                    caller: person.uid.clone(),
                     tags,
                 });
                 if let Some(msgid) = msgid {
@@ -1176,6 +1190,58 @@ mod tests {
         assert!(addressed_to_bot(b":bob!b@h PRIVMSG #help :unrelated", "helper").is_none());
         assert!(addressed_to_bot(b":helper!b@h PRIVMSG #help :helper echo", "helper").is_none());
         assert!(addressed_to_bot(b":irc.test NOTICE helper :hi", "helper").is_none());
+    }
+
+    /// Eve may have the nick by the time the call is refused.
+    #[tokio::test]
+    async fn a_late_refusal_is_for_who_called_not_for_who_has_the_nick() {
+        let server = Server::new(crate::state::ServerInfo {
+            name: "t".into(),
+            sid: "1AA".into(),
+            network: "n".into(),
+            description: "test server".into(),
+            icon: None,
+            version: "v".into(),
+            created: "c".into(),
+            casemapping: crate::casemap::CaseMapping::Ascii,
+            chantypes: "#".into(),
+            motd: vec![],
+            history_len: 10,
+            history_max_targets: 10,
+            max_channels: 10,
+            cloak_key: None,
+            sts: None,
+        });
+        let join = |id, nick: &str| {
+            let (entry, mailbox) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
+            {
+                let mut d = entry.data.lock();
+                d.nick = nick.to_owned();
+                d.registered = true;
+            }
+            assert!(server.claim_nick(nick, &entry));
+            let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+            let mut session = Session::new(server.clone(), entry, peer, None);
+            session.registered = true;
+            (session, mailbox)
+        };
+        let refused = |mailbox: &mut crate::state::MailboxRx| {
+            let mut notices = 0;
+            while let Ok(Outbound::Line(line)) = mailbox.try_recv() {
+                notices += usize::from(String::from_utf8_lossy(&line).contains(" NOTICE "));
+            }
+            notices
+        };
+        let (mut bot, _bot_mailbox) = join(1, "helper");
+        let (mut alice, mut alices) = join(2, "alice");
+        let caller = server.local_uid(2);
+        run(&mut alice, "NICK alicia");
+        let (_eve, mut eves) = join(3, "alice");
+        refuse_late(&mut bot, &caller, "");
+        assert_eq!((refused(&mut alices), refused(&mut eves)), (1, 0));
+        server.teardown_user(&alice.entry, "gone");
+        refuse_late(&mut bot, &caller, "");
+        assert_eq!((refused(&mut alices), refused(&mut eves)), (0, 0));
     }
 
     /// Nobody is asked for a nick here.
