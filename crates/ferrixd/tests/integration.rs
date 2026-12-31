@@ -5793,6 +5793,28 @@ fn last_step(got: &str) -> serde_json::Value {
     serde_json::from_slice(&json).unwrap()
 }
 
+/// A new instance of the plugin can start a workflow before its bot hears that
+/// there is one. The old one of the same name ends then.
+#[tokio::test]
+async fn the_workflow_of_a_new_instance_replaces_the_old_one() {
+    let ctx = test_context();
+    working_bot(&ctx, "#help", false).await;
+    let mut alice = client(&ctx, 9981, "alice", BOT_TOOLS, &["#help"]).await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    alice.expect(" TAGMSG #help").await;
+    let step = alice.expect(" TAGMSG #help").await;
+    assert_eq!(last_step(&step)["state"], "pending-approval", "{step}");
+    let report = r##"{"workflow":"w","state":"start","target":"#help"}"##;
+    let mut report = ferrixd::bottools::Report::parse(report).unwrap();
+    report.instance = u64::MAX;
+    let report = ferrixd::bot::BotCommand::Workflow(Box::new(report));
+    ctx.server.bots.send("steps", report);
+    let got = alice.expect(" TAGMSG #help").await;
+    assert_eq!(last_step(&got)["state"], "failed", "{got}");
+    let got = alice.expect(" TAGMSG #help").await;
+    assert_eq!(last_step(&got)["state"], "start", "{got}");
+}
+
 #[tokio::test]
 async fn a_plugin_s_bot_shows_its_steps_and_obeys_those_who_may() {
     let ctx = test_context();
@@ -5905,7 +5927,7 @@ async fn private_steps_go_to_the_same_user_under_another_nick() {
         reply_to: None,
         notice: false,
         context: None,
-        workflow: Some(("w".to_owned(), false)),
+        workflow: Some(("w".to_owned(), false, 0)),
     };
     ctx.server.bots.send("steps", say);
     tokio::time::sleep(Duration::from_millis(100)).await;

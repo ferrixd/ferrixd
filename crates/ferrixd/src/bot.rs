@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use ferrix_protocol::{Command, Message};
 use serde_json::json;
-use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -68,16 +67,16 @@ pub enum BotCommand {
         notice: bool,
         /// The channel a private message is about (`+draft/channel-context`).
         context: Option<String>,
-        /// The workflow this ends, and whether it failed.
-        workflow: Option<(String, bool)>,
+        /// The workflow this ends, whether it failed, and the instance of the
+        /// plugin that says so.
+        workflow: Option<(String, bool, u64)>,
     },
     /// Report a workflow or a step of one.
     Workflow(Box<Report>),
     /// The description of its commands is a new one.
     CommandsChanged,
-    /// The plugin was replaced by this instance, which knows nothing of the
-    /// workflows of those before.
-    Replaced(u64),
+    /// The plugin was replaced: time for [`replaced`], if nothing else comes.
+    Replaced,
     /// An operator of a channel wants it there, or no longer.
     Fetch {
         /// The channel; another one may have its name by then.
@@ -160,16 +159,9 @@ impl Bots {
             .is_some_and(|handle| handle.1.try_send(command).is_ok())
     }
 
-    /// Queue a command for `plugin`'s bot, and wait a while if its queue is
-    /// full. `false` if it has a bot that did not take it.
-    pub(crate) async fn deliver(&self, plugin: &str, command: BotCommand) -> bool {
-        let Some(bot) = self.handles.get(plugin).map(|handle| handle.1.clone()) else {
-            return true;
-        };
-        // (A bot that ends meanwhile takes everything along that it had.)
-        bot.send_timeout(command, STOPPING)
-            .await
-            .map_or_else(|err| matches!(err, SendTimeoutError::Closed(_)), |()| true)
+    /// The instance of `plugin` that counts, as far as its bot is concerned.
+    fn instance(&self, plugin: &str) -> u64 {
+        self.lists.get(plugin).map_or(0, |known| known.instance)
     }
 
     /// The `instance` of `plugin` describes its bot's commands. Its channels
@@ -598,7 +590,25 @@ fn note_channels(
     }
 }
 
+/// End the workflows that an instance of the plugin before `instance` started:
+/// it is gone, and its successor knows nothing of them.
+fn replaced(session: &mut Session, workflows: &mut Workflows, instance: u64) {
+    let server = session.server.clone();
+    for (target, value) in workflows.replaced(instance, &*server) {
+        run(
+            session,
+            &format!("@{}={value} TAGMSG {target}", bottools::TAG),
+        );
+    }
+}
+
 fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, command: BotCommand) {
+    let mut instance = session.server.bots.instance(plugin);
+    if let BotCommand::Workflow(report) = &command {
+        // The new instance can be faster than the news of it.
+        instance = instance.max(report.instance);
+    }
+    replaced(session, workflows, instance);
     match command {
         BotCommand::Join(channel) => run(session, &format!("JOIN {channel}")),
         BotCommand::Part(channel, reason) => run(session, &format!("PART {channel} :{reason}")),
@@ -615,8 +625,8 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
             let lines = split_lines(&text);
             let ends = workflow
                 .filter(|_| !lines.is_empty())
-                .and_then(|(id, failed)| {
-                    workflows.answered(&id, &target, failed, &*session.server)
+                .and_then(|(id, failed, instance)| {
+                    workflows.answered(&id, &target, failed, instance, &*session.server)
                 });
             let (target, mut first, mut lost) = match ends {
                 None => (target, None, None),
@@ -672,15 +682,8 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
             asker,
             bring,
         } => crate::botlist::fetch(session, plugin, &channel, &asker, bring),
-        BotCommand::Replaced(instance) => {
-            let server = session.server.clone();
-            for (target, value) in workflows.replaced(instance, &*server) {
-                run(
-                    session,
-                    &format!("@{}={value} TAGMSG {target}", bottools::TAG),
-                );
-            }
-        }
+        // (See above.)
+        BotCommand::Replaced => {}
         BotCommand::CommandsChanged => {
             session.server.bot_lists.touch();
             let channels = session.entry.data.lock().channels.clone();

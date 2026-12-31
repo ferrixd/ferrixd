@@ -554,21 +554,21 @@ impl Workflows {
         Ok(live.send(live.step(report, number)))
     }
 
-    /// The bot's answer ends the workflow `id` in `target`. `None` if there is
+    /// The bot's answer ends the workflow `id` in `target` that the same
+    /// `instance` of the plugin started. `None` if there is
     /// no such workflow, and `target` is a channel.
     pub fn answered(
         &mut self,
         id: &str,
         target: &str,
         failed: bool,
+        instance: u64,
         people: &dyn People,
     ) -> Option<Answer> {
         self.follow(people);
-        let Some(at) = self
-            .live
-            .iter()
-            .position(|w| w.id == id && w.given.eq_ignore_ascii_case(target))
-        else {
+        let Some(at) = self.live.iter().position(|w| {
+            w.id == id && w.instance == instance && w.given.eq_ignore_ascii_case(target)
+        }) else {
             let before = self
                 .ended
                 .iter()
@@ -609,6 +609,9 @@ impl Workflows {
 
     /// The plugin was replaced by `instance`: end what those before started.
     pub fn replaced(&mut self, instance: u64, people: &dyn People) -> Vec<(String, String)> {
+        if instance <= self.instance {
+            return Vec::new();
+        }
         self.instance = instance;
         self.end_if(people, |w| w.instance < instance)
     }
@@ -888,6 +891,11 @@ mod tests {
         assert_eq!(all.live.len(), 1);
         assert!(start(&mut all, "late", 4).is_err());
         start(&mut all, "next", 5).unwrap();
+        // The same ID again is another workflow: the old answer does not end it.
+        start(&mut all, "old", 5).unwrap();
+        let mut answer = |instance| all.answered("old", "#c", false, instance, &NOBODY);
+        assert!(matches!(answer(4), Some(Answer::Late(_))));
+        assert!(matches!(answer(5), Some(Answer::Ends { .. })));
     }
 
     fn signal(json: &Value) -> Option<Signal> {
@@ -1056,8 +1064,8 @@ mod tests {
         assert_eq!(ended[0].0, "#c");
         assert_eq!(decode(&ended[0].1)["state"], "failed");
         let late = Answer::Late("#c".to_owned());
-        assert_eq!(all.answered("w", "#c", false, &NOBODY), Some(late));
-        assert_eq!(all.answered("never", "#c", false, &NOBODY), None);
+        assert_eq!(all.answered("w", "#c", false, 0, &NOBODY), Some(late));
+        assert_eq!(all.answered("never", "#c", false, 0, &NOBODY), None);
     }
 
     #[test]
@@ -1081,28 +1089,35 @@ mod tests {
         let mut all = begin(&swapped);
         assert_eq!(send(&mut all, running, &swapped), to("al"));
         // The plugin goes on using the name it was told.
-        let Some(Answer::Ends { target, .. }) = all.answered("w", "alice", false, &swapped) else {
+        let Some(Answer::Ends { target, .. }) = all.answered("w", "alice", false, 0, &swapped)
+        else {
             unreachable!()
         };
         assert_eq!(target, "al");
 
         let mut all = begin(&swapped);
         assert_eq!(send(&mut all, running, &gone).unwrap().1, 0);
-        assert_eq!(all.answered("w", "alice", false, &gone), Some(Answer::Gone));
+        assert_eq!(
+            all.answered("w", "alice", false, 0, &gone),
+            Some(Answer::Gone)
+        );
         let mut all = begin(&swapped);
         assert_eq!(all.expire(Instant::now() + IDLE, &gone), []);
         // A late answer goes to nobody else, either, however it ended.
-        assert_eq!(all.answered("w", "alice", false, &gone), Some(Answer::Gone));
+        assert_eq!(
+            all.answered("w", "alice", false, 0, &gone),
+            Some(Answer::Gone)
+        );
         let late = Some(Answer::Late("al".to_owned()));
-        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        assert_eq!(all.answered("w", "alice", false, 0, &swapped), late);
         let mut all = begin(&swapped);
         let done = r#"{"workflow":"w","state":"complete"}"#;
         assert_eq!(send(&mut all, done, &swapped), to("al"));
-        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        assert_eq!(all.answered("w", "alice", false, 0, &swapped), late);
         let mut all = begin(&swapped);
-        all.answered("w", "alice", false, &swapped);
-        assert_eq!(all.answered("w", "alice", false, &swapped), late);
-        let unknown = all.answered("x", "alice", false, &swapped);
+        all.answered("w", "alice", false, 0, &swapped);
+        assert_eq!(all.answered("w", "alice", false, 0, &swapped), late);
+        let unknown = all.answered("x", "alice", false, 0, &swapped);
         assert_eq!(unknown, Some(Answer::Gone));
         // Nor that of a workflow for which there was no room.
         let mut all = Workflows::default();
@@ -1112,7 +1127,7 @@ mod tests {
             send(&mut all, &other, &swapped).unwrap();
         }
         assert!(send(&mut all, start, &swapped).is_err());
-        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        assert_eq!(all.answered("w", "alice", false, 0, &swapped), late);
 
         // Without a message that started it, for who has the nick then.
         let mut all = Workflows::default();

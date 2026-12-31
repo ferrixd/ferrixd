@@ -583,10 +583,7 @@ routes work:
   They ignore what they do not know. Before 1.18, that is the mark of an account that
   belongs to the [central login](/guide/accounts#central-login): nobody can log in to it,
   or, if it was handed over, its old password, certificates, passkeys and login tokens
-  count again. If such an account is changed there, the mark is lost, also for 1.18. So
-  note the accounts with `"external": true` in `ferrixd ctl accounts` before you roll
-  back, and after the return run `ferrixd ctl account external <name> on` for those that
-  no longer have it. Before 1.17, it is also the modes `+M` and `+c`, the
+  count again. What to do then is [below](#rolling-back-with-a-central-login). Before 1.17, it is also the modes `+M` and `+c`, the
   bots that belong to a registered channel, and the end of a ban (`~t:`): such an entry
   matches nobody there. Before 1.16, stored bans, and the ban and access lists of registered
   channels, have no effect either. Bans in the configuration do.
@@ -604,6 +601,21 @@ routes work:
 
 Releases before 1.9.1 are not tested against newer databases. Restore the
 backup instead of trying.
+
+#### Rolling back with a central login
+
+Versions before 1.18 do not know the [central login](/guide/accounts#central-login).
+
+- **Accounts in the configuration** with `external = true` do not exist there once you
+  have removed that line, so somebody else could register the name and get the channels
+  of the account. So replace the line with a `password_hash` of a long random password
+  that nobody knows, before you start the old version. Undo that after the return.
+- **Accounts that are changed there lose the mark**, also for 1.18. Before you roll
+  back, note those with `external=true` in `ferrixd ctl accounts`. After the return, do
+  this for each that no longer has it, before you let people in again:
+  `ferrixd ctl account external <name> on`.
+- **Who has logged in meanwhile stays connected.** `ferrixd ctl clients` shows the
+  account of each session; end those with `ferrixd ctl kill <nick>`.
 
 ### Graceful drain
 

@@ -92,10 +92,8 @@ async fn reload(server: &Arc<Server>, name: &str) -> Result<Value, String> {
     server.bots.retire(name, plugin.instance);
     let wanted = host(server)?.bot_config(name);
     if server.bots.config(name) == wanted {
-        let replaced = BotCommand::Replaced(plugin.instance);
-        if !server.bots.deliver(name, replaced).await {
-            warn!(plugin = %name, "the bot is busy: steps of the old module end later");
-        }
+        // (If its queue is full, the next command in there does the same.)
+        server.bots.send(name, BotCommand::Replaced);
         // The new instance has not heard yet that its bot is there.
         if let Some(nick) = server.bots.nick(server, name) {
             crate::bot::tell(server, name, &nick, None);

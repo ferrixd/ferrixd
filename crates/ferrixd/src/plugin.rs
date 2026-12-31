@@ -263,8 +263,9 @@ pub enum Action {
         notice: bool,
         /// The channel a private message is about, if any.
         context: Option<String>,
-        /// The workflow this answer ends, and whether it failed.
-        workflow: Option<(String, bool)>,
+        /// The workflow this answer ends, whether it failed, and the instance
+        /// of the plugin that says so.
+        workflow: Option<(String, bool, u64)>,
     },
     /// Report the progress of the plugin's bot. Requires `bot`.
     BotWorkflow {
@@ -3124,7 +3125,7 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                         .map(str::to_owned),
                     workflow: value["workflow"].as_str().map(|id| {
                         let failed = value["failed"].as_bool().unwrap_or(false);
-                        (id.to_owned(), failed)
+                        (id.to_owned(), failed, state.instance)
                     }),
                 });
                 0
