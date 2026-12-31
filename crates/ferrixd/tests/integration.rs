@@ -5782,6 +5782,17 @@ async fn working_bot(ctx: &ConnContext, place: &str, strict: bool) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// Which instance the plugin of [`working_bot`] is: it is in what it reports.
+fn working_instance(ctx: &ConnContext) -> u64 {
+    let plugins = ctx.server.plugins().unwrap();
+    let asked = plugins.on_bot_message("steps", r#"{"msgid":"none"}"#);
+    let mut reports = asked.actions.iter().filter_map(|action| match action {
+        ferrixd::plugin::Action::BotWorkflow { report, .. } => Some(report.instance),
+        _ => None,
+    });
+    reports.next().unwrap()
+}
+
 /// The last value of `+draft/bot-tools` in `got`.
 fn last_step(got: &str) -> serde_json::Value {
     use base64::Engine;
@@ -5813,6 +5824,21 @@ async fn the_workflow_of_a_new_instance_replaces_the_old_one() {
     assert_eq!(last_step(&got)["state"], "failed", "{got}");
     let got = alice.expect(" TAGMSG #help").await;
     assert_eq!(last_step(&got)["state"], "start", "{got}");
+}
+
+/// What a user wants of a workflow goes to the instance that does the work, not
+/// to one that knows nothing of it.
+#[tokio::test]
+async fn a_signal_is_for_the_instance_that_does_the_work() {
+    let ctx = test_context();
+    working_bot(&ctx, "#help", false).await;
+    let instance = working_instance(&ctx);
+    let plugins = ctx.server.plugins().unwrap();
+    let cancel = r#"{"account":null,"action":"cancel"}"#;
+    let heard = |of| plugins.on_bot_action("steps", of, cancel).actions.len();
+    assert!(heard(instance) > 0);
+    assert_eq!(heard(instance - 1), 0);
+    assert_eq!(heard(instance + 1), 0);
 }
 
 #[tokio::test]
@@ -5914,6 +5940,21 @@ async fn private_steps_go_to_the_same_user_under_another_nick() {
 
     // Gone for good: neither the steps nor the answer go to somebody else.
     let mut eve2 = client(&ctx, 9991, "bob", BOT_TOOLS, &[]).await;
+    let instance = working_instance(&ctx);
+    let say = || ferrixd::bot::BotCommand::Say {
+        target: "alice".to_owned(),
+        text: "secret".to_owned(),
+        reply_to: None,
+        notice: false,
+        context: None,
+        workflow: Some(("w".to_owned(), false, instance)),
+    };
+    eve.send("PRIVMSG helper :do it").await;
+    eve.expect(" TAGMSG alice").await;
+    eve.expect(" TAGMSG alice").await;
+    ctx.server.bots.send("steps", say());
+    let got = eve.expect(" PRIVMSG alice :secret").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
     eve.send("PRIVMSG helper :do it").await;
     eve.expect(" TAGMSG alice").await;
     eve.expect(" TAGMSG alice").await;
@@ -5921,15 +5962,7 @@ async fn private_steps_go_to_the_same_user_under_another_nick() {
     eve.expect("ERROR").await;
     eve2.send("NICK alice").await;
     eve2.expect("NICK :alice").await;
-    let say = ferrixd::bot::BotCommand::Say {
-        target: "alice".to_owned(),
-        text: "secret".to_owned(),
-        reply_to: None,
-        notice: false,
-        context: None,
-        workflow: Some(("w".to_owned(), false, 0)),
-    };
-    ctx.server.bots.send("steps", say);
+    ctx.server.bots.send("steps", say());
     tokio::time::sleep(Duration::from_millis(100)).await;
     let got = eve2.sync().await;
     assert!(

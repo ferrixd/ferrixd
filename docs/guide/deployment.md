@@ -610,6 +610,10 @@ Versions before 1.18 do not know the [central login](/guide/accounts#central-log
   have removed that line, so somebody else could register the name and get the channels
   of the account. So replace the line with a `password_hash` of a long random password
   that nobody knows, before you start the old version. Undo that after the return.
+- **Accounts that were handed over** open with their old password, certificates, passkeys
+  and login tokens again, as long as the old version runs. If somebody could still have
+  these who must not get in, keep clients and linked servers away from the old version
+  (`ferrixd ctl` works without them).
 - **Accounts that are changed there lose the mark**, also for 1.18. Before you roll
   back, note those with `external=true` in `ferrixd ctl accounts`. After the return, do
   this for each that no longer has it, before you let people in again:

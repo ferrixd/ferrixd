@@ -331,6 +331,7 @@ impl Place {
 #[derive(Debug)]
 struct Ended {
     id: String,
+    instance: u64,
     given: String,
     place: Place,
 }
@@ -446,12 +447,13 @@ impl Workflows {
     }
 
     /// Remember whom the workflow was for.
-    fn ended(&mut self, id: &str, given: &str, place: &Place) {
+    fn ended(&mut self, id: &str, instance: u64, given: &str, place: &Place) {
         if self.ended.len() >= MAX_ASKED {
             self.ended.pop_front();
         }
         self.ended.push_back(Ended {
             id: id.to_owned(),
+            instance,
             given: given.to_owned(),
             place: place.clone(),
         });
@@ -490,7 +492,7 @@ impl Workflows {
             let asker = asker.map(|a| a.person.clone());
             if self.live.len() >= MAX_LIVE {
                 // The answer can come without the steps.
-                self.ended(&report.workflow, &given, &place);
+                self.ended(&report.workflow, report.instance, &given, &place);
                 return Err("too many workflows at the same time");
             }
             let live = Live {
@@ -531,7 +533,7 @@ impl Workflows {
                 State::Complete | State::Failed | State::Cancelled
             ) {
                 let live = self.live.swap_remove(at);
-                self.ended(&live.id, &live.given, &live.place);
+                self.ended(&live.id, live.instance, &live.given, &live.place);
                 return Ok(live.send(vec![Out::One(live.end(report.state))]));
             }
             live.count()?;
@@ -569,11 +571,9 @@ impl Workflows {
         let Some(at) = self.live.iter().position(|w| {
             w.id == id && w.instance == instance && w.given.eq_ignore_ascii_case(target)
         }) else {
-            let before = self
-                .ended
-                .iter()
-                .rev()
-                .find(|w| w.id == id && w.given.eq_ignore_ascii_case(target));
+            let before = self.ended.iter().rev().find(|w| {
+                w.id == id && w.instance == instance && w.given.eq_ignore_ascii_case(target)
+            });
             return match before {
                 Some(w) => Some(
                     w.place
@@ -591,7 +591,7 @@ impl Workflows {
             State::Complete
         };
         let live = self.live.swap_remove(at);
-        self.ended(&live.id, &live.given, &live.place);
+        self.ended(&live.id, live.instance, &live.given, &live.place);
         if live.gone {
             return Some(Answer::Gone);
         }
@@ -626,7 +626,7 @@ impl Workflows {
         self.live = live;
         let old: Vec<Live> = old;
         for live in &old {
-            self.ended(&live.id, &live.given, &live.place);
+            self.ended(&live.id, live.instance, &live.given, &live.place);
         }
         old.into_iter()
             .filter(|w| !w.gone)
@@ -662,14 +662,15 @@ impl Workflows {
     }
 
     /// What the plugin gets of `signal`, if `person` may send it: the one who
-    /// asked, and an operator of the channel for all but `input`.
+    /// asked, and an operator of the channel for all but `input`. With the
+    /// instance of the plugin it is for.
     pub fn signal(
         &mut self,
         signal: &Signal,
         nick: &str,
         person: &Person,
         operator: bool,
-    ) -> Option<Value> {
+    ) -> Option<(u64, Value)> {
         let (live, step) = self.find(signal)?;
         let asked = live.asker.as_ref().is_some_and(|a| a.is(person));
         if !asked && (signal.action == Verb::Input || !operator) {
@@ -690,7 +691,7 @@ impl Workflows {
         if matches!(signal.action, Verb::Cancel | Verb::Reject) {
             live.cancelled_by = Some(nick.to_owned());
         }
-        Some(json!({
+        let event = json!({
             "source": nick,
             "account": person.account,
             "operator": operator,
@@ -699,7 +700,8 @@ impl Workflows {
             "workflow": live.id,
             "step": step,
             "content": signal.content,
-        }))
+        });
+        Some((live.instance, event))
     }
 }
 
@@ -893,9 +895,12 @@ mod tests {
         start(&mut all, "next", 5).unwrap();
         // The same ID again is another workflow: the old answer does not end it.
         start(&mut all, "old", 5).unwrap();
-        let mut answer = |instance| all.answered("old", "#c", false, instance, &NOBODY);
-        assert!(matches!(answer(4), Some(Answer::Late(_))));
-        assert!(matches!(answer(5), Some(Answer::Ends { .. })));
+        let mut answer = |id, instance| all.answered(id, "#c", false, instance, &NOBODY);
+        assert!(matches!(answer("old", 4), Some(Answer::Late(_))));
+        assert!(matches!(answer("old", 5), Some(Answer::Ends { .. })));
+        // Nor is it taken for one to a workflow that is over.
+        assert_eq!(answer("old", 3), None);
+        assert!(matches!(answer("old", 5), Some(Answer::Late(_))));
     }
 
     fn signal(json: &Value) -> Option<Signal> {
@@ -943,13 +948,13 @@ mod tests {
         assert_eq!(all.place(&cancel, &NOBODY), Some("#c"));
         assert_eq!(all.signal(&cancel, "bob", &bob, false), None);
         assert_eq!(all.signal(&input, "bob", &bob, true), None);
-        let event = all.signal(&cancel, "bob", &bob, true).unwrap();
+        let (_, event) = all.signal(&cancel, "bob", &bob, true).unwrap();
         assert_eq!(event["workflow"], "w");
         assert_eq!(event["operator"], true);
         // The same account on another connection is the same person.
         let again = person("9", Some("alice"));
         assert_eq!(
-            all.signal(&input, "alice2", &again, false).unwrap()["content"],
+            all.signal(&input, "alice2", &again, false).unwrap().1["content"],
             "go"
         );
         // The bot need not know who cancelled it.
@@ -972,7 +977,7 @@ mod tests {
         let yes = signal(&json!({"msg":"action","action":"approve","target":"W1.1"})).unwrap();
         assert!(all.signal(&yes, "alice", &alice, false).is_none());
         send(&mut all, wait).unwrap();
-        let event = all.signal(&yes, "alice", &alice, false).unwrap();
+        let (_, event) = all.signal(&yes, "alice", &alice, false).unwrap();
         assert_eq!(
             (&event["action"], &event["step"]),
             (&json!("approve"), &json!("s"))

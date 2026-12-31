@@ -513,9 +513,9 @@ async fn bot_task(
                 let bytes = match line {
                     Outbound::Line(bytes) | Outbound::Close(bytes) => bytes,
                 };
-                for payload in signals(&session, &mut workflows, &bytes) {
+                for (instance, payload) in signals(&session, &mut workflows, &bytes) {
                     if let Some(plugins) = server.plugins() {
-                        let outcome = plugins.on_bot_action(plugin, &payload);
+                        let outcome = plugins.on_bot_action(plugin, instance, &payload);
                         server.apply_plugin_actions(outcome.actions);
                     }
                 }
@@ -908,8 +908,9 @@ fn sender(message: &Message<'_>) -> Option<Person> {
 }
 
 /// Look for signals to this bot in a queue entry: events for the plugin of
-/// those that are allowed. The others get no answer.
-fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<String> {
+/// those that are allowed, each with the instance it is for. The others get no
+/// answer.
+fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<(u64, String)> {
     let server = &session.server;
     let nick = session.entry.nick();
     let mut events = Vec::new();
@@ -948,8 +949,8 @@ fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<St
         let Some(from) = server.nick_of_uid(&person.uid) else {
             continue;
         };
-        if let Some(event) = workflows.signal(&signal, &from, &person, operator) {
-            events.push(event.to_string());
+        if let Some((instance, event)) = workflows.signal(&signal, &from, &person, operator) {
+            events.push((instance, event.to_string()));
         }
     }
     events

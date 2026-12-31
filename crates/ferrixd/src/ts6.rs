@@ -1500,8 +1500,8 @@ pub fn with_accounts_there(mut msg: LinkMessage, services: &[String]) -> LinkMes
     if let LinkMessage::Smode { flags, args, .. } = &mut msg
         && !services.is_empty()
     {
-        for (_, mask) in list_masks(flags, args, ferrix_takes_arg) {
-            account_mask_there(mask, services);
+        for (adding, mask) in list_masks(flags, args, ferrix_takes_arg) {
+            account_mask_there(mask, adding, services);
         }
     }
     msg
@@ -1552,7 +1552,10 @@ fn account_mask_here(mask: &mut String, adding: bool, services: &[String]) {
 
 /// The inverse, for `~a:<account>` as we write it, also in a mute or with an
 /// end.
-fn account_mask_there(mask: &mut String, services: &[String]) {
+///
+/// A mask for accounts of the services that would match ours there, too, as
+/// `*@<services>`, is not sent: an exception would let everybody in.
+fn account_mask_there(mask: &mut String, adding: bool, services: &[String]) {
     let inner = crate::timedban::mask(mask);
     let inner = inner.strip_prefix(MUTE_PREFIX).unwrap_or(inner);
     let Some(account) = inner
@@ -1562,6 +1565,13 @@ fn account_mask_there(mask: &mut String, services: &[String]) {
         return;
     };
     let there = account_there(account, services);
+    let theirs = !there.ends_with(account);
+    let everybody = there == "*" || there.starts_with('~');
+    // (One like `$a:*x` can be from there, and then be removed from here.)
+    if theirs && (everybody || adding && there.starts_with(['*', '?', '$'])) {
+        mask.clear();
+        return;
+    }
     mask.truncate(mask.len() - account.len());
     mask.push_str(&there);
 }
@@ -1810,11 +1820,40 @@ mod tests {
                 "~t:2027-01-31T18:00:00Z:~m:~a:~ali",
             ),
             ("*!*@h", "*!*@h"),
+            ("~a:al*@services.test", "~a:al*"),
+            // These would match ours, too.
+            ("~a:*@services.test", ""),
+            ("~a:?l*@services.test", ""),
+            ("~a:~al*@services.test", ""),
+            ("~m:~a:*@services.test", ""),
         ] {
             let mut mask = ours.to_owned();
-            account_mask_there(&mut mask, &services);
+            account_mask_there(&mut mask, true, &services);
             assert_eq!(mask, theirs);
         }
+        // To remove one must not remove what is for everybody there.
+        for (ours, theirs) in [
+            ("~a:*@services.test", ""),
+            ("~a:~al*@services.test", ""),
+            ("~a:*ice@services.test", "~a:*ice"),
+        ] {
+            let mut mask = ours.to_owned();
+            account_mask_there(&mut mask, false, &services);
+            assert_eq!(mask, theirs);
+        }
+        let everybody = LinkMessage::Smode {
+            source: "1AA".into(),
+            ts: 1,
+            channel: "#c".into(),
+            flags: "+Ie".into(),
+            args: vec!["~a:*@services.test".into(), "~a:al*@services.test".into()],
+        };
+        let LinkMessage::Smode { flags, args, .. } = with_accounts_there(everybody, &services)
+        else {
+            unreachable!()
+        };
+        let sent = modes_to_ts6(&flags, &args, &mut UidMapper::default());
+        assert_eq!(sent, [(true, 'e', Some("$a:al*".to_owned()))]);
     }
 
     #[test]
