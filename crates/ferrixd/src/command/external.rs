@@ -211,6 +211,11 @@ impl Session {
                 "The account of this name does not belong to the central login; ask an operator",
             );
         };
+        // With `casemapping = "rfc1459"`, `a[b` and `a{b` are one name here, but
+        // two people there.
+        if !name.eq_ignore_ascii_case(&account) {
+            return refuse(self, "The account of this name belongs to somebody else");
+        }
         self.sasl_success(&account, key, || {
             accounts
                 .external_account(&account)
