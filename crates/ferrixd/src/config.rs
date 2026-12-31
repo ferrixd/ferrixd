@@ -3042,7 +3042,15 @@ impl Config {
                 self.server.sid
             ));
         }
+        let external = &self.external_auth;
+        let central = external.oauth.is_some() || external.ldap.is_some();
         for account in &self.accounts {
+            if account.external && !central {
+                out.push(format!(
+                    "[[accounts]] {}: nobody can log in, there is neither [external_auth.oauth] nor [external_auth.ldap]",
+                    account.name
+                ));
+            }
             if !account.can_log_in() {
                 out.push(format!(
                     "[[accounts]] {}: nobody can log in, it has no password, scram or fingerprints",
@@ -3058,14 +3066,15 @@ impl Config {
                 oauth.client_secret_env
             ));
         }
-        let external = &self.external_auth;
-        let creates =
-            external.create_accounts && (external.oauth.is_some() || external.ldap.is_some());
+        let creates = external.create_accounts && central;
         let registration = &self.account_registration;
         if registration.required
             && !registration.before_connect
             && !creates
-            && !self.accounts.iter().any(AccountConfig::can_log_in)
+            && !self
+                .accounts
+                .iter()
+                .any(|a| a.can_log_in() && (central || !a.external))
         {
             out.push(
                 "[account_registration] required = true with before_connect = false: nobody can \
@@ -3473,7 +3482,13 @@ mod tests {
         let config = parse(ldap).unwrap();
         assert!(!config.external_auth.create_accounts);
         assert!(parse("").unwrap().external_auth.ldap.is_none());
-        assert!(parse("[[accounts]]\nname = \"a\"\nexternal = true\n").is_ok());
+        let account = "[[accounts]]\nname = \"a\"\nexternal = true\n";
+        let warned = |extra: &str| {
+            let warnings = parse(extra).unwrap().warnings();
+            warnings.iter().any(|w| w.contains("nobody can log in"))
+        };
+        assert!(warned(account));
+        assert!(!warned(&format!("{account}{ldap}")));
         for bad in [
             &ldap.replace("ldaps", "ldap"),
             &format!("[external_auth]\ntimeout_secs = 0\n{ldap}"),

@@ -1535,7 +1535,8 @@ fn list_masks<'a>(
 ///
 /// Wildcards for ours alone cannot be written here: `al*` is also for
 /// `alice@<services>`. So such a mask is not taken over, like those of a kind
-/// we do not have. It can be removed, as it may be one of ours.
+/// we do not have. It can be removed, as it may be one of ours. But `*` is none
+/// of these: here that is everybody with an account.
 fn account_mask_here(mask: &mut String, adding: bool, services: &[String]) {
     let (Some(account), Some(first)) = (mask.strip_prefix("$a:"), services.first()) else {
         return;
@@ -1543,6 +1544,7 @@ fn account_mask_here(mask: &mut String, adding: bool, services: &[String]) {
     // What follows a `$` is no part of it, see `mask_to_ferrix`.
     let account = account.split('$').next().unwrap_or(account);
     *mask = match account.strip_prefix('~') {
+        Some("*") => "$".to_owned(),
         Some(ours) if adding && ours.contains(['*', '?']) => "$".to_owned(),
         Some(ours) => format!("$a:{ours}"),
         None if matches!(account, "" | "*") => return,
@@ -1791,15 +1793,18 @@ mod tests {
         );
         // Wildcards for ours alone would match those of the services, too.
         for letter in ['b', 'e', 'I', 'q'] {
-            let here = |sign: char| {
-                let modes = tmode(&format!("{sign}{letter}"), &["$a:~al*"]);
+            let here = |sign: char, mask: &str| {
+                let modes = tmode(&format!("{sign}{letter}"), &[mask]);
                 let Ts6In::Tmode { flags, args, .. } = modes.with_accounts_here(&services) else {
                     unreachable!()
                 };
                 modes_to_ferrix(&flags, &args, &UidMapper::default()).1
             };
-            assert!(here('+').is_empty());
-            assert!(here('-')[0].ends_with("~a:al*"));
+            assert!(here('+', "$a:~al*").is_empty());
+            assert!(here('-', "$a:~al*")[0].ends_with("~a:al*"));
+            // All of ours are not everybody with an account.
+            assert!(here('+', "$a:~*").is_empty());
+            assert!(here('-', "$a:~*").is_empty());
         }
         assert_eq!(
             tmode("+b", &["$a:ali"]).with_accounts_here(&[]),

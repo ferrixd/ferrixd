@@ -515,8 +515,8 @@ The name in the central login is the name of the account: the claim
 directory accepted. It has to be a valid nick in ASCII.
 
 ::: warning Names must be unique and stay with one person
-Whoever has the name has the account. Do not use a claim that people can change
-themselves, and do not give a name to somebody else while the account exists.
+Whoever has the name has the account. `Alice` and `alice` are one name here. Do not
+use a claim that people can change themselves, and do not give a name to somebody else while the account exists.
 :::
 
 An account belongs either to the central login or to this network, never to

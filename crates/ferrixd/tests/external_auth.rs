@@ -146,6 +146,10 @@ async fn directory(mut stream: TlsStream<TcpStream>, binds: Arc<Mutex<Vec<(Strin
 
 impl World {
     async fn new() -> Self {
+        Self::with(CaseMapping::Ascii).await
+    }
+
+    async fn with(casemapping: CaseMapping) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let made = ferrixd::tls::generate_self_signed_pem(&["localhost".to_owned()]).unwrap();
         let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
@@ -175,7 +179,7 @@ impl World {
             icon: None,
             version: "ferrixd-test".to_owned(),
             created: "2026-12-22 00:00:00 UTC".to_owned(),
-            casemapping: CaseMapping::Ascii,
+            casemapping,
             chantypes: "#&".to_owned(),
             motd: Vec::new(),
             history_len: 100,
@@ -444,6 +448,23 @@ async fn the_directory_checks_passwords_of_accounts_without_one_here() {
     let binds = world.binds.lock().unwrap();
     assert!(binds.iter().all(|(_, password)| !password.is_empty()));
     assert_eq!(binds.len(), 2, "{:?}", binds.iter().map(|b| &b.0));
+}
+
+/// With `casemapping = "rfc1459"`, `[` and `{` are one letter in a name here, but
+/// not in the directory.
+#[tokio::test]
+async fn names_that_are_equal_only_here_are_two_people() {
+    let world = World::with(CaseMapping::Rfc1459).await;
+    world.configure(&world.everything());
+    let mut first = world.begin("PLAIN").await;
+    first.plain("a[b", pw("directory")).await;
+    first.logged_in().await;
+    let mut other = world.begin("PLAIN").await;
+    other.plain("a{b", pw("directory")).await;
+    other.expect(" 904 ").await;
+    let mut again = world.begin("PLAIN").await;
+    again.plain("A[B", pw("directory")).await;
+    again.logged_in().await;
 }
 
 /// An account that was registered here is its owner's: whoever has the same
