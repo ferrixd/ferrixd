@@ -4382,6 +4382,29 @@ async fn weather_bot_on(ctx: &ConnContext, list: &str, offered_in: &[&str]) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// A call is checked against what the plugin described. If the plugin is
+/// replaced before the call arrives, the new one may allow others to call it.
+#[tokio::test]
+async fn a_call_checked_for_an_earlier_instance_does_not_reach_the_plugin() {
+    let ctx = test_context();
+    // (It describes nothing itself: this is no list.)
+    weather_bot_on(&ctx, "{}", &[]).await;
+    let mut alice = client(&ctx, 9969, "alice", BOT_CMDS, &["#help"]).await;
+    let call = b64(r#"{"name":"weather","options":{"city":"Berlin"}}"#);
+    for (instance, answer) in [(0, "bot-cmd-error=INVALID_COMMAND"), (LATEST, "sunny")] {
+        let list = ferrixd::botcmds::List::parse(WEATHER).unwrap();
+        ctx.server.bots.describe("weather", instance, list);
+        alice
+            .send(&format!("@+draft/bot-cmd={call} TAGMSG #help"))
+            .await;
+        let got = alice.expect(answer).await;
+        if instance == 0 {
+            assert!(got.contains("have just changed"), "{got}");
+            assert!(!alice.sync().await.contains("sunny"));
+        }
+    }
+}
+
 /// The place to do that is `ferrix_on_load`, before there is a server.
 #[test]
 fn a_plugin_describes_its_bot_s_commands_while_it_is_loaded() {

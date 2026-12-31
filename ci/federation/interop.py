@@ -493,6 +493,20 @@ def run_services(new: str, solanum: str, atheme: str, workdir: Path) -> dict:
         own.wait(lambda t, s, c, p: c == "NOTICE" and s.startswith("NickServ!"), "NickServ's answer")
         sync(own)
         require(account(0, "own") == net.ACCOUNT[0], account(0, "own"))
+        # An exception for it lets in nobody of theirs. For solanum, `^` is the
+        # upper case of `~`, so a mark in front could be somebody's name.
+        thief = n.client(2, f"^{net.ACCOUNT[0]}")
+        # (One of the two: Atheme may know the account from the last run, so
+        # the password has to be the same.)
+        password = net.ACCOUNT[1] * 2
+        for command in (f"REGISTER {password} thief@example.org", f"IDENTIFY {password}"):
+            thief.send(f"PRIVMSG NickServ :{command}")
+        thief.wait_numeric("900")
+        for line in ("JOIN #ours", f"MODE #ours +iI ~a:{net.ACCOUNT[0]}", f"PRIVMSG {thief.nick} :closed"):
+            own.send(line)
+        expect(thief, "the end of what was sent before", says("PRIVMSG"))
+        thief.send("JOIN #ours")
+        thief.wait_numeric("473")
         require(all(s.alive() for s in n.servers), "a server exited")
         out["checks"]["services"] = "passed"
     except (IrcError, OSError) as exc:

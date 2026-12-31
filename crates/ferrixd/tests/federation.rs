@@ -2146,7 +2146,7 @@ async fn services_get_no_further_than_their_own_accounts() {
     let got = hub.expect(" EUID carol ").await;
     let line = got.lines().last().unwrap().to_owned();
     // An account of ours is none of the services'.
-    assert!(line.contains(" ~carol "), "{line}");
+    assert!(line.contains(" +carol "), "{line}");
     let carol_uid = line.split(' ').nth(9).unwrap().to_owned();
     let remote_uid = hub.uid_of("remote").await;
     let account = |net: &Net, node: usize, nick: &str| {

@@ -185,7 +185,13 @@ impl Bots {
     /// The commands `plugin` described.
     #[must_use]
     pub fn list(&self, plugin: &str) -> Option<Arc<List>> {
-        self.lists.get(plugin).and_then(|known| known.list.clone())
+        self.described(plugin).map(|(_, list)| list)
+    }
+
+    /// The same, with the instance of the plugin that described them.
+    fn described(&self, plugin: &str) -> Option<(u64, Arc<List>)> {
+        let known = self.lists.get(plugin)?;
+        Some((known.instance, known.list.clone()?))
     }
 
     /// Only `instance` of `plugin` and later ones count from here on: forget
@@ -519,10 +525,17 @@ async fn bot_task(
                         server.apply_plugin_actions(outcome.actions);
                     }
                 }
-                for payload in calls(&mut session, plugin, &bytes, &mut asked, &mut workflows) {
-                    if let Some(plugins) = server.plugins() {
-                        let outcome = plugins.on_bot_command(plugin, &payload);
-                        server.apply_plugin_actions(outcome.actions);
+                let called = calls(&mut session, plugin, &bytes, &mut asked, &mut workflows);
+                for call in called {
+                    let Some(plugins) = server.plugins() else {
+                        continue;
+                    };
+                    match plugins.on_bot_command(plugin, call.instance, &call.payload) {
+                        Some(outcome) => server.apply_plugin_actions(outcome.actions),
+                        None => refuse(&mut session, &call.from, &call.tags, &Refusal {
+                            code: "INVALID_COMMAND",
+                            text: "The bot's commands have just changed; try again".to_owned(),
+                        }),
                     }
                 }
                 for payload in addressed_payloads(&bytes, &entry.nick(), &mut workflows) {
@@ -717,8 +730,33 @@ fn answer_tags(reply_to: Option<&str>, context: Option<&str>) -> String {
     }
 }
 
+/// A call of a command, checked against what the plugin described.
+struct Called {
+    /// The instance that described it.
+    instance: u64,
+    /// The event for the plugin.
+    payload: String,
+    /// The caller's nick, and the tags of an answer to them.
+    from: String,
+    tags: String,
+}
+
+/// Tell the caller `from` why their call does not reach the plugin.
+fn refuse(session: &mut Session, from: &str, tags: &str, refusal: &Refusal) {
+    let tags = tags.trim_start_matches('@').trim_end();
+    run(
+        session,
+        &format!(
+            "@{}={};{tags} NOTICE {from} :{}",
+            botcmds::ERROR_TAG,
+            refusal.code,
+            refusal.text
+        ),
+    );
+}
+
 /// Look for `draft/bot-cmds` tags in a queue entry: answer who asks for the
-/// commands and who calls one wrongly, and return the other calls as events
+/// commands and who calls one wrongly, and return the other calls, which are
 /// for the plugin.
 fn calls(
     session: &mut Session,
@@ -726,9 +764,9 @@ fn calls(
     bytes: &[u8],
     asked: &mut HashMap<String, Instant>,
     workflows: &mut Workflows,
-) -> Vec<String> {
+) -> Vec<Called> {
     let server = session.server.clone();
-    let Some(list) = server.bots.list(plugin) else {
+    let Some((instance, list)) = server.bots.described(plugin) else {
         return Vec::new();
     };
     let mut events = Vec::new();
@@ -800,10 +838,12 @@ fn calls(
             list.check(&call, context, caller.rank, person.account.is_some())
         };
         let msgid = message.tag("msgid").flatten().map(|v| v.to_string());
+        let tags = answer_tags(msgid.as_deref(), caller.channel.as_deref());
         match checked {
             Ok(options) => {
-                events.push(
-                    json!({
+                events.push(Called {
+                    instance,
+                    payload: json!({
                         "source": from,
                         "account": person.account,
                         "context": context.name(),
@@ -813,25 +853,14 @@ fn calls(
                         "msgid": msgid,
                     })
                     .to_string(),
-                );
+                    from: from.clone(),
+                    tags,
+                });
                 if let Some(msgid) = msgid {
                     workflows.asked(&msgid, &from, person);
                 }
             }
-            Err(refusal) => {
-                let tags = answer_tags(msgid.as_deref(), caller.channel.as_deref());
-                let tags = tags.trim_start_matches('@').trim_end();
-                run(
-                    session,
-                    &format!(
-                        "@{}={};{tags} NOTICE {} :{}",
-                        botcmds::ERROR_TAG,
-                        refusal.code,
-                        from,
-                        refusal.text
-                    ),
-                );
-            }
+            Err(refusal) => refuse(session, &from, &tags, &refusal),
         }
     }
     events

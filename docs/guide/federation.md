@@ -417,12 +417,12 @@ logged in, with everything an ordinary login brings: numerics 900 and 901,
 **The accounts have other names on your side.** `alice` of the services is
 `alice@services.example.org` here. So nobody can register `alice` with the
 services to become your user `alice`. For the services, one of your accounts is
-`~alice`. As they do not know it, Atheme has the TS6 servers show that user as
+`+alice`. As they do not know it, Atheme has the TS6 servers show that user as
 logged out; on your side the user stays logged in. Bans on accounts (`~a:`) are
 translated the same way; `~a:*` is for everybody with an account. Others with
 wildcards mean only the accounts of your network once they are on the TS6 side, and
 only those of the services if they were set there (`$a:al*`). One set there for
-yours (`$a:~al*`) is not taken over: ban the single accounts instead. In the same
+yours (`$a:+al*`) is not taken over: ban the single accounts instead. In the same
 way, one of yours for the services that begins with a wildcard (`~a:*@services.example.org`)
 is not sent, as it would be for everybody there.
 

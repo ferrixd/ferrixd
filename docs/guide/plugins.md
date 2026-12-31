@@ -252,7 +252,9 @@ and announced to operators.
   the command says why. A module is refused for the same reasons as at startup,
   and also if its `ferrix_on_load` traps.
 - **Each event is seen by the old or by the new module**, never by both. Events
-  for the plugin wait for the moment of the change.
+  for the plugin wait for the moment of the change. A call of a bot's command that was
+  already checked against the old module's description is refused, and the caller is
+  asked to try again.
 - **The key-value store stays**, also without `state_dir`. What else the plugin had
   in memory is gone, so a plugin should keep in the store what it needs. When a
   plugin is *unloaded*, the store lasts only with `state_dir`.

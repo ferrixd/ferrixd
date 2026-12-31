@@ -1288,9 +1288,16 @@ impl PluginHost {
         self.deliver(plugin, Hook::BotMessage, payload, None)
     }
 
-    /// Hand a plugin a call of one of its bot's commands.
-    pub fn on_bot_command(&self, plugin: &str, payload: &str) -> Outcome {
-        self.deliver(plugin, Hook::BotCommand, payload, None)
+    /// Hand a plugin a call of one of its bot's commands, which was checked
+    /// against what its `instance` described. `None` if it has been replaced
+    /// since: the next one may let other people call it.
+    pub fn on_bot_command(&self, plugin: &str, instance: u64, payload: &str) -> Option<Outcome> {
+        let mut replaced = false;
+        let outcome = self.deliver_if(plugin, Hook::BotCommand, payload, |state| {
+            replaced = state.instance > instance;
+            !replaced
+        });
+        (!replaced).then_some(outcome)
     }
 
     /// Hand a plugin what a user wants of its bot's work, if it still is the

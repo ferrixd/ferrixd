@@ -21,6 +21,7 @@ reason = "No advertising, please"
 ```
 
 It needs no grants. Words match as a whole and in any case: `casino` blocks
-"Casino!" but not "occasional". After changing the settings,
-run `ferrixd ctl rehash` and `ferrixd ctl plugin reload word-filter` (before
-ferrixd 1.18, restart it).
+"Casino!" but not "occasional". To load it, run
+`ferrixd ctl rehash` and `ferrixd ctl plugin load word-filter`; after changing the
+settings, the same with `reload`. Before ferrixd 1.18, or if it was started without
+`[plugins]`, restart it instead.

@@ -1427,6 +1427,12 @@ pub fn encode_outbound(
 /// Longest name of an account of services.
 const SERVICES_ACCOUNT_BYTES: usize = 64;
 
+/// What the name of an account of ours begins with on a link with services.
+/// Atheme refuses it there in the name of an account of its own, and TS6
+/// servers in a nick. It is also no upper or lower case of anything: `~` is one
+/// of `^` for them, so `~alice` would be `^alice`, which somebody can register.
+const OURS: char = '+';
+
 /// The name here of the account `account` on a link to `services` (as in its
 /// `[[links]]` block): `<account>@<first of them>`. None of ours has such a
 /// name. `None` if it cannot be written that way. Without services, accounts
@@ -1437,6 +1443,7 @@ pub fn account_here(account: &str, services: &[String]) -> Option<String> {
         return Some(account.to_owned());
     };
     let usable = !account.is_empty()
+        && !account.starts_with(OURS)
         && account.len() <= SERVICES_ACCOUNT_BYTES
         && !account
             .chars()
@@ -1445,7 +1452,7 @@ pub fn account_here(account: &str, services: &[String]) -> Option<String> {
 }
 
 /// The name of our `account` on such a link: that of the services without
-/// their server, and `~<account>` for every other one, which the services do
+/// their server, and `+<account>` for every other one, which the services do
 /// not take for theirs. (In front: a TS6 server cuts a long name at its end.)
 #[must_use]
 pub fn account_there(account: &str, services: &[String]) -> String {
@@ -1454,7 +1461,7 @@ pub fn account_there(account: &str, services: &[String]) -> String {
     };
     match account.rsplit_once('@') {
         Some((name, server)) if server.eq_ignore_ascii_case(first) => name.to_owned(),
-        _ => format!("~{account}"),
+        _ => format!("{OURS}{account}"),
     }
 }
 
@@ -1543,7 +1550,7 @@ fn account_mask_here(mask: &mut String, adding: bool, services: &[String]) {
     };
     // What follows a `$` is no part of it, see `mask_to_ferrix`.
     let account = account.split('$').next().unwrap_or(account);
-    *mask = match account.strip_prefix('~') {
+    *mask = match account.strip_prefix(OURS) {
         Some("*") => "$".to_owned(),
         Some(ours) if adding && ours.contains(['*', '?']) => "$".to_owned(),
         Some(ours) => format!("$a:{ours}"),
@@ -1568,7 +1575,7 @@ fn account_mask_there(mask: &mut String, adding: bool, services: &[String]) {
     };
     let there = account_there(account, services);
     let theirs = !there.ends_with(account);
-    let everybody = there == "*" || there.starts_with('~');
+    let everybody = there == "*" || there.starts_with(OURS);
     // (One like `$a:*x` can be from there, and then be removed from here.)
     if theirs && (everybody || adding && there.starts_with(['*', '?', '$'])) {
         mask.clear();
@@ -1734,10 +1741,19 @@ mod tests {
         assert_eq!(here("Ali").as_deref(), Some("Ali@services.test"));
         assert_eq!(there("Ali@services.test"), "Ali");
         for ours in ["Ali", "~Ali", "Ali@elsewhere.test", "Ali@other.test"] {
-            assert_eq!(there(ours), format!("~{ours}"));
+            assert_eq!(there(ours), format!("+{ours}"));
+        }
+        // solanum compares names with the casemapping `rfc1459`: no account of
+        // the services may be equal to one of ours there.
+        let rfc1459 = crate::casemap::CaseMapping::Rfc1459;
+        for theirs in ["^ali", "~ali"] {
+            assert!(here(theirs).is_some());
+            assert_ne!(rfc1459.fold(&there("Ali")), rfc1459.fold(theirs));
         }
         // Nothing that could be read as another name, a mask or a list.
-        for bad in ["", "a b", "a@b", "a,b", "*", "a?", "a!b", "a:b", "a\u{1}"] {
+        for bad in [
+            "", "+a", "a b", "a@b", "a,b", "*", "a?", "a!b", "a:b", "a\u{1}",
+        ] {
             assert_eq!(here(bad), None, "{bad:?}");
         }
         assert_eq!(here(&"a".repeat(65)), None);
@@ -1774,7 +1790,7 @@ mod tests {
             args: args.iter().map(|a| (*a).to_owned()).collect(),
         };
         // (A key that looks like a mask is a key.)
-        let there = ["$a:k", "$a:ali", "$a:~ali", "$a:*", "$a:al*", "*!*@h"];
+        let there = ["$a:k", "$a:ali", "$a:+ali", "$a:*", "$a:al*", "*!*@h"];
         let here = [
             "$a:k",
             "$a:ali@services.test",
@@ -1800,11 +1816,11 @@ mod tests {
                 };
                 modes_to_ferrix(&flags, &args, &UidMapper::default()).1
             };
-            assert!(here('+', "$a:~al*").is_empty());
-            assert!(here('-', "$a:~al*")[0].ends_with("~a:al*"));
+            assert!(here('+', "$a:+al*").is_empty());
+            assert!(here('-', "$a:+al*")[0].ends_with("~a:al*"));
             // All of ours are not everybody with an account.
-            assert!(here('+', "$a:~*").is_empty());
-            assert!(here('-', "$a:~*").is_empty());
+            assert!(here('+', "$a:+*").is_empty());
+            assert!(here('-', "$a:+*").is_empty());
         }
         assert_eq!(
             tmode("+b", &["$a:ali"]).with_accounts_here(&[]),
@@ -1812,24 +1828,25 @@ mod tests {
         );
         for (ours, theirs) in [
             ("~a:ali@services.test", "~a:ali"),
-            ("~a:ali", "~a:~ali"),
-            ("~a:al*", "~a:~al*"),
+            ("~a:ali", "~a:+ali"),
+            ("~a:al*", "~a:+al*"),
             ("~a:*", "~a:*"),
-            ("~m:~a:ali", "~m:~a:~ali"),
+            ("~m:~a:ali", "~m:~a:+ali"),
             (
                 "~t:2027-01-31T18:00:00Z:~a:ali@services.test",
                 "~t:2027-01-31T18:00:00Z:~a:ali",
             ),
             (
                 "~t:2027-01-31T18:00:00Z:~m:~a:ali",
-                "~t:2027-01-31T18:00:00Z:~m:~a:~ali",
+                "~t:2027-01-31T18:00:00Z:~m:~a:+ali",
             ),
             ("*!*@h", "*!*@h"),
             ("~a:al*@services.test", "~a:al*"),
             // These would match ours, too.
             ("~a:*@services.test", ""),
             ("~a:?l*@services.test", ""),
-            ("~a:~al*@services.test", ""),
+            ("~a:+al*@services.test", ""),
+            ("~a:^al*@services.test", "~a:^al*"),
             ("~m:~a:*@services.test", ""),
         ] {
             let mut mask = ours.to_owned();
@@ -1839,7 +1856,7 @@ mod tests {
         // To remove one must not remove what is for everybody there.
         for (ours, theirs) in [
             ("~a:*@services.test", ""),
-            ("~a:~al*@services.test", ""),
+            ("~a:+al*@services.test", ""),
             ("~a:*ice@services.test", "~a:*ice"),
         ] {
             let mut mask = ours.to_owned();
