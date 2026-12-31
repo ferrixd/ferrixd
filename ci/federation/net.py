@@ -3,7 +3,7 @@
 A `Network` is a chain of servers, each a separate process, joined by links
 that run through a small TCP proxy so that a test can cut and restore them.
 A server is a ferrixd binary of any release (`Ferrixd`) or a solanum install
-(`Solanum`). What a server believes about the network is read the way a user
+(`Solanum`), which can have Atheme services behind it (`Atheme`). What a server believes about the network is read the way a user
 would read it, over IRC (`Network.view`), so the same comparison works for
 all of them.
 """
@@ -138,6 +138,8 @@ class Server:
         self.dir.mkdir(parents=True)
         self.port, self.link_port = free_port(), free_port()
         self.links: list[tuple[Server, int | None]] = []
+        # Name of the services server a ferrixd trusts, by peer.
+        self.trusted: dict[str, str] = {}
         self.proc: subprocess.Popen | None = None
         self.cert, self.key = self.dir / "cert.pem", self.dir / "key.pem"
         openssl = shutil.which("openssl")
@@ -229,6 +231,8 @@ class Ferrixd(Server):
                 lines.append(f'connect = "{HOST}:{dial}"')
             if peer.kind != "ferrixd":
                 lines.append('protocol = "ts6"')
+            if peer.name in self.trusted:
+                lines.append(f'services = ["{self.trusted[peer.name]}"]')
         (self.dir / "ferrixd.toml").write_text("\n".join(lines) + "\n")
 
     def command(self) -> list[str]:
@@ -245,6 +249,8 @@ class Solanum(Server):
     def __init__(self, name: str, sid: str, workdir: Path, prefix: str):
         super().__init__(name, sid, workdir)
         self.binary = str(Path(prefix) / "bin" / "solanum")
+        self.plain_link_port = free_port()
+        self.services: Atheme | None = None
 
     def label(self) -> str:
         return "solanum"
@@ -264,6 +270,14 @@ connect "{peer.name}" {{
     flags = {flags};
 }};
 """
+        if self.services:
+            links += f"""
+connect "{self.services.name}" {{
+    host = "{HOST}"; send_password = "{PASSWORD}"; accept_password = "{PASSWORD}";
+    port = 1; class = "server";
+}};
+service {{ name = "{self.services.name}"; }};
+"""
         (self.dir / "ircd.conf").write_text(
             f"""
 loadmodule "extensions/extb_account";
@@ -282,7 +296,7 @@ class "users" {{
 class "server" {{
     ping_time = 2 minutes; connectfreq = 5 seconds; max_number = 10; max_autoconn = 10; sendq = 4 megabytes;
 }};
-listen {{ host = "{HOST}"; port = {self.port}; sslport = {self.link_port}; }};
+listen {{ host = "{HOST}"; port = {self.port}, {self.plain_link_port}; sslport = {self.link_port}; }};
 auth {{ user = "*@*"; class = "users"; flags = exceed_limit, flood_exempt; }};
 privset "all" {{ privs = oper:general, oper:kill, oper:routing, oper:wallops, oper:operwall, oper:admin; }};
 operator "{OPER[0]}" {{ user = "*@*"; password = "{OPER[1]}"; flags = ~encrypted; privset = "all"; }};
@@ -307,6 +321,56 @@ general {{
             "-banfile",
             f"{d}/ban.db",
         ]
+
+
+class Atheme:
+    """Atheme services, installed under `prefix` (see ci/ts6/build-atheme.sh)
+    and linked to the solanum `uplink`. They refuse to run as root."""
+
+    MODULES = (
+        *("backend/opensex", "crypto/pbkdf2v2", "protocol/charybdis"),
+        *("nickserv/main", "nickserv/register", "nickserv/identify", "nickserv/logout", "nickserv/info"),
+    )
+
+    def __init__(self, name: str, sid: str, workdir: Path, prefix: str, uplink: Solanum):
+        self.name, self.sid, self.uplink = name, sid, uplink
+        self.dir = workdir / name
+        self.dir.mkdir(parents=True)
+        self.prefix = Path(prefix)
+        self.proc: subprocess.Popen | None = None
+        uplink.services = self
+
+    def start(self) -> None:
+        modules = "".join(f'loadmodule "modules/{m}";\n' for m in self.MODULES)
+        (self.dir / "atheme.conf").write_text(
+            f"""{modules}
+serverinfo {{
+    name = "{self.name}"; desc = "services"; numeric = "{self.sid}"; recontime = 1; netname = "interop";
+    hidehostsuffix = "users.invalid"; adminname = "ci"; adminemail = "ci@invalid"; registeremail = "ci@invalid";
+    mta = "/bin/true"; loglevel = {{ error; info; admin; network; }}; maxlogins = 10; maxusers = 10; auth = none; commit_interval = 5;
+}};
+uplink "{self.uplink.name}" {{
+    host = "{HOST}"; port = {self.uplink.plain_link_port};
+    send_password = "{PASSWORD}"; receive_password = "{PASSWORD}";
+}};
+nickserv {{ nick = "NickServ"; user = "NickServ"; host = "{self.name}"; real = "accounts"; }};
+"""
+        )
+        d = self.dir
+        with (d / "atheme.log").open("ab") as out:
+            self.proc = subprocess.Popen(  # nosec B603
+                [str(self.prefix / "bin" / "atheme-services"), "-n", "-c", f"{d}/atheme.conf"]
+                + ["-l", f"{d}/services.log", "-p", f"{d}/atheme.pid"],
+                cwd=self.prefix,  # it loads its modules from there
+                stdout=out,
+                stderr=subprocess.STDOUT,
+            )
+
+    def stop(self) -> None:
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc = None
 
 
 class Network:

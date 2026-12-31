@@ -137,6 +137,9 @@ pub struct Report {
     label: Option<String>,
     #[serde(default)]
     content: Option<Value>,
+    /// The instance of the plugin that reports, set by the host.
+    #[serde(skip)]
+    pub instance: u64,
 }
 
 impl Report {
@@ -328,6 +331,7 @@ impl Place {
 #[derive(Debug)]
 struct Ended {
     id: String,
+    instance: u64,
     given: String,
     place: Place,
 }
@@ -373,6 +377,8 @@ struct Step {
 struct Live {
     /// The ID the plugin uses.
     id: String,
+    /// The instance of the plugin that started it.
+    instance: u64,
     /// The one clients see, which never comes twice.
     wire: String,
     /// Where it happens, as the plugin calls it.
@@ -407,6 +413,8 @@ pub struct Workflows {
     live: Vec<Live>,
     asked: VecDeque<Asked>,
     ended: VecDeque<Ended>,
+    /// The instance of the plugin that counts, see [`Report::instance`].
+    instance: u64,
 }
 
 fn encode(value: &Value) -> String {
@@ -439,12 +447,13 @@ impl Workflows {
     }
 
     /// Remember whom the workflow was for.
-    fn ended(&mut self, id: &str, given: &str, place: &Place) {
+    fn ended(&mut self, id: &str, instance: u64, given: &str, place: &Place) {
         if self.ended.len() >= MAX_ASKED {
             self.ended.pop_front();
         }
         self.ended.push_back(Ended {
             id: id.to_owned(),
+            instance,
             given: given.to_owned(),
             place: place.clone(),
         });
@@ -462,6 +471,9 @@ impl Workflows {
         people: &dyn People,
         wire: impl FnOnce() -> String,
     ) -> Result<(String, Vec<Out>), &'static str> {
+        if report.instance < self.instance {
+            return Err("the plugin was replaced since");
+        }
         let at = self.live.iter().position(|w| w.id == report.workflow);
         if report.step.is_none() && report.state == State::Start {
             if at.is_some() {
@@ -480,11 +492,12 @@ impl Workflows {
             let asker = asker.map(|a| a.person.clone());
             if self.live.len() >= MAX_LIVE {
                 // The answer can come without the steps.
-                self.ended(&report.workflow, &given, &place);
+                self.ended(&report.workflow, report.instance, &given, &place);
                 return Err("too many workflows at the same time");
             }
             let live = Live {
                 id: report.workflow.clone(),
+                instance: report.instance,
                 wire: wire(),
                 target: given.clone(),
                 given,
@@ -520,7 +533,7 @@ impl Workflows {
                 State::Complete | State::Failed | State::Cancelled
             ) {
                 let live = self.live.swap_remove(at);
-                self.ended(&live.id, &live.given, &live.place);
+                self.ended(&live.id, live.instance, &live.given, &live.place);
                 return Ok(live.send(vec![Out::One(live.end(report.state))]));
             }
             live.count()?;
@@ -543,26 +556,24 @@ impl Workflows {
         Ok(live.send(live.step(report, number)))
     }
 
-    /// The bot's answer ends the workflow `id` in `target`. `None` if there is
+    /// The bot's answer ends the workflow `id` in `target` that the same
+    /// `instance` of the plugin started. `None` if there is
     /// no such workflow, and `target` is a channel.
     pub fn answered(
         &mut self,
         id: &str,
         target: &str,
         failed: bool,
+        instance: u64,
         people: &dyn People,
     ) -> Option<Answer> {
         self.follow(people);
-        let Some(at) = self
-            .live
-            .iter()
-            .position(|w| w.id == id && w.given.eq_ignore_ascii_case(target))
-        else {
-            let before = self
-                .ended
-                .iter()
-                .rev()
-                .find(|w| w.id == id && w.given.eq_ignore_ascii_case(target));
+        let Some(at) = self.live.iter().position(|w| {
+            w.id == id && w.instance == instance && w.given.eq_ignore_ascii_case(target)
+        }) else {
+            let before = self.ended.iter().rev().find(|w| {
+                w.id == id && w.instance == instance && w.given.eq_ignore_ascii_case(target)
+            });
             return match before {
                 Some(w) => Some(
                     w.place
@@ -580,7 +591,7 @@ impl Workflows {
             State::Complete
         };
         let live = self.live.swap_remove(at);
-        self.ended(&live.id, &live.given, &live.place);
+        self.ended(&live.id, live.instance, &live.given, &live.place);
         if live.gone {
             return Some(Answer::Gone);
         }
@@ -593,14 +604,29 @@ impl Workflows {
 
     /// End what was forgotten: each target with its value of [`TAG`].
     pub fn expire(&mut self, now: Instant, people: &dyn People) -> Vec<(String, String)> {
+        self.end_if(people, |w| now.saturating_duration_since(w.touched) >= IDLE)
+    }
+
+    /// The plugin was replaced by `instance`: end what those before started.
+    pub fn replaced(&mut self, instance: u64, people: &dyn People) -> Vec<(String, String)> {
+        if instance <= self.instance {
+            return Vec::new();
+        }
+        self.instance = instance;
+        self.end_if(people, |w| w.instance < instance)
+    }
+
+    fn end_if(
+        &mut self,
+        people: &dyn People,
+        over: impl Fn(&Live) -> bool,
+    ) -> Vec<(String, String)> {
         self.follow(people);
-        let (old, live) = std::mem::take(&mut self.live)
-            .into_iter()
-            .partition(|w| now.saturating_duration_since(w.touched) >= IDLE);
+        let (old, live) = std::mem::take(&mut self.live).into_iter().partition(over);
         self.live = live;
         let old: Vec<Live> = old;
         for live in &old {
-            self.ended(&live.id, &live.given, &live.place);
+            self.ended(&live.id, live.instance, &live.given, &live.place);
         }
         old.into_iter()
             .filter(|w| !w.gone)
@@ -636,14 +662,15 @@ impl Workflows {
     }
 
     /// What the plugin gets of `signal`, if `person` may send it: the one who
-    /// asked, and an operator of the channel for all but `input`.
+    /// asked, and an operator of the channel for all but `input`. With the
+    /// instance of the plugin it is for.
     pub fn signal(
         &mut self,
         signal: &Signal,
         nick: &str,
         person: &Person,
         operator: bool,
-    ) -> Option<Value> {
+    ) -> Option<(u64, Value)> {
         let (live, step) = self.find(signal)?;
         let asked = live.asker.as_ref().is_some_and(|a| a.is(person));
         if !asked && (signal.action == Verb::Input || !operator) {
@@ -664,7 +691,7 @@ impl Workflows {
         if matches!(signal.action, Verb::Cancel | Verb::Reject) {
             live.cancelled_by = Some(nick.to_owned());
         }
-        Some(json!({
+        let event = json!({
             "source": nick,
             "account": person.account,
             "operator": operator,
@@ -673,7 +700,8 @@ impl Workflows {
             "workflow": live.id,
             "step": step,
             "content": signal.content,
-        }))
+        });
+        Some((live.instance, event))
     }
 }
 
@@ -844,6 +872,37 @@ mod tests {
             .map(|(_, out)| out)
     }
 
+    /// A new instance of the plugin ends the workflows of the one before, not
+    /// its own, and what the old one still says comes too late.
+    #[test]
+    fn a_replaced_plugin_leaves_the_workflows_of_its_successor() {
+        let mut all = Workflows::default();
+        let start = |all: &mut Workflows, id: &str, instance| {
+            let json = format!(r##"{{"workflow":"{id}","state":"start","target":"#c"}}"##);
+            let report = Report {
+                instance,
+                ..Report::parse(&json).unwrap()
+            };
+            all.report(&report, &NOBODY, || id.to_owned()).map(|_| ())
+        };
+        start(&mut all, "old", 4).unwrap();
+        start(&mut all, "new", 5).unwrap();
+        let ended = all.replaced(5, &NOBODY);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(decode(&ended[0].1)["id"], "old");
+        assert_eq!(all.live.len(), 1);
+        assert!(start(&mut all, "late", 4).is_err());
+        start(&mut all, "next", 5).unwrap();
+        // The same ID again is another workflow: the old answer does not end it.
+        start(&mut all, "old", 5).unwrap();
+        let mut answer = |id, instance| all.answered(id, "#c", false, instance, &NOBODY);
+        assert!(matches!(answer("old", 4), Some(Answer::Late(_))));
+        assert!(matches!(answer("old", 5), Some(Answer::Ends { .. })));
+        // Nor is it taken for one to a workflow that is over.
+        assert_eq!(answer("old", 3), None);
+        assert!(matches!(answer("old", 5), Some(Answer::Late(_))));
+    }
+
     fn signal(json: &Value) -> Option<Signal> {
         Signal::decode(&STANDARD.encode(json.to_string()))
     }
@@ -889,13 +948,13 @@ mod tests {
         assert_eq!(all.place(&cancel, &NOBODY), Some("#c"));
         assert_eq!(all.signal(&cancel, "bob", &bob, false), None);
         assert_eq!(all.signal(&input, "bob", &bob, true), None);
-        let event = all.signal(&cancel, "bob", &bob, true).unwrap();
+        let (_, event) = all.signal(&cancel, "bob", &bob, true).unwrap();
         assert_eq!(event["workflow"], "w");
         assert_eq!(event["operator"], true);
         // The same account on another connection is the same person.
         let again = person("9", Some("alice"));
         assert_eq!(
-            all.signal(&input, "alice2", &again, false).unwrap()["content"],
+            all.signal(&input, "alice2", &again, false).unwrap().1["content"],
             "go"
         );
         // The bot need not know who cancelled it.
@@ -918,7 +977,7 @@ mod tests {
         let yes = signal(&json!({"msg":"action","action":"approve","target":"W1.1"})).unwrap();
         assert!(all.signal(&yes, "alice", &alice, false).is_none());
         send(&mut all, wait).unwrap();
-        let event = all.signal(&yes, "alice", &alice, false).unwrap();
+        let (_, event) = all.signal(&yes, "alice", &alice, false).unwrap();
         assert_eq!(
             (&event["action"], &event["step"]),
             (&json!("approve"), &json!("s"))
@@ -1010,8 +1069,8 @@ mod tests {
         assert_eq!(ended[0].0, "#c");
         assert_eq!(decode(&ended[0].1)["state"], "failed");
         let late = Answer::Late("#c".to_owned());
-        assert_eq!(all.answered("w", "#c", false, &NOBODY), Some(late));
-        assert_eq!(all.answered("never", "#c", false, &NOBODY), None);
+        assert_eq!(all.answered("w", "#c", false, 0, &NOBODY), Some(late));
+        assert_eq!(all.answered("never", "#c", false, 0, &NOBODY), None);
     }
 
     #[test]
@@ -1035,28 +1094,35 @@ mod tests {
         let mut all = begin(&swapped);
         assert_eq!(send(&mut all, running, &swapped), to("al"));
         // The plugin goes on using the name it was told.
-        let Some(Answer::Ends { target, .. }) = all.answered("w", "alice", false, &swapped) else {
+        let Some(Answer::Ends { target, .. }) = all.answered("w", "alice", false, 0, &swapped)
+        else {
             unreachable!()
         };
         assert_eq!(target, "al");
 
         let mut all = begin(&swapped);
         assert_eq!(send(&mut all, running, &gone).unwrap().1, 0);
-        assert_eq!(all.answered("w", "alice", false, &gone), Some(Answer::Gone));
+        assert_eq!(
+            all.answered("w", "alice", false, 0, &gone),
+            Some(Answer::Gone)
+        );
         let mut all = begin(&swapped);
         assert_eq!(all.expire(Instant::now() + IDLE, &gone), []);
         // A late answer goes to nobody else, either, however it ended.
-        assert_eq!(all.answered("w", "alice", false, &gone), Some(Answer::Gone));
+        assert_eq!(
+            all.answered("w", "alice", false, 0, &gone),
+            Some(Answer::Gone)
+        );
         let late = Some(Answer::Late("al".to_owned()));
-        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        assert_eq!(all.answered("w", "alice", false, 0, &swapped), late);
         let mut all = begin(&swapped);
         let done = r#"{"workflow":"w","state":"complete"}"#;
         assert_eq!(send(&mut all, done, &swapped), to("al"));
-        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        assert_eq!(all.answered("w", "alice", false, 0, &swapped), late);
         let mut all = begin(&swapped);
-        all.answered("w", "alice", false, &swapped);
-        assert_eq!(all.answered("w", "alice", false, &swapped), late);
-        let unknown = all.answered("x", "alice", false, &swapped);
+        all.answered("w", "alice", false, 0, &swapped);
+        assert_eq!(all.answered("w", "alice", false, 0, &swapped), late);
+        let unknown = all.answered("x", "alice", false, 0, &swapped);
         assert_eq!(unknown, Some(Answer::Gone));
         // Nor that of a workflow for which there was no room.
         let mut all = Workflows::default();
@@ -1066,7 +1132,7 @@ mod tests {
             send(&mut all, &other, &swapped).unwrap();
         }
         assert!(send(&mut all, start, &swapped).is_err());
-        assert_eq!(all.answered("w", "alice", false, &swapped), late);
+        assert_eq!(all.answered("w", "alice", false, 0, &swapped), late);
 
         // Without a message that started it, for who has the nick then.
         let mut all = Workflows::default();

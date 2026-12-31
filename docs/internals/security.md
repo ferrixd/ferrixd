@@ -100,6 +100,21 @@ plaintext never needs to touch a production config.
   and a per-account rate bound the outbound traffic.
 - Web Push is opt-in in the web client, per browser.
 
+## Central login
+
+- The provider and the directory are asked over TLS only, and their certificate
+  has to be valid for their name. A `ca_file` replaces the public authorities.
+- A token counts only if it was issued for this server (`audience` or `scope`, one
+  of them is required). Otherwise the operator of any other application of the
+  provider could log in here with the tokens of its users.
+- An account has either local credentials or the central login. Neither an equal
+  name there nor a password set here gets somebody into the other kind.
+- A directory accepts an empty password as an anonymous login. ferrixd refuses it
+  before it asks. Names are escaped in `bind_dn`, and only ASCII names are sent.
+- A password is sent to the directory only if the account belongs to the central
+  login or does not exist, so passwords of local accounts stay here.
+- Tokens, passwords and the client secret are neither stored nor logged.
+
 ## Passkeys
 
 - Passkey logins (SASL `WEBAUTHN`) verify an ES256/ES384/EdDSA/RS256
@@ -140,7 +155,7 @@ consequence. Those that disconnect clients under load have a metric:
 | Channels per client | `max_channels`                           | `405`                       | —                                     |
 | History memory      | `history_len` × `history_max_targets`    | LRU eviction                | —                                     |
 | Frame length        | `max_line_bytes`                         | disconnect                  | —                                     |
-| SASL buffer         | 8 KiB                                    | `ERR_SASLTOOLONG`           | —                                     |
+| SASL buffer         | 8 KiB (`OAUTHBEARER`: 16 KiB)            | `904`                       | —                                     |
 | Link mailbox        | 4,096 frames                             | link dropped                | —                                     |
 
 Two structural properties matter as much as the numbers:

@@ -133,6 +133,7 @@ export const sidebar: DefaultTheme.SidebarItem[] = [
       { text: '0008 Reporting protocol', link: '/adr/0008-reporting-protocol' },
       { text: '0009 Plugin ABI policy', link: '/adr/0009-plugin-abi-policy' },
       { text: '0010 Message encryption', link: '/adr/0010-message-encryption' },
+      { text: '0011 External identities', link: '/adr/0011-external-identities' },
       { text: 'Template', link: '/adr/template' },
     ],
   },

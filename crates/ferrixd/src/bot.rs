@@ -18,12 +18,14 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use ferrix_protocol::{Command, Message};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::botcmds::{self, Call, Context, List, Rank, Refusal};
@@ -65,13 +67,16 @@ pub enum BotCommand {
         notice: bool,
         /// The channel a private message is about (`+draft/channel-context`).
         context: Option<String>,
-        /// The workflow this ends, and whether it failed.
-        workflow: Option<(String, bool)>,
+        /// The workflow this ends, whether it failed, and the instance of the
+        /// plugin that says so.
+        workflow: Option<(String, bool, u64)>,
     },
     /// Report a workflow or a step of one.
     Workflow(Box<Report>),
     /// The description of its commands is a new one.
     CommandsChanged,
+    /// The plugin was replaced: time for [`replaced`], if nothing else comes.
+    Replaced,
     /// An operator of a channel wants it there, or no longer.
     Fetch {
         /// The channel; another one may have its name by then.
@@ -108,15 +113,42 @@ impl Offer {
     }
 }
 
+/// What a plugin said about the commands of its bot.
+#[derive(Debug, Default)]
+struct Described {
+    /// The instance of the plugin that counts. What an earlier one said comes
+    /// too late.
+    instance: u64,
+    list: Option<Arc<List>>,
+}
+
 /// The running bots, by owning plugin.
 #[derive(Debug, Default)]
 pub struct Bots {
-    handles: DashMap<String, mpsc::Sender<BotCommand>>,
+    handles: DashMap<String, (u64, mpsc::Sender<BotCommand>)>,
     /// The commands each plugin described. They outlast the bot's connection.
-    lists: DashMap<String, Arc<List>>,
+    lists: DashMap<String, Described>,
     /// What the operator of the server wrote about each, and the connection.
-    known: DashMap<String, (BotConfig, Option<u64>)>,
+    known: DashMap<String, Known>,
+    /// The last number given to a [`Known::run`].
+    last_run: AtomicU64,
 }
+
+/// A bot, connected or on its way back.
+#[derive(Debug)]
+struct Known {
+    config: BotConfig,
+    /// Its connection.
+    id: Option<u64>,
+    /// Tells it from an earlier bot of the same plugin.
+    run: u64,
+    /// Wakes it while it waits to come back.
+    stopped: Arc<Notify>,
+    task: Option<JoinHandle<()>>,
+}
+
+/// How long to wait for a bot that is stopped.
+const STOPPING: Duration = Duration::from_secs(5);
 
 impl Bots {
     /// Queue a command for `plugin`'s bot. `false` if it has none (or its
@@ -124,14 +156,28 @@ impl Bots {
     pub fn send(&self, plugin: &str, command: BotCommand) -> bool {
         self.handles
             .get(plugin)
-            .is_some_and(|tx| tx.try_send(command).is_ok())
+            .is_some_and(|handle| handle.1.try_send(command).is_ok())
     }
 
-    /// `plugin` describes its bot's commands. Its channels hear of it if they
-    /// are other ones than before.
-    pub fn describe(&self, plugin: &str, list: List) {
-        let list = Arc::new(list);
-        if self.lists.insert(plugin.to_owned(), list.clone()) != Some(list) {
+    /// The instance of `plugin` that counts, as far as its bot is concerned.
+    fn instance(&self, plugin: &str) -> u64 {
+        self.lists.get(plugin).map_or(0, |known| known.instance)
+    }
+
+    /// The `instance` of `plugin` describes its bot's commands. Its channels
+    /// hear of it if they are other ones than before. Nothing happens if there
+    /// is a later instance.
+    pub fn describe(&self, plugin: &str, instance: u64, list: List) {
+        let list = Some(Arc::new(list));
+        let changed = {
+            let mut known = self.lists.entry(plugin.to_owned()).or_default();
+            if instance < known.instance {
+                return;
+            }
+            known.instance = instance;
+            std::mem::replace(&mut known.list, list.clone()) != list
+        };
+        if changed {
             self.send(plugin, BotCommand::CommandsChanged);
         }
     }
@@ -139,7 +185,68 @@ impl Bots {
     /// The commands `plugin` described.
     #[must_use]
     pub fn list(&self, plugin: &str) -> Option<Arc<List>> {
-        self.lists.get(plugin).map(|l| l.value().clone())
+        self.described(plugin).map(|(_, list)| list)
+    }
+
+    /// The same, with the instance of the plugin that described them.
+    fn described(&self, plugin: &str) -> Option<(u64, Arc<List>)> {
+        let known = self.lists.get(plugin)?;
+        Some((known.instance, known.list.clone()?))
+    }
+
+    /// Only `instance` of `plugin` and later ones count from here on: forget
+    /// the commands an earlier one described.
+    pub(crate) fn retire(&self, plugin: &str, instance: u64) {
+        let gone = {
+            let mut known = self.lists.entry(plugin.to_owned()).or_default();
+            if instance <= known.instance {
+                return;
+            }
+            known.instance = instance;
+            known.list.take()
+        };
+        if gone.is_some() {
+            self.send(plugin, BotCommand::CommandsChanged);
+        }
+    }
+
+    /// What the bot of `plugin` was started with.
+    pub(crate) fn config(&self, plugin: &str) -> Option<BotConfig> {
+        self.known.get(plugin).map(|k| k.config.clone())
+    }
+
+    /// The nick of `plugin`'s bot, if it is connected.
+    pub(crate) fn nick(&self, server: &Server, plugin: &str) -> Option<String> {
+        let id = self.known.get(plugin)?.id?;
+        server.client_by_id(id).map(|c| c.nick())
+    }
+
+    /// Disconnect the bot of `plugin` for good, and wait until it is gone.
+    pub(crate) async fn stop(&self, plugin: &str) {
+        // In this order: a bot that comes back looks here before it takes
+        // commands again.
+        let Some((_, known)) = self.known.remove(plugin) else {
+            return;
+        };
+        self.handles.remove(plugin);
+        known.stopped.notify_one();
+        if let Some(task) = known.task
+            && tokio::time::timeout(STOPPING, task).await.is_err()
+        {
+            warn!(%plugin, "the bot of the plugin takes long to disconnect");
+        }
+    }
+
+    /// Whether the bot `run` of `plugin` was not stopped, and what changes
+    /// for it then.
+    fn update(&self, plugin: &str, run: u64, change: impl FnOnce(&mut Known)) -> bool {
+        match self.known.get_mut(plugin) {
+            Some(mut known) if known.run == run => {
+                change(&mut known);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The plugin whose bot is the client `id`.
@@ -147,7 +254,7 @@ impl Bots {
     pub fn plugin_of(&self, id: u64) -> Option<String> {
         self.known
             .iter()
-            .find(|k| k.1 == Some(id))
+            .find(|k| k.id == Some(id))
             .map(|k| k.key().clone())
     }
 
@@ -160,7 +267,7 @@ impl Bots {
             .known
             .iter()
             .map(|k| {
-                let (config, id) = k.value();
+                let Known { config, id, .. } = k.value();
                 Offer {
                     plugin: k.key().clone(),
                     nick: config.nick.clone(),
@@ -212,37 +319,51 @@ const SETTLED: Duration = Duration::from_secs(600);
 /// it out like any user, until the ban ends.
 pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
     let (tx, mut commands) = mpsc::channel(64);
-    server.bots.handles.insert(plugin.to_owned(), tx);
-    server
-        .bots
-        .known
-        .insert(plugin.to_owned(), (config.clone(), None));
+    let run = server.bots.last_run.fetch_add(1, Ordering::Relaxed) + 1;
+    let stopped = Arc::new(Notify::new());
+    server.bots.known.insert(
+        plugin.to_owned(),
+        Known {
+            config: config.clone(),
+            id: None,
+            run,
+            stopped: stopped.clone(),
+            task: None,
+        },
+    );
+    server.bots.handles.insert(plugin.to_owned(), (run, tx));
+    let bots_of = server.clone();
+    let owner = plugin.to_owned();
     let server = server.clone();
     let plugin = plugin.to_owned();
     let mut config = config.clone();
     let home = config.channels.clone();
     let mut was_in = HashMap::new();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut pause = FIRST_RETURN;
         loop {
             let started = Instant::now();
-            let end = bot_task(&server, &plugin, &config, commands).await;
+            let end = bot_task(&server, &plugin, run, &config, commands).await;
             // From here on, commands are refused.
-            server.bots.handles.remove(&plugin);
-            if let Some(mut known) = server.bots.known.get_mut(&plugin) {
-                known.1 = None;
-            }
+            server
+                .bots
+                .handles
+                .remove_if(&plugin, |_, handle| handle.0 == run);
+            let wanted = server.bots.update(&plugin, run, |known| known.id = None);
             if end.registered {
                 was_in = end.channels;
                 tell(&server, &plugin, &end.nick, Some(&end.reason));
             }
-            if !config.reconnect || server.is_draining() {
+            if !wanted || !config.reconnect || server.is_draining() {
                 return;
             }
             if started.elapsed() >= SETTLED {
                 pause = FIRST_RETURN;
             }
-            tokio::time::sleep(pause).await;
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                () = stopped.notified() => return,
+            }
             pause = (pause * 2).min(LAST_RETURN);
             if server.is_draining() {
                 return;
@@ -257,14 +378,22 @@ pub fn spawn(server: &Arc<Server>, plugin: &str, config: &BotConfig) {
                 }
             }
             let (tx, rx) = mpsc::channel(64);
-            server.bots.handles.insert(plugin.clone(), tx);
+            let wanted = server.bots.update(&plugin, run, |_| {
+                server.bots.handles.insert(plugin.clone(), (run, tx));
+            });
+            if !wanted {
+                return;
+            }
             commands = rx;
         }
     });
+    bots_of
+        .bots
+        .update(&owner, run, |known| known.task = Some(task));
 }
 
 /// Tell the plugin that its bot came (`gone` is `None`) or went.
-fn tell(server: &Arc<Server>, plugin: &str, nick: &str, gone: Option<&str>) {
+pub(crate) fn tell(server: &Arc<Server>, plugin: &str, nick: &str, gone: Option<&str>) {
     if let Some(plugins) = server.plugins() {
         let event = json!({"nick": nick, "connected": gone.is_none(), "reason": gone});
         let outcome = plugins.on_bot_status(plugin, &event.to_string());
@@ -285,6 +414,7 @@ struct End {
 async fn bot_task(
     server: &Arc<Server>,
     plugin: &str,
+    run_id: u64,
     config: &BotConfig,
     mut commands: mpsc::Receiver<BotCommand>,
 ) -> End {
@@ -332,9 +462,9 @@ async fn bot_task(
         };
     }
     let nick = entry.nick();
-    if let Some(mut known) = server.bots.known.get_mut(plugin) {
-        known.1 = Some(entry.id);
-    }
+    server
+        .bots
+        .update(plugin, run_id, |known| known.id = Some(entry.id));
     run(&mut session, &format!("MODE {nick} +B"));
     // The channels whose operators wanted it first: what keeps others out does
     // not keep it out there.
@@ -389,16 +519,20 @@ async fn bot_task(
                 let bytes = match line {
                     Outbound::Line(bytes) | Outbound::Close(bytes) => bytes,
                 };
-                for payload in signals(&session, &mut workflows, &bytes) {
+                for (instance, payload) in signals(&session, &mut workflows, &bytes) {
                     if let Some(plugins) = server.plugins() {
-                        let outcome = plugins.on_bot_action(plugin, &payload);
+                        let outcome = plugins.on_bot_action(plugin, instance, &payload);
                         server.apply_plugin_actions(outcome.actions);
                     }
                 }
-                for payload in calls(&mut session, plugin, &bytes, &mut asked, &mut workflows) {
-                    if let Some(plugins) = server.plugins() {
-                        let outcome = plugins.on_bot_command(plugin, &payload);
-                        server.apply_plugin_actions(outcome.actions);
+                let called = calls(&mut session, plugin, &bytes, &mut asked, &mut workflows);
+                for call in called {
+                    let Some(plugins) = server.plugins() else {
+                        continue;
+                    };
+                    match plugins.on_bot_command(plugin, call.instance, &call.payload) {
+                        Some(outcome) => server.apply_plugin_actions(outcome.actions),
+                        None => refuse_late(&mut session, &call.caller, &call.tags),
                     }
                 }
                 for payload in addressed_payloads(&bytes, &entry.nick(), &mut workflows) {
@@ -466,7 +600,25 @@ fn note_channels(
     }
 }
 
+/// End the workflows that an instance of the plugin before `instance` started:
+/// it is gone, and its successor knows nothing of them.
+fn replaced(session: &mut Session, workflows: &mut Workflows, instance: u64) {
+    let server = session.server.clone();
+    for (target, value) in workflows.replaced(instance, &*server) {
+        run(
+            session,
+            &format!("@{}={value} TAGMSG {target}", bottools::TAG),
+        );
+    }
+}
+
 fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, command: BotCommand) {
+    let mut instance = session.server.bots.instance(plugin);
+    if let BotCommand::Workflow(report) = &command {
+        // The new instance can be faster than the news of it.
+        instance = instance.max(report.instance);
+    }
+    replaced(session, workflows, instance);
     match command {
         BotCommand::Join(channel) => run(session, &format!("JOIN {channel}")),
         BotCommand::Part(channel, reason) => run(session, &format!("PART {channel} :{reason}")),
@@ -483,8 +635,8 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
             let lines = split_lines(&text);
             let ends = workflow
                 .filter(|_| !lines.is_empty())
-                .and_then(|(id, failed)| {
-                    workflows.answered(&id, &target, failed, &*session.server)
+                .and_then(|(id, failed, instance)| {
+                    workflows.answered(&id, &target, failed, instance, &*session.server)
                 });
             let (target, mut first, mut lost) = match ends {
                 None => (target, None, None),
@@ -540,6 +692,8 @@ fn execute(session: &mut Session, plugin: &str, workflows: &mut Workflows, comma
             asker,
             bring,
         } => crate::botlist::fetch(session, plugin, &channel, &asker, bring),
+        // (See above.)
+        BotCommand::Replaced => {}
         BotCommand::CommandsChanged => {
             session.server.bot_lists.touch();
             let channels = session.entry.data.lock().channels.clone();
@@ -573,8 +727,50 @@ fn answer_tags(reply_to: Option<&str>, context: Option<&str>) -> String {
     }
 }
 
+/// A call of a command, checked against what the plugin described.
+struct Called {
+    /// The instance that described it.
+    instance: u64,
+    /// The event for the plugin.
+    payload: String,
+    /// The caller's UID, and the tags of an answer to them.
+    caller: String,
+    tags: String,
+}
+
+/// Tell the caller `from` why their call does not reach the plugin.
+fn refuse(session: &mut Session, from: &str, tags: &str, refusal: &Refusal) {
+    let tags = tags.trim_start_matches('@').trim_end();
+    run(
+        session,
+        &format!(
+            "@{}={};{tags} NOTICE {from} :{}",
+            botcmds::ERROR_TAG,
+            refusal.code,
+            refusal.text
+        ),
+    );
+}
+
+/// Tell the `caller` of a command that it has changed since it was checked.
+/// The call may have waited for the new instance: the nick they had may be
+/// somebody else's by now, and they may be gone.
+fn refuse_late(session: &mut Session, caller: &str, tags: &str) {
+    if let Some(nick) = session.server.nick_of_uid(caller) {
+        refuse(
+            session,
+            &nick,
+            tags,
+            &Refusal {
+                code: "INVALID_COMMAND",
+                text: "The bot's commands have just changed; try again".to_owned(),
+            },
+        );
+    }
+}
+
 /// Look for `draft/bot-cmds` tags in a queue entry: answer who asks for the
-/// commands and who calls one wrongly, and return the other calls as events
+/// commands and who calls one wrongly, and return the other calls, which are
 /// for the plugin.
 fn calls(
     session: &mut Session,
@@ -582,9 +778,9 @@ fn calls(
     bytes: &[u8],
     asked: &mut HashMap<String, Instant>,
     workflows: &mut Workflows,
-) -> Vec<String> {
+) -> Vec<Called> {
     let server = session.server.clone();
-    let Some(list) = server.bots.lists.get(plugin).map(|l| l.value().clone()) else {
+    let Some((instance, list)) = server.bots.described(plugin) else {
         return Vec::new();
     };
     let mut events = Vec::new();
@@ -656,10 +852,12 @@ fn calls(
             list.check(&call, context, caller.rank, person.account.is_some())
         };
         let msgid = message.tag("msgid").flatten().map(|v| v.to_string());
+        let tags = answer_tags(msgid.as_deref(), caller.channel.as_deref());
         match checked {
             Ok(options) => {
-                events.push(
-                    json!({
+                events.push(Called {
+                    instance,
+                    payload: json!({
                         "source": from,
                         "account": person.account,
                         "context": context.name(),
@@ -669,25 +867,14 @@ fn calls(
                         "msgid": msgid,
                     })
                     .to_string(),
-                );
+                    caller: person.uid.clone(),
+                    tags,
+                });
                 if let Some(msgid) = msgid {
                     workflows.asked(&msgid, &from, person);
                 }
             }
-            Err(refusal) => {
-                let tags = answer_tags(msgid.as_deref(), caller.channel.as_deref());
-                let tags = tags.trim_start_matches('@').trim_end();
-                run(
-                    session,
-                    &format!(
-                        "@{}={};{tags} NOTICE {} :{}",
-                        botcmds::ERROR_TAG,
-                        refusal.code,
-                        from,
-                        refusal.text
-                    ),
-                );
-            }
+            Err(refusal) => refuse(session, &from, &tags, &refusal),
         }
     }
     events
@@ -764,8 +951,9 @@ fn sender(message: &Message<'_>) -> Option<Person> {
 }
 
 /// Look for signals to this bot in a queue entry: events for the plugin of
-/// those that are allowed. The others get no answer.
-fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<String> {
+/// those that are allowed, each with the instance it is for. The others get no
+/// answer.
+fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<(u64, String)> {
     let server = &session.server;
     let nick = session.entry.nick();
     let mut events = Vec::new();
@@ -804,8 +992,8 @@ fn signals(session: &Session, workflows: &mut Workflows, bytes: &[u8]) -> Vec<St
         let Some(from) = server.nick_of_uid(&person.uid) else {
             continue;
         };
-        if let Some(event) = workflows.signal(&signal, &from, &person, operator) {
-            events.push(event.to_string());
+        if let Some((instance, event)) = workflows.signal(&signal, &from, &person, operator) {
+            events.push((instance, event.to_string()));
         }
     }
     events
@@ -1004,6 +1192,58 @@ mod tests {
         assert!(addressed_to_bot(b":irc.test NOTICE helper :hi", "helper").is_none());
     }
 
+    /// Eve may have the nick by the time the call is refused.
+    #[tokio::test]
+    async fn a_late_refusal_is_for_who_called_not_for_who_has_the_nick() {
+        let server = Server::new(crate::state::ServerInfo {
+            name: "t".into(),
+            sid: "1AA".into(),
+            network: "n".into(),
+            description: "test server".into(),
+            icon: None,
+            version: "v".into(),
+            created: "c".into(),
+            casemapping: crate::casemap::CaseMapping::Ascii,
+            chantypes: "#".into(),
+            motd: vec![],
+            history_len: 10,
+            history_max_targets: 10,
+            max_channels: 10,
+            cloak_key: None,
+            sts: None,
+        });
+        let join = |id, nick: &str| {
+            let (entry, mailbox) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
+            {
+                let mut d = entry.data.lock();
+                d.nick = nick.to_owned();
+                d.registered = true;
+            }
+            assert!(server.claim_nick(nick, &entry));
+            let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+            let mut session = Session::new(server.clone(), entry, peer, None);
+            session.registered = true;
+            (session, mailbox)
+        };
+        let refused = |mailbox: &mut crate::state::MailboxRx| {
+            let mut notices = 0;
+            while let Ok(Outbound::Line(line)) = mailbox.try_recv() {
+                notices += usize::from(String::from_utf8_lossy(&line).contains(" NOTICE "));
+            }
+            notices
+        };
+        let (mut bot, _bot_mailbox) = join(1, "helper");
+        let (mut alice, mut alices) = join(2, "alice");
+        let caller = server.local_uid(2);
+        run(&mut alice, "NICK alicia");
+        let (_eve, mut eves) = join(3, "alice");
+        refuse_late(&mut bot, &caller, "");
+        assert_eq!((refused(&mut alices), refused(&mut eves)), (1, 0));
+        server.teardown_user(&alice.entry, "gone");
+        refuse_late(&mut bot, &caller, "");
+        assert_eq!((refused(&mut alices), refused(&mut eves)), (0, 0));
+    }
+
     /// Nobody is asked for a nick here.
     struct Channels;
 
@@ -1045,6 +1285,28 @@ mod tests {
         assert!(may("w1", &person("1AB7", None)));
         assert!(may("w1", &person("1AB8", Some("alice"))));
         assert!(!may("w2", &person("1AB7", Some("alice"))));
+    }
+
+    /// Whatever the order in which they arrive, the commands are those of the
+    /// last instance of the plugin.
+    #[test]
+    fn commands_of_an_earlier_instance_do_not_come_back() {
+        let list = |name: &str| {
+            let json = json!({"commands":[{"name":name,"description":"d","contexts":["pm"]}]});
+            List::parse(&json.to_string()).unwrap()
+        };
+        let bots = Bots::default();
+        let has = |name: &str| bots.list("p").is_some_and(|l| l.has(name));
+        bots.describe("p", 1, list("old"));
+        assert!(has("old"));
+        bots.describe("p", 2, list("new"));
+        bots.describe("p", 1, list("late"));
+        bots.retire("p", 2);
+        assert!(has("new"));
+        // The next one describes none, and then it is unloaded.
+        bots.retire("p", 3);
+        bots.describe("p", 2, list("late"));
+        assert!(bots.list("p").is_none());
     }
 
     #[test]

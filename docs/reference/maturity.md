@@ -5,7 +5,7 @@ the platform features arrived in December 2026. *Implemented* is not the
 same as *proven in production*. This page gives every major feature a
 maturity status, separately from whether it exists.
 
-**Last reviewed:** 1.17.0 (2026-12-29). The status is reviewed for every
+**Last reviewed:** 1.18.0 (2026-12-31). The status is reviewed for every
 minor release as part of the
 [release checklist](/internals/release-policy#release-checklist).
 
@@ -65,6 +65,7 @@ behaviour is solid, but the name and details follow upstream.
 | E-mail verification (`VERIFY`, SMTP) | Beta | 1.4 | |
 | [Password reset by e-mail](/guide/accounts#forgotten-password) (`ACCOUNT RESET`) | Beta | 1.16 | ends all sessions only on servers from 1.16 on |
 | Passkeys (SASL `WEBAUTHN`) and login tokens | Beta | 1.6 / 1.8 | |
+| [Central login](/guide/accounts#central-login) with OAuth 2.0 (SASL `OAUTHBEARER`) or LDAP | Beta | 1.18 | tested with a simulated provider and directory |
 | Mutes (`+b ~m:`), no CTCP (`+C`) | Beta | 1.15 | needs 1.15 on [every server](/reference/server-compatibility) of a network |
 | Speaking with an account only (`+M`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |
 | No color codes (`+c`) | Beta | 1.17 | needs 1.17 on [every server](/reference/server-compatibility) of a network |
@@ -126,6 +127,7 @@ behaviour is solid, but the name and details follow upstream.
 | Plugin ABI v4: manifests, network grants (`gline`, `connect`, `squit`), HTTP client, bot pseudo-clients | Beta | 1.4 | [compatibility policy](/reference/plugin-compatibility) since 1.15 |
 | Plugin ABI v5: hooks for tag messages and the state of the bot | Beta | 1.16 | |
 | Plugin ABI v6: commands and steps of bots | Beta | 1.17 | |
+| [Loading, replacing and unloading plugins at runtime](/guide/plugins#without-a-restart) | Beta | 1.18 | |
 | [Commands](/guide/bot-commands) and [steps](/guide/bot-steps) of bots, [bots in channels](/guide/channel-bots) | Beta | 1.17 | follow extensions of the Obby project |
 | [Plugin development guide and template](/guide/plugin-development), [catalog](/reference/plugin-catalog) | Beta | 1.15 | the SDK is a separate project with its own releases |
 | Prometheus metrics, tracing, JSON logs | Stable / Beta | 1.0 / 1.4 | JSON logs: Beta |
@@ -138,13 +140,13 @@ behaviour is solid, but the name and details follow upstream.
 
 ### Deprecated
 
-None at 1.17.0.
+None at 1.18.0.
 
 ### Planned
 
 | Feature | Tracking |
 | --- | --- |
-| End-to-end encrypted messages in the web client | [roadmap](/internals/roadmap#horizon) |
+| For [end-to-end encrypted messages](/guide/encryption#end-to-end-encryption-of-messages): an independent review, older messages on new devices, the IRCv3 format | [roadmap](/internals/roadmap#horizon) |
 | Ratified IRCv3 names as drafts graduate | [capabilities](/reference/capabilities#draft-specifications-and-ratification) |
 
 Known limitations of each area are collected in

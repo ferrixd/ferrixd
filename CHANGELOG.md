@@ -6,6 +6,65 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.18.0] — 2026-12-31
+
+One login for more places: a central service of your own can check who gets in, and
+services behind a TS6 link can log users of ferrixd in. Plugins are changed without a
+restart, and the history keeps what a message replies to.
+
+### Upgrading from 1.17
+
+- **Replace the binary and restart.** The database gets a new column by itself. The
+  web client works as before; replace it (`[web] root`) to keep both at one version.
+  All new [settings](https://ferrixd.github.io/ferrixd/reference/config#keys-by-version)
+  are optional, and nobody can log in from outside until you set that up.
+- **In a network, update every server before you use the new logins.** An older one does
+  not pass logins by services on to its other links. And it does not know that an account
+  belongs to the central login: if the account still has a password, that works there.
+- **`REHASH` also reads the settings, hosts and bots of plugins.** They count when the
+  plugin is loaded the next time (`ferrixd ctl plugin reload <name>`, or a restart).
+- **Plugins**: the ABI stays at 6. All plugins that worked keep working.
+- **Rolling back** to 1.17 needs no conversion, but the older server refuses the new
+  settings, and does not know the central login. Nobody can log in there to an account
+  that was made by it. An account that was handed over has its old password, certificates
+  and passkeys again. Details:
+  [Rolling back](https://ferrixd.github.io/ferrixd/guide/deployment#rolling-back).
+
+### Added
+
+- **Plugins can be loaded, replaced and unloaded without a restart**
+  ([#342](https://github.com/ferrixd/ferrixd/issues/342)):
+  `ferrixd ctl plugin load|reload|unload <name>`. Clients and links stay connected.
+  With `reload`, so does the plugin's bot, the key-value store goes on, and a module
+  that is refused leaves the old one at work. `REHASH` now also reads the settings, hosts and bots
+  of plugins, for the next time they are loaded.
+  [Guide](https://ferrixd.github.io/ferrixd/guide/plugins#without-a-restart)
+- **Services behind a TS6 link can log users of ferrixd in**
+  ([#343](https://github.com/ferrixd/ferrixd/issues/343)), if the link names them:
+  `[[links]] services = ["services.example.org"]`. Their account `alice` is
+  `alice@services.example.org` here, so it is never taken for a local `alice`.
+  Tested with Atheme 7.2.12 behind solanum.
+  [Guide](https://ferrixd.github.io/ferrixd/guide/federation#services-on-the-ts6-side)
+- **A central login service can check who gets in**
+  ([#344](https://github.com/ferrixd/ferrixd/issues/344)): access tokens with SASL
+  `OAUTHBEARER` (checked by token introspection), and passwords of an LDAP
+  directory with SASL `PLAIN`. Set up in `[external_auth]`, off by default. An
+  account belongs to the central login or has a password here, never both;
+  `ferrixd ctl account external <name> on|off` changes that.
+  [Guide](https://ferrixd.github.io/ferrixd/guide/accounts#central-login)
+
+### Fixed
+
+- **The documentation gives one number of capabilities (41)** and one status for
+  end-to-end encrypted messages
+  ([#345](https://github.com/ferrixd/ferrixd/issues/345)). A test compares the
+  numbers.
+- **Replies and voice messages stay what they are.** Whoever opened the client again
+  saw a reply as an ordinary message and a voice message as a link: the server did not
+  keep the tags that say so in the history. It now does (`+reply`, `+draft/reply`,
+  `+obby.world/invoked-by` and `+ferrix.chat/voice`), also in the database, which gets
+  a new column by itself. Messages from before the update stay as they are stored.
+
 ## [1.17.1] — 2026-12-30
 
 Maintenance of the tests. The server and the web client do the same as in 1.17.0.
@@ -2610,7 +2669,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.17.1...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.18.0...HEAD
+[1.18.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.18.0
 [1.17.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.17.1
 [1.17.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.17.0
 [1.16.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.16.1

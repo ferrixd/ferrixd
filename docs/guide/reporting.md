@@ -52,8 +52,8 @@ The complete payload:
 | --- | --- | --- |
 | `protocol` | `1` | |
 | `instance` | `9f2c…` | random, not derived from anything |
-| `version` | `1.17.0` | |
-| `plugin_abi` | `5` | |
+| `version` | `1.18.0` | |
+| `plugin_abi` | `6` | |
 | `os` | `linux` | family only |
 | `uptime` | `7-29d` | `<1d`, `1-6d`, `7-29d`, `30d+` |
 | `users`, `channels` | `10-49` | `0`, `1-9`, `10-49`, `50-199`, `200-999`, `1000-4999`, `5000+` |

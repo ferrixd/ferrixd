@@ -330,8 +330,14 @@ pub enum Ts6In {
     Squit { sid: String, reason: String },
     /// `PING <origin> [<dest>]`
     Ping { origin: String },
-    /// `:<uid> ENCAP * LOGIN <account>` / `:<sid> ENCAP * SU <uid> [<account>]`
+    /// `:<uid> ENCAP * LOGIN <account>`
     Login {
+        uid: String,
+        account: Option<String>,
+    },
+    /// `:<sid> ENCAP * SU <uid> [<account>]`: services log a user in or out.
+    Su {
+        source: String,
         uid: String,
         account: Option<String>,
     },
@@ -656,7 +662,8 @@ pub fn parse_ts6(msg: &Message<'_>) -> Ts6In {
                 account: s(2),
             },
             Some("SU") => match s(2) {
-                Some(uid) => Ts6In::Login {
+                Some(uid) => Ts6In::Su {
+                    source: src(),
                     uid,
                     account: s(3).filter(|a| !a.is_empty() && a != "*"),
                 },
@@ -1402,6 +1409,9 @@ pub fn encode_outbound(
         | LinkMessage::AccountSync { .. }
         | LinkMessage::AccountDrop { .. }
         | LinkMessage::KeySync { .. }
+        // For the server of the user, which a TS6 server is not: there, `SU`
+        // itself has arrived.
+        | LinkMessage::Ssu { .. }
         | LinkMessage::KeyMail { .. }
         | LinkMessage::KeyMailData { .. }
         | LinkMessage::KeyMailAck { .. }
@@ -1412,6 +1422,167 @@ pub fn encode_outbound(
         | LinkMessage::CallModerate { .. }
         | LinkMessage::CallInvite { .. } => Vec::new(),
     }
+}
+
+/// Longest name of an account of services.
+const SERVICES_ACCOUNT_BYTES: usize = 64;
+
+/// What the name of an account of ours begins with on a link with services.
+/// Atheme refuses it there in the name of an account of its own, and TS6
+/// servers in a nick. It is also no upper or lower case of anything: `~` is one
+/// of `^` for them, so `~alice` would be `^alice`, which somebody can register.
+const OURS: char = '+';
+
+/// The name here of the account `account` on a link to `services` (as in its
+/// `[[links]]` block): `<account>@<first of them>`. None of ours has such a
+/// name. `None` if it cannot be written that way. Without services, accounts
+/// have the same name on both sides.
+#[must_use]
+pub fn account_here(account: &str, services: &[String]) -> Option<String> {
+    let Some(first) = services.first() else {
+        return Some(account.to_owned());
+    };
+    let usable = !account.is_empty()
+        && !account.starts_with(OURS)
+        && account.len() <= SERVICES_ACCOUNT_BYTES
+        && !account
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "@,*?!:".contains(c));
+    usable.then(|| format!("{account}@{}", first.to_ascii_lowercase()))
+}
+
+/// The name of our `account` on such a link: that of the services without
+/// their server, and `+<account>` for every other one, which the services do
+/// not take for theirs. (In front: a TS6 server cuts a long name at its end.)
+#[must_use]
+pub fn account_there(account: &str, services: &[String]) -> String {
+    let Some(first) = services.first() else {
+        return account.to_owned();
+    };
+    match account.rsplit_once('@') {
+        Some((name, server)) if server.eq_ignore_ascii_case(first) => name.to_owned(),
+        _ => format!("{OURS}{account}"),
+    }
+}
+
+impl Ts6In {
+    /// The same with the accounts named as here ([`account_here`]).
+    #[must_use]
+    pub fn with_accounts_here(mut self, services: &[String]) -> Self {
+        if let Ts6In::Euid { account, .. }
+        | Ts6In::Login { account, .. }
+        | Ts6In::Su { account, .. }
+        | Ts6In::Signon { account, .. } = &mut self
+        {
+            *account = account.take().and_then(|a| account_here(&a, services));
+        }
+        if services.is_empty() {
+            return self;
+        }
+        match &mut self {
+            Ts6In::Bmask { masks, .. } => {
+                for mask in masks {
+                    account_mask_here(mask, true, services);
+                }
+            }
+            Ts6In::Sjoin { flags, args, .. } | Ts6In::Tmode { flags, args, .. } => {
+                for (adding, mask) in list_masks(flags, args, ts6_takes_arg) {
+                    account_mask_here(mask, adding, services);
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
+/// `msg` with the accounts named as on the link ([`account_there`]).
+#[must_use]
+pub fn with_accounts_there(mut msg: LinkMessage, services: &[String]) -> LinkMessage {
+    if let LinkMessage::Uid { account, .. } | LinkMessage::Saccount { account, .. } = &mut msg
+        && account != "*"
+    {
+        *account = account_there(account, services);
+    }
+    if let LinkMessage::Smode { flags, args, .. } = &mut msg
+        && !services.is_empty()
+    {
+        for (adding, mask) in list_masks(flags, args, ferrix_takes_arg) {
+            account_mask_there(mask, adding, services);
+        }
+    }
+    msg
+}
+
+/// Those of the `args` of the modes `flags` that are masks of a list, and
+/// whether each is added.
+fn list_masks<'a>(
+    flags: &str,
+    args: &'a mut [String],
+    takes_arg: fn(bool, char) -> bool,
+) -> Vec<(bool, &'a mut String)> {
+    let mut letters = Vec::new();
+    let mut adding = true;
+    for c in flags.chars() {
+        match c {
+            '+' | '-' => adding = c == '+',
+            c if takes_arg(adding, c) => letters.push((adding, c)),
+            _ => {}
+        }
+    }
+    args.iter_mut()
+        .zip(letters)
+        .filter(|(_, (_, letter))| matches!(letter, 'b' | 'e' | 'I' | 'q'))
+        .map(|(arg, (adding, _))| (adding, arg))
+        .collect()
+}
+
+/// `$a:<account>` as it is written there, with the account named as here. The
+/// name can have wildcards; `*` alone is everybody with an account.
+///
+/// Wildcards for ours alone cannot be written here: `al*` is also for
+/// `alice@<services>`. So such a mask is not taken over, like those of a kind
+/// we do not have. It can be removed, as it may be one of ours. But `*` is none
+/// of these: here that is everybody with an account.
+fn account_mask_here(mask: &mut String, adding: bool, services: &[String]) {
+    let (Some(account), Some(first)) = (mask.strip_prefix("$a:"), services.first()) else {
+        return;
+    };
+    // What follows a `$` is no part of it, see `mask_to_ferrix`.
+    let account = account.split('$').next().unwrap_or(account);
+    *mask = match account.strip_prefix(OURS) {
+        Some("*") => "$".to_owned(),
+        Some(ours) if adding && ours.contains(['*', '?']) => "$".to_owned(),
+        Some(ours) => format!("$a:{ours}"),
+        None if matches!(account, "" | "*") => return,
+        None => format!("$a:{account}@{}", first.to_ascii_lowercase()),
+    };
+}
+
+/// The inverse, for `~a:<account>` as we write it, also in a mute or with an
+/// end.
+///
+/// A mask for accounts of the services that would match ours there, too, as
+/// `*@<services>`, is not sent: an exception would let everybody in.
+fn account_mask_there(mask: &mut String, adding: bool, services: &[String]) {
+    let inner = crate::timedban::mask(mask);
+    let inner = inner.strip_prefix(MUTE_PREFIX).unwrap_or(inner);
+    let Some(account) = inner
+        .strip_prefix("~a:")
+        .filter(|a| !matches!(*a, "" | "*"))
+    else {
+        return;
+    };
+    let there = account_there(account, services);
+    let theirs = !there.ends_with(account);
+    let everybody = there == "*" || there.starts_with(OURS);
+    // (One like `$a:*x` can be from there, and then be removed from here.)
+    if theirs && (everybody || adding && there.starts_with(['*', '?', '$'])) {
+        mask.clear();
+        return;
+    }
+    mask.truncate(mask.len() - account.len());
+    mask.push_str(&there);
 }
 
 /// `:<uid> ENCAP * LOGIN <account>`, which any server may relay for its user.
@@ -1558,6 +1729,153 @@ mod tests {
 
     fn parse_line(line: &str) -> Ts6In {
         parse_ts6(&Message::parse(line.as_bytes()).unwrap())
+    }
+
+    /// What services call an account and what this network calls it differ on
+    /// a link with `services`, so that neither side's `alice` is the other's.
+    #[test]
+    fn accounts_of_services_have_names_of_their_own() {
+        let services = ["Services.Test".to_owned(), "other.test".to_owned()];
+        let here = |name: &str| account_here(name, &services);
+        let there = |name: &str| account_there(name, &services);
+        assert_eq!(here("Ali").as_deref(), Some("Ali@services.test"));
+        assert_eq!(there("Ali@services.test"), "Ali");
+        for ours in ["Ali", "~Ali", "Ali@elsewhere.test", "Ali@other.test"] {
+            assert_eq!(there(ours), format!("+{ours}"));
+        }
+        // solanum compares names with the casemapping `rfc1459`: no account of
+        // the services may be equal to one of ours there.
+        let rfc1459 = crate::casemap::CaseMapping::Rfc1459;
+        for theirs in ["^ali", "~ali"] {
+            assert!(here(theirs).is_some());
+            assert_ne!(rfc1459.fold(&there("Ali")), rfc1459.fold(theirs));
+        }
+        // Nothing that could be read as another name, a mask or a list.
+        for bad in [
+            "", "+a", "a b", "a@b", "a,b", "*", "a?", "a!b", "a:b", "a\u{1}",
+        ] {
+            assert_eq!(here(bad), None, "{bad:?}");
+        }
+        assert_eq!(here(&"a".repeat(65)), None);
+        // Without services, both sides have the same names.
+        assert_eq!(account_here("Ali", &[]).as_deref(), Some("Ali"));
+        assert_eq!(account_there("Ali", &[]), "Ali");
+        // A login under a name that cannot be written is none.
+        let su = Ts6In::Su {
+            source: "00S".into(),
+            uid: "1AA000001".into(),
+            account: Some("a@b".into()),
+        };
+        assert!(matches!(
+            su.with_accounts_here(&services),
+            Ts6In::Su { account: None, .. }
+        ));
+        // A logout stays one.
+        let out = LinkMessage::Saccount {
+            uid: "1".into(),
+            account: "*".into(),
+        };
+        assert_eq!(with_accounts_there(out.clone(), &services), out);
+    }
+
+    /// A ban on an account means the same account on both sides.
+    #[test]
+    fn account_masks_have_the_names_of_their_side() {
+        let services = ["Services.Test".to_owned()];
+        let tmode = |flags: &str, args: &[&str]| Ts6In::Tmode {
+            source: "00S".into(),
+            ts: 1,
+            channel: "#c".into(),
+            flags: flags.into(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        };
+        // (A key that looks like a mask is a key.)
+        let there = ["$a:k", "$a:ali", "$a:+ali", "$a:*", "$a:al*", "*!*@h"];
+        let here = [
+            "$a:k",
+            "$a:ali@services.test",
+            "$a:ali",
+            "$a:*",
+            "$a:al*@services.test",
+            "*!*@h",
+        ];
+        assert_eq!(
+            tmode("+kbq-e+Ib", &there).with_accounts_here(&services),
+            tmode("+kbq-e+Ib", &here)
+        );
+        assert_eq!(
+            tmode("+b", &["$a:ali$#over"]).with_accounts_here(&services),
+            tmode("+b", &["$a:ali@services.test"])
+        );
+        // Wildcards for ours alone would match those of the services, too.
+        for letter in ['b', 'e', 'I', 'q'] {
+            let here = |sign: char, mask: &str| {
+                let modes = tmode(&format!("{sign}{letter}"), &[mask]);
+                let Ts6In::Tmode { flags, args, .. } = modes.with_accounts_here(&services) else {
+                    unreachable!()
+                };
+                modes_to_ferrix(&flags, &args, &UidMapper::default()).1
+            };
+            assert!(here('+', "$a:+al*").is_empty());
+            assert!(here('-', "$a:+al*")[0].ends_with("~a:al*"));
+            // All of ours are not everybody with an account.
+            assert!(here('+', "$a:+*").is_empty());
+            assert!(here('-', "$a:+*").is_empty());
+        }
+        assert_eq!(
+            tmode("+b", &["$a:ali"]).with_accounts_here(&[]),
+            tmode("+b", &["$a:ali"])
+        );
+        for (ours, theirs) in [
+            ("~a:ali@services.test", "~a:ali"),
+            ("~a:ali", "~a:+ali"),
+            ("~a:al*", "~a:+al*"),
+            ("~a:*", "~a:*"),
+            ("~m:~a:ali", "~m:~a:+ali"),
+            (
+                "~t:2027-01-31T18:00:00Z:~a:ali@services.test",
+                "~t:2027-01-31T18:00:00Z:~a:ali",
+            ),
+            (
+                "~t:2027-01-31T18:00:00Z:~m:~a:ali",
+                "~t:2027-01-31T18:00:00Z:~m:~a:+ali",
+            ),
+            ("*!*@h", "*!*@h"),
+            ("~a:al*@services.test", "~a:al*"),
+            // These would match ours, too.
+            ("~a:*@services.test", ""),
+            ("~a:?l*@services.test", ""),
+            ("~a:+al*@services.test", ""),
+            ("~a:^al*@services.test", "~a:^al*"),
+            ("~m:~a:*@services.test", ""),
+        ] {
+            let mut mask = ours.to_owned();
+            account_mask_there(&mut mask, true, &services);
+            assert_eq!(mask, theirs);
+        }
+        // To remove one must not remove what is for everybody there.
+        for (ours, theirs) in [
+            ("~a:*@services.test", ""),
+            ("~a:+al*@services.test", ""),
+            ("~a:*ice@services.test", "~a:*ice"),
+        ] {
+            let mut mask = ours.to_owned();
+            account_mask_there(&mut mask, false, &services);
+            assert_eq!(mask, theirs);
+        }
+        let everybody = LinkMessage::Smode {
+            source: "1AA".into(),
+            ts: 1,
+            channel: "#c".into(),
+            flags: "+Ie".into(),
+            args: vec!["~a:*@services.test".into(), "~a:al*@services.test".into()],
+        };
+        let LinkMessage::Smode { flags, args, .. } = with_accounts_there(everybody, &services)
+        else {
+            unreachable!()
+        };
+        let sent = modes_to_ts6(&flags, &args, &mut UidMapper::default());
+        assert_eq!(sent, [(true, 'e', Some("$a:al*".to_owned()))]);
     }
 
     #[test]
@@ -1756,7 +2074,8 @@ mod tests {
         );
         assert_eq!(
             parse_line(":42X ENCAP * SU 42XAAAAAB :"),
-            Ts6In::Login {
+            Ts6In::Su {
+                source: "42X".into(),
                 uid: "42XAAAAAB".into(),
                 account: None,
             }

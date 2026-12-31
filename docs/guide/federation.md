@@ -395,6 +395,65 @@ The rest of your ferrix network needs no changes: state arriving from the
 TS6 side is re-announced to other links in the native protocol, multi-hop
 routing and loop prevention included.
 
+### Services on the TS6 side {#services-on-the-ts6-side}
+
+<Maturity level="beta" since="1.18" />
+
+Services such as Atheme can log your users in to their accounts, as they do on
+their own network. You have to name them on the link:
+
+```toml
+[[links]]
+name = "irc.solanum.example"
+# … as above
+protocol = "ts6"
+services = ["services.example.org"]   # the server name of Atheme
+```
+
+Then somebody on your server writes `/msg NickServ IDENTIFY alice …` and is
+logged in, with everything an ordinary login brings: numerics 900 and 901,
+`account-notify`, `account-tag`, `WHOIS`, `~a:` bans and `+R`.
+
+**The accounts have other names on your side.** `alice` of the services is
+`alice@services.example.org` here. So nobody can register `alice` with the
+services to become your user `alice`. For the services, one of your accounts is
+`+alice`. As they do not know it, Atheme has the TS6 servers show that user as
+logged out; on your side the user stays logged in. Bans on accounts (`~a:`) are
+translated the same way; `~a:*` is for everybody with an account. Others with
+wildcards mean only the accounts of your network once they are on the TS6 side, and
+only those of the services if they were set there (`$a:al*`). One set there for
+yours (`$a:+al*`) is not taken over: ban the single accounts instead. In the same
+way, one of yours for the services that begins with a wildcard (`~a:*@services.example.org`)
+is not sent, as it would be for everybody there.
+
+| Question | Answer |
+| --- | --- |
+| Who may log users in and out | only servers in `services`, and only over this link |
+| Somebody logged in to an account of yours | keeps that login. What the services say about them is ignored |
+| What a login of the services does not give | anything your network keeps for an account: channel registration, a profile, passkeys, upload tokens, push messages, keys for encryption, staying online with `always_on` |
+| When the services are away | the users stay logged in until they log out or disconnect |
+| Taking a server out of `services` | after a `REHASH` it can do no more to the users of this server. Who is logged in stays so. Other servers of your network decide for their own users: take it out there, too, or on the server with the TS6 link |
+| Putting one in | `REHASH`, then link again (`SQUIT` and `CONNECT`) |
+
+**If your network has several servers**, those without the bridge have to agree,
+too. Put `services` in their link towards the bridge:
+
+```toml
+[[links]]
+name = "hub.ferrixd.example"          # the server with the TS6 link
+services = ["services.example.org"]
+```
+
+A server that does not have it, or is older than 1.18, ignores the logins for its
+own users.
+
+::: warning What you trust
+Everybody who controls a server in `services` can log your guests in and out. The
+servers between it and you, TS6 and ferrixd alike, pass its messages on, and could
+forge them. Set it
+only if you trust them all.
+:::
+
 ::: warning Scope
 TS6 has no equivalent for a few ferrix frames, which are therefore dropped
 at the bridge: `TAGMSG` (client-only tags), `REDACT`

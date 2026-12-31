@@ -2275,6 +2275,7 @@ async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
         "#private",
         std::sync::Arc::new(ferrixd::history::StoredMessage {
             withheld_from: None,
+            tags: None,
             bot: false,
             msgid: "reloaded".to_owned(),
             time_ms: 1,
@@ -4318,6 +4319,9 @@ fn b64(json: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(json)
 }
 
+/// Instance of a plugin that no real one comes after.
+const LATEST: u64 = u64::MAX;
+
 /// A server whose bot `helper` in #help knows the command `weather`. The
 /// plugin sends alice what it is called with, and answers "sunny".
 async fn weather_bot() -> ConnContext {
@@ -4378,6 +4382,29 @@ async fn weather_bot_on(ctx: &ConnContext, list: &str, offered_in: &[&str]) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// A call is checked against what the plugin described. If the plugin is
+/// replaced before the call arrives, the new one may allow others to call it.
+#[tokio::test]
+async fn a_call_checked_for_an_earlier_instance_does_not_reach_the_plugin() {
+    let ctx = test_context();
+    // (It describes nothing itself: this is no list.)
+    weather_bot_on(&ctx, "{}", &[]).await;
+    let mut alice = client(&ctx, 9969, "alice", BOT_CMDS, &["#help"]).await;
+    let call = b64(r#"{"name":"weather","options":{"city":"Berlin"}}"#);
+    for (instance, answer) in [(0, "bot-cmd-error=INVALID_COMMAND"), (LATEST, "sunny")] {
+        let list = ferrixd::botcmds::List::parse(WEATHER).unwrap();
+        ctx.server.bots.describe("weather", instance, list);
+        alice
+            .send(&format!("@+draft/bot-cmd={call} TAGMSG #help"))
+            .await;
+        let got = alice.expect(answer).await;
+        if instance == 0 {
+            assert!(got.contains("have just changed"), "{got}");
+            assert!(!alice.sync().await.contains("sunny"));
+        }
+    }
+}
+
 /// The place to do that is `ferrix_on_load`, before there is a server.
 #[test]
 fn a_plugin_describes_its_bot_s_commands_while_it_is_loaded() {
@@ -4425,14 +4452,14 @@ async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
     // Who asked a moment ago may ask again when there are other commands.
     let other = r#"{"commands":[{"name":"other","description":"d","contexts":["pm"]}]}"#;
     let parse = |json: &str| ferrixd::botcmds::List::parse(json).unwrap();
-    ctx.server.bots.describe("weather", parse(other));
+    ctx.server.bots.describe("weather", LATEST, parse(other));
     alice.expect("+draft/bot-cmds-changed").await;
     alice.send("@+draft/bot-cmds-query TAGMSG #help").await;
     let list = alice.expect("+draft/bot-cmds=").await;
     assert!(!list.contains(value), "{list}");
     ctx.server
         .bots
-        .describe("weather", parse(&json.to_string()));
+        .describe("weather", LATEST, parse(&json.to_string()));
     alice.expect("+draft/bot-cmds-changed").await;
 
     // A call that fits reaches the plugin, with what the server knows.
@@ -4495,6 +4522,154 @@ async fn a_plugin_bot_describes_its_commands_and_gets_checked_calls() {
     alice.send("PING quiet").await;
     let got = alice.expect("PONG").await;
     assert!(!got.contains("bot-cmd-error"), "{got}");
+}
+
+/// A plugin comes, is replaced and goes while a client is connected and its
+/// bot is in a channel.
+#[tokio::test]
+async fn a_plugin_is_loaded_replaced_and_unloaded_without_a_restart() {
+    use ferrixd::control::{Options, execute};
+    // Describes the command `name` when its bot is there, and announces `text`
+    // on every tick.
+    let module = |name: &str, text: &str| {
+        let list = format!(
+            r#"{{"commands":[{{"name":"{name}","description":"d","contexts":["public"]}}]}}"#
+        );
+        let wat = format!(
+            r##"(module
+              (import "ferrix" "bot_commands" (func $describe (param i32 i32) (result i32)))
+              (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "{}")
+              (data (i32.const 1024) "{}")
+              (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+              (func (export "ferrix_on_bot_status") (param i32 i32) (result i32)
+                (call $describe (i32.const 0) (i32.const {})))
+              (func (export "ferrix_on_timer") (param i32 i32) (result i32)
+                (call $say (i32.const 1024) (i32.const {}))))"##,
+            list.replace('"', "\\\""),
+            format!(r##"{{"target":"#help","text":"{text}"}}"##).replace('"', "\\\""),
+            list.len(),
+            r##"{"target":"#help","text":""}"##.len() + text.len(),
+        );
+        wat::parse_str(wat).unwrap()
+    };
+    let dir = empty_dir("plugin-live");
+    let mut config: ferrixd::config::PluginsConfig = toml::from_str(
+        r##"
+        dir = "/unused"
+        [grants]
+        dice = ["bot"]
+        [bots.dice]
+        nick = "dicer"
+        channels = ["#help"]
+        "##,
+    )
+    .unwrap();
+    let ctx = test_context_with_oper("root", pw("pw"));
+    let run = async |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        execute(&ctx.server, "plugin", &args, Options::default()).await
+    };
+    let err = run(&["load", "dice"]).await.unwrap_err();
+    assert!(err.contains("not configured"), "{err}");
+
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.configure(&config);
+    // The directory comes later: that is no reason to restart either.
+    let plugins = dir.path().join("plugins");
+    assert!(host.load_dir(&plugins).is_err());
+    std::fs::create_dir(&plugins).unwrap();
+    let file = plugins.join("dice.wasm");
+    let world: std::sync::Weak<dyn ferrixd::plugin::WorldView> = Arc::downgrade(&ctx.server) as _;
+    host.set_world(world);
+    ctx.server.attach_plugins(host);
+    let tick = || {
+        if let Some(plugins) = ctx.server.plugins() {
+            ctx.server.apply_plugin_actions(plugins.on_timer(1).actions);
+        }
+    };
+    let mut alice = client(&ctx, 9973, "alice", BOT_CMDS, &["#help"]).await;
+    let mut op = client(&ctx, 9974, "op", "", &[]).await;
+    op.send(&format!("OPER root {}", pw("pw"))).await;
+    op.expect(" 381 ").await;
+
+    std::fs::write(&file, module("roll", "first")).unwrap();
+    let done = run(&["load", "dice"]).await.unwrap();
+    assert_eq!(done["result"], "loaded");
+    assert_eq!(done["bot"], true);
+    op.expect("Plugin dice: load by the administrator").await;
+    alice.expect(":dicer!").await;
+    let commands = || ctx.server.bots.list("dice").unwrap();
+    for _ in 0..50 {
+        if ctx.server.bots.list("dice").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(commands().has("roll"));
+    tick();
+    alice.expect(":first").await;
+
+    // A module that is refused leaves the old one at work.
+    let no_memory = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 65536))
+          (func (export "ferrix_on_load") (param i32 i32) (result i32) (i32.const 0)))"#,
+    )
+    .unwrap();
+    for refused in [&b"broken"[..], &no_memory] {
+        std::fs::write(&file, refused).unwrap();
+        assert!(run(&["reload", "dice"]).await.is_err());
+    }
+    tick();
+    alice.expect(":first").await;
+
+    // The bot stays; its commands are those of the new module.
+    std::fs::write(&file, module("flip", "second")).unwrap();
+    assert_eq!(
+        run(&["reload", "dice"]).await.unwrap()["result"],
+        "reloaded"
+    );
+    assert!(commands().has("flip") && !commands().has("roll"));
+    tick();
+    let mut seen = Vec::new();
+    loop {
+        let line = alice.expect("").await;
+        let last = line.contains(":second");
+        seen.push(line);
+        if last {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|l| l.contains(" QUIT ") || l.contains(" JOIN ")),
+        "{seen:?}"
+    );
+
+    // With another entry in the configuration it is another bot.
+    config.bots.get_mut("dice").unwrap().nick = "croupier".to_owned();
+    ctx.server.plugin_host().unwrap().configure(&config);
+    run(&["reload", "dice"]).await.unwrap();
+    let line = alice.expect(" QUIT ").await;
+    assert!(line.contains(":dicer!"), "{line}");
+    alice.expect(":croupier!").await;
+
+    // Unloaded, nothing of it is left, and it may come again at once.
+    for _ in 0..2 {
+        let done = run(&["unload", "dice"]).await.unwrap();
+        assert_eq!(done["store_saved"], true);
+        let line = alice.expect(" QUIT ").await;
+        assert!(line.contains(":croupier!"), "{line}");
+        assert!(ctx.server.bots.list("dice").is_none());
+        assert!(ctx.server.bots.offers(&ctx.server).is_empty());
+        assert!(ctx.server.plugins().is_none(), "no timer finds it");
+        assert!(run(&["unload", "dice"]).await.is_err());
+        run(&["load", "dice"]).await.unwrap();
+        alice.expect(":croupier!").await;
+    }
 }
 
 /// Send `pieces` to `target` in a batch of `draft/bot-cmds`.
@@ -4826,9 +5001,11 @@ async fn a_client_is_told_which_bots_a_channel_has() {
     there.send("QUIT").await;
     news("remove there").await;
     let list = WEATHER.replace("purge", "clean");
-    ctx.server
-        .bots
-        .describe("weather", ferrixd::botcmds::List::parse(&list).unwrap());
+    ctx.server.bots.describe(
+        "weather",
+        LATEST,
+        ferrixd::botcmds::List::parse(&list).unwrap(),
+    );
     news("update helper #help weather,clean").await;
 
     // Who leaves a channel is told which bots are out of sight.
@@ -5276,7 +5453,7 @@ async fn a_long_description_of_commands_is_not_in_the_lists() {
         .collect();
     let long = format!(r#"{{"commands":[{}]}}"#, many.join(","));
     let long = ferrixd::botcmds::List::parse(&long).unwrap();
-    ctx.server.bots.describe("weather", long);
+    ctx.server.bots.describe("weather", LATEST, long);
     let got = alice.expect("BATCH -").await;
     assert!(
         got.contains("draft/bot-cmds=c0,c1,") && !got.contains("bot-info"),
@@ -5628,6 +5805,17 @@ async fn working_bot(ctx: &ConnContext, place: &str, strict: bool) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// Which instance the plugin of [`working_bot`] is: it is in what it reports.
+fn working_instance(ctx: &ConnContext) -> u64 {
+    let plugins = ctx.server.plugins().unwrap();
+    let asked = plugins.on_bot_message("steps", r#"{"msgid":"none"}"#);
+    let mut reports = asked.actions.iter().filter_map(|action| match action {
+        ferrixd::plugin::Action::BotWorkflow { report, .. } => Some(report.instance),
+        _ => None,
+    });
+    reports.next().unwrap()
+}
+
 /// The last value of `+draft/bot-tools` in `got`.
 fn last_step(got: &str) -> serde_json::Value {
     use base64::Engine;
@@ -5637,6 +5825,43 @@ fn last_step(got: &str) -> serde_json::Value {
         .decode(value)
         .unwrap();
     serde_json::from_slice(&json).unwrap()
+}
+
+/// A new instance of the plugin can start a workflow before its bot hears that
+/// there is one. The old one of the same name ends then.
+#[tokio::test]
+async fn the_workflow_of_a_new_instance_replaces_the_old_one() {
+    let ctx = test_context();
+    working_bot(&ctx, "#help", false).await;
+    let mut alice = client(&ctx, 9981, "alice", BOT_TOOLS, &["#help"]).await;
+    alice.send("PRIVMSG #help :helper: do it").await;
+    alice.expect(" TAGMSG #help").await;
+    let step = alice.expect(" TAGMSG #help").await;
+    assert_eq!(last_step(&step)["state"], "pending-approval", "{step}");
+    let report = r##"{"workflow":"w","state":"start","target":"#help"}"##;
+    let mut report = ferrixd::bottools::Report::parse(report).unwrap();
+    report.instance = u64::MAX;
+    let report = ferrixd::bot::BotCommand::Workflow(Box::new(report));
+    ctx.server.bots.send("steps", report);
+    let got = alice.expect(" TAGMSG #help").await;
+    assert_eq!(last_step(&got)["state"], "failed", "{got}");
+    let got = alice.expect(" TAGMSG #help").await;
+    assert_eq!(last_step(&got)["state"], "start", "{got}");
+}
+
+/// What a user wants of a workflow goes to the instance that does the work, not
+/// to one that knows nothing of it.
+#[tokio::test]
+async fn a_signal_is_for_the_instance_that_does_the_work() {
+    let ctx = test_context();
+    working_bot(&ctx, "#help", false).await;
+    let instance = working_instance(&ctx);
+    let plugins = ctx.server.plugins().unwrap();
+    let cancel = r#"{"account":null,"action":"cancel"}"#;
+    let heard = |of| plugins.on_bot_action("steps", of, cancel).actions.len();
+    assert!(heard(instance) > 0);
+    assert_eq!(heard(instance - 1), 0);
+    assert_eq!(heard(instance + 1), 0);
 }
 
 #[tokio::test]
@@ -5738,6 +5963,21 @@ async fn private_steps_go_to_the_same_user_under_another_nick() {
 
     // Gone for good: neither the steps nor the answer go to somebody else.
     let mut eve2 = client(&ctx, 9991, "bob", BOT_TOOLS, &[]).await;
+    let instance = working_instance(&ctx);
+    let say = || ferrixd::bot::BotCommand::Say {
+        target: "alice".to_owned(),
+        text: "secret".to_owned(),
+        reply_to: None,
+        notice: false,
+        context: None,
+        workflow: Some(("w".to_owned(), false, instance)),
+    };
+    eve.send("PRIVMSG helper :do it").await;
+    eve.expect(" TAGMSG alice").await;
+    eve.expect(" TAGMSG alice").await;
+    ctx.server.bots.send("steps", say());
+    let got = eve.expect(" PRIVMSG alice :secret").await;
+    assert_eq!(last_step(&got)["state"], "complete", "{got}");
     eve.send("PRIVMSG helper :do it").await;
     eve.expect(" TAGMSG alice").await;
     eve.expect(" TAGMSG alice").await;
@@ -5745,15 +5985,7 @@ async fn private_steps_go_to_the_same_user_under_another_nick() {
     eve.expect("ERROR").await;
     eve2.send("NICK alice").await;
     eve2.expect("NICK :alice").await;
-    let say = ferrixd::bot::BotCommand::Say {
-        target: "alice".to_owned(),
-        text: "secret".to_owned(),
-        reply_to: None,
-        notice: false,
-        context: None,
-        workflow: Some(("w".to_owned(), false)),
-    };
-    ctx.server.bots.send("steps", say);
+    ctx.server.bots.send("steps", say());
     tokio::time::sleep(Duration::from_millis(100)).await;
     let got = eve2.sync().await;
     assert!(
@@ -8017,6 +8249,34 @@ async fn filehost_uploads_over_http() {
     .unwrap();
     assert_eq!(big.status, 413);
 
+    // An account that goes to the central login while the body of an upload
+    // arrives: the password it began with no longer counts.
+    let accounts = &ctx.server.accounts;
+    accounts.register("dora", pw("dora"), None, None).unwrap();
+    for (external, status) in [(false, "201"), (true, "401")] {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let addr = upload
+            .trim_start_matches("http://")
+            .trim_end_matches("/upload");
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("dora:{}", pw("dora")));
+        let mut http = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {auth}\r\n\
+             Content-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab"
+        );
+        http.write_all(head.as_bytes()).await.unwrap();
+        // (Time to check the password.)
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(accounts.update_managed("dora", |r| r.external = Some(external)));
+        http.write_all(b"cd").await.unwrap();
+        let mut answer = String::new();
+        http.read_to_string(&mut answer).await.unwrap();
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+    }
+
     // A bearer token is good only for the account it was issued to: one
     // for a missing account, or for an earlier account of the same name
     // (another key), is refused.
@@ -9678,6 +9938,125 @@ async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_i
         !replay.contains("first") && !replay.contains("last"),
         "{replay}"
     );
+}
+
+/// A reply is one in the history too, as are its other lines and a voice
+/// message: from memory, from the database after a restart, and in a search.
+#[tokio::test]
+async fn a_reply_is_still_a_reply_in_the_history_and_after_a_restart() {
+    let dir = empty_dir("reply-restart");
+    let db = dir.path().join("ferrixd.db");
+    let caps = "batch draft/multiline message-tags draft/chathistory";
+    let start = || {
+        let ctx = persistent_context(&db);
+        for account in ["alice", "bob"] {
+            ctx.server.accounts.set_password(account, pw("pw")).unwrap();
+        }
+        ctx
+    };
+    let ctx = start();
+    let mut alice = Conn::spawn(ctx.clone(), 12380);
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12381);
+    sasl_register_caps(&mut bob, "bob", pw("pw"), caps).await;
+    alice
+        .send("@+reply=m1;+draft/reply=m1;+x=1 PRIVMSG bob :answer")
+        .await;
+    alice
+        .send("@+ferrix.chat/voice=900.abc PRIVMSG bob :https://a.example/v")
+        .await;
+    alice.send("@+reply=m2 BATCH +m draft/multiline bob").await;
+    alice.send("@batch=m PRIVMSG bob :one").await;
+    alice.send("@batch=m PRIVMSG bob :two").await;
+    alice.send("BATCH -m").await;
+    bob.expect("BATCH -").await;
+
+    async fn check(conn: &mut Conn, with: &str) {
+        conn.sync().await;
+        conn.send(&format!("CHATHISTORY LATEST {with} * 10")).await;
+        let replay = conn.expect(" :two").await + &conn.sync().await;
+        let line = |end: &str| {
+            replay
+                .lines()
+                .find(|l| l.trim_end().ends_with(end))
+                .unwrap_or_else(|| panic!("no {end}: {replay}"))
+        };
+        let answer = line(":answer");
+        assert!(answer.contains(";+reply=m1;+draft/reply=m1 "), "{answer}");
+        let voice = line(":https://a.example/v");
+        assert!(voice.contains("+ferrix.chat/voice=900.abc "), "{voice}");
+        // On the start of the batch, as live, and not on its lines.
+        assert!(
+            line("draft/multiline bob").contains("+reply=m2 "),
+            "{replay}"
+        );
+        assert!(!line(":one").contains("+reply"), "{replay}");
+    }
+    check(&mut bob, "alice").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    let restarted = start();
+    let mut alice = Conn::spawn(restarted.clone(), 12382);
+    sasl_register_caps(&mut alice, "alice", pw("pw"), caps).await;
+    check(&mut alice, "bob").await;
+    alice.send("CAP REQ :soju.im/search").await;
+    alice.send("SEARCH text=answer").await;
+    let found = alice.expect(" :answer").await;
+    assert!(found.contains(";+reply=m1;+draft/reply=m1 "), "{found}");
+
+    // Without multiline each line says it, as live; without tags none does.
+    let mut plain = Conn::spawn(restarted.clone(), 12383);
+    sasl_register_caps(&mut plain, "bob", pw("pw"), "batch message-tags").await;
+    plain.send("CHATHISTORY LATEST alice * 10").await;
+    let replay = plain.expect(" :two").await;
+    assert_eq!(replay.matches("+reply=m2 ").count(), 2, "{replay}");
+    plain.send("QUIT").await;
+    plain.expect("ERROR").await;
+    let mut bare = Conn::spawn(restarted, 12384);
+    sasl_register_caps(&mut bare, "bob", pw("pw"), "batch").await;
+    bare.send("CHATHISTORY LATEST alice * 10").await;
+    let replay = bare.expect(" :two").await;
+    assert!(!replay.contains("+reply"), "{replay}");
+}
+
+/// The server of whoever is answered keeps it as the author's does.
+#[tokio::test]
+async fn a_reply_from_a_linked_server_is_one_in_the_history() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("replies").await;
+    let caps = "draft/multiline batch message-tags draft/chathistory";
+    let mut alice = Conn::spawn(hub_ctx, 12390);
+    alice.register_caps("alice", caps).await;
+    let mut bob = Conn::spawn(leaf_ctx, 12391);
+    bob.register_caps("bob", caps).await;
+    alice.send("JOIN #re").await;
+    alice.expect("End of /NAMES").await;
+    bob.send("JOIN #re").await;
+    bob.expect("End of /NAMES").await;
+    alice.expect("bob!").await;
+
+    for (to, with) in [("#re", "#re"), ("bob", "alice")] {
+        alice
+            .send(&format!("@+reply=m1;+x=1 PRIVMSG {to} :answer"))
+            .await;
+        alice
+            .send(&format!("@+reply=m2 BATCH +m draft/multiline {to}"))
+            .await;
+        alice.send(&format!("@batch=m PRIVMSG {to} :one")).await;
+        alice.send(&format!("@batch=m PRIVMSG {to} :two")).await;
+        alice.send("BATCH -m").await;
+        bob.expect("BATCH -").await;
+        bob.sync().await;
+        bob.send(&format!("CHATHISTORY LATEST {with} * 10")).await;
+        let replay = bob.expect(" :two").await + &bob.sync().await;
+        for (end, tag) in [
+            (" :answer".to_owned(), "+reply=m1 "),
+            (format!("draft/multiline {to}"), "+reply=m2 "),
+        ] {
+            let line = replay.lines().find(|l| l.trim_end().ends_with(&end));
+            assert!(line.is_some_and(|l| l.contains(tag)), "{end}: {replay}");
+        }
+        assert!(!replay.contains("+x=1"), "{replay}");
+    }
 }
 
 #[tokio::test]

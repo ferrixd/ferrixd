@@ -1667,6 +1667,8 @@ pub struct Server {
     pub reporting: crate::reporting::Reporting,
     /// The passkey relying party (`[passkeys]`).
     pub passkeys: crate::passkey::Passkeys,
+    /// The services that check central logins (`[external_auth]`).
+    pub external: crate::external::ExternalAuth,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
     pub web_tokens: crate::passkey::WebTokens,
     /// Failed-authentication throttle per source network (SASL, OPER,
@@ -1946,6 +1948,7 @@ impl Server {
             updates: crate::update::Updates::default(),
             reporting: crate::reporting::Reporting::default(),
             passkeys: crate::passkey::Passkeys::default(),
+            external: crate::external::ExternalAuth::default(),
             web_tokens: crate::passkey::WebTokens::default(),
             auth_throttle: crate::authlimit::AuthThrottle::default(),
             web_auth_throttle: crate::authlimit::AuthThrottle::default(),
@@ -2189,8 +2192,10 @@ impl Server {
         if !d.registered || d.account.is_none() || d.service {
             return false;
         }
+        // Nobody could come back to such a session: that takes a login here.
+        let services = d.services_account;
         drop(d);
-        user.live_connections() > 1 || policy.always_on
+        user.live_connections() > 1 || (policy.always_on && !services)
     }
 
     /// A connection of `user` closed and `remaining` are left: with none
@@ -2201,7 +2206,10 @@ impl Server {
             return;
         }
         let policy = self.multiclient.read().clone();
-        let has_account = user.data.lock().account.is_some();
+        let has_account = {
+            let d = user.data.lock();
+            d.account.is_some() && !d.services_account
+        };
         // (With a logout on its way, the account is as good as gone.)
         if policy.always_on && has_account && !user.was_killed() && !user.logout_pending() {
             #[cfg(test)]
@@ -2244,7 +2252,7 @@ impl Server {
             let (account, key, channels) = {
                 let d = user.data.lock();
                 (
-                    d.account.clone(),
+                    d.account.clone().filter(|_| !d.services_account),
                     d.account_key.unwrap_or_default(),
                     d.channels.clone(),
                 )
@@ -2365,6 +2373,29 @@ impl Server {
                     caps.remove(*cap);
                 }
                 conn.set_caps(caps);
+            }
+            user.recompute_caps();
+        }
+        self.send_cap_changes(new.as_deref(), del.as_deref());
+    }
+
+    /// The SASL mechanisms on offer right now: the `sasl` capability's value.
+    #[must_use]
+    pub fn sasl_mechanisms(&self) -> String {
+        let mut mechs = crate::cap::SASL_MECHANISMS.to_vec();
+        if self.passkeys.rp().is_some() {
+            mechs.push(crate::cap::SASL_PASSKEY);
+        }
+        if self.external.providers().oauth.is_some() {
+            mechs.push(crate::cap::SASL_BEARER);
+        }
+        mechs.join(",")
+    }
+
+    /// `CAP NEW` and `CAP DEL` with these lists, to all who want to know.
+    fn send_cap_changes(&self, new: Option<&str>, del: Option<&str>) {
+        for user in self.clients_snapshot() {
+            for conn in user.connections() {
                 if !conn.cap_notify.load(Ordering::Relaxed)
                     && !conn.own_caps().has(crate::cap::Cap::CapNotify)
                 {
@@ -2376,7 +2407,7 @@ impl Server {
                 } else {
                     nick
                 };
-                for (sub, list) in [("NEW", &new), ("DEL", &del)] {
+                for (sub, list) in [("NEW", new), ("DEL", del)] {
                     if let Some(list) = list {
                         conn.send_direct(
                             Line::server(&self.info.name)
@@ -2389,7 +2420,6 @@ impl Server {
                     }
                 }
             }
-            user.recompute_caps();
         }
     }
 
@@ -3496,6 +3526,7 @@ impl Server {
             None,
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid,
                 time_ms,
@@ -3914,6 +3945,13 @@ impl Server {
         self.plugins.get().filter(|host| !host.is_empty())
     }
 
+    /// The plugin host, if `[plugins]` is configured: also one without any
+    /// plugin, into which some can be loaded.
+    #[must_use]
+    pub fn plugin_host(&self) -> Option<&crate::plugin::PluginHost> {
+        self.plugins.get()
+    }
+
     /// Execute the actions plugins queued during a hook call. This runs after
     /// the sandboxed call returned; server-originated output does not re-enter
     /// the plugin hooks, so plugins cannot feed themselves an event loop.
@@ -4009,9 +4047,14 @@ impl Server {
                         },
                     );
                 }
-                Action::BotCommands { plugin, list } => {
+                Action::BotCommands {
+                    plugin,
+                    instance,
+                    list,
+                } => {
                     self.audit_plugin_action(&plugin, "bot_commands", "", "queued", false);
-                    self.bots.describe(&plugin, list);
+                    // (Not if it was replaced or unloaded since it said so.)
+                    self.bots.describe(&plugin, instance, list);
                 }
                 Action::BotWorkflow { plugin, report } => {
                     let target = report.target().unwrap_or_default();
@@ -4201,7 +4244,7 @@ impl Server {
                 Err(err) => serde_json::json!({"id": id, "error": err.to_string()}),
             };
             if let Some(plugins) = server.plugins() {
-                let outcome = plugins.on_http_response(&plugin, &payload.to_string());
+                let outcome = plugins.on_http_response(&plugin, id, &payload.to_string());
                 server.apply_plugin_actions(outcome.actions);
             }
         });
@@ -4238,6 +4281,7 @@ impl Server {
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    tags: None,
                     bot: false,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -4283,6 +4327,7 @@ impl Server {
                 &self.dm_key(&self.info.name, &folded),
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    tags: None,
                     bot: false,
                     msgid,
                     time_ms: now_ms,
@@ -5111,6 +5156,84 @@ impl Server {
                 .get(&user.server_sid)
                 .is_some_and(|owner| owner.as_str() == peer_sid),
             None => false,
+        }
+    }
+
+    /// Whether the server `sid` is the peer `peer_sid` or behind it.
+    #[must_use]
+    pub(crate) fn is_behind_link(&self, peer_sid: &str, sid: &str) -> bool {
+        sid == peer_sid || self.route_owner(sid).as_deref() == Some(peer_sid)
+    }
+
+    /// The `services` in the `[[links]]` block of the direct link `peer_sid`.
+    #[must_use]
+    pub(crate) fn services_of_link(&self, peer_sid: &str) -> Vec<String> {
+        self.links
+            .get(peer_sid)
+            .map(|link| link.name.clone())
+            .and_then(|name| self.link_config_by_name(&name))
+            .map(|config| config.services)
+            .unwrap_or_default()
+    }
+
+    /// Whether the operator lets the server `sid` behind the link `peer_sid`
+    /// log our users in and out.
+    #[must_use]
+    pub(crate) fn trusts_services(&self, peer_sid: &str, sid: &str) -> bool {
+        self.is_behind_link(peer_sid, sid)
+            && self.server_name_of_sid(sid).is_some_and(|name| {
+                self.services_of_link(peer_sid)
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&name))
+            })
+    }
+
+    /// The services server `sid` behind the link `peer_sid` logs the user
+    /// `uid` in to `account` (as [`crate::ts6::account_here`] names it) or out.
+    /// The server of that user decides; for one of another server, this one
+    /// passes it on.
+    pub(crate) fn services_login(
+        &self,
+        peer_sid: &str,
+        sid: &str,
+        uid: &str,
+        account: Option<&str>,
+    ) {
+        if !self.owns_local_uid(uid) {
+            let Some(user) = self.remote_user_by_uid(uid) else {
+                return;
+            };
+            // Never back to where it came from.
+            if !self.is_behind_link(peer_sid, &user.server_sid) {
+                let msg = crate::s2s::LinkMessage::Ssu {
+                    sid: sid.to_owned(),
+                    uid: uid.to_owned(),
+                    account: account.unwrap_or("*").to_owned(),
+                };
+                self.send_towards(&user.server_sid, msg.to_line());
+            }
+            return;
+        }
+        // The name has to say that it is one of these services.
+        let named = account.is_none_or(|account| {
+            account.rsplit_once('@').is_some_and(|(name, server)| {
+                !name.is_empty()
+                    && self
+                        .services_of_link(peer_sid)
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(server))
+            }) && !self.accounts.exists(&self.fold(account))
+        });
+        if !named || !self.trusts_services(peer_sid, sid) {
+            tracing::warn!(event = "services.refused", %peer_sid, %sid, %uid, "a server that is not in `services` tried to change the login of a user");
+            return;
+        }
+        let client = uid
+            .strip_prefix(&self.info.sid)
+            .and_then(|id| id.parse().ok())
+            .and_then(|id: u64| self.by_id.get(&id).map(|c| c.clone()));
+        if let Some(client) = client.filter(|c| c.data.lock().registered) {
+            client.request_services_login(account.map(str::to_owned));
         }
     }
 
@@ -6579,6 +6702,7 @@ impl Server {
                 &key,
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    tags: crate::history::kept_tags(tags.as_deref()),
                     bot,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -7476,6 +7600,7 @@ impl Server {
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    tags: crate::history::kept_tags(batch.tags.as_deref()),
                     bot,
                     msgid: msgid.to_owned(),
                     time_ms: batch.time_ms,
@@ -7618,6 +7743,7 @@ impl Server {
                 &key,
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    tags: crate::history::kept_tags(batch.tags.as_deref()),
                     bot,
                     msgid: msgid.to_owned(),
                     time_ms: batch.time_ms,
@@ -7859,6 +7985,7 @@ impl Server {
                     Some(&channel),
                     Arc::new(crate::history::StoredMessage {
                         withheld_from: None,
+                        tags: None,
                         bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -7902,6 +8029,7 @@ impl Server {
                     &self.dm_key(source_nick, &self.fold(target)),
                     Arc::new(crate::history::StoredMessage {
                         withheld_from: None,
+                        tags: None,
                         bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -8015,6 +8143,7 @@ impl Server {
             Some(channel),
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: id.clone(),
                 time_ms: now_ms,
@@ -8148,7 +8277,9 @@ impl Server {
         self.apply_config(&config)?;
         // Plugin grants are re-applied to the running plugins: a capability
         // removed from the file stops working now, not at the next restart.
-        if let (Some(host), Some(plugins_cfg)) = (self.plugins(), &config.plugins) {
+        if let (Some(host), Some(plugins_cfg)) = (self.plugin_host(), &config.plugins) {
+            // For those that are loaded or replaced from now on.
+            host.configure(plugins_cfg);
             for (plugin, capability) in host.update_grants(&plugins_cfg.grants) {
                 tracing::warn!(event = "plugin.revoked", %plugin, %capability, "plugin grant revoked by REHASH");
                 self.notice_opers(&format!(
@@ -8209,6 +8340,8 @@ impl Server {
     ///
     /// Returns a message if a password fails to hash or an operator lacks one.
     pub fn apply_config(&self, config: &Config) -> Result<(), String> {
+        // First, as this reads a file: if that fails, nothing has changed.
+        let providers = config.external_providers().map_err(|e| e.to_string())?;
         for warning in config.warnings() {
             tracing::warn!(event = "config.warning", "{warning}");
         }
@@ -8224,6 +8357,12 @@ impl Server {
         let offered_before = self.offered_caps();
         // Aside first: hashing takes a while, and may fail.
         let seeds = AccountStore::new(self.info.casemapping);
+        let external = |name: &str| self.accounts.external_account(name).is_some();
+        let was_external: Vec<_> = config
+            .accounts
+            .iter()
+            .map(|account| (&account.name, external(&account.name)))
+            .collect();
         for account in &config.accounts {
             if let Some(hash) = &account.password_hash {
                 seeds.upsert_password(&account.name, hash.clone());
@@ -8240,6 +8379,9 @@ impl Server {
                 })?;
                 seeds.upsert_scram(&account.name, creds);
             }
+            if account.external {
+                seeds.seed_external(&account.name);
+            }
             for fingerprint in &account.fingerprints {
                 seeds.add_fingerprint(&account.name, fingerprint.to_lowercase());
             }
@@ -8250,6 +8392,13 @@ impl Server {
             self.accounts.reseed(seeds, stored);
             all_known
         };
+        // To the central login or back: what was issued to whoever logged in
+        // the other way.
+        for (account, was) in was_external {
+            if external(account) != was {
+                self.revoke_web_tokens_of(account, crate::account::AccountKey::default());
+            }
+        }
 
         self.opers.clear();
         {
@@ -8308,7 +8457,13 @@ impl Server {
         if config.persistence.is_none() || self.chanreg.get().is_some() {
             self.ensure_vapid();
         }
+        let sasl_before = self.sasl_mechanisms();
         self.passkeys.set(config.relying_party().ok().flatten());
+        self.external.set(providers);
+        let sasl = self.sasl_mechanisms();
+        if sasl != sasl_before {
+            self.send_cap_changes(Some(&format!("sasl={sasl}")), None);
+        }
         if let Some(host) = self.filehost.get() {
             host.set_config(config.filehost.clone());
         }
@@ -8628,13 +8783,18 @@ impl Server {
         let key_before = current.as_ref().map(|r| r.key());
         let gen_before = current.as_ref().map(|r| r.tokens_gen);
         let reset_before = current.as_ref().map(|r| r.reset_ms);
+        // It went to the central login or came back: what was issued to whoever
+        // logged in the other way ends here as well.
+        let external_before = current.as_ref().map(|r| r.external == Some(true));
         let after = self.accounts.record(account);
+        let external_after = after.as_ref().map(|r| r.external == Some(true));
+        let handed_over = external_before.is_some() && external_before != external_after;
         let gen_after = after.as_ref().map(|r| r.tokens_gen);
         let reset_after = after.as_ref().map(|r| r.reset_ms);
         let after = after.map(|r| Credentials::of(&r));
         let lost = matches!((&before, &after), (Some(b), Some(a)) if b.lost_any(a));
         let invalidated = matches!((gen_before, gen_after), (Some(b), Some(a)) if a > b);
-        if lost || invalidated {
+        if lost || invalidated || handed_over {
             self.revoke_web_tokens(account);
         }
         self.announce_remote_profile(account, &profile_before);
@@ -12425,6 +12585,7 @@ impl Server {
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     withheld_from: None,
+                    tags: crate::history::kept_tags(tags.as_deref()),
                     bot,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -12716,6 +12877,8 @@ pub struct ClientEntry {
     /// NICK path — see [`ClientEntry::force_nick`].
     pub nudge: Notify,
     forced_nick: Mutex<Option<ForcedNick>>,
+    /// What services want of this client's login (`Some(None)`: a logout).
+    services_login: Mutex<Option<Option<String>>>,
     forced_logout: AtomicBool,
     /// Which commands this connection was told it can use (see
     /// [`Server::sync_commands`]); `None` before the first list.
@@ -12773,6 +12936,7 @@ impl ClientEntry {
             kill_reason: Mutex::new(None),
             nudge: Notify::new(),
             forced_nick: Mutex::new(None),
+            services_login: Mutex::new(None),
             forced_logout: AtomicBool::new(false),
             bots_shown: Mutex::default(),
             commands_told: Mutex::new(None),
@@ -12865,9 +13029,33 @@ impl ClientEntry {
         }
         data.account = Some(login.account);
         data.account_key = login.key;
+        data.services_account = false;
         data.login_began = login.began;
         self.forced_logout.store(false, Ordering::SeqCst);
         true
+    }
+
+    /// Ask the connection's task to log this client in to an account of
+    /// services, or out of it. The latest request wins.
+    pub(crate) fn request_services_login(&self, account: Option<String>) {
+        *self.services_login.lock() = Some(account);
+        self.nudge.notify_one();
+    }
+
+    /// Do what services asked for last. Returns the account the client has
+    /// now if that changed. A login to an account of this network is the
+    /// user's own doing, and stays.
+    pub(crate) fn take_services_login(&self) -> Option<Option<String>> {
+        let account = self.services_login.lock().take()?;
+        let mut data = self.data.lock();
+        let own = data.account.is_some() && !data.services_account;
+        if own || data.account == account {
+            return None;
+        }
+        data.services_account = account.is_some();
+        data.account.clone_from(&account);
+        data.account_key = None;
+        Some(account)
     }
 
     /// Take a pending forced logout: whether there was one, and the client is
@@ -12878,6 +13066,7 @@ impl ClientEntry {
         if due {
             data.account = None;
             data.account_key = None;
+            data.services_account = false;
         }
         due
     }
@@ -13364,6 +13553,9 @@ pub struct ClientData {
     /// the same registration, not to a login to an earlier account of the
     /// same name.
     pub account_key: Option<crate::account::AccountKey>,
+    /// `account` is one of trusted services on a linked server
+    /// (`[[links]] services`): this network knows no more of it than its name.
+    pub services_account: bool,
     /// When that login began ([`Server::config_removals`]).
     pub(crate) login_began: u64,
     /// `SILENCE` list: `nick!user@host` globs whose private messages this
@@ -13443,6 +13635,7 @@ impl ClientData {
             metadata_subs: HashSet::new(),
             profile_account: None,
             account_key: None,
+            services_account: false,
             login_began: 0,
             silence: HashSet::new(),
             service: false,
@@ -14685,6 +14878,7 @@ mod tests {
         let take = |msgid: &str, target: &str, account: Option<&str>, sealed: &str| {
             let message = crate::history::StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: msgid.to_owned(),
                 time_ms: 1,
@@ -14716,6 +14910,7 @@ mod tests {
     fn kept_message(msgid: &str, sealed: &str) -> crate::history::StoredMessage {
         crate::history::StoredMessage {
             withheld_from: None,
+            tags: None,
             bot: false,
             msgid: msgid.to_owned(),
             time_ms: 1,
@@ -16504,6 +16699,7 @@ mod tests {
         let dm = |account: &str, text: &str| {
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: server.history.next_msgid(),
                 time_ms: now_millis(),
@@ -17188,6 +17384,7 @@ mod tests {
             destination: crate::session::HistoryDestination::Private,
             message: crate::history::StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: "B1".to_owned(),
                 time_ms: 1,
@@ -17581,6 +17778,7 @@ mod tests {
         let stored = |msgid: &str| {
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: msgid.to_owned(),
                 time_ms: 1,
@@ -17676,6 +17874,7 @@ mod tests {
         server.register_link(link);
         let stored = crate::history::StoredMessage {
             withheld_from: None,
+            tags: None,
             bot: false,
             msgid: "B".to_owned(),
             time_ms: 1,
@@ -17690,6 +17889,7 @@ mod tests {
         // A single-line message names only itself.
         let single = crate::history::StoredMessage {
             withheld_from: None,
+            tags: None,
             bot: false,
             text: "one".to_owned(),
             ..stored.clone()
@@ -17701,6 +17901,7 @@ mod tests {
         let line = |id: &str| {
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: id.to_owned(),
                 ..single.clone()
@@ -19653,6 +19854,7 @@ mod tests {
         let msg = |id: &str| {
             Arc::new(crate::history::StoredMessage {
                 withheld_from: None,
+                tags: None,
                 bot: false,
                 msgid: id.to_owned(),
                 time_ms: 1,

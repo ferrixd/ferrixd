@@ -34,7 +34,7 @@ After the welcome it gets the whole list, later only what changed:
 | Command | Who | Description |
 | --- | --- | --- |
 | `CAP LS 302` / `REQ` / `END` / `LIST` | ○ | capability negotiation; `REQ` is all-or-nothing — one unknown token NAKs the whole request |
-| `AUTHENTICATE <mech\|payload\|*>` | ○ | SASL (`PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, and `WEBAUTHN` with [passkeys](/guide/accounts#passkeys-webauthn)); 400-byte chunking; `*` aborts. A registered `sasl` client may re-run it to switch/add an account (SASL 3.2 reauth); a failed attempt keeps the current login |
+| `AUTHENTICATE <mech\|payload\|*>` | ○ | SASL (`PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, `WEBAUTHN` with [passkeys](/guide/accounts#passkeys-webauthn), and `OAUTHBEARER` with a [central login](/guide/accounts#central-login)); 400-byte chunking; `*` aborts. A registered `sasl` client may re-run it to switch/add an account (SASL 3.2 reauth); a failed attempt keeps the current login |
 | `PASS <password>` | ○ | connection password; required before registration completes when `[server].password` is configured (464 otherwise) |
 | `WEBIRC <password> <gateway> <host> <ip> [opts]` | ○ | trusted gateway spoofs a client's host/IP; must be the connection's first command, from an allow-listed source, with a matching secret ([`[[webirc]]`](/reference/config#webirc-optional-repeatable)) |
 | `NICK <nick>` | ○ | set/change nick (≤ 30 chars; refused if held anywhere on the network); 5 changes in 20 seconds, then `438` ([`nick_changes`](/reference/config#limits-optional)) |

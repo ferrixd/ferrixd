@@ -21,6 +21,7 @@ a newer key does not start an older server. Keys arrived in these releases:
 
 | Since | Keys |
 | --- | --- |
+| 1.18 | `[[links]] services`; `[external_auth]`, `[[accounts]] external` |
 | 1.17 | `[account_registration] required`; `[e2ee] policy`; `[link_previews]`; `[multiclient] whois_sessions`; `[plugins.bots.*] offered_in` |
 | 1.16 | `[proxy]`, `[dns]`, `[[operator_classes]]`, `[[operators]] class`; `[server]`: `admin_location`, `admin_organization`, `admin_contact`, and lists for the `*_bind` keys; `[tls] hsts_max_age_secs`; `[tls.acme]`: `challenge`, `dns_command`, `dns_wait_secs`, `eab_key_id`, `eab_hmac_key_env`; `[limits]`: `recv_queue`, `nick_changes`, `nick_change_window_secs`; `[account_registration]`: `min_password_length`, `password_reset`, `reset_subject`, `[…smtp] helo_name`; `[plugins] expose_typing`, `[plugins.bots.*] reconnect`; host names in `[[links]] connect` |
 | 1.13 | `[updates]`, `[reporting]` |
@@ -145,6 +146,7 @@ SASL seed accounts. See [Accounts & SASL](/guide/accounts).
 | `password_hash` | string | *unset* | precomputed Argon2 PHC string (`ferrixd hash-password`) — production |
 | `scram` | string | *unset* | precomputed SCRAM-SHA-256 credential (`<iterations>:<b64 salt>:<b64 stored_key>:<b64 server_key>`). **Required for SCRAM logins on a `password_hash` account** — the server never sees that account's plaintext and cannot derive them. `ferrixd hash-password --toml` prints `password_hash` and `scram` together; an account seeded with plaintext `password` gets SCRAM credentials automatically. Keep the default profile (4096 iterations, 16-byte salt) that `hash-password` prints: a credential with another iteration count or salt length shows in the SCRAM challenge and tells that account apart from an unknown name |
 | `fingerprints` | array of string | `[]` | permitted TLS client-cert SHA-256 fingerprints (lowercase hex) for SASL EXTERNAL |
+| `external` | bool | `false` | the account belongs to the [central login](/guide/accounts#central-login); goes without all the fields above but `name` |
 
 `REHASH`-reloadable. Self-registered accounts (via `REGISTER`) are stored
 in `[persistence]` and merged on top. Whoever is logged in to an account that
@@ -483,6 +485,42 @@ Passwordless login with passkeys (WebAuthn): enrolment with
 **Validation:** with `enabled = true`, either `rp_id` or `[web] public_url`
 must be set, and every origin must belong to the RP ID.
 
+## `[external_auth]` — optional {#external-auth-optional}
+
+Logins that a central service checks, see
+[Central login](/guide/accounts#central-login). Off without one of the two tables
+below.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `create_accounts` | bool | `false` | make an account for somebody who logs in the first time |
+| `timeout_secs` | int | `10` | the longest time that a login waits for the service, 1 to 60 |
+
+`[external_auth.oauth]` offers SASL `OAUTHBEARER`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `introspection_url` | string | **required** | the token introspection endpoint of the provider (RFC 7662); `https://` only |
+| `client_id` | string | **required** | how this server is registered with the provider |
+| `client_secret_env` | string | **required** | name of the environment variable with the client secret |
+| `audience` | string | *unset* | take only tokens with this value in `aud` |
+| `scope` | string | *unset* | take only tokens with this scope, or all of these, separated by spaces |
+| `claim` | string | `"preferred_username"` | the field of the answer with the name of the account |
+| `ca_file` | path | *unset* | PEM file with the authorities that may certify the provider, instead of the public ones |
+
+`[external_auth.ldap]` checks passwords of SASL `PLAIN`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | string | **required** | `ldaps://<host>[:<port>]`; the port is 636 without one |
+| `bind_dn` | string | **required** | the name to log in to the directory with. `{user}` stands for the name of the account: `uid={user},ou=people,dc=example,dc=org`, or `{user}@example.org` for Active Directory |
+| `ca_file` | path | *unset* | as for `oauth` |
+
+**Validation:** `audience` or `scope` must be set. Otherwise a token that somebody
+gave to any other application of the provider would log in here.
+
+`REHASH`-reloadable. `ca_file` is read again by every `REHASH`.
+
 ## `[control]` — optional {#control-optional}
 
 The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl)
@@ -638,6 +676,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 | `rotation_ends` | UTC timestamp | *unset* | end of the transition, e.g. `2026-12-31T00:00:00Z` (TOML datetime or string; must be UTC). Requires `next_fingerprint` |
 | `password` | string | **required** | shared link secret, compared in constant time |
 | `protocol` | string | `"ferrix"` | wire protocol on this link: `"ferrix"` (native) or `"ts6"` (charybdis-family bridge, e.g. solanum) |
+| `services` | list of strings | `[]` | names of the services servers behind this link that may [log users in and out](/guide/federation#services-on-the-ts6-side). Their accounts are called `<account>@<first name in the list>` here. Without it, no server can log our users in |
 
 ## What `REHASH` reloads
 
@@ -645,7 +684,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[operator_classes]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dns]`, `[dnsbl]`, `[proxy]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[link_previews]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `server.admin_*`, `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]`, `[updates]`, `[reporting]`, `nick_changes` and its window, `[[links]]` definitions | listener bind addresses, the rest of `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[operator_classes]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dns]`, `[dnsbl]`, `[proxy]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[link_previews]`, `[webpush]`, `[passkeys]`, `[external_auth]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `server.admin_*`, `[tls]` certificate/key, `post_quantum` and `hsts_max_age_secs`, `[tls.acme]`, `[updates]`, `[reporting]`, `nick_changes` and its window, `[[links]]` definitions | listener bind addresses, the rest of `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` ([settings of single plugins](/guide/plugins#without-a-restart) apply when the plugin is loaded or replaced), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). A changed

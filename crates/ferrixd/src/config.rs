@@ -92,6 +92,9 @@ pub struct Config {
     /// Passkey (WebAuthn) registration and the `WEBAUTHN` SASL mechanism.
     #[serde(default)]
     pub passkeys: crate::passkey::PasskeyConfig,
+    /// Logins that a central service checks.
+    #[serde(default)]
+    pub external_auth: ExternalAuthConfig,
     /// Multiclient, always-on sessions and channel rejoin per account.
     #[serde(default)]
     pub multiclient: MulticlientConfig,
@@ -111,6 +114,85 @@ pub struct Config {
     /// Log output settings. The `--log` / `--log-format` flags override these.
     #[serde(default)]
     pub logging: LoggingConfig,
+}
+
+/// Logins that a central service checks (`[external_auth]`), see
+/// [`crate::external`]. Off without `oauth` and `ldap`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAuthConfig {
+    /// Make an account for somebody who logs in the first time and has none.
+    #[serde(default)]
+    pub create_accounts: bool,
+    /// The longest time a login may wait for the service (1–60).
+    #[serde(default = "default_external_timeout")]
+    pub timeout_secs: u64,
+    /// SASL `OAUTHBEARER`.
+    #[serde(default)]
+    pub oauth: Option<OauthConfig>,
+    /// A directory that checks passwords of SASL `PLAIN`.
+    #[serde(default)]
+    pub ldap: Option<LdapConfig>,
+}
+
+impl Default for ExternalAuthConfig {
+    fn default() -> Self {
+        Self {
+            create_accounts: false,
+            timeout_secs: default_external_timeout(),
+            oauth: None,
+            ldap: None,
+        }
+    }
+}
+
+fn default_external_timeout() -> u64 {
+    10
+}
+
+/// The provider that knows the tokens (`[external_auth.oauth]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OauthConfig {
+    /// Its token introspection endpoint (RFC 7662), `https://…`.
+    pub introspection_url: String,
+    /// How this server is registered there.
+    pub client_id: String,
+    /// Name of the environment variable holding the client secret — the
+    /// secret itself never sits in the config file.
+    pub client_secret_env: String,
+    /// The field of the answer that names the account.
+    #[serde(default = "default_oauth_claim")]
+    pub claim: String,
+    /// Only tokens for this audience (`aud`).
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// Only tokens with this scope, or these, separated by spaces.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// PEM file with the authorities that may certify the provider, instead
+    /// of the public ones.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+}
+
+fn default_oauth_claim() -> String {
+    "preferred_username".to_owned()
+}
+
+/// The directory that knows the passwords (`[external_auth.ldap]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LdapConfig {
+    /// `ldaps://<host>[:<port>]`.
+    pub url: String,
+    /// The name to bind as, with `{user}` for the name somebody logs in with:
+    /// `uid={user},ou=people,dc=example,dc=org`, or `{user}@example.org` for
+    /// Active Directory.
+    pub bind_dn: String,
+    /// As for `oauth`.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
 }
 
 /// A validated `interval_hours` setting as a duration.
@@ -1649,6 +1731,11 @@ pub struct LinkConfig {
     /// (default), or `ts6` to bridge a charybdis-family IRCd (solanum, …).
     #[serde(default)]
     pub protocol: LinkProtocol,
+    /// Names of the services servers (Atheme, …) reached over this link that
+    /// may log our users in and out. Their accounts are named
+    /// `<account>@<first name>` here, so that none is taken for one of ours.
+    #[serde(default)]
+    pub services: Vec<String>,
 }
 
 /// A host and a port: `192.0.2.1:6666`, `[2001:db8::1]:6666` or
@@ -2116,6 +2203,10 @@ pub struct AccountConfig {
     /// SASL EXTERNAL.
     #[serde(default)]
     pub fingerprints: Vec<String>,
+    /// The account belongs to the central login (`[external_auth]`), and has
+    /// no password or certificate here.
+    #[serde(default)]
+    pub external: bool,
 }
 
 impl AccountConfig {
@@ -2125,6 +2216,7 @@ impl AccountConfig {
             || self.password_hash.is_some()
             || self.scram.is_some()
             || !self.fingerprints.is_empty()
+            || self.external
     }
 }
 
@@ -2598,6 +2690,16 @@ impl Config {
         Ok(config)
     }
 
+    /// The services of `[external_auth]`.
+    ///
+    /// # Errors
+    ///
+    /// Invalid settings, or a `ca_file` that cannot be read.
+    pub fn external_providers(&self) -> Result<crate::external::Providers, ConfigError> {
+        crate::external::Providers::new(&self.external_auth)
+            .map_err(|e| ConfigError::Invalid(format!("[external_auth] {e}")))
+    }
+
     /// The passkey relying party (`None` when passkeys are off).
     ///
     /// # Errors
@@ -2839,6 +2941,11 @@ impl Config {
             if link.password.is_empty() {
                 return Err(format!("{at}: password must not be empty"));
             }
+            for name in &link.services {
+                if !word(name) || name.contains('@') || !name.contains('.') {
+                    return Err(format!("{at}: services: {name:?} is not a server name"));
+                }
+            }
         }
         if let Some(ban) = self.bans.iter().find(|b| !word(&b.mask)) {
             return Err(format!(
@@ -2935,7 +3042,15 @@ impl Config {
                 self.server.sid
             ));
         }
+        let external = &self.external_auth;
+        let central = external.oauth.is_some() || external.ldap.is_some();
         for account in &self.accounts {
+            if account.external && !central {
+                out.push(format!(
+                    "[[accounts]] {}: nobody can log in, there is neither [external_auth.oauth] nor [external_auth.ldap]",
+                    account.name
+                ));
+            }
             if !account.can_log_in() {
                 out.push(format!(
                     "[[accounts]] {}: nobody can log in, it has no password, scram or fingerprints",
@@ -2943,10 +3058,23 @@ impl Config {
                 ));
             }
         }
+        if let Some(oauth) = &self.external_auth.oauth
+            && std::env::var_os(&oauth.client_secret_env).is_none()
+        {
+            out.push(format!(
+                "[external_auth.oauth] the environment variable {} is not set here: no token can be checked",
+                oauth.client_secret_env
+            ));
+        }
+        let creates = external.create_accounts && central;
         let registration = &self.account_registration;
         if registration.required
             && !registration.before_connect
-            && !self.accounts.iter().any(AccountConfig::can_log_in)
+            && !creates
+            && !self
+                .accounts
+                .iter()
+                .any(|a| a.can_log_in() && (central || !a.external))
         {
             out.push(
                 "[account_registration] required = true with before_connect = false: nobody can \
@@ -3044,6 +3172,21 @@ impl Config {
         self.updates.validate()?;
         self.reporting.validate()?;
         self.relying_party()?;
+        self.external_providers()?;
+        for account in &self.accounts {
+            if account.external
+                && (AccountConfig {
+                    external: false,
+                    ..account.clone()
+                })
+                .can_log_in()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "[[accounts]] {}: external = true goes without password, password_hash, scram and fingerprints",
+                    account.name
+                )));
+            }
+        }
         if let Some(subject) = &self.webpush.subject
             && !(subject.starts_with("mailto:") || subject.starts_with("https://"))
         {
@@ -3327,6 +3470,33 @@ mod tests {
         format!(
             "[[links]]\nname = \"peer.example\"\nfingerprint = \"{OLD}\"\npassword = \"pw\"\n{extra}"
         )
+    }
+
+    #[test]
+    fn a_central_login_needs_safe_settings() {
+        let parse = |extra: &str| {
+            let base = "[server]\nname = \"irc.test\"\ntls_bind = \"127.0.0.1:0\"\n[tls]\nself_signed_dev = true\n";
+            Config::from_toml(&format!("{base}{extra}"))
+        };
+        let ldap = "[external_auth.ldap]\nurl = \"ldaps://dir.test\"\nbind_dn = \"uid={user}\"\n";
+        let config = parse(ldap).unwrap();
+        assert!(!config.external_auth.create_accounts);
+        assert!(parse("").unwrap().external_auth.ldap.is_none());
+        let account = "[[accounts]]\nname = \"a\"\nexternal = true\n";
+        let warned = |extra: &str| {
+            let warnings = parse(extra).unwrap().warnings();
+            warnings.iter().any(|w| w.contains("nobody can log in"))
+        };
+        assert!(warned(account));
+        assert!(!warned(&format!("{account}{ldap}")));
+        for bad in [
+            &ldap.replace("ldaps", "ldap"),
+            &format!("[external_auth]\ntimeout_secs = 0\n{ldap}"),
+            &format!("{ldap}ca_file = \"/nowhere/ca.pem\"\n"),
+            "[[accounts]]\nname = \"a\"\nexternal = true\nfingerprints = [\"ab\"]\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -42,9 +42,12 @@ use crate::wire::Line;
 mod accounts;
 mod bots;
 mod calls;
+mod external;
 pub(crate) mod rfc2812;
 mod search;
 mod webpush;
+
+pub(crate) use external::{ExternalCheck, external_name};
 
 /// How long `REGISTER`/`RENAME` wait for an earlier channel's history
 /// erasure (queued when the channel was created) before refusing.
@@ -862,12 +865,13 @@ fn parse_selector(token: &str) -> Option<Selector> {
 /// Render a stored history message for a recipient, with `@batch`/`@time`/
 /// `@msgid`/`@account` tags per capability.
 fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>) -> Bytes {
-    render_stored_line(message, caps, batch_ref, &message.text, true, false)
+    render_stored_line(message, caps, batch_ref, &message.text, true, false, true)
 }
 
 /// [`render_stored`] for one line of a stored message: `text` in place of
 /// its text (a PRIVMSG/NOTICE line of a multiline message), with or without
-/// its msgid, and with `draft/multiline-concat` when `concat`.
+/// its msgid, with `draft/multiline-concat` when `concat`, and with the
+/// client-only tags kept with the message when `client_tags`.
 fn render_stored_line(
     message: &StoredMessage,
     caps: CapSet,
@@ -875,6 +879,7 @@ fn render_stored_line(
     text: &str,
     with_msgid: bool,
     concat: bool,
+    client_tags: bool,
 ) -> Bytes {
     // An encrypted message is replayed as it was sent: the ciphertext in its
     // tag, and a text that says so.
@@ -925,6 +930,13 @@ fn render_stored_line(
     if message.bot && caps.has(Cap::MessageTags) {
         sep(&mut out, &mut wrote);
         out.push_str("bot");
+    }
+    if client_tags
+        && let Some(tags) = &message.tags
+        && caps.has(Cap::MessageTags)
+    {
+        sep(&mut out, &mut wrote);
+        out.push_str(tags);
     }
     // A stored TAGMSG keeps its client-only tags (they are the message).
     if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) {
@@ -1545,13 +1557,10 @@ impl Session {
                     cap::ls_line(sts.as_deref(), self.server.registration.cap_policy(), |c| {
                         self.server.cap_available(c)
                     });
-                if self.server.passkeys.rp().is_some() {
-                    let mechs = cap::SASL_MECHANISMS.join(",");
-                    line = line.replace(
-                        &format!("sasl={mechs}"),
-                        &format!("sasl={}", self.sasl_mechanisms()),
-                    );
-                }
+                line = line.replace(
+                    &format!("sasl={}", cap::SASL_MECHANISMS.join(",")),
+                    &format!("sasl={}", self.server.sasl_mechanisms()),
+                );
                 if !self.server.registration.config().before_connect {
                     line = line.replace(
                         "draft/account-registration=before-connect,",
@@ -1677,20 +1686,10 @@ impl Session {
 
     // ------------------------------------------------------------ SASL / AUTH ---
 
-    /// The SASL mechanisms on offer right now: the `sasl` capability's value.
-    fn sasl_mechanisms(&self) -> String {
-        let mut mechs = cap::SASL_MECHANISMS.join(",");
-        if self.server.passkeys.rp().is_some() {
-            mechs.push(',');
-            mechs.push_str(cap::SASL_PASSKEY);
-        }
-        mechs
-    }
-
     /// `RPL_SASLMECHS` (908), sent before `ERR_SASLFAIL` when a client asks
     /// for a mechanism the server does not offer.
     fn send_sasl_mechs(&self) {
-        let mechs = self.sasl_mechanisms();
+        let mechs = self.server.sasl_mechanisms();
         self.numeric(
             RPL_SASLMECHS,
             &[&mechs],
@@ -1736,7 +1735,11 @@ impl Session {
         }
         match self.sasl.mechanism {
             None => match Mechanism::from_name(arg) {
-                Some(Mechanism::WebAuthn) if self.server.passkeys.rp().is_none() => {
+                Some(m)
+                    if m == Mechanism::WebAuthn && self.server.passkeys.rp().is_none()
+                        || m == Mechanism::OauthBearer
+                            && self.server.external.providers().oauth.is_none() =>
+                {
                     self.send_sasl_mechs();
                     self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
                 }
@@ -1781,6 +1784,7 @@ impl Session {
                     let ran = self.with_auth_slot(|this| match mechanism {
                         Mechanism::Scram => this.scram_step(&data),
                         Mechanism::WebAuthn => this.passkey_step(&data),
+                        Mechanism::OauthBearer => this.bearer_step(&data),
                         _ => this.finish_sasl(mechanism, &data),
                     });
                     if !ran {
@@ -1805,6 +1809,9 @@ impl Session {
                 let Some((_authz, authcid, password)) = sasl::decode_plain(data) else {
                     return self.auth_failed();
                 };
+                if self.asks_directory(&authcid) {
+                    return self.ask_directory(authcid, password);
+                }
                 let checked = crate::authlimit::blocking(|| {
                     accounts.verify_login_checked(&authcid, &password)
                 });
@@ -1846,7 +1853,7 @@ impl Session {
                         .is_ok_and(|(_, now)| now == key)
                 });
             }
-            Mechanism::Scram | Mechanism::WebAuthn => self.auth_failed(),
+            Mechanism::Scram | Mechanism::WebAuthn | Mechanism::OauthBearer => self.auth_failed(),
         }
     }
 
@@ -1928,17 +1935,38 @@ impl Session {
                 };
                 let accounts = &self.server.accounts;
                 let server = &self.server;
-                let scram_key = &mut self.scram_key;
-                match scram::Exchange::start_folded(
+                let asks_directory = |name: &str| self.asks_directory(name);
+                let mut elsewhere = false;
+                let mut found_key = crate::account::AccountKey::default();
+                let started = scram::Exchange::start_folded(
                     text,
                     &nonce,
                     |name| server.fold(name),
                     |user| {
+                        elsewhere = asks_directory(user);
                         let (account, creds, key) = accounts.scram_lookup(user)?;
-                        *scram_key = key;
+                        found_key = key;
                         Some((account, creds))
                     },
-                ) {
+                );
+                self.scram_key = found_key;
+                if elsewhere {
+                    // Only the directory knows the password, and it has to
+                    // see it: clients try the next mechanism after this.
+                    self.sasl.reset();
+                    self.numeric(
+                        RPL_SASLMECHS,
+                        &["PLAIN"],
+                        Some("are available SASL mechanisms"),
+                    );
+                    self.numeric(
+                        ERR_SASLFAIL,
+                        &[],
+                        Some("No SCRAM-SHA-256 for this account, use PLAIN"),
+                    );
+                    return;
+                }
+                match started {
                     Some((exchange, server_first)) => {
                         self.send(
                             Line::bare()
@@ -2438,6 +2466,8 @@ impl Session {
                 let message = StoredMessage {
                     msgid: ml.msgid.clone(),
                     time_ms: ml.time_ms,
+                    // On the batch, not on its lines.
+                    tags: crate::history::kept_tags(ml.client_tags.as_deref()),
                     ..message
                 };
                 self.multiline_history = Some(PendingHistory {
@@ -3293,12 +3323,12 @@ impl Session {
     /// `REGISTER <#channel>` — register the channel to the caller's account.
     /// The caller must be logged in and a channel operator.
     fn register_channel_cmd(&mut self, name: &str) {
-        let Some(account) = self.account() else {
+        let Some(account) = self.own_account() else {
             self.fail(
                 "REGISTER",
                 "ACCOUNT_REQUIRED",
                 &[name],
-                "You must be logged in to register a channel",
+                self.needs_own_account("You must be logged in to register a channel"),
             );
             return;
         };
@@ -4688,6 +4718,7 @@ impl Session {
                     HistoryDestination::Channel(channel.clone()),
                     StoredMessage {
                         withheld_from: None,
+                        tags: crate::history::kept_tags(client_tags.as_deref()),
                         bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -4877,6 +4908,7 @@ impl Session {
                         HistoryDestination::Private,
                         StoredMessage {
                             withheld_from: None,
+                            tags: crate::history::kept_tags(client_tags.as_deref()),
                             bot: is_bot,
                             msgid: msgid.clone(),
                             time_ms: now_ms,
@@ -4950,6 +4982,7 @@ impl Session {
                     let sealed = sealed.unwrap_or_default();
                     let message = StoredMessage {
                         withheld_from: None,
+                        tags: None,
                         bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -5013,6 +5046,7 @@ impl Session {
                 HistoryDestination::Private,
                 StoredMessage {
                     withheld_from,
+                    tags: crate::history::kept_tags(client_tags.as_deref()),
                     bot: is_bot,
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -5267,6 +5301,7 @@ impl Session {
                     Some(&channel),
                     Arc::new(StoredMessage {
                         withheld_from: None,
+                        tags: None,
                         bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -5318,6 +5353,7 @@ impl Session {
                             &self.server.dm_key(&nick, &folded),
                             Arc::new(StoredMessage {
                                 withheld_from: None,
+                                tags: None,
                                 bot: is_bot,
                                 msgid: msgid.clone(),
                                 time_ms: now_ms,
@@ -5366,6 +5402,7 @@ impl Session {
                     &self.server.dm_key(&nick, &dest.nick()),
                     Arc::new(StoredMessage {
                         withheld_from,
+                        tags: None,
                         bot: is_bot,
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -7857,6 +7894,11 @@ impl Session {
             if message.bot && caps.has(Cap::MessageTags) {
                 tags.push("bot".to_owned());
             }
+            if let Some(kept) = &message.tags
+                && caps.has(Cap::MessageTags)
+            {
+                tags.push(kept.clone());
+            }
             if !tags.is_empty() {
                 start.push('@');
                 start.push_str(&tags.join(";"));
@@ -7878,6 +7920,7 @@ impl Session {
                     text,
                     false,
                     concat,
+                    false,
                 ));
             }
             let mut end = String::with_capacity(64);
@@ -7899,7 +7942,7 @@ impl Session {
                     continue;
                 }
                 out.push(render_stored_line(
-                    message, caps, batch_ref, text, with_msgid, false,
+                    message, caps, batch_ref, text, with_msgid, false, true,
                 ));
                 with_msgid = false;
             }
@@ -8613,7 +8656,7 @@ impl Session {
     /// other local sessions.
     /// The caller holds the profile save lock.
     fn clear_profile_locked(&self) -> bool {
-        let Some(account) = self.account() else {
+        let Some(account) = self.own_account() else {
             return true;
         };
         let stored = self.server.accounts.profile(&account);
@@ -8636,7 +8679,7 @@ impl Session {
     /// baseline, and no other save lands between this connection's own
     /// change and the account's.
     fn store_profile_keys_locked(&self, changes: &[(&str, Option<&str>)]) -> bool {
-        let Some(account) = self.account() else {
+        let Some(account) = self.own_account() else {
             return true;
         };
         // Only on the registration this connection logged in to: a later
@@ -10175,6 +10218,7 @@ impl Session {
             return false;
         }
         self.account_key = key;
+        self.load_profile(&account);
         self.announce_account(Some(&account));
         true
     }
@@ -10186,10 +10230,6 @@ impl Session {
         // does what it uploaded for others.
         self.passkey_reg = None;
         self.key_upload = crate::session::KeyUpload::default();
-        match account {
-            Some(account) => self.load_profile(account),
-            None => self.unload_profile(),
-        }
         let (nick, user, host) = self.identity();
         let body = Line::user(&nick, &user, &host)
             .command("ACCOUNT")
@@ -10301,6 +10341,7 @@ mod stored_lines_tests {
     fn stored(text: &str) -> StoredMessage {
         StoredMessage {
             withheld_from: None,
+            tags: None,
             bot: false,
             msgid: "m1".to_owned(),
             time_ms: 0,

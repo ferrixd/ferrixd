@@ -31,10 +31,11 @@ and frames a server does not know are ignored. Supported combinations are
 those of two [supported releases](/internals/release-policy#supported-versions);
 older ones work but get no fixes.
 
-Result for 1.17 linked with the last release of each earlier line:
+Result for 1.18 linked with the last release of each earlier line:
 
 | Linked with | link | burst | live | messages | partition | features |
 | --- | --- | --- | --- | --- | --- | --- |
+| 1.17.1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.16.1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.15.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 1.14.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -54,7 +55,7 @@ Result for 1.17 linked with the last release of each earlier line:
 | 1.0.0 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 CI repeats this on every push with 1.0.0, 1.9.1, 1.10.0, 1.11.0, 1.12.0, 1.13.0,
-1.14.0, 1.15.0 and 1.16.1, and
+1.14.0, 1.15.0, 1.16.1 and 1.17.1, and
 weekly with all of them. Only pairs that include the current build are
 tested, not two older releases with each other.
 
@@ -78,6 +79,8 @@ them** knows it. A server in between that does not know a frame drops it.
 | Member limit over the whole network, invitations that lift it | 1.15 | an older server counts its own users only, and an invitation does not lift the limit for its users |
 | The end of a G-Line | 1.16 | the ban stays until the server it was set on lifts it over the link |
 | A password reset ends all sessions | 1.16 | the new password arrives; sessions there stay logged in |
+| [Services](/guide/federation#services-on-the-ts6-side) behind a TS6 link log users in | 1.18 | its users cannot be logged in by them, nor can users behind it |
+| An account belongs to the [central login](/guide/accounts#central-login) | 1.18 | it does not know that: if the account still has a password, that works there |
 
 ### Rolling updates
 
@@ -117,6 +120,9 @@ connects a ferrixd network to a TS6 one.
 
 solanum publishes no releases, so a commit is pinned
 ([`ci/ts6/build-solanum.sh`](https://github.com/ferrixd/ferrixd/blob/main/ci/ts6/build-solanum.sh)).
+Services are tested with **Atheme 7.2.12** behind that solanum
+([`ci/ts6/build-atheme.sh`](https://github.com/ferrixd/ferrixd/blob/main/ci/ts6/build-atheme.sh)):
+registering, logging in and logging out, by users one, two and three servers away.
 
 ### What crosses the bridge
 
@@ -124,7 +130,8 @@ solanum publishes no releases, so a commit is pinned
 | --- | --- | --- | --- |
 | Users: nick, user, host, realname | ✅ | ✅ | user names are cut to 10 characters and hosts to 63; characters TS6 refuses are replaced |
 | User modes | `+i`, `+o` | `+i`, `+o` | others mean something different on each side. Our `+R` holds for TS6 users, too: they get a notice. solanum treats an operator of another server as one without a privilege set |
-| Accounts (login and logout) | ✅ | ✅ | |
+| Accounts (login and logout) | ✅ | ✅ | with [`services`](/guide/federation#services-on-the-ts6-side) on the link, their names differ on the two sides |
+| Services log users in and out | — | ✅ | since 1.18, for the servers in `services`: Atheme's NickServ, with a message to it. SASL is not passed on |
 | Away, nick changes, host changes, quits, kills | ✅ | ✅ | solanum tells who is away at link-up only with `burst_away = yes` |
 | Channels, `@`/`+` status, creation time | ✅ | ✅ | `#` channels only |
 | Channel modes `+imnpst`, `+k`, `+l` | ✅ | ✅ | keys of up to 23 characters |
@@ -148,7 +155,9 @@ solanum publishes no releases, so a commit is pinned
   collisions by UID, TS6 by nick timestamps; ferrixd has none to send.
 - **A renamed channel splits.** `RENAME` does not cross: members on the TS6
   side stay in the old channel.
-- **Services on the TS6 side** cannot log users of the ferrixd side in.
+- **Services on the TS6 side** log users of the ferrixd side in only if the
+  link [names them](/guide/federation#services-on-the-ts6-side). They cannot
+  change nicks, set host names or register channels on the ferrixd side.
 - **`casemapping` must be `rfc1459`** on the ferrixd network, as TS6 servers
   use it. With another one, two nicks or channels can be the same on one
   side only.

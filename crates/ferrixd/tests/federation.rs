@@ -61,6 +61,25 @@ impl Node {
             post_quantum: Default::default(),
         }
     }
+
+    /// Append `extra` to the configuration file, and `REHASH`.
+    fn add_config(&self, extra: &str) {
+        let path = self.dir.path().join("ferrixd.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text + extra).unwrap();
+        self.server.rehash().expect("REHASH");
+    }
+
+    /// `services = ["services.test"]` in this node's link block for `peer`.
+    fn trust_services_behind(&self, peer: &Node) {
+        let path = self.dir.path().join("ferrixd.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let block = format!("[[links]]\nname = \"{}\"\n", peer.server.info.name);
+        assert!(text.contains(&block));
+        let trusting = format!("{block}services = [\"services.test\"]\n");
+        std::fs::write(&path, text.replace(&block, &trusting)).unwrap();
+        self.server.rehash().expect("REHASH");
+    }
 }
 
 /// A link between two nodes, running through a proxy: cutting it closes both
@@ -1223,6 +1242,63 @@ async fn a_password_reset_ends_sessions_on_other_servers() {
     there.expect(" 901 ").await;
 }
 
+/// An account of the central login is one on every server, and nowhere has
+/// another way in.
+#[tokio::test]
+async fn an_account_of_the_central_login_is_one_everywhere() {
+    let mut net = Net::new(3).await;
+    net.link(0, 1).await;
+    let first = net.nodes[0].server.clone();
+    first.accounts.register_external("zoe").unwrap();
+    first.sync_account("zoe");
+    // A server that comes later learns of it, too.
+    net.link(1, 2).await;
+    net.converged().await;
+    let key = first.accounts.external_account("zoe").unwrap().1;
+    for node in &net.nodes {
+        let accounts = &node.server.accounts;
+        let (_, there) = accounts.external_account("zoe").expect("external");
+        assert!(there == key, "{}", node.server.info.name);
+        assert!(accounts.record("zoe").unwrap().password_hash.is_none());
+        assert!(accounts.verify_password("zoe", pw("any")).is_err());
+    }
+}
+
+/// Upload tokens from before an account went to the central login end on
+/// every server, not only where the operator said so.
+#[tokio::test]
+async fn a_handover_to_the_central_login_ends_tokens_everywhere() {
+    let mut net = Net::new(2).await;
+    net.link(0, 1).await;
+    let (first, other) = (net.nodes[0].server.clone(), net.nodes[1].server.clone());
+    first
+        .accounts
+        .register("zoe", pw("zoe"), None, None)
+        .unwrap();
+    first.sync_account("zoe");
+    net.converged().await;
+    let key = other.accounts.info("zoe").unwrap().key;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let upload = ferrixd::passkey::TokenScope::Upload;
+    for on in ["on", "off"] {
+        let (token, _) = other.web_tokens.issue("zoe", key, now).unwrap();
+        // Any other change leaves it alone.
+        first.sync_account("zoe");
+        net.converged().await;
+        assert!(other.web_tokens.check_for(&token, upload).is_some());
+        let args = ["external", "zoe", on].map(str::to_owned);
+        let options = ferrixd::control::Options::default();
+        ferrixd::control::execute(&first, "account", &args, options)
+            .await
+            .unwrap();
+        net.converged().await;
+        assert!(other.web_tokens.check_for(&token, upload).is_none(), "{on}");
+    }
+}
+
 /// Two servers that are not linked have the same name registered at the very
 /// same time. Once they are linked, one of the two accounts has the name, the
 /// same one everywhere, and the other one is gone.
@@ -1896,4 +1972,238 @@ async fn random_partitions_converge_seed_157() {
 #[tokio::test]
 async fn random_partitions_converge_seed_116() {
     random_partitions(116).await;
+}
+
+/// A TS6 server `hub.test` (`42X`) as a test plays it, linked over real TLS.
+struct Ts6Peer {
+    lines: tokio::io::Lines<BufReader<ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>>>,
+    writer: WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Ts6Peer {
+    /// Link it to `node`, whose `[[links]]` block for it gets `extra`.
+    async fn link(node: &Node, extra: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let made = ferrixd::tls::generate_self_signed_pem(&["hub.test".to_owned()]).unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert, &made.cert_pem).unwrap();
+        std::fs::write(&key, &made.key_pem).unwrap();
+        node.add_config(&format!(
+            "[[links]]\nname = \"hub.test\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n\
+             protocol = \"ts6\"\n{extra}",
+            made.fingerprint
+        ));
+        let config = ferrixd::tls::build_link_client_config(&TlsConfig {
+            cert: Some(cert),
+            key: Some(key),
+            ..node.tls()
+        })
+        .unwrap();
+        let stream = TcpStream::connect(node.addr).await.unwrap();
+        let name = "hub.test".try_into().unwrap();
+        let stream = tokio_rustls::TlsConnector::from(config)
+            .connect(name, stream)
+            .await
+            .unwrap();
+        let (rd, writer) = tokio::io::split(stream);
+        let mut peer = Self {
+            lines: BufReader::new(rd).lines(),
+            writer,
+            _dir: dir,
+        };
+        for line in [
+            "PASS s3cret TS 6 :42X",
+            "CAPAB :QS EX CHW IE KLN GLN KNOCK TB UNKLN CLUSTER ENCAP SERVICES RSFNC SAVE EUID EOPMOD BAN MLOCK",
+            "SERVER hub.test 1 :a hub",
+            "SVINFO 6 6 0 :1700000000",
+            ":42X SID services.test 2 00S :services",
+            ":42X SID other.test 2 66E :no services",
+        ] {
+            peer.send(line).await;
+        }
+        let server = node.server.clone();
+        wait_for("the services to be known", || {
+            server.server_name_of_sid("66E").is_some()
+        })
+        .await;
+        peer
+    }
+
+    async fn send(&mut self, line: &str) {
+        self.writer
+            .write_all(format!("{line}\r\n").as_bytes())
+            .await
+            .unwrap();
+        self.writer.flush().await.unwrap();
+    }
+
+    /// Everything sent until a line with `what`.
+    async fn expect(&mut self, what: &str) -> String {
+        let mut got = String::new();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.lines.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("no {what:?} in:\n{got}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("closed before {what:?}:\n{got}"));
+            got.push_str(&line);
+            got.push('\n');
+            if line.contains(what) {
+                return got;
+            }
+        }
+    }
+
+    /// The TS6 UID of `nick`, from its introduction.
+    async fn uid_of(&mut self, nick: &str) -> String {
+        let got = self.expect(&format!(" EUID {nick} ")).await;
+        let line = got.lines().last().unwrap();
+        line.split(' ').nth(9).unwrap().to_owned()
+    }
+
+    /// Everything sent before has been handled.
+    async fn sync(&mut self) -> String {
+        self.send(":42X PING hub.test :1SY").await;
+        self.expect(" PONG ").await
+    }
+}
+
+/// Services behind a TS6 server log users of every server in and out, if the
+/// link names them. The users see it as any login, and so does everybody.
+#[tokio::test]
+async fn named_services_log_users_of_the_whole_network_in() {
+    let mut net = Net::new(2).await;
+    net.nodes[0].trust_services_behind(&net.nodes[1]);
+    net.link(0, 1).await;
+    let mut hub = Ts6Peer::link(&net.nodes[1], "services = [\"services.test\"]\n").await;
+
+    let mut alice = net.client(1, "alice").await;
+    let mut remote = net.client(0, "remote").await;
+    let mut bob = net.client(0, "bob").await;
+    bob.run("CAP REQ :account-notify account-tag").await;
+    for conn in [&mut alice, &mut remote, &mut bob] {
+        conn.run("JOIN #hall").await;
+    }
+    let (alice_uid, remote_uid) = (hub.uid_of("alice").await, hub.uid_of("remote").await);
+    net.converged().await;
+
+    for (conn, uid, nick) in [
+        (&mut alice, &alice_uid, "alice"),
+        (&mut remote, &remote_uid, "remote"),
+    ] {
+        hub.send(&format!(":00S ENCAP * SU {uid} :Ali")).await;
+        let got = conn.expect(" 900 ").await;
+        assert!(got.contains(" Ali@services.test :You are now"), "{got}");
+        let got = bob.expect(" ACCOUNT ").await;
+        assert!(got.contains(&format!(":{nick}!")), "{got}");
+        assert!(got.contains(" ACCOUNT Ali@services.test"), "{got}");
+        conn.send("PRIVMSG #hall :hello").await;
+        let got = bob.expect("PRIVMSG #hall").await;
+        assert!(got.contains("account=Ali@services.test"), "{got}");
+        let whois = bob.run(&format!("WHOIS {nick}")).await;
+        assert!(
+            whois.contains(" Ali@services.test :is logged in"),
+            "{whois}"
+        );
+        // It is no account of ours: nothing is registered, and what needs a
+        // record says so.
+        let got = conn.run("ACCOUNT TOKEN").await;
+        assert!(got.contains("ACCOUNT_REQUIRED"), "{got}");
+        assert!(got.contains("belongs to services"), "{got}");
+        assert!(!conn.run("ISUPPORT").await.contains(" 901 "));
+    }
+    net.converged().await;
+    // The services hear their own names.
+    let got = hub.sync().await;
+    assert!(!got.contains("@services.test"), "{got}");
+
+    for (conn, uid) in [(&mut alice, &alice_uid), (&mut remote, &remote_uid)] {
+        hub.send(&format!(":00S ENCAP * SU {uid}")).await;
+        conn.expect(" 901 ").await;
+        let got = bob.expect(" ACCOUNT ").await;
+        assert!(got.contains(" ACCOUNT *"), "{got}");
+    }
+    net.converged().await;
+}
+
+/// Nobody but the services named may do that, on neither server, and they
+/// cannot be made to log anybody in to an account of this network.
+#[tokio::test]
+async fn services_get_no_further_than_their_own_accounts() {
+    let mut net = Net::new(2).await;
+    let accounts = &net.nodes[1].server.accounts;
+    accounts
+        .register("carol", pw("secret"), None, None)
+        .unwrap();
+    // Server 0 does not trust services behind server 1.
+    net.link(0, 1).await;
+    let mut hub = Ts6Peer::link(&net.nodes[1], "services = [\"services.test\"]\n").await;
+    let mut alice = net.client(1, "alice").await;
+    let mut carol = net.sasl_client(1, "carol", pw("secret")).await;
+    let _remote = net.client(0, "remote").await;
+    let alice_uid = hub.uid_of("alice").await;
+    let got = hub.expect(" EUID carol ").await;
+    let line = got.lines().last().unwrap().to_owned();
+    // An account of ours is none of the services'.
+    assert!(line.contains(" +carol "), "{line}");
+    let carol_uid = line.split(' ').nth(9).unwrap().to_owned();
+    let remote_uid = hub.uid_of("remote").await;
+    let account = |net: &Net, node: usize, nick: &str| {
+        let client = net.nodes[node].server.find_client(nick).unwrap();
+        client.data.lock().account.clone()
+    };
+
+    // Another server behind the link, the hub itself, a server that does not
+    // exist: none of them is named.
+    for source in ["66E", "42X", "77Z"] {
+        for uid in [&alice_uid, &carol_uid, &remote_uid] {
+            hub.send(&format!(":{source} ENCAP * SU {uid} :mallory"))
+                .await;
+            hub.send(&format!(":{source} ENCAP * SU {uid}")).await;
+        }
+    }
+    // The services themselves: not over a login to an account of ours, not
+    // under a name that is no plain one, and not on server 0.
+    hub.send(&format!(":00S ENCAP * SU {carol_uid} :mallory"))
+        .await;
+    hub.send(&format!(":00S ENCAP * SU {carol_uid}")).await;
+    hub.send(&format!(":00S ENCAP * SU {alice_uid} :x@y")).await;
+    hub.send(&format!(":00S ENCAP * SU {remote_uid} :mallory"))
+        .await;
+    hub.sync().await;
+    alice.run("ISUPPORT").await;
+    carol.run("ISUPPORT").await;
+    net.converged().await;
+    assert_eq!(account(&net, 1, "alice"), None);
+    assert_eq!(account(&net, 1, "carol").as_deref(), Some("carol"));
+    assert_eq!(account(&net, 0, "remote"), None);
+
+    // Their account of the same name is another one.
+    hub.send(&format!(":00S ENCAP * SU {alice_uid} :carol"))
+        .await;
+    alice.expect(" 900 ").await;
+    assert_eq!(
+        account(&net, 1, "alice").as_deref(),
+        Some("carol@services.test")
+    );
+    // A login of the user's own replaces it, and stays.
+    log_in(&mut alice, "carol", pw("secret")).await;
+    hub.send(&format!(":00S ENCAP * SU {alice_uid}")).await;
+    hub.sync().await;
+    alice.run("ISUPPORT").await;
+    assert_eq!(account(&net, 1, "alice").as_deref(), Some("carol"));
+
+    // Taken out of the configuration, they are nobody at once.
+    let dora = net.client(1, "dora").await;
+    let dora_uid = hub.uid_of("dora").await;
+    let path = net.nodes[1].dir.path().join("ferrixd.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("services = [\"services.test\"]\n", "")).unwrap();
+    net.nodes[1].server.rehash().expect("REHASH");
+    hub.send(&format!(":00S ENCAP * SU {dora_uid} :dora")).await;
+    hub.sync().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(account(&net, 1, "dora"), None);
+    drop(dora);
 }

@@ -23,16 +23,40 @@ pub fn client_config() -> std::io::Result<Arc<rustls::ClientConfig>> {
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = Arc::new(trusting(roots)?);
+    Ok(CONFIG.get_or_init(|| config).clone())
+}
+
+/// A client configuration that trusts the authorities in `pem`, and no other.
+///
+/// # Errors
+///
+/// Returns an error if there is no certificate in `pem`, or one that is none.
+pub fn client_config_trusting(pem: &[u8]) -> std::io::Result<Arc<rustls::ClientConfig>> {
+    use rustls::pki_types::pem::PemObject as _;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
+        let cert = cert.map_err(|_| invalid("not a PEM certificate"))?;
+        roots.add(cert).map_err(std::io::Error::other)?;
+    }
+    if roots.is_empty() {
+        return Err(invalid("no certificate in it"));
+    }
+    trusting(roots).map(Arc::new)
+}
+
+fn trusting(roots: rustls::RootCertStore) -> std::io::Result<rustls::ClientConfig> {
     // Hybrid post-quantum groups first (see `crate::pqtls`); servers without
     // them negotiate classical ECDHE as before.
-    let config = rustls::ClientConfig::builder_with_provider(crate::pqtls::provider_arc(
-        crate::pqtls::PostQuantum::Prefer,
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(std::io::Error::other)?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+    Ok(
+        rustls::ClientConfig::builder_with_provider(crate::pqtls::provider_arc(
+            crate::pqtls::PostQuantum::Prefer,
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    )
 }
 
 /// Wrap `stream` in TLS to `host`, verifying its certificate chain and name.
@@ -45,9 +69,25 @@ pub async fn connect_tls<S>(host: &str, stream: S) -> std::io::Result<TlsStream<
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    connect_tls_with(&client_config()?, host, stream).await
+}
+
+/// [`connect_tls`] with another client configuration.
+///
+/// # Errors
+///
+/// As [`connect_tls`].
+pub async fn connect_tls_with<S>(
+    config: &Arc<rustls::ClientConfig>,
+    host: &str,
+    stream: S,
+) -> std::io::Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let name = ServerName::try_from(host.to_owned())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    TlsConnector::from(client_config()?)
+    TlsConnector::from(config.clone())
         .connect(name, stream)
         .await
 }
@@ -214,6 +254,27 @@ pub async fn request(
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP request timed out"))?
+}
+
+/// Like [`request`], over TLS as `config` says.
+///
+/// # Errors
+///
+/// As [`request`].
+pub async fn request_with(
+    config: &Arc<rustls::ClientConfig>,
+    method: &str,
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    limits: Limits,
+) -> std::io::Result<Response> {
+    within(limits.timeout, async {
+        let tcp = tokio::net::TcpStream::connect((url.host.as_str(), url.port)).await?;
+        let tls = connect_tls_with(config, &url.host, tcp).await?;
+        exchange(tls, method, url, headers, body, limits.max_body).await
+    })
+    .await
 }
 
 /// Like [`request`], for a URL a user supplied (Web Push endpoints): only

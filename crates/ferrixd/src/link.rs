@@ -716,6 +716,7 @@ where
                 };
                 let message = crate::history::StoredMessage {
                     withheld_from: None,
+                    tags: None,
                     bot,
                     msgid,
                     time_ms: time_ms.min(crate::state::now_millis()),
@@ -1116,6 +1117,14 @@ where
                     warn!(%peer_sid, %uid, "rejecting SACCOUNT with unauthorised origin");
                 }
             }
+            LinkMessage::Ssu { sid, uid, account } => {
+                if server.is_behind_link(peer_sid, &sid) {
+                    let account = (account != "*").then_some(account.as_str());
+                    server.services_login(peer_sid, &sid, &uid, account);
+                } else {
+                    warn!(%peer_sid, %sid, "rejecting SSU with unauthorised origin");
+                }
+            }
             LinkMessage::Ssetname { uid, realname } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
                     server.remote_setname(&uid, &realname);
@@ -1412,6 +1421,9 @@ where
 struct Ts6Ctx {
     mapper: Arc<Mutex<UidMapper>>,
     caps: Arc<HashSet<String>>,
+    /// The services of the link when it came up: they give the accounts of
+    /// the other side their names here.
+    services: Arc<Vec<String>>,
 }
 
 /// Cap on handshake lines before we give up (a TS6 peer sends 4–5).
@@ -1589,6 +1601,7 @@ where
     let ctx = Ts6Ctx {
         mapper: Arc::new(Mutex::new(UidMapper::default())),
         caps: Arc::new(peer_caps),
+        services: Arc::new(server.services_of_link(&sid)),
     };
     server.announce_link_to_others(&handle);
     // The burst goes out first, whole: it never competes for the queue.
@@ -1648,6 +1661,7 @@ async fn ts6_link_writer<W>(
         let Some(msg) = LinkMessage::from_message(&parsed) else {
             continue;
         };
+        let msg = ts6::with_accounts_there(msg, &ctx.services);
         let lines = {
             let mut mapper = ctx.mapper.lock();
             ts6::encode_outbound(&msg, &server, &mut mapper, &ctx.caps)
@@ -1748,7 +1762,7 @@ where
         let Ok(parsed) = Message::parse_with(&frame, &TS6_LIMITS) else {
             continue;
         };
-        let event = ts6::parse_ts6(&parsed);
+        let event = ts6::parse_ts6(&parsed).with_accounts_here(&ctx.services);
         if event.names_local_channel() {
             warn!(%peer_sid, "dropping TS6 frame about a server-local & channel");
             continue;
@@ -2239,6 +2253,23 @@ where
                         }
                         .to_line(),
                     );
+                }
+            }
+            Ts6In::Su {
+                source,
+                uid,
+                account,
+            } => {
+                let uid = ctx.mapper.lock().to_ferrix(&uid);
+                if server.remote_uid_authorized(peer_sid, &uid) {
+                    server.remote_account(&uid, account.as_deref());
+                    let account = account.unwrap_or_else(|| "*".to_owned());
+                    let msg = LinkMessage::Saccount { uid, account };
+                    server.forward_to_links(peer_sid, &msg.to_line());
+                } else if !ctx.services.is_empty() && server.trusts_services(peer_sid, &source) {
+                    server.services_login(peer_sid, &source, &uid, account.as_deref());
+                } else {
+                    debug!(%peer_sid, %source, %uid, "ignoring SU from a server that is not in `services`");
                 }
             }
             Ts6In::Umode { uid, flags } => {
@@ -4119,6 +4150,7 @@ mod tests {
         let ctx = Ts6Ctx {
             mapper: Arc::new(Mutex::new(UidMapper::default())),
             caps: Arc::new(HashSet::new()),
+            services: Arc::default(),
         };
         let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
         ts6_read_loop(
@@ -4294,6 +4326,7 @@ mod tests {
         let ctx = Ts6Ctx {
             mapper: Arc::new(Mutex::new(UidMapper::default())),
             caps: Arc::new(HashSet::new()),
+            services: Arc::default(),
         };
         let mut framed = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
         let notify = tokio::sync::Notify::new();
@@ -4396,6 +4429,7 @@ mod tests {
         let ctx = Ts6Ctx {
             mapper: Arc::new(Mutex::new(UidMapper::default())),
             caps: Arc::new(HashSet::new()),
+            services: Arc::default(),
         };
         let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
         ts6_read_loop(
@@ -4483,6 +4517,7 @@ mod tests {
         let ctx = Ts6Ctx {
             mapper: Arc::new(Mutex::new(UidMapper::default())),
             caps: Arc::new(HashSet::new()),
+            services: Arc::default(),
         };
         let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
         let done = tokio::sync::Notify::new();
@@ -5168,6 +5203,7 @@ mod tests {
         let ctx = Ts6Ctx {
             mapper: Arc::new(Mutex::new(UidMapper::default())),
             caps: Arc::new(HashSet::new()),
+            services: Arc::default(),
         };
         let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
         ts6_read_loop(

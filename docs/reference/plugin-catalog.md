@@ -58,11 +58,12 @@ The plugins are published as source. With
 4. **Configure** it, as shown with each plugin. The names in
    `[plugins.grants]` and `[plugins.config]` are the file name without
    `.wasm`.
-5. **Restart** ferrixd. Plugins are loaded at startup only. `ferrixd ctl
-   plugins` then lists them with their grants and counters.
+5. **Load** it: `ferrixd ctl rehash`, so that the server knows the new settings,
+   and `ferrixd ctl plugin load word-filter`. Restart ferrixd
+   instead if it was started without `[plugins]`, or is older than 1.18. `ferrixd ctl plugins` then lists it with its grants and counters.
 
-A plugin that needs a newer ABI, or a grant you have not given, is refused at
-startup; the log says why (`plugin.refused`). More in the
+A plugin that needs a newer ABI, or a grant you have not given, is refused;
+the command and the log say why (`plugin.refused`). More in the
 [plugin guide](/guide/plugins).
 
 The plugins of the ferrixd-plugins repository are built together, by a script

@@ -225,12 +225,53 @@ one:
 2. Put `word-filter.wasm` and its manifest `word-filter.plugin.toml` into
    `[plugins] dir`.
 3. Add its grants and settings to the configuration.
-4. Restart ferrixd: plugins are loaded at startup, not on `REHASH`. Then check
-   `ferrixd ctl plugins`.
+4. Run `ferrixd ctl rehash`, so that the server knows the new settings, and
+   `ferrixd ctl plugin load word-filter`. Then check `ferrixd ctl plugins`.
 
 A plugin that works with one 1.x release works with every later one
 ([Plugin Compatibility](/reference/plugin-compatibility)), so an update of
 ferrixd needs no update of your plugins.
+
+## Without a restart
+
+<Maturity level="beta" since="1.18" />
+
+Clients and linked servers stay connected while a plugin changes:
+
+| Command | Effect |
+| --- | --- |
+| `ferrixd ctl plugin load <name>` | loads `<name>.wasm` from `[plugins] dir` |
+| `ferrixd ctl plugin reload <name>` | replaces the running plugin with the file as it is now |
+| `ferrixd ctl plugin unload <name>` | stops it until it is loaded again, at the latest by a restart (to keep it away, take the file out of the directory) |
+
+The name is that of the file, without `.wasm`. In the dashboard, the same
+commands need the privilege `rehash`. Each change is logged (`plugin.changed`)
+and announced to operators.
+
+- **A module that is refused changes nothing.** The old plugin keeps running, and
+  the command says why. A module is refused for the same reasons as at startup,
+  and also if its `ferrix_on_load` traps.
+- **Each event is seen by the old or by the new module**, never by both. Events
+  for the plugin wait for the moment of the change. A call of a bot's command that was
+  already checked against the old module's description is refused, and the caller is
+  asked to try again.
+- **The key-value store stays**, also without `state_dir`. What else the plugin had
+  in memory is gone, so a plugin should keep in the store what it needs. When a
+  plugin is *unloaded*, the store lasts only with `state_dir`.
+- **Grants and settings** are those of the last `REHASH`. A grant taken away with
+  `plugin revoke` stays away.
+- **Its bot stays connected** and in its channels when the plugin is replaced, and
+  the new module gets `ferrix_on_bot_status` as if the bot had just come. Steps the
+  bot was showing end as failed, and commands the new module does not describe are
+  gone. If its entry in `[plugins.bots]` changed, the bot disconnects and comes
+  back with the new one. If the plugin no longer has the grant `bot`, its bot
+  leaves. So it does when a plugin is unloaded.
+- **An answer to an HTTP request** of the old module is dropped.
+
+The rest of `[plugins]` (`dir`, `state_dir`, `fuel`, `tick_secs` and the two
+`expose_` settings) is read at startup only. `REHASH` alone never loads or
+replaces a module. A server that was started without `[plugins]` has to be
+restarted first.
 
 ## Writing your own
 
