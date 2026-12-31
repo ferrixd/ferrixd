@@ -165,8 +165,9 @@ like this during connection registration:
 ```
 
 Long payloads are chunked in 400-byte `AUTHENTICATE` lines per the spec; the
-server bounds the accumulated buffer at 8192 bytes (`ERR_SASLTOOLONG`
-beyond that).
+server takes at most 8192 bytes of base64 in one message, and 16,384 with
+`OAUTHBEARER`. Beyond that the attempt fails with `904`; a single line that is too
+long gets `905`.
 
 ### Reauthentication
 
@@ -552,8 +553,8 @@ after `off`; an account without a password then needs
 [`REGISTER`](#self-registration-register) goes on beside the central login. Somebody
 can register the name of a person who has not been here yet, and that person cannot
 log in then. To prevent it, close it with `ferrixd ctl set registration off`, or make
-the accounts first with `account external <name> on`. If it has happened, delete the account with `ferrixd ctl account delete`:
-handing it over would also hand over its channels and messages.
+the accounts first with `account external <name> on`. If it has happened, delete the
+account with `ferrixd ctl account delete`: handing it over would also hand over its channels and messages.
 :::
 
 ### What clients see
@@ -751,6 +752,6 @@ reservation_grace_secs = 30
 | `904 ERR_SASLFAIL` on PLAIN | wrong password, or account only exists in a config that hasn't been `REHASH`ed |
 | `904 … use PLAIN` | the password is in a directory ([central login](#central-login)): choose `PLAIN` in the client |
 | `904` on EXTERNAL | client didn't present a certificate, or fingerprint not in `fingerprints` (must be lowercase hex) |
-| `905 ERR_SASLTOOLONG` | client sent >8 KiB of SASL data — misbehaving client |
+| `905 ERR_SASLTOOLONG` | client sent an `AUTHENTICATE` line with more than 400 bytes — misbehaving client |
 | `906 ERR_SASLABORTED` | client sent `AUTHENTICATE *` — usually a client-side timeout |
 | Account gone after restart | self-registered without `[persistence]` |

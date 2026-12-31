@@ -155,7 +155,7 @@ consequence. Those that disconnect clients under load have a metric:
 | Channels per client | `max_channels`                           | `405`                       | —                                     |
 | History memory      | `history_len` × `history_max_targets`    | LRU eviction                | —                                     |
 | Frame length        | `max_line_bytes`                         | disconnect                  | —                                     |
-| SASL buffer         | 8 KiB                                    | `ERR_SASLTOOLONG`           | —                                     |
+| SASL buffer         | 8 KiB (`OAUTHBEARER`: 16 KiB)            | `904`                       | —                                     |
 | Link mailbox        | 4,096 frames                             | link dropped                | —                                     |
 
 Two structural properties matter as much as the numbers:

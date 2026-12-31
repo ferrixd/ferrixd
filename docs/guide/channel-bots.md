@@ -53,8 +53,8 @@ offered_in = ["#team-*", "#dev"] # there if the channel wants it
 ```
 
 `["#*"]` means every channel. Without `offered_in`, a bot is only in its `channels`. A
-change takes effect after a `REHASH` and `ferrixd ctl plugin reload <plugin>`, or a restart. If you take a channel out again, the bot does not
-go there any more.
+change takes effect after a `REHASH` and `ferrixd ctl plugin reload <plugin>`, or a
+restart. If you take a channel out again, the bot does not go there any more.
 
 ::: warning A bot reads along
 A plugin sees what is said to its bot. Depending on its other grants, it also sees

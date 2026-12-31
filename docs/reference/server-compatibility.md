@@ -79,6 +79,8 @@ them** knows it. A server in between that does not know a frame drops it.
 | Member limit over the whole network, invitations that lift it | 1.15 | an older server counts its own users only, and an invitation does not lift the limit for its users |
 | The end of a G-Line | 1.16 | the ban stays until the server it was set on lifts it over the link |
 | A password reset ends all sessions | 1.16 | the new password arrives; sessions there stay logged in |
+| [Services](/guide/federation#services-on-the-ts6-side) behind a TS6 link log users in | 1.18 | its users cannot be logged in by them, nor can users behind it |
+| An account belongs to the [central login](/guide/accounts#central-login) | 1.18 | it does not know that: if the account still has a password, that works there |
 
 ### Rolling updates
 

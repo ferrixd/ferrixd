@@ -86,8 +86,8 @@ refuse control characters (`FAIL METADATA INVALID_VALUE`); see
 | --- | --- | --- |
 | New password | 8 characters to 256 bytes | the minimum is `[account_registration] min_password_length`; `FAIL … WEAK_PASSWORD` |
 | Read markers | 1,000 per account or guest | setting one more drops the oldest |
-| SASL buffer | 8,192 B | `ERR_SASLTOOLONG` beyond |
-| AUTHENTICATE chunk | 400 B | per spec |
+| SASL message | 8,192 B of base64; 16,384 B with `OAUTHBEARER` | `904` beyond |
+| AUTHENTICATE line | 400 B | per spec; `905 ERR_SASLTOOLONG` beyond |
 | Password hashing | Argon2id | constant-time verify |
 | Password checks at once | 2 × CPUs (at least 4) | as many more wait (at most 5 s); any beyond that are refused at once as busy ("try again"), which does not count as a failed login. Bounds the memory (~19 MiB per check) and the threads a login flood can take |
 | SCRAM iterations | 4,096 | PBKDF2, stored-key scheme |
